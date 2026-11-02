@@ -10,6 +10,8 @@ license = "MIT"
 
 [profile.dev]
 opt-level = 1
+# промежуточные файлы каждой сборки занимали десятки гигабайт
+incremental = false
 
 # Правила сверх обычного clippy (выбраны из BeautifulRust): ship.sh гоняет clippy с -D warnings.
 [workspace.lints.clippy]
