@@ -32,7 +32,7 @@ raw-window-handle = "0.6"
 photocraft-tablet = { path = "../../vendor/photocraft-tablet" }
 ttf-parser = "0.25"
 objc2 = "=0.6.5"
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSMenu", "NSMenuItem", "NSApplication", "NSResponder", "NSControl"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSMenu", "NSMenuItem", "NSApplication", "NSResponder", "NSControl", "NSButton", "NSView", "NSImage", "NSButtonCell", "NSCell", "NSTitlebarAccessoryViewController", "NSViewController", "NSLayoutConstraint", "NSWindow"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]

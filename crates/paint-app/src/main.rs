@@ -3840,6 +3840,174 @@ app.open_canvas_dialog(d == "resolution")
         self.plugin_errors = errors;
     }
 
+    /// Содержимое меню «Фильтр»: выпадающий список кнопки в правом верхнем углу.
+    fn filters_menu(&mut self, ui: &mut egui::Ui) {
+        for (item, key, kind) in [("Тон и насыщенность…", "Ctrl+U", FilterKind::HueSaturation), ("Яркость и контраст…", "", FilterKind::BrightnessContrast), ("Уровни…", "", FilterKind::Levels), ("Кривые…", "", FilterKind::Curves)] {
+            if ui.add(menu_item(item, key)).clicked() {
+                self.open_filter(kind);
+                ui.close_menu();
+            }
+        }
+        // подменю — как в Clip Studio Paint
+        ui.menu_button(menu_icons::label("Размытие"), |ui| {
+            for (item, kind) in [
+                ("Среднее", FilterKind::Average),
+                ("Размытие", FilterKind::Blur),
+                ("Сильное размытие", FilterKind::BlurStrong),
+                ("Размытие по Гауссу…", FilterKind::GaussianBlur),
+                ("Размытие линзы…", FilterKind::Lens),
+                ("Размытие в движении…", FilterKind::Motion),
+                ("Радиальное размытие…", FilterKind::Radial),
+                ("Размытие вращением…", FilterKind::Spin),
+                ("Сглаживание краёв", FilterKind::Smoothing),
+            ] {
+                if ui.add(menu_icons::button(item)).clicked() {
+                    self.open_filter(kind);
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.menu_button(menu_icons::label("Эффекты"), |ui| {
+            for (item, kind) in [
+                ("Хроматическая аберрация…", FilterKind::Aberration),
+                ("Шум…", FilterKind::Noise),
+                ("Мозаика…", FilterKind::Mosaic),
+                ("Кристаллизация…", FilterKind::Crystallize),
+                ("Ретро-плёнка…", FilterKind::RetroFilm),
+                ("Карандашный рисунок…", FilterKind::Pencil),
+                ("Художественный…", FilterKind::Artistic),
+            ] {
+                if ui.add(menu_icons::button(item)).clicked() {
+                    self.open_filter(kind);
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.menu_button(menu_icons::label("Искажение"), |ui| {
+            use paint_core::filters::DistortKind as D;
+            for (item, kind) in [
+                ("Щипок…", D::Pinch),
+                ("Рябь…", D::Ripple),
+                ("Рыбий глаз…", D::Fisheye),
+                ("Полярные координаты…", D::Polar),
+                ("Волна…", D::Wave),
+                ("Скручивание…", D::Twirl),
+            ] {
+                if ui.add(menu_icons::button(item)).clicked() {
+                    self.open_filter(FilterKind::Distort(kind));
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.menu_button(menu_icons::label("Отрисовка"), |ui| {
+            if ui.add(menu_icons::button("Шум Перлина…")).clicked() {
+                self.open_filter(FilterKind::Perlin);
+                ui.close_menu();
+            }
+        });
+        ui.menu_button(menu_icons::label("Коррекция"), |ui| {
+            for (item, kind) in [("Удаление пыли…", FilterKind::Dust), ("Изменение толщины линий…", FilterKind::LineWidth), ("Медиана…", FilterKind::Median)] {
+                if ui.add(menu_icons::button(item)).clicked() {
+                    self.open_filter(kind);
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.menu_button(menu_icons::label("Резкость"), |ui| {
+            for (item, kind) in [("Резкость", FilterKind::Sharpen), ("Сильная резкость", FilterKind::SharpenMore), ("Нерезкая маска…", FilterKind::Unsharp)] {
+                if ui.add(menu_icons::button(item)).clicked() {
+                    self.open_filter(kind);
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+
+    /// Содержимое меню «Вид» (перенесено в «Окно», чтобы не занимать строку меню).
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.add(menu_item("Увеличить", "Ctrl++")).clicked() {
+            self.set_zoom(self.zoom * 1.25);
+            ui.close_menu();
+        }
+        if ui.add(menu_item("Уменьшить", "Ctrl+−")).clicked() {
+            self.set_zoom(self.zoom / 1.25);
+            ui.close_menu();
+        }
+        if ui.add(menu_item("Масштаб 100%", "Ctrl+Alt+0")).clicked() {
+            self.set_zoom(1.0 / self.ppp);
+            ui.close_menu();
+        }
+        if ui.add(menu_icons::button("Вписать в окно")).clicked() {
+            self.fit_pending = true;
+            ui.close_menu();
+        }
+        if ui.checkbox(&mut self.pixel_grid, tr("Пиксельная сетка (от 800 %)")).clicked() {
+            ui.close_menu();
+        }
+        if ui.checkbox(&mut self.wrap_around, tr("Бесшовный режим (холст повторяется)")).clicked() {
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.add(menu_item("Повернуть вид против часовой", "Shift+PageUp")).clicked() {
+            self.rotate_view(-15.0);
+            ui.close_menu();
+        }
+        if ui.add(menu_item("Повернуть вид по часовой", "Shift+PageDown")).clicked() {
+            self.rotate_view(15.0);
+            ui.close_menu();
+        }
+        if ui.add(menu_item("Сбросить положение вида", "Home")).clicked() {
+            self.reset_view_position();
+            ui.close_menu();
+        }
+        if ui.add(menu_item("Сбросить угол вида", "Shift+Home")).clicked() {
+            self.rotate_view(0.0);
+            ui.close_menu();
+        }
+        if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_tab"), tr("Новый вид"))).clicked() {
+            self.new_view();
+            ui.close_menu();
+        }
+        if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_float"), tr("Новый плавающий вид"))).clicked() {
+            self.float_view = Some(FloatView { zoom: self.zoom, offset: self.offset, angle: self.view_angle, flip: self.view_flip });
+            ui.close_menu();
+        }
+        let many = self.views.len() > 1;
+        if ui.add_enabled(many, menu_icons::button("Предыдущий вид")).clicked() {
+            self.switch_view((self.active_view + self.views.len() - 1) % self.views.len());
+            ui.close_menu();
+        }
+        if ui.add_enabled(many, menu_icons::button("Следующий вид")).clicked() {
+            self.switch_view((self.active_view + 1) % self.views.len());
+            ui.close_menu();
+        }
+        if ui.add_enabled(many, menu_icons::button("Закрыть все виды")).clicked() {
+            self.close_all_views();
+            ui.close_menu();
+        }
+        ui.separator();
+        let mut flip = self.view_flip;
+        if ui.checkbox(&mut flip, tr("Зеркало вида")).on_hover_text("H").clicked() {
+            self.view_flip = flip;
+            ui.close_menu();
+        }
+        // открытые холсты внизу меню, как в SAI: «1 Имя (масштаб)»
+        ui.separator();
+        let names: Vec<String> = (0..self.tabs.len())
+            .map(|i| match self.tabs.get(i) {
+                Some(Some(t)) => format!("{} {} ({:.0}%)", i + 1, t.title(), t.zoom * self.ppp * 100.0),
+                _ => format!("{} {} ({:.0}%)", i + 1, self.file_name(), self.zoom * self.ppp * 100.0),
+            })
+            .collect();
+        for (i, n) in names.iter().enumerate() {
+            if ui.radio(i == self.active_tab, n).clicked() {
+                self.switch_tab(i);
+                ui.close_menu();
+            }
+        }
+    }
+
+
     /// Меню «Плагины»: команды (подменю по «/» в пути), управление, папка.
     fn plugins_menu(&mut self, ui: &mut egui::Ui) {
         let mut run: Option<(usize, usize)> = None;
@@ -7832,172 +8000,6 @@ app.open_canvas_dialog(d == "resolution")
                     let keys = self.doc.luminance_to_alpha(&self.selected.clone());
                     self.invalidate(keys);
                     self.thumbs.clear();
-                    self.dirty = true;
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Слить видимые")).clicked() {
-                    if self.transform.is_some() {
-                        self.finish_transform(true);
-                    }
-                    let name = trf("Слой{0}", &[&(count_layers(&self.doc.layers) + 1)]);
-                    if let Some((i, keys)) = self.doc.merge_visible(&name) {
-                        self.selected = vec![i];
-                        self.after_structure(keys);
-                        self.dirty = true;
-                    }
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Свести всё")).clicked() {
-                    self.rec(actions::Step::Flatten);
-                    self.canvas_op(|d| d.flatten_layers());
-                    self.selected = vec![0];
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.add_enabled(self.doc.layer(&self.selected).is_some(), menu_icons::button("Свойства слоя…")).clicked() {
-                    self.layer_props = self.doc.layer(&self.selected).map(|l| (self.selected.clone(), l.name.clone()));
-                    ui.close_menu();
-                }
-            });
-            self.anim_menu(ui);
-            ui.menu_button(menu_title(keys::hint(tr("Выделение(S)"))), |ui| {
-                let has = !self.doc.selection.is_empty();
-                if ui.add(menu_item("Выделить всё", "Ctrl+A")).clicked() {
-                    self.select_all();
-                    ui.close_menu();
-                }
-                if ui.add_enabled(has, menu_item("Снять выделение", "Ctrl+D")).clicked() {
-                    self.deselect();
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Инвертировать")).clicked() {
-                    self.invert_selection();
-                    ui.close_menu();
-                }
-                if ui.add(menu_item(if self.show_selection { "Скрыть выделение" } else { "Показать выделение" }, "Ctrl+H")).clicked() {
-                    self.show_selection = !self.show_selection;
-                    ui.close_menu();
-                }
-                ui.separator();
-                for (grow, name) in [(true, "Расширить выделение…"), (false, "Сузить выделение…")] {
-                    if ui.add_enabled(has && self.grow_dialog.is_none(), menu_icons::button(name)).clicked() {
-                        self.grow_dialog = Some(GrowDialog { grow, n: self.grow_last, preview: true, original: self.doc.selection.clone(), dirty: true });
-                        ui.close_menu();
-                    }
-                }
-                if ui.add_enabled(has, menu_icons::button("Расширить на 1 px")).clicked() {
-                    self.rec(actions::Step::Grow(1, true));
-                    self.doc.grow_selection(true);
-                    self.sel_dirty = true;
-                    ui.close_menu();
-                }
-                if ui.add_enabled(has, menu_icons::button("Сузить на 1 px")).clicked() {
-                    self.rec(actions::Step::Grow(1, false));
-                    self.doc.grow_selection(false);
-                    self.sel_dirty = true;
-                    ui.close_menu();
-                }
-                ui.separator();
-                // узлы слоя контура, как в SAI (Select CPs in Selection и т. п.)
-                let liwk = self.doc.layer(&self.selected).is_some_and(|l| l.vector.as_ref().is_some_and(|v| &v.kind == b"liwk"));
-                for (cmd, name, need) in [(Some(false), "Выделить узлы в выделении", has), (Some(true), "Выделить штрихи по выделению", has), (None, "Снять выделение узлов", self.cp_sel.is_some())] {
-                    if ui.add_enabled(liwk && need, menu_icons::button(name)).clicked() {
-                        self.select_cps(cmd);
-                        ui.close_menu();
-                    }
-                }
-                ui.separator();
-                // «Region Created from Pixel Opacity» в SAI
-                ui.menu_button(menu_icons::label("Область по непрозрачности слоя"), |ui| {
-                    for (mode, name) in [(Combine::Replace, "Задать"), (Combine::Add, "Добавить"), (Combine::Subtract, "Вычесть"), (Combine::Intersect, "Пересечь")] {
-                        if ui.add(menu_icons::button(name)).clicked() {
-                            let path = self.selected.clone();
-                            self.select_by_opacity(&path, mode);
-                            ui.close_menu();
-                        }
-                    }
-                });
-            });
-            ui.menu_button(menu_title(keys::hint(tr("Линейка(R)"))), |ui| {
-                let mut shown = self.ruler.visible;
-                if ui.checkbox(&mut shown, tr("Показать линейку")).on_hover_text("Ctrl+R").clicked() {
-                    self.toggle_ruler();
-                    ui.close_menu();
-                }
-                ui.menu_button(menu_icons::label("Симметрия"), |ui| {
-                    for (v, name) in [(0u8, "Выключена"), (1, "Лево ↔ право"), (2, "Верх ↔ низ"), (3, "Обе оси"), (4, "По кругу")] {
-                        if ui.radio(self.symmetry == v, tr(name)).clicked() {
-                            self.symmetry = v;
-                            self.save_settings();
-                            if v != 4 {
-                                ui.close_menu();
-                            }
-                        }
-                    }
-                    // по кругу (как симметричная линейка SAI 2019+): части, отражение, угол, центр
-                    ui.add_enabled_ui(self.symmetry == 4, |ui| {
-                        let mut changed = false;
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Частей"));
-                            changed |= ui.add(egui::DragValue::new(&mut self.sym_n).range(1..=20)).changed();
-                        });
-                        changed |= ui.checkbox(&mut self.sym_mirror, tr("С отражением")).on_hover_text(tr("С отражением — столько осей, сколько частей; без — копии поворотом вокруг центра")).changed();
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Угол"));
-                            changed |= ui.add(egui::DragValue::new(&mut self.sym_angle).speed(0.5).range(-180.0..=180.0).suffix("°")).changed();
-                        });
-                        let (w, h) = (self.doc.width as f32, self.doc.height as f32);
-                        let mut c = self.sym_center.unwrap_or([w / 2.0, h / 2.0]);
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Центр"));
-                            let a = ui.add(egui::DragValue::new(&mut c[0]).speed(1.0).range(0.0..=w));
-                            let b = ui.add(egui::DragValue::new(&mut c[1]).speed(1.0).range(0.0..=h));
-                            if a.changed() || b.changed() {
-                                self.sym_center = Some(c);
-                            }
-                        });
-                        if ui.add(menu_icons::button("Центр — середина холста")).clicked() {
-                            self.sym_center = None;
-                        }
-                        if changed {
-                            self.save_settings();
-                        }
-                    });
-                });
-                ui.separator();
-                for (kind, label) in [
-                    (ruler::Kind::Straight, "Прямая"),
-                    (ruler::Kind::Ellipse, "Эллипс"),
-                    (ruler::Kind::Perspective(1), "Перспектива: 1 точка"),
-                    (ruler::Kind::Perspective(2), "Перспектива: 2 точки"),
-                    (ruler::Kind::Perspective(3), "Перспектива: 3 точки"),
-                    (ruler::Kind::Parallel, "Параллельные линии"),
-                    (ruler::Kind::Concentric, "Концентрические эллипсы"),
-                    (ruler::Kind::Radial, "Точка схода (лучи)"),
-                ] {
-                    if ui.radio(self.ruler.kind == kind, tr(label)).clicked() {
-                        let was = self.ruler.kind;
-                        self.ruler.kind = kind;
-                        // точки схода — заново посреди вида, если сменилось их число
-                        if was != kind && matches!(kind, ruler::Kind::Perspective(_) | ruler::Kind::Radial) && self.ruler.placed {
-                            let (c, min) = self.view_frame();
-                            self.ruler.place_vps(c, min);
-                        }
-                        if !self.ruler.visible {
-                            self.toggle_ruler();
-                        }
-                        ui.close_menu();
-                    }
-                }
-                ui.separator();
-                ui.checkbox(&mut self.ruler.ignore, tr("Не замечать линейку"));
-                ui.add_enabled_ui(matches!(self.ruler.kind, ruler::Kind::Straight | ruler::Kind::Parallel), |ui| {
-                    ui.checkbox(&mut self.ruler.lock_pivot, tr("Закрепить ось"))
-                        .on_hover_text(tr("Ctrl + перетаскивание полосы поворачивает линейку вокруг оси"));
-                });
-                if ui.add_enabled(self.ruler.visible, menu_icons::button("Сбросить линейку")).clicked() {
-                    self.reset_ruler();
-                    ui.close_menu();
                 }
             });
             ui.menu_button(menu_title(keys::hint(tr("Фильтр(T)"))), |ui| {
@@ -8081,92 +8083,11 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 });
             });
-            ui.menu_button(menu_title(tr("Плагины").to_string()), |ui| {
-                self.plugins_menu(ui);
-            });
-            ui.menu_button(menu_title(keys::hint(tr("Вид(V)"))), |ui| {
-                if ui.add(menu_item("Увеличить", "Ctrl++")).clicked() {
-                    self.set_zoom(self.zoom * 1.25);
-                    ui.close_menu();
-                }
-                if ui.add(menu_item("Уменьшить", "Ctrl+−")).clicked() {
-                    self.set_zoom(self.zoom / 1.25);
-                    ui.close_menu();
-                }
-                if ui.add(menu_item("Масштаб 100%", "Ctrl+Alt+0")).clicked() {
-                    self.set_zoom(1.0 / self.ppp);
-                    ui.close_menu();
-                }
-                if ui.add(menu_icons::button("Вписать в окно")).clicked() {
-                    self.fit_pending = true;
-                    ui.close_menu();
-                }
-                if ui.checkbox(&mut self.pixel_grid, tr("Пиксельная сетка (от 800 %)")).clicked() {
-                    ui.close_menu();
-                }
-                if ui.checkbox(&mut self.wrap_around, tr("Бесшовный режим (холст повторяется)")).clicked() {
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.add(menu_item("Повернуть вид против часовой", "Shift+PageUp")).clicked() {
-                    self.rotate_view(-15.0);
-                    ui.close_menu();
-                }
-                if ui.add(menu_item("Повернуть вид по часовой", "Shift+PageDown")).clicked() {
-                    self.rotate_view(15.0);
-                    ui.close_menu();
-                }
-                if ui.add(menu_item("Сбросить положение вида", "Home")).clicked() {
-                    self.reset_view_position();
-                    ui.close_menu();
-                }
-                if ui.add(menu_item("Сбросить угол вида", "Shift+Home")).clicked() {
-                    self.rotate_view(0.0);
-                    ui.close_menu();
-                }
-                if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_tab"), tr("Новый вид"))).clicked() {
-                    self.new_view();
-                    ui.close_menu();
-                }
-                if ui.add(egui::Button::image_and_text(icons::image(ui.ctx(), "view_float"), tr("Новый плавающий вид"))).clicked() {
-                    self.float_view = Some(FloatView { zoom: self.zoom, offset: self.offset, angle: self.view_angle, flip: self.view_flip });
-                    ui.close_menu();
-                }
-                let many = self.views.len() > 1;
-                if ui.add_enabled(many, menu_icons::button("Предыдущий вид")).clicked() {
-                    self.switch_view((self.active_view + self.views.len() - 1) % self.views.len());
-                    ui.close_menu();
-                }
-                if ui.add_enabled(many, menu_icons::button("Следующий вид")).clicked() {
-                    self.switch_view((self.active_view + 1) % self.views.len());
-                    ui.close_menu();
-                }
-                if ui.add_enabled(many, menu_icons::button("Закрыть все виды")).clicked() {
-                    self.close_all_views();
-                    ui.close_menu();
-                }
-                ui.separator();
-                let mut flip = self.view_flip;
-                if ui.checkbox(&mut flip, tr("Зеркало вида")).on_hover_text("H").clicked() {
-                    self.view_flip = flip;
-                    ui.close_menu();
-                }
-                // открытые холсты внизу меню, как в SAI: «1 Имя (масштаб)»
-                ui.separator();
-                let names: Vec<String> = (0..self.tabs.len())
-                    .map(|i| match self.tabs.get(i) {
-                        Some(Some(t)) => format!("{} {} ({:.0}%)", i + 1, t.title(), t.zoom * self.ppp * 100.0),
-                        _ => format!("{} {} ({:.0}%)", i + 1, self.file_name(), self.zoom * self.ppp * 100.0),
-                    })
-                    .collect();
-                for (i, n) in names.iter().enumerate() {
-                    if ui.radio(i == self.active_tab, n).clicked() {
-                        self.switch_tab(i);
-                        ui.close_menu();
-                    }
-                }
-            });
             ui.menu_button(menu_title(keys::hint(tr("Окно(W)"))), |ui| {
+                ui.menu_button(menu_icons::label("Вид"), |ui| {
+                    self.view_menu(ui);
+                });
+                ui.separator();
                 let has_lib = self.lib.as_ref().is_some_and(|l| !l.entries.is_empty());
                 if ui.add_enabled(has_lib, egui::Button::image_and_text(icons::image(ui.ctx(), "brush"), tr("Библиотека кистей…"))).on_disabled_hover_text(tr("Библиотека пуста: перетащите в окно файлы кистей (.sut, .kpp, .bundle, .abr, .gbr, .gih, .gsbrush) или папку с ними")).clicked() {
                     self.lib_win.open = true;
@@ -8330,6 +8251,31 @@ app.open_canvas_dialog(d == "resolution")
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                use egui_phosphor::regular as ph;
+                let icon_font = egui::FontId::proportional(16.0);
+                // зеркало вида — самая правая кнопка, как просили
+                let flip_on = self.view_flip;
+                let mut flip = egui::Button::new(egui::RichText::new(ph::FLIP_HORIZONTAL).font(icon_font.clone()))
+                    .min_size(egui::vec2(24.0, 20.0))
+                    .frame(flip_on);
+                if flip_on {
+                    flip = flip.fill(ui.visuals().selection.bg_fill);
+                }
+                if ui.add(flip).on_hover_text(tr("Зеркало вида (H)")).clicked() {
+                    self.view_flip = !self.view_flip;
+                }
+                // плагины и фильтры — выпадающие списки слева от зеркала
+                ui.menu_button(egui::RichText::new(ph::PLUGS).font(icon_font.clone()), |ui| {
+                    self.plugins_menu(ui);
+                })
+                .response
+                .on_hover_text(tr("Плагины"));
+                ui.menu_button(egui::RichText::new(ph::FUNNEL).font(icon_font), |ui| {
+                    self.filters_menu(ui);
+                })
+                .response
+                .on_hover_text(tr("Фильтры"));
+                ui.separator();
                 if ui.add(egui::Button::new(egui::RichText::new("GitHub").weak()).frame(false))
                     .on_hover_text(update::REPO)
                     .clicked()
@@ -13193,6 +13139,78 @@ impl PaintApp {
                     update::open_url(&d.display().to_string());
                 }
             }
+            M::Filter(k) => self.open_filter(k),
+            M::FlipView => self.view_flip = !self.view_flip,
+            M::Fit => self.fit_pending = true,
+            M::CanvasResize(resample) => self.open_canvas_dialog(resample),
+            M::CanvasGray => self.ask_gray = true,
+            M::CanvasFlip(op) => {
+                self.rec(actions::Step::Canvas(op));
+                self.canvas_op(|d| match op {
+                    0 => d.flip_canvas(true),
+                    1 => d.flip_canvas(false),
+                    2 => d.rotate_canvas(false),
+                    _ => d.rotate_canvas(true),
+                });
+            }
+            M::CanvasTrim => {
+                self.rec(actions::Step::Trim);
+                self.canvas_op(|d| d.trim_to_selection());
+                self.sel_dirty = true;
+            }
+            M::CanvasBgColor => self.bg_color_edit = Some(self.doc.bg_color),
+            M::AnimFolder => self.new_anim_folder(),
+            M::AnimCel => self.new_cel(),
+            M::AnimTimeline => {
+                self.doc.timeline.enabled = !self.doc.timeline.enabled;
+                self.refresh_all();
+                self.dirty = true;
+            }
+            M::AnimWindow => self.timeline.show = !self.timeline.show,
+            M::AnimOnion => {
+                self.doc.timeline.onion_on = !self.doc.timeline.onion_on;
+                self.refresh_all();
+            }
+            M::AnimOnionSettings => self.timeline.onion_settings = true,
+            M::Lang(code) => {
+                i18n::set(code);
+                i18n::install_fonts(ctx);
+                let mut s = settings::Settings::load();
+                s.set("lang", code);
+                s.save();
+            }
+            M::Dark => {
+                self.dark_theme = !self.dark_theme;
+                sai_ui::set_dark(self.dark_theme);
+                sai_ui::apply_style(ctx);
+                let mut s = settings::Settings::load();
+                s.set("dark_theme", self.dark_theme as u8);
+                s.save();
+            }
+            M::Scale(n) => {
+                self.win.ui_scale = [1.0, 1.25, 1.5, 2.0][n as usize % 4];
+            }
+            M::TogglePanel(i) => {
+                if let Some(v) = self.win.show.get_mut(i) {
+                    *v = !*v;
+                    self.save_settings();
+                }
+            }
+            M::SeparatePanel(i) => {
+                if let Some(v) = self.win.separate.get_mut(i) {
+                    *v = !*v;
+                    self.save_settings();
+                }
+            }
+            M::History => self.show_history = !self.show_history,
+            M::Hints => {
+                let on = !keys::hints();
+                keys::set_hints(on);
+                let mut s = settings::Settings::load();
+                s.set("key_hints", on as u8);
+                s.save();
+            }
+            M::Library => self.lib_win.open = true,
         }
     }
 }
@@ -13311,6 +13329,7 @@ impl eframe::App for PaintApp {
                 self.mac_menu_ready = true;
                 mac_menu::install(ctx);
             }
+            mac_menu::ensure_titlebar();
             if let Some(cmd) = mac_menu::take() {
                 self.run_mac_menu(ctx, cmd);
             }
@@ -13853,6 +13872,7 @@ impl eframe::App for PaintApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
         }
+        #[cfg(not(target_os = "macos"))]
         egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui));
         egui::TopBottomPanel::bottom("status").show_animated(ctx, self.win.show[6], |ui| {
             ui.horizontal(|ui| {
