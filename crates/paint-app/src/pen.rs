@@ -74,7 +74,59 @@ pub fn spawn(feed: PenFeed, ctx: eframe::egui::Context, hwnd: isize, wintab: boo
     }
 }
 
-#[cfg(not(any(xdg, windows)))]
+/// macOS: AppKit local event monitor from `photocraft-tablet` (PhotoCraft's tablet crate). winit
+/// drops the NSEvent tablet fields, so the monitor reads `pressure`, `tilt`, `rotation` and the
+/// eraser end of the pen before winit handles the event. It must be installed on the main thread
+/// (inside eframe's app creation) and kept alive for the whole event loop.
+#[cfg(target_os = "macos")]
+pub fn spawn(feed: PenFeed, ctx: eframe::egui::Context) {
+    use photocraft_tablet::macos::Monitor;
+    use photocraft_tablet::Sample;
+    if let Ok(mut s) = feed.lock() {
+        s.info = tr("перо (AppKit)").to_string();
+    }
+    let sink = feed.clone();
+    let installed = Monitor::install(move |sample: Option<Sample>| {
+        if let Ok(mut s) = sink.lock() {
+            match sample {
+                Some(p) => {
+                    let (tilt, heading) = tilt_of(p.tilt_x, p.tilt_y);
+                    s.pressure = p.pressure;
+                    s.eraser = p.eraser;
+                    s.tilt = tilt;
+                    s.tilt_heading = heading;
+                    s.rotation = if p.rotation.is_finite() { (p.rotation.rem_euclid(360.0) / 360.0).clamp(0.0, 1.0) } else { 0.0 };
+                    s.api = "AppKit";
+                    s.at = Some(Instant::now());
+                    if s.device.is_empty() {
+                        s.device = String::from("Tablet");
+                    }
+                }
+                None => {
+                    s.pressure = 1.0;
+                    s.eraser = false;
+                    s.tilt = 0.0;
+                    s.tilt_heading = 0.0;
+                    s.rotation = 0.0;
+                    s.api = "";
+                    s.at = None;
+                }
+            }
+        }
+        ctx.request_repaint();
+    });
+    match installed {
+        // removing the monitor happens on drop; keep it installed for the process lifetime
+        Ok(monitor) => std::mem::forget(monitor),
+        Err(_) => {
+            if let Ok(mut s) = feed.lock() {
+                s.info = tr("перо: источник не подключён").to_string();
+            }
+        }
+    }
+}
+
+#[cfg(all(not(any(xdg, windows)), not(target_os = "macos")))]
 pub fn spawn(feed: PenFeed, _ctx: eframe::egui::Context) {
     if let Ok(mut s) = feed.lock() {
         s.info = String::from(tr("перо: источник не подключён"));
@@ -82,7 +134,7 @@ pub fn spawn(feed: PenFeed, _ctx: eframe::egui::Context) {
 }
 
 /// Наклон по двум осям (градусы, x вправо, y к себе) — доля 0..1 (60° и больше — 1) и направление.
-#[cfg(xdg)]
+#[cfg(any(xdg, target_os = "macos"))]
 pub fn tilt_of(tx: f32, ty: f32) -> (f32, f32) {
     ((tx.hypot(ty) / 60.0).clamp(0.0, 1.0), ty.atan2(tx))
 }

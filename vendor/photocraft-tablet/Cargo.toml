@@ -1,0 +1,23 @@
+[package]
+name = "photocraft-tablet"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Pen tablet pressure, tilt, rotation and eraser end (macOS AppKit monitor, Linux XInput2, Windows WinTab)"
+
+# Vendored from PhotoCraft (crates/tablet, MIT OR Apache-2.0) for the macOS pen backend.
+# Only src/macos.rs and src/windows.rs allow unsafe; the mapping code is shared and tested.
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "=0.6.5"
+block2 = "=0.6.2"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSGeometry"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSEvent"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "=0.13.2", default-features = false, features = ["xinput"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+log = "0.4"
+wintab = "=0.1.1"
+windows = { version = "=0.62.2", features = ["Win32_Foundation"] }

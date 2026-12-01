@@ -146,15 +146,22 @@ pub fn trf(key: &'static str, args: &[&dyn Display]) -> String {
 /// язык не азиатский — чтобы имена слоёв из японских файлов не были квадратиками).
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    if let Some((data, index)) = cjk_font(code()) {
-        let mut fd = egui::FontData::from_owned(data);
-        fd.index = index;
-        // Иероглифы крупнее и плотнее светлой латиницы интерфейса — чуть уменьшаем.
-        let scale = std::env::var("PAINT_CJK_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(CJK_SCALE);
-        fd.tweak = egui::FontTweak { scale, ..Default::default() };
-        fonts.font_data.insert("cjk".into(), fd);
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().push("cjk".into());
+    #[cfg(target_os = "macos")]
+    {
+        macos_fonts(&mut fonts);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some((data, index)) = cjk_font(code()) {
+            let mut fd = egui::FontData::from_owned(data);
+            fd.index = index;
+            // Иероглифы крупнее и плотнее светлой латиницы интерфейса — чуть уменьшаем.
+            let scale = std::env::var("PAINT_CJK_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(CJK_SCALE);
+            fd.tweak = egui::FontTweak { scale, ..Default::default() };
+            fonts.font_data.insert("cjk".into(), fd);
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(family).or_default().push("cjk".into());
+            }
         }
     }
     // значки пунктов меню (Phosphor) — после остальных шрифтов: их знаки в своей области Юникода
@@ -163,10 +170,143 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+#[cfg(not(target_os = "macos"))]
 const CJK_SCALE: f32 = 0.94;
+
+/// macOS: the interface uses the system fonts instead of egui's bundled Ubuntu Light / Hack:
+/// San Francisco (`SFNS.ttf`, with Helvetica as a fallback) for Latin, Hiragino Sans GB (or
+/// Hiragino Kaku Gothic / Apple SD Gothic Neo by language) for hieroglyphs, SF Mono for code.
+#[cfg(target_os = "macos")]
+fn macos_fonts(fonts: &mut egui::FontDefinitions) {
+    let mut proportional: Vec<String> = Vec::new();
+    if let Some((data, index)) = mac_font(&[("SFNS.ttf", 0), ("Helvetica.ttc", 0), ("HelveticaNeue.ttc", 0)]) {
+        fonts.font_data.insert("system".into(), mac_font_data(data, index, 1.0));
+        proportional.push("system".into());
+    }
+    if let Some((data, index)) = cjk_font(code()) {
+        fonts.font_data.insert("cjk".into(), mac_font_data(data, index, 0.96));
+        proportional.push("cjk".into());
+    }
+    if !proportional.is_empty() {
+        if let Some(cjk) = proportional.iter().find(|n| *n == "cjk").cloned() {
+            // A family with only the CJK font: menu titles use it so that the Latin shortcut
+            // hint "文件(F)" comes from the same font with the same height as the hieroglyphs.
+            fonts.families.insert(egui::FontFamily::Name("cjk".into()), vec![cjk]);
+        }
+        fonts.families.insert(egui::FontFamily::Proportional, proportional);
+    }
+    let mut monospace: Vec<String> = Vec::new();
+    if let Some((data, index)) = mac_font(&[("SFNSMono.ttf", 0), ("Menlo.ttc", 0), ("Courier.ttc", 0)]) {
+        fonts.font_data.insert("mono".into(), mac_font_data(data, index, 1.0));
+        monospace.push("mono".into());
+    }
+    if fonts.font_data.contains_key("cjk") {
+        monospace.push("cjk".into());
+    }
+    if !monospace.is_empty() {
+        fonts.families.insert(egui::FontFamily::Monospace, monospace);
+    }
+}
+
+
+/// Zero the `lineGap` field of the font's `hhea` table (offset 8 of the table). Handles both
+/// single fonts and collections (`.ttc`), where `index` selects the face.
+#[cfg(target_os = "macos")]
+fn reset_line_gap(data: &mut [u8], index: u32) {
+    let Some(sfnt) = sfnt_offset(data, index) else { return };
+    let Some(num_tables) = read_u16(data, sfnt + 4) else { return };
+    for i in 0..num_tables as usize {
+        let rec = sfnt + 12 + i * 16;
+        if data.get(rec..rec + 4) != Some(b"hhea") {
+            continue;
+        }
+        let Some(offset) = read_u32(data, rec + 8) else { return };
+        let at = offset as usize + 8; // version(4) + ascender(2) + descender(2)
+        if at + 2 <= data.len() {
+            data[at] = 0;
+            data[at + 1] = 0;
+        }
+        return;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sfnt_offset(data: &[u8], index: u32) -> Option<usize> {
+    if data.starts_with(b"ttcf") {
+        let count = read_u32(data, 8)? as usize;
+        let i = index as usize;
+        if i >= count {
+            return None;
+        }
+        Some(read_u32(data, 12 + i * 4)? as usize)
+    } else {
+        Some(0)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_u16(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]))
+}
+
+#[cfg(target_os = "macos")]
+fn read_u32(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes([*data.get(at)?, *data.get(at + 1)?, *data.get(at + 2)?, *data.get(at + 3)?]))
+}
+
+#[cfg(target_os = "macos")]
+fn mac_font_data(mut data: Vec<u8>, index: u32, scale: f32) -> egui::FontData {
+    // Hiragino (and the other Asian system fonts) carry hhea lineGap = 500/1000. egui adds the
+    // line gap to every line box, so a 13 pt label occupies 19.5 pt and, once the button centres
+    // that box, the ink sits at the top of the button. The gap is a hinting aid, not part of the
+    // glyph: clear it so the line box matches the font's ascent + descent.
+    reset_line_gap(&mut data, index);
+    let mut fd = egui::FontData::from_owned(data);
+    fd.index = index;
+    fd.tweak = egui::FontTweak { scale, ..Default::default() };
+    fd
+}
+
+/// A system font file by name from the macOS font directories; only a file that parses as a
+/// TrueType/OpenType face with that collection index is accepted.
+#[cfg(target_os = "macos")]
+fn mac_font(names: &[(&str, u32)]) -> Option<(Vec<u8>, u32)> {
+    let mut dirs: Vec<std::path::PathBuf> = vec![
+        "/System/Library/Fonts".into(),
+        "/System/Library/Fonts/Supplemental".into(),
+        "/Library/Fonts".into(),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(std::path::PathBuf::from(home).join("Library/Fonts"));
+    }
+    for (name, index) in names {
+        for dir in &dirs {
+            let path = dir.join(*name);
+            let Ok(data) = std::fs::read(&path) else { continue };
+            if ttf_parser::Face::parse(&data, *index).is_ok() {
+                return Some((data, *index));
+            }
+        }
+    }
+    None
+}
+
+/// macOS CJK font by interface language. Hiragino Sans GB covers simplified Chinese, Hiragino
+/// Kaku Gothic covers Japanese, Apple SD Gothic Neo covers Korean; Arial Unicode is the last
+/// resort and ships with every macOS.
+#[cfg(target_os = "macos")]
+fn cjk_font(lang: &str) -> Option<(Vec<u8>, u32)> {
+    match lang {
+        "zh" => mac_font(&[("Hiragino Sans GB.ttc", 0), ("STHeiti Light.ttc", 1), ("Arial Unicode.ttf", 0)]),
+        "ko" => mac_font(&[("AppleSDGothicNeo.ttc", 0), ("Arial Unicode.ttf", 0)]),
+        "ja" => mac_font(&[("ヒラギノ角ゴシック W3.ttc", 0), ("ヒラギノ丸ゴ ProN W4.ttc", 0), ("Hiragino Sans GB.ttc", 0), ("Arial Unicode.ttf", 0)]),
+        _ => mac_font(&[("Hiragino Sans GB.ttc", 0), ("STHeiti Light.ttc", 0), ("Arial Unicode.ttf", 0)]),
+    }
+}
 
 /// Файл шрифта и номер начертания в коллекции `.ttc`. Берём светлые начертания: шрифт
 /// интерфейса (Ubuntu Light) тонкий, обычные иероглифы рядом с ним выглядят жирно.
+#[cfg(not(target_os = "macos"))]
 fn cjk_font(lang: &str) -> Option<(Vec<u8>, u32)> {
     // В NotoSansCJK.ttc начертания идут JP, KR, SC, TC, HK — порядок важен для вида иероглифов.
     let noto = match lang {

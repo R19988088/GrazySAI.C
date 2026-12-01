@@ -1340,6 +1340,7 @@ WinTab даёт нажим, наклон и поворот пера, если д
 Куда наклонено перо = 기울기 방향
 Наклон пера = 펜 기울기
 перо (WinTab) = 펜 (WinTab)
+перо (AppKit) = 펜 (AppKit)
 перо: WinTab, {0} = 펜: WinTab, {0}
 перо: WinTab не открылся, Windows Ink = 펜: WinTab을 열 수 없음, Windows Ink
 Поворот пера = 펜 회전

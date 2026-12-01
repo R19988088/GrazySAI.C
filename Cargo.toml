@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/paint-core", "crates/paint-cli", "crates/paint-formats", "crates/paint-brush", "crates/paint-studio", "crates/paint-plugin", "crates/paint-3d", "crates/pen-test", "crates/paint-app", "crates/virtual-tablet", "crates/paint-convert"]
-exclude = ["vendor/egui-wgpu"]
+exclude = ["vendor/egui-wgpu", "vendor/photocraft-tablet"]
 
 [workspace.package]
 edition = "2021"

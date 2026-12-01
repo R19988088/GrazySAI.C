@@ -5596,7 +5596,7 @@ app.open_canvas_dialog(d == "resolution")
         let m = self.opts.min_pressure;
         let gate = |p: f32| ((p - m) / (1.0 - m)).max(0.0);
         let (raw, pressure, eraser, source) = match (fresh, self.touch_force) {
-            (Some((p, e)), _) => (p, gate(self.opts.pressure_curve.apply(p)), e, if api == "WinTab" { tr("перо (WinTab)") } else { tr("перо (XInput 2)") }),
+            (Some((p, e)), _) => (p, gate(self.opts.pressure_curve.apply(p)), e, if api == "WinTab" { tr("перо (WinTab)") } else if api == "AppKit" { "AppKit" } else { tr("перо (XInput 2)") }),
             (None, Some(f)) if self.touch_down || (self.stroke_by_touch && (self.live.is_some() || self.line_stroke.is_some() || self.sel_stroke.is_some() || self.mask_stroke.is_some())) => (f, gate(self.opts.pressure_curve.apply(f)), false, tr("перо (Windows Ink)")),
             _ => (1.0, 1.0, false, tr("мышь")),
         };
@@ -7481,7 +7481,7 @@ app.open_canvas_dialog(d == "resolution")
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::menu::bar(ui, |ui| {
-            ui.menu_button(keys::hint(tr("Файл(F)")), |ui| {
+            ui.menu_button(menu_title(keys::hint(tr("Файл(F)"))), |ui| {
                 if ui.add(menu_icons::button("Создать холст…")).clicked() {
                     self.show_new = true;
                     ui.close_menu();
@@ -7580,7 +7580,7 @@ app.open_canvas_dialog(d == "resolution")
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
-            ui.menu_button(keys::hint(tr("Правка(E)")), |ui| {
+            ui.menu_button(menu_title(keys::hint(tr("Правка(E)"))), |ui| {
                 if ui
                     .add_enabled(
                         self.doc.can_undo(),
@@ -7619,7 +7619,7 @@ app.open_canvas_dialog(d == "resolution")
                     ui.close_menu();
                 }
             });
-            ui.menu_button(keys::hint(tr("Холст(C)")), |ui| {
+            ui.menu_button(menu_title(keys::hint(tr("Холст(C)"))), |ui| {
                 for (item, resample) in [("Изменить разрешение…", true), ("Изменить размер…", false)] {
                     if ui.add(menu_icons::button(item)).clicked() {
                         self.open_canvas_dialog(resample);
@@ -7699,7 +7699,7 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 });
             });
-            ui.menu_button(keys::hint(tr("Слой(L)")), |ui| {
+            ui.menu_button(menu_title(keys::hint(tr("Слой(L)"))), |ui| {
                 if ui.add(menu_icons::button("Новый слой")).clicked() {
                     self.add_layer(false);
                     ui.close_menu();
@@ -7855,7 +7855,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
             });
             self.anim_menu(ui);
-            ui.menu_button(keys::hint(tr("Выделение(S)")), |ui| {
+            ui.menu_button(menu_title(keys::hint(tr("Выделение(S)"))), |ui| {
                 let has = !self.doc.selection.is_empty();
                 if ui.add(menu_item("Выделить всё", "Ctrl+A")).clicked() {
                     self.select_all();
@@ -7913,7 +7913,7 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 });
             });
-            ui.menu_button(keys::hint(tr("Линейка(R)")), |ui| {
+            ui.menu_button(menu_title(keys::hint(tr("Линейка(R)"))), |ui| {
                 let mut shown = self.ruler.visible;
                 if ui.checkbox(&mut shown, tr("Показать линейку")).on_hover_text("Ctrl+R").clicked() {
                     self.toggle_ruler();
@@ -7995,7 +7995,7 @@ app.open_canvas_dialog(d == "resolution")
                     ui.close_menu();
                 }
             });
-            ui.menu_button(keys::hint(tr("Фильтр(T)")), |ui| {
+            ui.menu_button(menu_title(keys::hint(tr("Фильтр(T)"))), |ui| {
                 for (item, key, kind) in [("Тон и насыщенность…", "Ctrl+U", FilterKind::HueSaturation), ("Яркость и контраст…", "", FilterKind::BrightnessContrast), ("Уровни…", "", FilterKind::Levels), ("Кривые…", "", FilterKind::Curves)] {
                     if ui.add(menu_item(item, key)).clicked() {
                         self.open_filter(kind);
@@ -8076,10 +8076,10 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 });
             });
-            ui.menu_button(tr("Плагины"), |ui| {
+            ui.menu_button(menu_title(tr("Плагины").to_string()), |ui| {
                 self.plugins_menu(ui);
             });
-            ui.menu_button(keys::hint(tr("Вид(V)")), |ui| {
+            ui.menu_button(menu_title(keys::hint(tr("Вид(V)"))), |ui| {
                 if ui.add(menu_item("Увеличить", "Ctrl++")).clicked() {
                     self.set_zoom(self.zoom * 1.25);
                     ui.close_menu();
@@ -8161,7 +8161,7 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 }
             });
-            ui.menu_button(keys::hint(tr("Окно(W)")), |ui| {
+            ui.menu_button(menu_title(keys::hint(tr("Окно(W)"))), |ui| {
                 let has_lib = self.lib.as_ref().is_some_and(|l| !l.entries.is_empty());
                 if ui.add_enabled(has_lib, egui::Button::image_and_text(icons::image(ui.ctx(), "brush"), tr("Библиотека кистей…"))).on_disabled_hover_text(tr("Библиотека пуста: перетащите в окно файлы кистей (.sut, .kpp, .bundle, .abr, .gbr, .gih, .gsbrush) или папку с ними")).clicked() {
                     self.lib_win.open = true;
@@ -8294,7 +8294,7 @@ app.open_canvas_dialog(d == "resolution")
                 ui.checkbox(&mut w.size_numbers, tr("Список размеров — только числа"));
                 ui.checkbox(&mut w.size_list_top, tr("Список размеров — над настройками кисти"));
             });
-            ui.menu_button(keys::hint(tr("Помощь(H)")), |ui| {
+            ui.menu_button(menu_title(keys::hint(tr("Помощь(H)"))), |ui| {
                 if ui.add(menu_icons::button("Клавиши…")).clicked() {
                     self.show_keys = true;
                     ui.close_menu();
@@ -14408,6 +14408,20 @@ mod input_tests {
         let raw = run(&slow, &[0.05; 20], false);
         let lag = |out: &[Pos2], k: usize| out[k].distance(at(k as f32 / (out.len() - 1) as f32));
         assert!(lag(&raw, 10) > 50.0, "без дополнения сглаживание сильнее: {}", lag(&raw, 10));
+    }
+}
+
+
+/// Menu title: on macOS the whole label, including the "(F)" hint, is set in the CJK system
+/// font so the Latin hint has the same height as the hieroglyphs.
+fn menu_title(text: String) -> egui::RichText {
+    #[cfg(target_os = "macos")]
+    {
+        egui::RichText::new(text).family(egui::FontFamily::Name("cjk".into()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        egui::RichText::new(text)
     }
 }
 

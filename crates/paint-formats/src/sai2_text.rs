@@ -269,7 +269,7 @@ fn gdi_family(face: &ttf_parser::Face) -> Option<String> {
 }
 
 /// Файлы шрифтов системы и номера в коллекциях.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn font_files() -> Vec<(std::path::PathBuf, u32)> {
     let Ok(o) = std::process::Command::new("fc-list").args(["-f", "%{file}|%{index}\n"]).output() else { return Vec::new() };
     String::from_utf8_lossy(&o.stdout)
@@ -279,6 +279,34 @@ fn font_files() -> Vec<(std::path::PathBuf, u32)> {
             Some((std::path::PathBuf::from(f), i.trim().parse().unwrap_or(0)))
         })
         .collect()
+}
+
+/// macOS: the system font folders (no fontconfig there). Family names come from the name table,
+/// as on Windows; the list is what the text tool offers for a text layer.
+#[cfg(target_os = "macos")]
+fn font_files() -> Vec<(std::path::PathBuf, u32)> {
+    let mut dirs: Vec<std::path::PathBuf> = vec![
+        "/System/Library/Fonts".into(),
+        "/System/Library/Fonts/Supplemental".into(),
+        "/Library/Fonts".into(),
+    ];
+    if let Some(h) = std::env::var_os("HOME") {
+        dirs.push(std::path::PathBuf::from(h).join("Library/Fonts"));
+    }
+    let mut out = Vec::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
+                continue;
+            }
+            let n = std::fs::read(&p).ok().and_then(|d| ttf_parser::fonts_in_collection(&d)).unwrap_or(1);
+            out.extend((0..n).map(|i| (p.clone(), i)));
+        }
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -312,7 +340,7 @@ fn find_font_file(name: &str) -> Option<(std::path::PathBuf, u32)> {
     fc_match(name)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn fc_match(name: &str) -> Option<(std::path::PathBuf, u32)> {
     let out = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", name]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -327,8 +355,27 @@ fn fc_match(_name: &str) -> Option<(std::path::PathBuf, u32)> {
     None
 }
 
+/// macOS has no fontconfig: a name that is not in the system list is looked up loosely among
+/// the family names of the system fonts ("Helvetica Neue" → "HelveticaNeue" and so on).
+#[cfg(target_os = "macos")]
+fn fc_match(name: &str) -> Option<(std::path::PathBuf, u32)> {
+    let want: String = name.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    if want.is_empty() {
+        return None;
+    }
+    font_index()
+        .iter()
+        .find(|(n, _, _)| n.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect::<String>() == want)
+        .map(|(_, p, i)| (p.clone(), *i))
+}
+
 /// Запасной шрифт для символов, которых нет в выбранном (как делает система у SAI).
 fn fallback() -> Option<Arc<FontVec>> {
+    #[cfg(target_os = "macos")]
+    {
+        font("Hiragino Sans GB").or_else(|| font("Helvetica")).or_else(|| font("Arial Unicode MS"))
+    }
+    #[cfg(not(target_os = "macos"))]
     if cfg!(windows) {
         font("Segoe UI").or_else(|| font("Arial"))
     } else {

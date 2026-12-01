@@ -1340,6 +1340,7 @@ WinTab даёт нажим, наклон и поворот пера, если д
 Куда наклонено перо = Neigungsrichtung
 Наклон пера = Stiftneigung
 перо (WinTab) = Stift (WinTab)
+перо (AppKit) = Stift (AppKit)
 перо: WinTab, {0} = Stift: WinTab, {0}
 перо: WinTab не открылся, Windows Ink = Stift: WinTab ließ sich nicht öffnen, Windows Ink
 Поворот пера = Stiftdrehung

@@ -247,7 +247,7 @@ impl PaintApp {
 
     /// Меню «Анимация».
     pub(crate) fn anim_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button(tr("Анимация"), |ui| {
+        ui.menu_button(crate::menu_title(tr("Анимация").to_string()), |ui| {
             if ui.add(menu_icons::button("Новая папка анимации")).clicked() {
                 self.new_anim_folder();
                 ui.close_menu();

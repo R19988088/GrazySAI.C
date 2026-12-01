@@ -1340,6 +1340,7 @@ WinTab даёт нажим, наклон и поворот пера, если д
 Куда наклонено перо = Direction d'inclinaison
 Наклон пера = Inclinaison du stylet
 перо (WinTab) = stylet (WinTab)
+перо (AppKit) = stylet (AppKit)
 перо: WinTab, {0} = stylet : WinTab, {0}
 перо: WinTab не открылся, Windows Ink = stylet : WinTab ne s'est pas ouvert, Windows Ink
 Поворот пера = Rotation du stylet
