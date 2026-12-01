@@ -29,6 +29,8 @@ mod puppet_ui;
 mod timeline;
 mod dock;
 mod customize;
+#[cfg(target_os = "macos")]
+mod mac_menu;
 mod lassofill;
 mod layer_style;
 
@@ -1470,6 +1472,8 @@ struct PaintApp {
     canvas_presets: Vec<(String, u32, u32)>,
     preset_sel: Option<usize>,
     show_about: bool,
+    /// Системная строка меню уже поставлена (macOS).
+    mac_menu_ready: bool,
     /// Есть несохранённые изменения.
     dirty: bool,
     /// В открытом файле были слои контура или фигур (их кривые при сохранении станут растром).
@@ -1817,6 +1821,7 @@ impl PaintApp {
             ],
             preset_sel: None,
             show_about: false,
+            mac_menu_ready: false,
             dirty: false,
             had_vectors: false,
             show_save_as: false,
@@ -13166,6 +13171,32 @@ fn recovery_files() -> Option<(PathBuf, PathBuf)> {
     settings::dir().map(|d| (d.join("recovery.sai2"), d.join("recovery.txt")))
 }
 
+#[cfg(target_os = "macos")]
+impl PaintApp {
+    fn run_mac_menu(&mut self, ctx: &egui::Context, cmd: mac_menu::Cmd) {
+        use mac_menu::Cmd as M;
+        match cmd {
+            M::Action(a) => self.custom.forced = Some(a),
+            M::About => self.show_about = true,
+            M::Settings => self.opts_edit = Some(self.opts),
+            M::Keys => self.show_keys = true,
+            M::Github => update::open_url(update::REPO),
+            M::Update => {
+                update::check(&self.update, ctx);
+                self.show_update = true;
+            }
+            M::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            M::Plugins => self.show_plugins = true,
+            M::PluginsFolder => {
+                if let Some(d) = plugins::dir() {
+                    let _ = std::fs::create_dir_all(&d);
+                    update::open_url(&d.display().to_string());
+                }
+            }
+        }
+    }
+}
+
 impl eframe::App for PaintApp {
     /// Положение окон и плавающих панелей — в `window.ron` рядом с настройками; без настроек
     /// (прогоны проверок) ничего не запоминается.
@@ -13273,6 +13304,16 @@ impl eframe::App for PaintApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !self.mac_menu_ready {
+                self.mac_menu_ready = true;
+                mac_menu::install(ctx);
+            }
+            if let Some(cmd) = mac_menu::take() {
+                self.run_mac_menu(ctx, cmd);
+            }
         }
         // первые кадры нарисованы — запуск через wgpu удался (метка из main)
         {
