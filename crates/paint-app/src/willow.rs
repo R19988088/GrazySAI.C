@@ -21,8 +21,15 @@ static NEXT_WILLOW_SEED: AtomicU64 = AtomicU64::new(1);
 impl PaintApp {
     /// Начать сессию: пиксели текущего слоя уходят в видеопамять.
     pub(crate) fn willow_begin(&mut self) -> bool {
-        if self.willow_session.is_some() {
-            return true;
+        if let Some(session) = &self.willow_session {
+            if session.tab == self.active_tab && session.mark == self.doc.history_mark() {
+                return true;
+            }
+            self.willow_session = None;
+            self.willow_last = None;
+            self.willow_accum = 0.0;
+            self.willow_points.clear();
+            self.willow_stroke_color = None;
         }
         let Some(gpu) = gpu_filter::current() else {
             self.status = tr("Листку нужна видеокарта (wgpu)").into();
@@ -56,6 +63,7 @@ impl PaintApp {
         crate::mouse_track::set_active(false);
         let Some(session) = self.willow_session.take() else { return };
         self.willow_last = None;
+        self.willow_accum = 0.0;
         self.willow_points.clear();
         self.willow_stroke_color = None;
         if session.tab != self.active_tab {
@@ -78,6 +86,7 @@ impl PaintApp {
         if session.tab != self.active_tab || session.mark != self.doc.history_mark() {
             self.willow_session = None;
             self.willow_last = None;
+            self.willow_accum = 0.0;
             self.willow_points.clear();
             self.willow_stroke_color = None;
             return;
@@ -109,6 +118,7 @@ impl PaintApp {
         if session.tab != self.active_tab {
             self.willow_session = None;
             self.willow_last = None;
+            self.willow_accum = 0.0;
             self.willow_points.clear();
             self.willow_stroke_color = None;
             return;
@@ -116,6 +126,7 @@ impl PaintApp {
         if session.mark != self.doc.history_mark() {
             self.willow_session = None;
             self.willow_last = None;
+            self.willow_accum = 0.0;
             self.willow_points.clear();
             self.willow_stroke_color = None;
             return;
@@ -135,32 +146,38 @@ impl PaintApp {
         self.willow_points.clear();
         self.willow_points.push(p);
         self.willow_last = Some(p);
+        self.willow_accum = 0.0;
         self.willow_stroke_color = Some(jittered_color(self.color(), self.willow_jitter));
     }
 
-    /// Движение: точки ставятся через каждые 4 px пути, а не по частоте событий.
-    /// Так быстрый взмах и медленное ведение дают одинаковую плотность обводки.
+    /// Движение: выпускаем точки строго через 4 px пути. Накопитель идёт по каждому
+    /// сырому сэмплу (1 мс), поэтому шаг не зависит ни от частоты событий, ни от частоты кадров:
+    /// остаток от одного отрезка переносится в следующий, а не округляется на каждом событии.
     pub(crate) fn willow_move(&mut self, p: Vec2) {
         let Some(last) = self.willow_last else { return };
         let (dx, dy) = (p.x - last.x, p.y - last.y);
         let distance = (dx * dx + dy * dy).sqrt();
-        if distance < WILLOW_POINT_SPACING {
+        if distance < 1e-4 {
             return;
         }
         let (ux, uy) = (dx / distance, dy / distance);
-        let mut step = WILLOW_POINT_SPACING;
-        while step <= distance + 1e-6 {
+        let mut remaining = distance;
+        while remaining + self.willow_accum + 1e-6 >= WILLOW_POINT_SPACING {
+            let step = WILLOW_POINT_SPACING - self.willow_accum;
             self.willow_points.push(last + Vec2::new(ux * step, uy * step));
-            step += WILLOW_POINT_SPACING;
+            remaining -= step;
+            self.willow_accum = 0.0;
         }
-        if let Some(&sample) = self.willow_points.last() {
-            self.willow_last = Some(sample);
-        }
+        self.willow_accum += remaining;
+        // Следующий отрезок начинается от реального сырого сэмпла, а не от последней
+        // выпущенной точки: иначе остаток каждого события превращал бы путь в хорды.
+        self.willow_last = Some(p);
     }
 
     /// Отпускание: добавить последнюю точку пути, даже если до шага 4 px не хватило.
     pub(crate) fn willow_finish_point(&mut self, p: Vec2) {
-        let Some(last) = self.willow_last else { return };
+        self.willow_move(p);
+        let Some(last) = self.willow_points.last().copied() else { return };
         let (dx, dy) = (p.x - last.x, p.y - last.y);
         if (dx * dx + dy * dy).sqrt() > WILLOW_CLEAN_DISTANCE {
             self.willow_points.push(p);
@@ -193,6 +210,7 @@ impl PaintApp {
             self.willow_commit_keep();
         }
         self.willow_last = None;
+        self.willow_accum = 0.0;
         self.willow_points.clear();
         self.willow_stroke_color = None;
         crate::mouse_track::clear();

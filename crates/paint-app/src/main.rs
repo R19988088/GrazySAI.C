@@ -1740,6 +1740,8 @@ struct PaintApp {
     willow_session: Option<gpu_willow::Session>,
     /// Точка прошлого шага обводки.
     willow_last: Option<Vec2>,
+    /// Накопленный путь после последней выпущенной точки (доля шага 4 px).
+    willow_accum: f32,
     /// Точки обводки текущего листка.
     willow_points: Vec<Vec2>,
     /// Проверочный запуск: инструмент уже выбран из `PAINT_TEST_KIND`.
@@ -2026,6 +2028,7 @@ impl PaintApp {
             willow_stroke_color: None,
             willow_session: None,
             willow_last: None,
+            willow_accum: 0.0,
             willow_points: Vec::new(),
             test_tool_done: false,
             update: std::sync::Arc::new(std::sync::Mutex::new(update::State::Idle)),
