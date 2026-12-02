@@ -136,11 +136,15 @@ pub enum ToolKind {
     /// Двоичные перо и ластик выделения (SAI 2020+).
     BinSelPen,
     BinSelErs,
+    /// «Пластика»: смещение пикселей без краски, как Liquify в C3.
+    Liquify,
+    /// «Листок»: обвести — залить внутренность (как Willow Leaf Pen в C3).
+    Willow,
 }
 
 impl ToolKind {
     /// В порядке меню SAI.
-    pub const ALL: [ToolKind; 20] = [
+    pub const ALL: [ToolKind; 22] = [
         ToolKind::Pencil,
         ToolKind::AirBrush,
         ToolKind::Brush,
@@ -161,6 +165,8 @@ impl ToolKind {
         ToolKind::BinEraser,
         ToolKind::BinSelPen,
         ToolKind::BinSelErs,
+        ToolKind::Liquify,
+        ToolKind::Willow,
     ];
 
     pub fn key(self) -> &'static str {
@@ -185,6 +191,8 @@ impl ToolKind {
             ToolKind::BinEraser => "binerase",
             ToolKind::BinSelPen => "binselpen",
             ToolKind::BinSelErs => "binselers",
+            ToolKind::Liquify => "liquify",
+            ToolKind::Willow => "willow",
         }
     }
 
@@ -215,6 +223,8 @@ impl ToolKind {
             ToolKind::BinEraser => "Двоичный ластик",
             ToolKind::BinSelPen => "Двоичное перо выделения",
             ToolKind::BinSelErs => "Двоичный ластик выделения",
+            ToolKind::Liquify => "Пластика",
+            ToolKind::Willow => "Листок",
         }
     }
 
@@ -299,6 +309,8 @@ impl ToolKind {
             ToolKind::BinEraser => ("Дв.ластик", "binerase", BrushParams { binary: true, erase: true, size_by_pressure: false, ..b(50.0, 1.0, 1.0) }),
             ToolKind::BinSelPen => ("Дв.Выд.К.", "binselpen", BrushParams { binary: true, size_by_pressure: false, ..b(10.0, 1.0, 1.0) }),
             ToolKind::BinSelErs => ("Дв.Выд.Л.", "binselers", BrushParams { binary: true, size_by_pressure: false, ..b(10.0, 1.0, 1.0) }),
+            ToolKind::Liquify => ("Пластика", "liquify", BrushParams { size: 80.0, hardness: 0.5, density: 1.0, size_by_pressure: false, ..Default::default() }),
+            ToolKind::Willow => ("Листок", "willow", BrushParams { size: 10.0, hardness: 1.0, density: 1.0, size_by_pressure: false, ..Default::default() }),
             ToolKind::Blur => (
                 "Размытие",
                 "blur",

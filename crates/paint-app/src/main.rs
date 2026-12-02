@@ -25,6 +25,9 @@ mod actions;
 mod gpu_3d;
 mod gpu_composite;
 mod gpu_filter;
+mod gpu_liquify;
+mod gpu_willow;
+mod willow;
 mod puppet_ui;
 mod timeline;
 mod dock;
@@ -32,6 +35,7 @@ mod customize;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 mod lassofill;
+mod liquify;
 mod layer_style;
 
 use i18n::{tr, trf};
@@ -1228,7 +1232,7 @@ type GrainNames = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
 /// Сетка по умолчанию — как у нового SAI 2017, плюс градиент.
 fn brush_tools() -> Vec<BrushTool> {
     use ToolKind::*;
-    let mut out: Vec<BrushTool> = [Pencil, AirBrush, Brush, Water, Marker, Eraser, SelPen, SelErs, Gradient].map(ToolKind::new_tool).into();
+    let mut out: Vec<BrushTool> = [Pencil, AirBrush, Brush, Water, Marker, Eraser, SelPen, SelErs, Gradient, Liquify, Willow].map(ToolKind::new_tool).into();
     // вторая группа — двоичные, как вкладка Binary в SAI 2
     for k in [Binary, PixelPen, BinEraser, BinSelPen, BinSelErs, Bucket] {
         let mut t = k.new_tool();
@@ -1671,6 +1675,23 @@ struct PaintApp {
     fill_expand: u32,
     /// Настройки заливки лассо.
     lassofill: lassofill::Settings,
+    /// Пластика: куда действует (0 — текущий слой, 1 — группа, 2 — все слои).
+    liquify_target: u8,
+    /// Сессия пластики: содержимое слоёв уже в видеопамяти.
+    liquify_session: Option<gpu_liquify::Session>,
+    /// Точка прошлого шага мазка пластики.
+    liquify_last: Option<Vec2>,
+    /// Настройки листовой кисти (заливка внутри обводки).
+    willow_aa: bool,
+    willow_opacity: u8,
+    /// Сессия листка: пиксели слоя уже в видеопамяти.
+    willow_session: Option<gpu_willow::Session>,
+    /// Точка прошлого шага обводки.
+    willow_last: Option<Vec2>,
+    /// Точки обводки текущего листка.
+    willow_points: Vec<Vec2>,
+    /// Проверочный запуск: инструмент уже выбран из `PAINT_TEST_KIND`.
+    test_tool_done: bool,
     /// Обновление с GitHub: состояние фоновой проверки и загрузки.
     update: update::Shared,
     show_update: bool,
@@ -1942,6 +1963,15 @@ impl PaintApp {
             fill_omissions: false,
             fill_expand: 0,
             lassofill: Default::default(),
+            liquify_target: 0,
+            liquify_session: None,
+            liquify_last: None,
+            willow_aa: true,
+            willow_opacity: 100,
+            willow_session: None,
+            willow_last: None,
+            willow_points: Vec::new(),
+            test_tool_done: false,
             update: std::sync::Arc::new(std::sync::Mutex::new(update::State::Idle)),
             show_update: false,
             check_updates: true,
@@ -2136,6 +2166,16 @@ app.open_canvas_dialog(d == "resolution")
                 b.reserved = Some(r);
             }
         }
+        // Один раз добавляем пластику и листок в старые списки инструментов.
+        if s.bool("tools.liquify_willow") != Some(true) {
+            for k in [ToolKind::Liquify, ToolKind::Willow] {
+                if !self.brushes.iter().any(|b| b.kind == k) {
+                    let mut t = k.new_tool();
+                    t.group = 0;
+                    self.brushes.push(t);
+                }
+            }
+        }
         if let Some(i) = s.f32("brush").map(|v| v as usize).filter(|&i| i < self.brushes.len()) {
             if std::env::var_os("PAINT_BRUSH").is_none() {
                 self.brush = i;
@@ -2297,6 +2337,13 @@ app.open_canvas_dialog(d == "resolution")
         s.read_bool("gradient_reverse", &mut self.grad_opts.reverse);
         s.read_bool("gradient_s_curve", &mut self.grad_opts.s_curve);
         self.lassofill.load(&s);
+        if let Some(v) = s.f32("liquify.target") {
+            self.liquify_target = v.clamp(0.0, 2.0) as u8;
+        }
+        if let Some(v) = s.f32("willow.opacity") {
+            self.willow_opacity = v.clamp(0.0, 100.0) as u8;
+        }
+        s.read_bool("willow.aa", &mut self.willow_aa);
         if let Some(v) = s.bool("fill_omissions") {
             self.fill_omissions = v;
         }
@@ -2398,6 +2445,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         let mut s = settings::Settings::load();
         s.set("tools.count", self.brushes.len());
+        s.set("tools.liquify_willow", 1);
         for (i, b) in self.brushes.iter().enumerate() {
             s.set(&format!("tool.{i}.kind"), b.kind.key());
             s.set(&format!("tool.{i}.name"), b.custom.as_deref().unwrap_or(""));
@@ -2428,6 +2476,9 @@ app.open_canvas_dialog(d == "resolution")
         s.set("stabilizer", self.stabilizer.label());
         s.set("wand_tolerance", self.wand_tolerance);
         self.lassofill.save(&mut s);
+        s.set("liquify.target", self.liquify_target);
+        s.set("willow.opacity", self.willow_opacity);
+        s.set("willow.aa", self.willow_aa as u8);
         s.set("fill_gap", self.fill_gap);
         s.set("fill_omissions", self.fill_omissions as u8);
         s.set("fill_expand", self.fill_expand);
@@ -5075,6 +5126,8 @@ app.open_canvas_dialog(d == "resolution")
         self.sel_poly = None;
         self.finish_text(true);
         self.layer_props = None;
+        self.liquify_commit();
+        self.willow_commit();
     }
 
     /// Перейти на вкладку `i`.
@@ -6615,6 +6668,15 @@ app.open_canvas_dialog(d == "resolution")
 
     fn undo(&mut self) {
         self.s3d_finish();
+        // Незакоммиченная пластика отменяется целиком: возвращаем исходные пиксели сессии.
+        if self.liquify_session.as_ref().is_some_and(|s| s.changed) {
+            self.liquify_cancel();
+            return;
+        }
+        // Незакоммиченный листок сначала становится одной записью, затем обычная отмена.
+        if self.willow_session.as_ref().is_some_and(|s| s.changed) {
+            self.willow_commit();
+        }
         if let Some((_, pts)) = self.line_plot.as_mut() {
             pts.pop();
             if pts.is_empty() {
@@ -8993,6 +9055,14 @@ app.open_canvas_dialog(d == "resolution")
             self.gradient_panel(ui);
             return;
         }
+        if self.tool == Tool::Brush && self.kind() == ToolKind::Liquify {
+            self.liquify_panel(ui, lw, w);
+            return;
+        }
+        if self.tool == Tool::Brush && self.kind() == ToolKind::Willow {
+            self.willow_panel(ui, lw, w);
+            return;
+        }
         if self.tool == Tool::Text {
             self.text_panel(ui, lw, w);
             return;
@@ -10891,6 +10961,42 @@ app.open_canvas_dialog(d == "resolution")
                     let c = to_canvas(pos, self.zoom, self.offset);
                     self.begin_text(c.x as f64, c.y as f64);
                 }
+            }
+        } else if self.tool == Tool::Brush && self.kind() == ToolKind::Liquify {
+            if pressed && response.hovered() {
+                if let Some(pos) = pointer {
+                    let c = to_canvas(pos, self.zoom, self.offset);
+                    self.liquify_press(c);
+                }
+            }
+            if self.liquify_last.is_some() {
+                for pos in &moves {
+                    let c = to_canvas(*pos, self.zoom, self.offset);
+                    self.liquify_move(c);
+                }
+            }
+            if released {
+                self.liquify_end();
+            }
+        } else if self.tool == Tool::Brush && self.kind() == ToolKind::Willow {
+            if pressed && response.hovered() {
+                if let Some(pos) = pointer {
+                    let c = to_canvas(pos, self.zoom, self.offset);
+                    self.willow_press(c);
+                }
+            }
+            if self.willow_last.is_some() {
+                for pos in &moves {
+                    let c = to_canvas(*pos, self.zoom, self.offset);
+                    self.willow_move(c);
+                }
+            }
+            if released {
+                if let Some(pos) = pointer.filter(|_| response.hovered()) {
+                    let c = to_canvas(pos, self.zoom, self.offset);
+                    self.willow_finish_point(c);
+                }
+                self.willow_end();
             }
         } else if self.tool == Tool::Brush && self.kind() == ToolKind::LassoFill && !ui.input(|i| i.modifiers.alt) {
             let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
@@ -13322,6 +13428,24 @@ impl eframe::App for PaintApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
+        }
+        self.liquify_tick();
+        self.willow_tick();
+        if !self.test_tool_done {
+            self.test_tool_done = true;
+            if let Ok(name) = std::env::var("PAINT_TEST_KIND") {
+                if let Some(kind) = ToolKind::from_key(&name) {
+                    let index = self.brushes.iter().position(|b| b.kind == kind).unwrap_or_else(|| {
+                        self.brushes.push(kind.new_tool());
+                        self.brushes.len() - 1
+                    });
+                    self.brush = index;
+                    self.tool = Tool::Brush;
+                    if let Ok(t) = std::env::var("PAINT_TEST_TARGET") {
+                        self.liquify_target = t.parse().unwrap_or(0);
+                    }
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         {

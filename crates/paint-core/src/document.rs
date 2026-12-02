@@ -735,6 +735,19 @@ impl Document {
         keys
     }
 
+    /// Записать в историю изменения плиток сразу нескольких слоёв одной записью (пластика,
+    /// листовая кисть): отмена возвращает всё, что было до правки.
+    pub fn commit_tiles_many(&mut self, changes: Vec<(Vec<usize>, Vec<(Key, Option<Tile<Px>>)>)>) {
+        let ops: Vec<Op> = changes
+            .into_iter()
+            .filter(|(_, tiles)| !tiles.is_empty())
+            .map(|(path, tiles)| Op::Tiles { path, tiles })
+            .collect();
+        if !ops.is_empty() {
+            self.push(ops);
+        }
+    }
+
     /// Закончить сдвиг или трансформацию: одна запись истории, отмена возвращает исходные
     /// пиксели, маску (`orig_mask`, если она двигалась) и выделение.
     pub fn move_commit(&mut self, path: &[usize], original: ColorMap, orig_mask: Option<MaskMap>, orig_sel: Selection) {

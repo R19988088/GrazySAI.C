@@ -416,6 +416,35 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
                 c,
             );
         }
+        "liquify" => {
+            // капля
+            p.circle_stroke(ctr + Vec2::new(0.0, k * 0.15), k * 0.5, s);
+            p.add(Shape::convex_polygon(
+                vec![
+                    ctr + Vec2::new(0.0, -k * 0.9),
+                    ctr + Vec2::new(-k * 0.42, k * 0.05),
+                    ctr + Vec2::new(k * 0.42, k * 0.05),
+                ],
+                Color32::TRANSPARENT,
+                s,
+            ));
+        }
+        "willow" => {
+            // листок с прожилкой
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let t = i as f32 / 16.0;
+                    let y = -k * 0.85 + t * k * 1.7;
+                    let w = (t * PI).sin() * k * 0.45;
+                    ctr + Vec2::new(w, y)
+                })
+                .collect();
+            let mut right = pts.clone();
+            let left: Vec<Pos2> = pts.iter().rev().map(|q| ctr + Vec2::new(-(q.x - ctr.x), q.y - ctr.y)).collect();
+            right.extend(left);
+            p.add(Shape::closed_line(right, s));
+            p.line_segment([ctr + Vec2::new(0.0, -k * 0.75), ctr + Vec2::new(0.0, k * 0.75)], s);
+        }
         "move" => {
             p.line_segment([ctr - Vec2::X * k, ctr + Vec2::X * k], s);
             p.line_segment([ctr - Vec2::Y * k, ctr + Vec2::Y * k], s);
