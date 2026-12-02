@@ -594,10 +594,15 @@ impl Document {
         self.perform(vec![Op::Insert { path: path.to_vec(), layer: Box::new(layer) }])
     }
 
-    /// Удаляет слой (с отменой).
+    /// Удаляет слой (с отменой). Если это был последний слой холста, на его место
+    /// вставляется пустой слой: иначе после нажатия на корзину рисовать некуда,
+    /// и ни один инструмент не работает (как в SAI, где холст без слоя не остаётся).
     pub fn delete_layer(&mut self, path: &[usize]) -> Vec<Key> {
         let mut ops = self.cel_leaves(path);
         ops.push(Op::Remove { path: path.to_vec() });
+        if path.len() == 1 && self.layers.len() == 1 {
+            ops.push(Op::Insert { path: vec![0], layer: Box::new(Layer::new("Слой 1")) });
+        }
         self.perform(ops)
     }
 

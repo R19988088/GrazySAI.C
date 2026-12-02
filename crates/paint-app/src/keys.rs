@@ -294,7 +294,11 @@ impl Binding {
 
     pub fn pressed(&self, i: &InputState) -> bool {
         let m = i.modifiers;
-        i.key_pressed(self.key) && m.command == self.ctrl && m.shift == self.shift && m.alt == self.alt
+        // На клавиатуре Apple клавиша с надписью «delete» — это Backspace, а не
+        // forward-delete. Для действия «Очистить слой (Delete)» принимаем обе.
+        let key = i.key_pressed(self.key)
+            || (cfg!(target_os = "macos") && self.key == Key::Delete && i.key_pressed(Key::Backspace));
+        key && m.command == self.ctrl && m.shift == self.shift && m.alt == self.alt
     }
 }
 

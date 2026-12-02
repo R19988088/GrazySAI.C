@@ -1767,3 +1767,21 @@ fn closing_fill_on_a_huge_canvas_matches_the_whole_canvas_result() {
         assert_eq!(big.get(29999, 0) != 0, leaks);
     }
 }
+
+#[test]
+fn deleting_last_layer_leaves_one_blank_layer() {
+    let mut doc = Document::new(32, 32);
+    let stroke = Stroke::new(BrushParams { size: 8.0, size_by_pressure: false, ..Default::default() });
+    doc.commit_stroke(0, &stroke, [255, 0, 0]);
+    let before = doc.flatten();
+    doc.delete_layer(&[0]);
+    assert_eq!(doc.layers.len(), 1, "после удаления последнего слоя должен остаться один слой");
+    assert!(doc.layers[0].pixels.tiles.is_empty(), "новый слой пустой");
+    assert!(doc.layers[0].paintable(), "на новом слое можно рисовать");
+    doc.undo().unwrap();
+    assert_eq!(doc.layers.len(), 1);
+    assert_eq!(doc.flatten(), before, "отмена возвращает удалённый слой");
+    doc.redo().unwrap();
+    assert_eq!(doc.layers.len(), 1);
+    assert!(doc.layers[0].pixels.tiles.is_empty());
+}
