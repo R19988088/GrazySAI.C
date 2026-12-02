@@ -2334,6 +2334,7 @@ name = "paint-app"
 version = "1.4.6"
 dependencies = [
  "arboard",
+ "block2 0.6.2",
  "eframe",
  "egui-phosphor",
  "egui_dock",

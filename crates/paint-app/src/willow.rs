@@ -210,10 +210,11 @@ impl PaintApp {
         if span < 2.0 {
             return Vec::new();
         }
-        let scale = ctx.pixels_per_point().max(1e-3) as f32;
+        let scale = if cfg!(windows) { ctx.pixels_per_point().max(1e-3) as f32 } else { 1.0 };
+        let flip_y = if cfg!(windows) { 1.0 } else { -1.0 };
         samples
             .iter()
-            .map(|(x, y)| anchor + Vec2::new((*x - newest.0) / scale, (*y - newest.1) / scale))
+            .map(|(x, y)| anchor + Vec2::new((*x - newest.0) / scale, (*y - newest.1) * flip_y))
             .collect()
     }
 

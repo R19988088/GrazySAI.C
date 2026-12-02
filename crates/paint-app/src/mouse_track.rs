@@ -15,7 +15,7 @@ fn queue() -> &'static Arc<Mutex<Vec<(f32, f32)>>> {
 
 /// Запустить фоновый сбор позиций курсора (на других системах — ничего).
 pub fn start() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     imp::start();
 }
 
@@ -31,6 +31,42 @@ pub fn drain() -> Vec<(f32, f32)> {
     match queue().lock() {
         Ok(mut q) => std::mem::take(&mut *q),
         Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::queue;
+    use objc2_app_kit::NSEvent;
+    use std::sync::Once;
+    use std::time::Duration;
+
+    const QUEUE_LIMIT: usize = 1024;
+
+    pub(super) fn start() {
+        static START: Once = Once::new();
+        START.call_once(|| {
+            let spawned = std::thread::Builder::new().name("mouse-track".into()).spawn(|| loop {
+                // SAFETY: both are class properties that only read global AppKit state.
+                let down = unsafe { NSEvent::pressedMouseButtons() & 1 } != 0;
+                if down {
+                    // SAFETY: class property, no pointers involved; screen coordinates in points.
+                    let point = unsafe { NSEvent::mouseLocation() };
+                    if let Ok(mut q) = queue().lock() {
+                        if q.len() >= QUEUE_LIMIT {
+                            q.remove(0);
+                        }
+                        q.push((point.x as f32, point.y as f32));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                } else {
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+            });
+            if let Err(e) = spawned {
+                eprintln!("mouse-track thread: {e}");
+            }
+        });
     }
 }
 

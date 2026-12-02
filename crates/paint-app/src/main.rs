@@ -28,6 +28,7 @@ mod gpu_filter;
 mod gpu_liquify;
 mod gpu_willow;
 mod mouse_track;
+mod mac_gesture;
 mod willow;
 mod puppet_ui;
 mod timeline;
@@ -716,7 +717,7 @@ struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dbl_props: true, swap_zoom: false, esc_nav: !cfg!(target_os = "macos"), size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, btn_middle: 1, btn_right: 0 }
+        Self { dbl_props: true, swap_zoom: false, esc_nav: true, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, btn_middle: 1, btn_right: 0 }
     }
 }
 
@@ -1773,6 +1774,7 @@ struct PaintApp {
 
 impl PaintApp {
     fn new(path: Option<PathBuf>, pen: pen::PenFeed) -> Self {
+        mac_gesture::install();
         let mut app = Self {
             doc: new_document(1200, 900),
             file: None,
@@ -10781,8 +10783,21 @@ app.open_canvas_dialog(d == "resolution")
         let to_canvas = |p: Pos2, zoom: f32, offset: Vec2| -> Vec2 { ViewXf::new(rect, zoom, offset, vang, vflip).to_canvas(p) };
 
         // Масштаб колесом — вокруг указателя; перетаскивание средней кнопкой или «Рукой» — сдвиг.
-        let (mut scroll, mut zoom_delta, mut middle, space, pointer, mut moves, mut pressed, mut released, touches, touch_moves) = ui
+        // Двухпальцевые жесты трекпада идут отдельно: Point-событие — сдвиг холста,
+        // Rotate — поворот, Zoom — щипок. Колесо мыши (Line) остаётся масштабом.
+        let (mut scroll, mut pan, mut rotate, mut zoom_delta, mut middle, space, pointer, mut moves, mut pressed, mut released, touches, touch_moves) = ui
             .input(|i| {
+                let mut scroll: f32 = 0.0;
+                let mut pan = Vec2::ZERO;
+                for e in &i.events {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                        match unit {
+                            egui::MouseWheelUnit::Point => pan += *delta,
+                            egui::MouseWheelUnit::Line => scroll += delta.y * 40.0,
+                            egui::MouseWheelUnit::Page => scroll += delta.y * 800.0,
+                        }
+                    }
+                }
                 let moves: Vec<Pos2> = i
                     .events
                     .iter()
@@ -10816,7 +10831,9 @@ app.open_canvas_dialog(d == "resolution")
                     })
                     .collect();
                 (
-                    i.smooth_scroll_delta.y,
+                    scroll,
+                    pan,
+                    mac_gesture::take_rotation_radians(),
                     i.zoom_delta(),
                     (i.pointer.middle_down() && self.opts.btn_middle == 1) || (i.pointer.secondary_down() && self.opts.btn_right == 1),
                     i.key_down(egui::Key::Space),
@@ -10840,6 +10857,8 @@ app.open_canvas_dialog(d == "resolution")
             middle = false;
             if !response.hovered() {
                 scroll = 0.0;
+                pan = Vec2::ZERO;
+                rotate = 0.0;
                 zoom_delta = 1.0;
             }
         }
@@ -10848,6 +10867,8 @@ app.open_canvas_dialog(d == "resolution")
         let covered = pointer.is_some_and(|p| ui.ctx().layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
         if covered {
             scroll = 0.0;
+            pan = Vec2::ZERO;
+            rotate = 0.0;
             zoom_delta = 1.0;
             pressed = false;
         }
@@ -10863,6 +10884,20 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 }
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => self.touch_down = false,
+            }
+        }
+        // Двухпальцевый трекпад: Point-дельта двигает холст, Rotate вращает вокруг центра холста.
+        let trackpad_gesture = pan.length() > 0.0 || rotate.abs() > 1e-6 || zoom_delta != 1.0;
+        if trackpad_gesture {
+            if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
+                if pan.x.is_finite() && pan.y.is_finite() && pan.length() > 0.0 {
+                    let xf = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+                    self.offset -= xf.vec_to_canvas(pan);
+                }
+                if rotate.is_finite() && rotate.abs() > 1e-6 {
+                    let angle = wrap_angle(self.view_angle.to_degrees() + rotate.to_degrees()).to_radians();
+                    self.set_view_angle_about_center(rect, angle);
+                }
             }
         }
         // Esc — как в C3: короткий тап возвращает угол, двойной переключает вписанный
@@ -10886,50 +10921,56 @@ app.open_canvas_dialog(d == "resolution")
             self.esc_state = EscState { down_at: Some(now), last_tap: self.esc_state.last_tap, used: false, nav: None };
         }
         if esc_enabled && esc_down {
-            if pressed && response.hovered() && !covered && self.esc_state.nav.is_none() {
-                if let Some(p) = pointer {
-                    let xf = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
-                    self.esc_state.nav = Some(EscNav { anchor: p, doc: xf.to_canvas(p), last: p, axis: None });
-                    self.esc_state.used = true;
-                }
-            }
-            if let (Some(nav), Some(p)) = (self.esc_state.nav.as_mut(), pointer) {
-                let mouse_down = ui.input(|i| i.pointer.primary_down());
-                if mouse_down {
-                    let moved = p - nav.last;
-                    if moved.x.is_finite() && moved.y.is_finite() && moved.length() >= 2.0 {
-                        let vertical = match nav.axis {
-                            Some(prev) => {
-                                let (kept, other) = if prev { (moved.y.abs(), moved.x.abs()) } else { (moved.x.abs(), moved.y.abs()) };
-                                if other > kept * 1.4 { !prev } else { prev }
-                            }
-                            None => moved.y.abs() >= moved.x.abs(),
-                        };
-                        nav.last = p;
-                        nav.axis = Some(vertical);
-                        if vertical {
-                            // Масштаб — вокруг точки нажатия: она остаётся под пером.
-                            self.zoom = (self.zoom * (-moved.y / 100.0).exp2()).clamp(0.02, 32.0);
-                            let after = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
-                            self.offset += nav.doc - after.to_canvas(nav.anchor);
-                        } else {
-                            // Поворот — вокруг центра холста на экране (как просили после C3).
-                            let mut deg = self.view_angle.to_degrees() + moved.x * 0.5;
-                            if ui.input(|i| i.modifiers.shift) {
-                                deg = (deg / 15.0).round() * 15.0;
-                            }
-                            let angle = wrap_angle(deg).to_radians();
-                            let doc_center = Vec2::new(self.doc.width as f32 / 2.0, self.doc.height as f32 / 2.0);
-                            let before = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
-                            let pivot = before.to_screen(doc_center);
-                            self.view_angle = angle;
-                            let after = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
-                            self.offset += doc_center - after.to_canvas(pivot);
-                        }
+            if trackpad_gesture {
+                // Жест трекпада сам управляет видом; не накладываем на него Esc-навигацию.
+                self.esc_state.used = true;
+                self.esc_state.nav = None;
+            } else {
+                if pressed && response.hovered() && !covered && self.esc_state.nav.is_none() {
+                    if let Some(p) = pointer {
+                        let xf = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+                        self.esc_state.nav = Some(EscNav { anchor: p, doc: xf.to_canvas(p), last: p, axis: None });
+                        self.esc_state.used = true;
                     }
                 }
-                if !mouse_down {
-                    self.esc_state.nav = None;
+                if let (Some(nav), Some(p)) = (self.esc_state.nav.as_mut(), pointer) {
+                    let mouse_down = ui.input(|i| i.pointer.primary_down());
+                    if mouse_down {
+                        let moved = p - nav.last;
+                        if moved.x.is_finite() && moved.y.is_finite() && moved.length() >= 2.0 {
+                            let vertical = match nav.axis {
+                                Some(prev) => {
+                                    let (kept, other) = if prev { (moved.y.abs(), moved.x.abs()) } else { (moved.x.abs(), moved.y.abs()) };
+                                    if other > kept * 1.4 { !prev } else { prev }
+                                }
+                                None => moved.y.abs() >= moved.x.abs(),
+                            };
+                            nav.last = p;
+                            nav.axis = Some(vertical);
+                            if vertical {
+                                // Масштаб — вокруг точки нажатия: она остаётся под пером.
+                                self.zoom = (self.zoom * (-moved.y / 100.0).exp2()).clamp(0.02, 32.0);
+                                let after = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+                                self.offset += nav.doc - after.to_canvas(nav.anchor);
+                            } else {
+                                // Поворот — вокруг центра холста на экране (как просили после C3).
+                                let mut deg = self.view_angle.to_degrees() + moved.x * 0.5;
+                                if ui.input(|i| i.modifiers.shift) {
+                                    deg = (deg / 15.0).round() * 15.0;
+                                }
+                                let angle = wrap_angle(deg).to_radians();
+                                let doc_center = Vec2::new(self.doc.width as f32 / 2.0, self.doc.height as f32 / 2.0);
+                                let before = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+                                let pivot = before.to_screen(doc_center);
+                                self.view_angle = angle;
+                                let after = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+                                self.offset += doc_center - after.to_canvas(pivot);
+                            }
+                        }
+                    }
+                    if !mouse_down {
+                        self.esc_state.nav = None;
+                    }
                 }
             }
             pressed = false;
@@ -10975,7 +11016,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.offset += anchor - to_canvas(pos, self.zoom, self.offset);
             }
         }
-        let panning = middle || space || self.tool == Tool::Hand || (esc_enabled && esc_down);
+        let panning = middle || space || self.tool == Tool::Hand || self.esc_state.nav.is_some();
         let ctrl = ui.input(|i| i.modifiers.command);
         if self.puppet_takes_mouse(pressed && response.hovered() && !panning) {
             // марионетка: булавки
