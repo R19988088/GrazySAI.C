@@ -336,9 +336,21 @@ pub fn dashed_rect(p: &Painter, r: Rect, stroke: Stroke) {
     }
 }
 
+/// Лист с загнутым верхним правым углом — общий мотив значков слоёв.
+fn page_outline(p: &Painter, rect: Rect, s: Stroke) {
+    let fold = rect.width().min(rect.height()) * 0.22;
+    let tr = Pos2::new(rect.right() - fold, rect.top());
+    let fb = Pos2::new(rect.right(), rect.top() + fold);
+    p.add(Shape::line(
+        vec![rect.left_top(), tr, fb, rect.right_bottom(), rect.left_bottom(), rect.left_top()],
+        s,
+    ));
+    p.line_segment([tr, fb], s);
+}
+
 /// Значки общих инструментов и кнопок, нарисованные линиями.
 pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
-    let s = Stroke::new(1.3_f32, c);
+    let s = Stroke::new(1.05_f32, c);
     let ctr = r.center();
     let k = r.width().min(r.height()) / 2.0;
     match name {
@@ -600,122 +612,120 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
             }
         }
         "new_layer" => {
-            p.add(Shape::line(
-                vec![
-                    r.left_top(),
-                    r.right_top() - Vec2::X * k * 0.5,
-                    r.right_top() + Vec2::new(0.0, k * 0.5),
-                    r.right_bottom(),
-                    r.left_bottom(),
-                    r.left_top(),
-                ],
-                s,
-            ));
+            let q = r.shrink(k * 0.12);
+            page_outline(p, Rect::from_min_max(q.left_top(), Pos2::new(q.right(), q.bottom())), s);
         }
         "new_linework" => {
-            glyph(p, r, c, "new_layer");
-            p.line_segment(
-                [
-                    ctr + Vec2::new(-k * 0.4, k * 0.5),
-                    ctr + Vec2::new(k * 0.4, -k * 0.4),
-                ],
-                Stroke::new(1.8_f32, c),
-            );
+            let q = r.shrink(k * 0.12);
+            let sheet = Rect::from_min_max(q.left_top(), Pos2::new(q.left() + k * 1.25, q.bottom()));
+            page_outline(p, sheet, s);
+            // перо поверх листа, как на исходной иконке
+            let a = q.left_bottom() + Vec2::new(k * 0.15, -k * 0.1);
+            let b = q.right_top() + Vec2::new(-k * 0.05, k * 0.2);
+            p.line_segment([a, b], Stroke::new(1.9_f32, c));
+            let d = (b - a).normalized();
+            let side = Vec2::new(-d.y, d.x) * k * 0.16;
+            p.add(Shape::convex_polygon(vec![b, b - d * k * 0.4 + side, b - d * k * 0.4 - side], c, Stroke::NONE));
         }
         "new_folder" => {
-            p.add(Shape::line(
-                vec![
-                    r.left_bottom(),
-                    r.left_top() + Vec2::Y * k * 0.3,
-                    r.left_top() + Vec2::new(k * 0.6, k * 0.3),
-                    r.left_top() + Vec2::new(k * 0.8, k * 0.5),
-                    r.right_top() + Vec2::Y * k * 0.5,
-                    r.right_bottom(),
-                    r.left_bottom(),
-                ],
-                s,
-            ));
+            // две страницы со смещением — приближение к оригинальному значку папки
+            let q = r.shrink(k * 0.12);
+            let back = Rect::from_min_size(q.min, Vec2::new(k * 1.25, k * 1.45));
+            let front = back.translate(Vec2::new(-k * 0.22, k * 0.28));
+            page_outline(p, back, s);
+            page_outline(p, front, s);
+            let plus = front.right_bottom() + Vec2::new(-k * 0.28, -k * 0.28);
+            p.line_segment([plus - Vec2::X * k * 0.22, plus + Vec2::X * k * 0.22], Stroke::new(1.0_f32, c));
+            p.line_segment([plus - Vec2::Y * k * 0.22, plus + Vec2::Y * k * 0.22], Stroke::new(1.0_f32, c));
         }
         "ruler" => {
-            p.line_segment([r.left_bottom(), r.right_top()], s);
-            p.line_segment([r.left_bottom(), r.right_bottom() - Vec2::X * k * 0.2], s);
-            p.line_segment([r.center_bottom(), r.center_top()], s);
-        }
-        "mask" => {
-            p.rect_stroke(r, 0.0, s);
-            p.circle_filled(ctr, k * 0.5, c);
-        }
-        "lower" => {
-            p.add(Shape::convex_polygon(vec![ctr + Vec2::new(-k * 0.6, -k * 0.3), ctr + Vec2::new(k * 0.6, -k * 0.3), ctr + Vec2::new(0.0, k * 0.6)], c, Stroke::NONE));
-        }
-        "up" => {
-            p.add(Shape::convex_polygon(vec![ctr + Vec2::new(-k * 0.6, k * 0.3), ctr + Vec2::new(k * 0.6, k * 0.3), ctr + Vec2::new(0.0, -k * 0.6)], c, Stroke::NONE));
-        }
-        "down" => {
+            let q = r.shrink(k * 0.1);
+            let h = Pos2::new(q.left(), q.center().y);
+            let h2 = Pos2::new(q.right(), q.center().y);
+            let v = Pos2::new(q.center().x, q.top());
+            let v2 = Pos2::new(q.center().x, q.bottom());
+            p.line_segment([h, h2], Stroke::new(0.9_f32, c));
+            p.line_segment([v, v2], Stroke::new(0.9_f32, c));
+            // стрелки на горизонтальной оси
+            let ah = k * 0.22;
+            p.add(Shape::convex_polygon(vec![h, h + Vec2::new(ah, -ah * 0.6), h + Vec2::new(ah, ah * 0.6)], c, Stroke::NONE));
+            p.add(Shape::convex_polygon(vec![h2, h2 - Vec2::new(ah, -ah * 0.6), h2 - Vec2::new(ah, ah * 0.6)], c, Stroke::NONE));
+            // перспективная сетка/конус
+            p.line_segment([ctr + Vec2::new(-k * 0.55, k * 0.45), ctr + Vec2::new(0.0, -k * 0.55)], s);
+            p.line_segment([ctr + Vec2::new(k * 0.55, k * 0.45), ctr + Vec2::new(0.0, -k * 0.55)], s);
+            p.line_segment([ctr + Vec2::new(-k * 0.7, k * 0.45), ctr + Vec2::new(k * 0.7, k * 0.45)], s);
             p.add(Shape::convex_polygon(
-                vec![
-                    ctr + Vec2::new(-k * 0.6, -k * 0.1),
-                    ctr + Vec2::new(k * 0.6, -k * 0.1),
-                    ctr + Vec2::new(0.0, k * 0.8),
-                ],
+                vec![ctr + Vec2::new(k * 0.35, k * 0.55), ctr + Vec2::new(k * 0.8, k * 0.45), ctr + Vec2::new(k * 0.5, k * 0.8)],
                 c,
                 Stroke::NONE,
             ));
-            p.rect_stroke(
-                Rect::from_min_max(r.left_top(), Pos2::new(r.right(), ctr.y - k * 0.3)),
-                0.0,
-                s,
-            );
+        }
+        "mask" => {
+            p.rect_filled(r.shrink(k * 0.12), 2.5, c);
+            p.circle_filled(ctr, k * 0.34, Color32::WHITE);
+        }
+        "lower" => {
+            let top = ctr + Vec2::new(0.0, -k * 0.45);
+            let bot = ctr + Vec2::new(0.0, k * 0.35);
+            p.line_segment([top, bot], Stroke::new(1.2_f32, c));
+            p.add(Shape::convex_polygon(vec![bot + Vec2::new(0.0, k * 0.18), bot + Vec2::new(-k * 0.32, -k * 0.12), bot + Vec2::new(k * 0.32, -k * 0.12)], c, Stroke::NONE));
+        }
+        "up" => {
+            let top = ctr + Vec2::new(0.0, -k * 0.35);
+            let bot = ctr + Vec2::new(0.0, k * 0.45);
+            p.line_segment([top, bot], Stroke::new(1.2_f32, c));
+            p.add(Shape::convex_polygon(vec![top - Vec2::new(0.0, k * 0.18), top + Vec2::new(-k * 0.32, k * 0.12), top + Vec2::new(k * 0.32, k * 0.12)], c, Stroke::NONE));
+        }
+        "down" => {
+            let q = r.shrink(k * 0.12);
+            let sheet = Rect::from_min_max(q.left_top(), Pos2::new(q.left() + k * 1.15, q.top() + k * 1.35));
+            page_outline(p, sheet, s);
+            let a = Pos2::new(sheet.center().x, sheet.center().y - k * 0.05);
+            let b = Pos2::new(sheet.center().x, q.bottom());
+            p.line_segment([a, b], Stroke::new(1.4_f32, c));
+            p.add(Shape::convex_polygon(vec![b + Vec2::new(0.0, k * 0.12), b + Vec2::new(-k * 0.28, -k * 0.16), b + Vec2::new(k * 0.28, -k * 0.16)], c, Stroke::NONE));
         }
         "merge" => {
-            p.rect_stroke(
-                Rect::from_min_size(r.left_top(), Vec2::splat(k * 1.3)),
-                0.0,
-                s,
-            );
-            p.rect_stroke(
-                Rect::from_min_size(r.left_top() + Vec2::splat(k * 0.7), Vec2::splat(k * 1.3)),
-                0.0,
-                s,
-            );
+            let q = r.shrink(k * 0.12);
+            let a = Rect::from_min_size(q.min, Vec2::splat(k * 1.2));
+            let b = a.translate(Vec2::new(k * 0.4, k * 0.4));
+            p.rect_stroke(a, 0.0, s);
+            p.rect_stroke(b, 0.0, s);
+            let plus = b.right_bottom() + Vec2::new(-k * 0.22, -k * 0.22);
+            p.line_segment([plus - Vec2::X * k * 0.2, plus + Vec2::X * k * 0.2], Stroke::new(1.0_f32, c));
+            p.line_segment([plus - Vec2::Y * k * 0.2, plus + Vec2::Y * k * 0.2], Stroke::new(1.0_f32, c));
         }
         "clear" => {
-            p.add(Shape::convex_polygon(
-                vec![
-                    ctr + Vec2::new(-k * 0.9, k * 0.3),
-                    ctr + Vec2::new(0.0, -k * 0.6),
-                    ctr + Vec2::new(k * 0.9, k * 0.3),
-                    ctr + Vec2::new(0.0, k * 0.9),
-                ],
-                Color32::TRANSPARENT,
-                s,
-            ));
+            let q = r.shrink(k * 0.12);
+            let sheet = Rect::from_min_max(q.left_top(), Pos2::new(q.left() + k * 1.25, q.top() + k * 1.35));
+            page_outline(p, sheet, s);
+            // ластик по диагонали
+            let d = Vec2::new(1.0, 1.0).normalized();
+            let side = Vec2::new(-d.y, d.x) * k * 0.18;
+            let at = sheet.right_bottom() + Vec2::new(-k * 0.35, -k * 0.2);
+            let a = at - d * k * 0.4;
+            let b = at + d * k * 0.35;
+            p.add(Shape::convex_polygon(vec![a + side, b + side, b - side, a - side], Color32::from_gray(220), s));
+            p.line_segment([a, b], Stroke::new(0.9_f32, c));
         }
         "delete" => {
-            p.rect_stroke(
-                Rect::from_min_max(
-                    r.left_top() + Vec2::new(k * 0.3, k * 0.4),
-                    r.right_bottom() - Vec2::X * k * 0.3,
-                ),
-                0.0,
-                s,
-            );
-            p.line_segment(
-                [
-                    r.left_top() + Vec2::Y * k * 0.2,
-                    r.right_top() + Vec2::Y * k * 0.2,
-                ],
-                s,
-            );
+            let q = r.shrink(k * 0.1);
+            let lid = q.top() + k * 0.36;
+            p.line_segment([Pos2::new(q.left() + k * 0.12, lid), Pos2::new(q.right() - k * 0.12, lid)], s);
+            p.line_segment([Pos2::new(ctr.x - k * 0.22, lid), Pos2::new(ctr.x - k * 0.22, lid - k * 0.2)], s);
+            p.line_segment([Pos2::new(ctr.x + k * 0.22, lid), Pos2::new(ctr.x + k * 0.22, lid - k * 0.2)], s);
+            p.line_segment([Pos2::new(ctr.x - k * 0.22, lid - k * 0.2), Pos2::new(ctr.x + k * 0.22, lid - k * 0.2)], s);
+            let body = vec![
+                Pos2::new(q.left() + k * 0.24, lid),
+                Pos2::new(q.right() - k * 0.24, lid),
+                Pos2::new(q.right() - k * 0.36, q.bottom()),
+                Pos2::new(q.left() + k * 0.36, q.bottom()),
+                Pos2::new(q.left() + k * 0.24, lid),
+            ];
+            p.add(Shape::line(body, s));
             for i in 0..3 {
-                let x = r.left() + k * (0.65 + i as f32 * 0.35);
-                p.line_segment(
-                    [
-                        Pos2::new(x, r.top() + k * 0.7),
-                        Pos2::new(x, r.bottom() - k * 0.25),
-                    ],
-                    Stroke::new(1.0_f32, c),
-                );
+                let x = ctr.x + (i as f32 - 1.0) * k * 0.26;
+                p.line_segment([Pos2::new(x, lid + k * 0.22), Pos2::new(x, q.bottom() - k * 0.14)], Stroke::new(0.9_f32, c));
             }
         }
         "lock_alpha" => {
