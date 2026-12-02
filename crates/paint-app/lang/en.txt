@@ -748,6 +748,7 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, with layers)
 Клавиши инструментов и функций = Keys for tools and functions
 Клавиши размера кисти меняют его на четверть, а не по списку = Brush size keys change it by a quarter instead of the list
 Колесо мыши масштабирует наоборот = Mouse wheel zooms the other way
+Инструмент «Масштаб»: перетаскивание влево и вправо = Zoom tool: drag left or right to zoom
 Копия для восстановления после сбоя — раз в, мин: = Recovery copy after a crash — every, min:
 Настройки = Options
 Настройки… = Options…

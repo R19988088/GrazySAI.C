@@ -747,6 +747,7 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, avec calques)
 Клавиши инструментов и функций = Touches des outils et fonctions
 Клавиши размера кисти меняют его на четверть, а не по списку = Les touches de taille changent d'un quart au lieu de la liste
 Колесо мыши масштабирует наоборот = La molette zoome dans l'autre sens
+Инструмент «Масштаб»: перетаскивание влево и вправо = Outil Zoom : glisser à gauche ou à droite pour zoomer
 Копия для восстановления после сбоя — раз в, мин: = Copie de récupération après plantage — toutes les, min :
 Настройки = Options
 Настройки… = Options…

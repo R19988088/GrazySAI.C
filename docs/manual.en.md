@@ -576,6 +576,7 @@ The **canvas** is the working area of a picture. The **view** is how you see it:
 
 - **View**:
   - mouse wheel — zoom at the cursor; Space or the middle button + drag — pan;
+  - Zoom tool: click to zoom in, Alt + click to zoom out; enable left and right dragging in Options for smooth zoom around the point where the drag started;
   - Shift+PageUp / Shift+PageDown — rotate by 15°, Shift+Home — reset the angle;
   - H — flip the view.
 

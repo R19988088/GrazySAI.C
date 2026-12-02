@@ -625,6 +625,8 @@ struct Options {
     dbl_props: bool,
     /// Колесо мыши масштабирует наоборот.
     swap_zoom: bool,
+    /// Инструмент «Масштаб»: горизонтальное перетаскивание плавно меняет масштаб.
+    scrubby_zoom: bool,
     /// Клавиши размера кисти меняют его на четверть, а не по списку размеров.
     size_relative: bool,
     /// Удержание клавиши инструмента, цвета или функции (зеркало вида, «не замечать линейку»,
@@ -665,7 +667,7 @@ struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dbl_props: true, swap_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, btn_middle: 1, btn_right: 0 }
+        Self { dbl_props: true, swap_zoom: false, scrubby_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, btn_middle: 1, btn_right: 0 }
     }
 }
 
@@ -1497,6 +1499,8 @@ struct PaintApp {
     pick_layer: bool,
     /// Инструмент «Поворот вида»: прошлая точка перетаскивания.
     rot_last: Option<Pos2>,
+    /// Инструмент «Масштаб»: неподвижная точка экрана и масштаб в начале жеста.
+    zoom_drag_anchor: Option<(Pos2, f32)>,
     /// Прямой штрих: откуда и ластиком ли; последняя точка штриха и конец прошлого (Shift +
     /// нажатие ведёт прямую от него).
     line_from: Option<(InputPoint, bool)>,
@@ -1834,6 +1838,7 @@ impl PaintApp {
             sel_mode: Combine::Replace,
             pick_layer: false,
             rot_last: None,
+            zoom_drag_anchor: None,
             line_from: None,
             last_point: None,
             last_end: None,
@@ -2214,7 +2219,7 @@ app.open_canvas_dialog(d == "resolution")
             self.viewer_view = ((v >> 8) as u8, v as u8);
         }
         let o = &mut self.opts;
-        for (k, v) in [("opt.dbl_props", &mut o.dbl_props), ("opt.swap_zoom", &mut o.swap_zoom), ("opt.size_relative", &mut o.size_relative), ("opt.spring_tools", &mut o.spring_tools), ("opt.spring_color", &mut o.spring_color), ("opt.spring_funcs", &mut o.spring_funcs), ("opt.duplex_revert", &mut o.duplex_revert), ("opt.popup_palette", &mut o.popup_palette), ("opt.psd16", &mut o.psd16), ("opt.psd_exact", &mut o.psd_exact)] {
+        for (k, v) in [("opt.dbl_props", &mut o.dbl_props), ("opt.swap_zoom", &mut o.swap_zoom), ("opt.scrubby_zoom", &mut o.scrubby_zoom), ("opt.size_relative", &mut o.size_relative), ("opt.spring_tools", &mut o.spring_tools), ("opt.spring_color", &mut o.spring_color), ("opt.spring_funcs", &mut o.spring_funcs), ("opt.duplex_revert", &mut o.duplex_revert), ("opt.popup_palette", &mut o.popup_palette), ("opt.psd16", &mut o.psd16), ("opt.psd_exact", &mut o.psd_exact)] {
             s.read_bool(k, v);
         }
         for (k, v) in [("opt.spring_ms", &mut o.spring_ms), ("opt.move_guard_ms", &mut o.move_guard_ms), ("opt.history_mb", &mut o.history_mb), ("opt.recovery_min", &mut o.recovery_min)] {
@@ -2446,7 +2451,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         s.set("viewer.view", ((self.viewer_view.0 as u16) << 8) | self.viewer_view.1 as u16);
         let o = self.opts;
-        for (k, v) in [("opt.dbl_props", o.dbl_props), ("opt.swap_zoom", o.swap_zoom), ("opt.size_relative", o.size_relative), ("opt.spring_tools", o.spring_tools), ("opt.spring_color", o.spring_color), ("opt.spring_funcs", o.spring_funcs), ("opt.duplex_revert", o.duplex_revert), ("opt.popup_palette", o.popup_palette), ("opt.psd16", o.psd16), ("opt.psd_exact", o.psd_exact)] {
+        for (k, v) in [("opt.dbl_props", o.dbl_props), ("opt.swap_zoom", o.swap_zoom), ("opt.scrubby_zoom", o.scrubby_zoom), ("opt.size_relative", o.size_relative), ("opt.spring_tools", o.spring_tools), ("opt.spring_color", o.spring_color), ("opt.spring_funcs", o.spring_funcs), ("opt.duplex_revert", o.duplex_revert), ("opt.popup_palette", o.popup_palette), ("opt.psd16", o.psd16), ("opt.psd_exact", o.psd_exact)] {
             s.set(k, v as u8);
         }
         for (k, v) in [("opt.spring_ms", o.spring_ms), ("opt.move_guard_ms", o.move_guard_ms), ("opt.history_mb", o.history_mb), ("opt.recovery_min", o.recovery_min)] {
@@ -10884,6 +10889,24 @@ app.open_canvas_dialog(d == "resolution")
                 self.rot_last = None;
             }
         } else if self.tool == Tool::Zoom {
+            if self.opts.scrubby_zoom && self.input_view == self.drawing_view {
+                if response.drag_started() {
+                    self.zoom_drag_anchor = response.interact_pointer_pos().map(|pos| (pos, self.zoom));
+                }
+                if response.dragged() || released {
+                    if let (Some((anchor, start_zoom)), Some(pos)) = (self.zoom_drag_anchor, pointer) {
+                        let zoom = (start_zoom * ((pos.x - anchor.x) / 160.0).exp()).clamp(0.02, 32.0);
+                        if zoom != self.zoom {
+                            let canvas_anchor = to_canvas(anchor, self.zoom, self.offset);
+                            self.zoom = zoom;
+                            self.offset += canvas_anchor - to_canvas(anchor, self.zoom, self.offset);
+                        }
+                    }
+                }
+                if released || !ui.input(|i| i.pointer.primary_down()) {
+                    self.zoom_drag_anchor = None;
+                }
+            }
             if response.clicked() {
                 if let Some(pos) = response.interact_pointer_pos() {
                     let anchor = to_canvas(pos, self.zoom, self.offset);
@@ -12806,6 +12829,7 @@ impl PaintApp {
             head(ui, tr("Общие"));
             ui.checkbox(&mut o.dbl_props, tr("Двойной щелчок по слою открывает свойства"));
             ui.checkbox(&mut o.swap_zoom, tr("Колесо мыши масштабирует наоборот"));
+            ui.checkbox(&mut o.scrubby_zoom, tr("Инструмент «Масштаб»: перетаскивание влево и вправо"));
             ui.checkbox(&mut o.size_relative, tr("Клавиши размера кисти меняют его на четверть, а не по списку"));
             head(ui, tr("Клавиши инструментов и функций"));
             ui.checkbox(&mut o.spring_tools, tr("Удержание клавиши инструмента — временный выбор до отпускания"));
