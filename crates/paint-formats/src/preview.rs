@@ -14,7 +14,7 @@ pub type Rgba = (u32, u32, Vec<u8>);
 /// Расширения файлов, которые обозреватель показывает и открывает.
 pub fn supported(path: &Path) -> bool {
     let e = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    e == "sai2" || e == "psd" || e == "psb" || e == "ora" || e == "gpl" || e == "kpl" || e == "sut" || e == "bfps" || e == "gbr" || e == "gih" || e == "kpp" || e == "bundle" || e == "abr" || e == "gsbrush" || e == "gsbrushes" || e == "gsplugin" || paint_core::io::IMAGE_EXTS.contains(&e.as_str())
+    e == "sai2" || e == "clip" || e == "psd" || e == "psb" || e == "ora" || e == "gpl" || e == "kpl" || e == "sut" || e == "bfps" || e == "gbr" || e == "gih" || e == "kpp" || e == "bundle" || e == "abr" || e == "gsbrush" || e == "gsbrushes" || e == "gsplugin" || paint_core::io::IMAGE_EXTS.contains(&e.as_str())
 }
 
 /// Миниатюра файла не больше `max` по большей стороне; `None` — прочитать не удалось.
@@ -22,6 +22,7 @@ pub fn thumbnail(path: &Path, max: u32) -> Option<Rgba> {
     let e = path.extension()?.to_string_lossy().to_ascii_lowercase();
     let full = match e.as_str() {
         "sai2" => sai2_preview(path)?,
+        "clip" => clip_preview(path)?,
         "ora" => crate::ora::thumbnail(path).ok()?,
         "gpl" | "kpl" => {
             // миниатюра палитры — её цвета сеткой по 8 в ряд
@@ -52,6 +53,30 @@ pub fn thumbnail(path: &Path, max: u32) -> Option<Rgba> {
         _ => paint_core::io::load_image(path).ok()?,
     };
     Some(shrink(full, max))
+}
+
+fn clip_preview(path: &Path) -> Option<Rgba> {
+    let mut clip = clipfile::ClipFile::open(File::open(path).ok()?).ok()?;
+    let model = clip.read_document().ok()?;
+    let canvas = model.project().primary_canvas_id().and_then(|id| model.canvas(id))
+        .or_else(|| model.canvases().first())?;
+    let db = clip.open_database().ok()?;
+    let preview = db.canvas_preview(canvas.id(), clipfile::Limits::default()).ok()??;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(preview.data()));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut bytes = vec![0u8; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut bytes).ok()?;
+    let count = usize::try_from(frame.width.checked_mul(frame.height)?).ok()?;
+    let mut rgba = Vec::with_capacity(count.checked_mul(4)?);
+    match frame.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(&bytes[..frame.buffer_size()]),
+        png::ColorType::Rgb => for p in bytes[..frame.buffer_size()].as_chunks::<3>().0 { rgba.extend_from_slice(&[p[0], p[1], p[2], 255]); },
+        png::ColorType::GrayscaleAlpha => for p in bytes[..frame.buffer_size()].as_chunks::<2>().0 { rgba.extend_from_slice(&[p[0], p[0], p[0], p[1]]); },
+        png::ColorType::Grayscale => for &v in &bytes[..frame.buffer_size()] { rgba.extend_from_slice(&[v, v, v, 255]); },
+        _ => return None,
+    }
+    (rgba.len() == count * 4).then_some((frame.width, frame.height, rgba))
 }
 
 fn sai2_preview(path: &Path) -> Option<Rgba> {

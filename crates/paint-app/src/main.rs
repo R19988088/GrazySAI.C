@@ -4791,23 +4791,24 @@ app.open_canvas_dialog(d == "resolution")
             self.import_csp(&path);
             return;
         }
-        if ext == "psd" || ext == "psb" || ext == "ora" || paint_core::io::IMAGE_EXTS.contains(&ext.as_str()) {
+        if ext == "clip" || ext == "psd" || ext == "psb" || ext == "ora" || paint_core::io::IMAGE_EXTS.contains(&ext.as_str()) {
             let started = Instant::now();
-            let loaded = read_guarded(|| paint_formats::convert::load(&path).map(|(doc, _)| doc));
+            let loaded = read_guarded(|| paint_formats::convert::load(&path));
             match loaded {
-                Ok(doc) if !self.shows(doc.width, doc.height) => {}
-                Ok(doc) => {
+                Ok((doc, _)) if !self.shows(doc.width, doc.height) => {}
+                Ok((doc, warnings)) => {
                     self.prepare_tab();
                     self.stop_recording();
                     self.doc = doc;
                     self.had_vectors = false;
-                    self.notes.clear();
+                    self.notes = warnings;
                     self.status = trf(
                         "Открыт {0} — {1}×{2}, слоёв {3}, за {4} с",
                         &[&path.display(), &self.doc.width, &self.doc.height, &self.doc.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
                     );
                     self.remember_recent(&path);
-                    self.file = Some(path);
+                    // .clip пока не записываем: первое сохранение предлагает .sai2.
+                    self.file = if ext == "clip" { None } else { Some(path) };
                     self.selected = first_raster(&self.doc.layers).unwrap_or_default();
                     self.live = None;
                     self.fit_pending = true;

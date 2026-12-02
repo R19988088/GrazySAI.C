@@ -9,7 +9,8 @@ paint-core = { path = "../paint-core" }
 ab_glyph = "0.2.32"
 ttf-parser = "0.25.1"
 miniz_oxide = "0.8.9"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+clipfile = { version = "1.2", features = ["raster"] }
 zip = { version = "9", default-features = false, features = ["aes-crypto", "deflate"] }
 png = "0.17"
 gif = "0.14"

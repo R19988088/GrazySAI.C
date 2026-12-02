@@ -884,7 +884,7 @@ The “New” window remembers the last size, also after a restart.
 
 **File viewer**, as in SAI: “File → Open/Save by File Viewer…”, and with “Always use the file
 viewer” ticked also the usual Open and Save As. The path as a chain of folders, Explorer and
-Bookmarks on the left, picture thumbnails on the right (`.sai2`, `.psd`, `.ora` and images; cached
+Bookmarks on the left, picture thumbnails on the right (`.sai2`, `.clip`, `.psd`, `.ora` and images; cached
 in the settings folder). Buttons: up (Backspace), refresh, new folder, rename, delete (to the trash
 on Linux), bookmark the current folder; View (thumbnails or list), Order (name, date, size), Type.
 Double-click opens; Enter is OK, Esc cancels.
@@ -956,10 +956,13 @@ format for pictures and for 3D models, and press “Convert”. Results go next 
 into a chosen folder; the original is never overwritten (a name clash adds “-converted”, equal names
 within one batch get “-2”, “-3”).
 
-- **Pictures**: reads SAI 2, PSD, PSB, OpenRaster, PNG, JPEG, BMP, TGA, TIFF, WebP, QOI; writes
+- **Pictures**: reads SAI 2, Clip Studio Paint `.clip`, PSD, PSB, OpenRaster, PNG, JPEG, BMP, TGA, TIFF, WebP, QOI; writes
   SAI 2, PSD, PSB, OpenRaster (with layers) and PNG, JPEG, WebP, TIFF, BMP, TGA, QOI (flattened).
   PSD and OpenRaster can't hold layer styles (stroke, shadow, glow), so they are written as pixels,
   like “Apply style”; the painter itself now saves them the same way.
+  CLIP raster layers, folders and common layer properties are imported. 3D and other objects
+  without a decoded raster use the embedded preview; they cannot be edited as Clip Studio objects.
+  The source `.clip` stays intact; save your work as `.sai2`.
 - **3D models**: reads glTF/GLB, VRM, OBJ, FBX, PMX, COLLADA; writes GLB (nodes, skeleton, morphs,
   textures, material colors) and OBJ with MTL and PNG textures (the mesh in its rest pose only: OBJ
   has no skeleton or morphs). Animations are not carried over — the model comes out in its rest
