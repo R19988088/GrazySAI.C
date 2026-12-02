@@ -19,6 +19,17 @@ const WILLOW_CLEAN_DISTANCE: f32 = 0.75;
 static NEXT_WILLOW_SEED: AtomicU64 = AtomicU64::new(1);
 
 impl PaintApp {
+    /// Полный сброс видеопамяти листка. Нужен после очистки/отмены/смены документа:
+    /// сессия хранит копию пикселей и маску, и её нельзя переиспользовать для нового состояния.
+    pub(crate) fn willow_drop_session(&mut self) {
+        self.willow_session = None;
+        self.willow_last = None;
+        self.willow_accum = 0.0;
+        self.willow_points.clear();
+        self.willow_stroke_color = None;
+        crate::mouse_track::set_active(false);
+    }
+
     /// Начать сессию: пиксели текущего слоя уходят в видеопамять.
     pub(crate) fn willow_begin(&mut self) -> bool {
         if let Some(session) = &self.willow_session {

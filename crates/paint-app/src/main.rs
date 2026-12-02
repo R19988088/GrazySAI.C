@@ -5084,6 +5084,7 @@ app.open_canvas_dialog(d == "resolution")
                 Ok(doc) => {
                     self.prepare_tab();
                     self.stop_recording();
+                    self.willow_drop_session();
                     self.doc = doc;
                     self.had_vectors = false;
                     self.notes.clear();
@@ -5113,6 +5114,7 @@ app.open_canvas_dialog(d == "resolution")
                 // кривые слоёв контура и фигур теперь сохраняются как были
                 self.had_vectors = false;
                 self.stop_recording();
+                self.willow_drop_session();
                 self.doc = loaded.document;
                 self.notes = loaded.warnings;
                 self.status = trf(
@@ -5136,6 +5138,7 @@ app.open_canvas_dialog(d == "resolution")
     /// Забрать поля активного холста во вкладку (на их месте — пустой холст).
     fn take_tab(&mut self) -> Tab {
         self.s3d_finish();
+        self.willow_drop_session();
         if let Some(r) = self.rec.as_mut() {
             r.capture(&mut self.doc);
         }
@@ -5157,6 +5160,7 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Сделать вкладку активной: её поля — в `PaintApp`.
     fn put_tab(&mut self, t: Tab) {
+        self.willow_drop_session();
         self.doc = t.doc;
         self.file = t.file;
         self.ruler = t.ruler;
@@ -5371,6 +5375,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn new_canvas_in_place(&mut self, w: u32, h: u32) {
+        self.willow_drop_session();
         self.stop_recording();
         self.doc = new_document(w, h);
         self.had_vectors = false;
@@ -6765,6 +6770,7 @@ app.open_canvas_dialog(d == "resolution")
         let size = (self.doc.width, self.doc.height);
         if let Some(mut keys) = self.doc.undo() {
             keys.extend(self.doc.update_puppets());
+            self.willow_drop_session();
             self.after_structure(keys);
         }
         if size != (self.doc.width, self.doc.height) {
@@ -6782,6 +6788,7 @@ app.open_canvas_dialog(d == "resolution")
         let size = (self.doc.width, self.doc.height);
         if let Some(mut keys) = self.doc.redo() {
             keys.extend(self.doc.update_puppets());
+            self.willow_drop_session();
             self.after_structure(keys);
         }
         if size != (self.doc.width, self.doc.height) {
@@ -7698,7 +7705,11 @@ app.open_canvas_dialog(d == "resolution")
                 let keys = self.doc.delete_layer(&path);
                 Some((path.clone(), keys))
             }
-            LayerAction::Clear => Some((path.clone(), self.doc.clear_layer(&path))),
+            LayerAction::Clear => {
+                let keys = self.doc.clear_layer(&path);
+                self.willow_drop_session();
+                Some((path.clone(), keys))
+            }
             LayerAction::Merge => self.doc.merge_down(&path),
             LayerAction::Transfer => self.doc.transfer_down(&path).map(|(_, k)| (path.clone(), k)),
             LayerAction::Up => self.doc.move_layer(&path, 1),
@@ -11840,6 +11851,7 @@ impl PaintApp {
                     match paint_formats::sai2_doc::load(&file) {
                         Ok(loaded) => {
                             self.stop_recording();
+                            self.willow_drop_session();
                             self.doc = loaded.document;
                             self.file = (!original.is_empty()).then(|| PathBuf::from(&original));
                             self.dirty = true;
