@@ -11230,14 +11230,11 @@ app.open_canvas_dialog(d == "resolution")
             }
             if self.willow_last.is_some() {
                 let before = self.willow_points.len();
-                // Windows склеивает движения мыши в несколько точек за кадр. Если поток
-                // курсора дал больше одной позиции, берём весь его путь и не добавляем
-                // кадровые концы: иначе путь идёт назад и веер треугольников рвётся.
-                let mut tracked = Vec::new();
-                if touch_moves.is_empty() {
-                    tracked = self.willow_track_points(ui.ctx(), pointer);
-                    tracked.retain(|p| rect.contains(*p));
-                }
+                // Сырой путь курсора (1 мс) важнее кадровых событий и для мыши, и для пера:
+                // Windows Ink присылает перо одним Touch на кадр, поэтому без него быстрый
+                // штрих снова становится ломаной. Если сырых точек нет — берём события кадра.
+                let mut tracked = self.willow_track_points(ui.ctx(), pointer.or_else(|| touch_moves.last().copied()));
+                tracked.retain(|p| rect.contains(*p));
                 if tracked.len() >= 2 {
                     for pos in tracked {
                         let c = to_canvas(pos, self.zoom, self.offset);

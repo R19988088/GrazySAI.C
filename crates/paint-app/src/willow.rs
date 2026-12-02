@@ -53,6 +53,7 @@ impl PaintApp {
 
     /// Одна запись истории; вызывается при отпускании, смене инструмента или вкладки.
     pub(crate) fn willow_commit(&mut self) {
+        crate::mouse_track::set_active(false);
         let Some(session) = self.willow_session.take() else { return };
         self.willow_last = None;
         self.willow_points.clear();
@@ -130,6 +131,7 @@ impl PaintApp {
             return;
         }
         crate::mouse_track::clear();
+        crate::mouse_track::set_active(true);
         self.willow_points.clear();
         self.willow_points.push(p);
         self.willow_last = Some(p);
@@ -194,6 +196,7 @@ impl PaintApp {
         self.willow_points.clear();
         self.willow_stroke_color = None;
         crate::mouse_track::clear();
+        crate::mouse_track::set_active(false);
     }
 
     /// Позиции курсора, собранные между кадрами (Windows): физические пиксели экрана

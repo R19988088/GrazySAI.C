@@ -6,11 +6,24 @@
 //! раз в кадр и строит путь по этим точкам — шаг 4 документальных пикселя остаётся
 //! привязанным к расстоянию, а не к частоте событий окна.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn queue() -> &'static Arc<Mutex<Vec<(f32, f32)>>> {
     static QUEUE: OnceLock<Arc<Mutex<Vec<(f32, f32)>>>> = OnceLock::new();
     QUEUE.get_or_init(|| Arc::new(Mutex::new(Vec::new())))
+}
+
+/// Включить сбор на время штриха: мышь и перо двигают системный курсор одинаково,
+/// поэтому опрашивать его нужно независимо от того, каким устройством рисуют.
+pub fn set_active(active: bool) {
+    ACTIVE.store(active, Ordering::Relaxed);
+}
+
+fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
 }
 
 /// Запустить фоновый сбор позиций курсора (на других системах — ничего).
@@ -36,7 +49,7 @@ pub fn drain() -> Vec<(f32, f32)> {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::queue;
+    use super::{active, queue};
     use objc2_app_kit::NSEvent;
     use std::sync::Once;
     use std::time::Duration;
@@ -49,7 +62,7 @@ mod imp {
             let spawned = std::thread::Builder::new().name("mouse-track".into()).spawn(|| loop {
                 // SAFETY: both are class properties that only read global AppKit state.
                 let down = unsafe { NSEvent::pressedMouseButtons() & 1 } != 0;
-                if down {
+                if active() || down {
                     // SAFETY: class property, no pointers involved; screen coordinates in points.
                     let point = unsafe { NSEvent::mouseLocation() };
                     if let Ok(mut q) = queue().lock() {
@@ -72,7 +85,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::queue;
+    use super::{active, queue};
     use std::sync::Once;
     use std::time::Duration;
 
@@ -97,7 +110,7 @@ mod imp {
             let spawned = std::thread::Builder::new().name("mouse-track".into()).spawn(|| loop {
                 // SAFETY: GetAsyncKeyState only reads the global key state and takes no pointers.
                 let down = (unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000) != 0;
-                if down {
+                if active() || down {
                     let mut point = Point { x: 0, y: 0 };
                     // SAFETY: `point` is a valid, writable Point for the duration of the call.
                     if unsafe { GetCursorPos(&mut point) } != 0 {
