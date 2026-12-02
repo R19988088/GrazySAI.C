@@ -107,7 +107,18 @@ fn system_locale() -> Option<String> {
     (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn system_locale() -> Option<String> {
+    // Finder запускает приложение без LANG, поэтому язык берём у системы.
+    use objc2_foundation::NSLocale;
+    // SAFETY: NSLocale — обычный объект Foundation, главный поток не обязателен.
+    let locale = unsafe { NSLocale::currentLocale() };
+    // SAFETY: languageCode — обычный геттер.
+    let code = unsafe { locale.languageCode() };
+    Some(code.to_string())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn system_locale() -> Option<String> {
     ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"]
         .iter()

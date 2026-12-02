@@ -108,7 +108,13 @@ pub fn open_url(url: &str) {
         c.args(["url.dll,FileProtocolHandler", url]);
         c
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let c = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let c = {
         let mut c = Command::new("xdg-open");
         c.arg(url);
@@ -119,6 +125,7 @@ pub fn open_url(url: &str) {
 }
 
 /// Проверить в фоне; по окончании — перерисовка окна.
+#[cfg(not(target_os = "macos"))]
 pub fn check(state: &Shared, ctx: &eframe::egui::Context) {
     *state.lock().unwrap() = State::Checking;
     let (state, ctx) = (state.clone(), ctx.clone());
@@ -131,6 +138,12 @@ pub fn check(state: &Shared, ctx: &eframe::egui::Context) {
         };
         ctx.request_repaint();
     });
+}
+
+/// На macOS релизов нет, а архив для Linux заменять нельзя — проверка выключена.
+#[cfg(target_os = "macos")]
+pub fn check(state: &Shared, _ctx: &eframe::egui::Context) {
+    *state.lock().unwrap() = State::Idle;
 }
 
 fn fetch_latest() -> Result<Release, String> {
