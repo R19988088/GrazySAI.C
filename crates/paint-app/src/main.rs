@@ -27,6 +27,7 @@ mod gpu_composite;
 mod gpu_filter;
 mod gpu_liquify;
 mod gpu_willow;
+mod mouse_track;
 mod willow;
 mod puppet_ui;
 mod timeline;
@@ -213,6 +214,47 @@ struct TextEditing {
     base: Option<paint_formats::sai2_text::TextLayer>,
     /// Текст или настройки менялись.
     changed: bool,
+}
+
+/// Удержанный Esc — навигация вида, как в PhotoCraft/C3: вертикальная протяжка меняет
+/// масштаб вокруг точки нажатия, горизонтальная — поворот вокруг центра холста.
+#[derive(Clone, Copy)]
+struct EscNav {
+    /// Экранная точка нажатия: вокруг неё идёт масштаб.
+    anchor: Pos2,
+    /// Точка холста под `anchor` на момент нажатия — её и держим под пером.
+    doc: Vec2,
+    /// Где закончилась прошлая применённая протяжка; мелкая дрожь копится здесь.
+    last: Pos2,
+    /// `Some(true)` — вертикаль (масштаб), `Some(false)` — горизонталь (поворот).
+    axis: Option<bool>,
+}
+
+/// Состояние Esc между кадрами: короткий тап, двойной тап и навигация с мышью.
+#[derive(Clone, Copy, Default)]
+struct EscState {
+    /// Когда нажали Esc — для отличия короткого тапа от долгого удержания.
+    down_at: Option<f64>,
+    /// Время прошлого короткого тапа — для двойного.
+    last_tap: Option<f64>,
+    /// В этой удержанной сессии уже была навигация мышью: тап не сработает.
+    used: bool,
+    /// Текущая протяжка мышью; `None` — Esc нажат, но мышь ещё не нажата.
+    nav: Option<EscNav>,
+}
+
+/// Угол в (−180, 180], чтобы поворот вида не накапливал обороты.
+fn wrap_angle(a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    let mut x = a % 360.0;
+    if x > 180.0 {
+        x -= 360.0;
+    } else if x <= -180.0 {
+        x += 360.0;
+    }
+    x
 }
 
 /// Перевод координат между экраном и холстом с учётом масштаба, поворота и зеркала вида.
@@ -631,6 +673,9 @@ struct Options {
     dbl_props: bool,
     /// Колесо мыши масштабирует наоборот.
     swap_zoom: bool,
+    /// Esc — навигация вида: короткий тап возвращает угол, двойной переключает вписанный
+    /// масштаб и 100 %, удержание с мышью даёт масштаб/поворот без рисования.
+    esc_nav: bool,
     /// Клавиши размера кисти меняют его на четверть, а не по списку размеров.
     size_relative: bool,
     /// Удержание клавиши инструмента, цвета или функции (зеркало вида, «не замечать линейку»,
@@ -671,7 +716,7 @@ struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dbl_props: true, swap_zoom: false, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, btn_middle: 1, btn_right: 0 }
+        Self { dbl_props: true, swap_zoom: false, esc_nav: true, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, btn_middle: 1, btn_right: 0 }
     }
 }
 
@@ -1505,6 +1550,8 @@ struct PaintApp {
     pick_layer: bool,
     /// Инструмент «Поворот вида»: прошлая точка перетаскивания.
     rot_last: Option<Pos2>,
+    /// Удержанный Esc: навигация вида и короткие тапы.
+    esc_state: EscState,
     /// Прямой штрих: откуда и ластиком ли; последняя точка штриха и конец прошлого (Shift +
     /// нажатие ведёт прямую от него).
     line_from: Option<(InputPoint, bool)>,
@@ -1684,6 +1731,10 @@ struct PaintApp {
     /// Настройки листовой кисти (заливка внутри обводки).
     willow_aa: bool,
     willow_opacity: u8,
+    /// Разброс цвета одной заливки, % (0 — цвет переднего плана без изменений).
+    willow_jitter: u8,
+    /// Цвет текущего штриха после разброса; один на штрих, чтобы превью и запись совпали.
+    willow_stroke_color: Option<Color32>,
     /// Сессия листка: пиксели слоя уже в видеопамяти.
     willow_session: Option<gpu_willow::Session>,
     /// Точка прошлого шага обводки.
@@ -1860,6 +1911,7 @@ impl PaintApp {
             sel_mode: Combine::Replace,
             pick_layer: false,
             rot_last: None,
+            esc_state: EscState::default(),
             line_from: None,
             last_point: None,
             last_end: None,
@@ -1968,6 +2020,8 @@ impl PaintApp {
             liquify_last: None,
             willow_aa: true,
             willow_opacity: 100,
+            willow_jitter: 0,
+            willow_stroke_color: None,
             willow_session: None,
             willow_last: None,
             willow_points: Vec::new(),
@@ -2167,7 +2221,9 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         // Один раз добавляем пластику и листок в старые списки инструментов.
-        if s.bool("tools.liquify_willow") != Some(true) {
+        // Отдельный ключ v2: у части профилей старый флаг уже стоял, но сами инструменты
+        // в списке отсутствовали (count был меньше числа записанных tool.N).
+        if s.bool("tools.liquify_willow_v2") != Some(true) {
             for k in [ToolKind::Liquify, ToolKind::Willow] {
                 if !self.brushes.iter().any(|b| b.kind == k) {
                     let mut t = k.new_tool();
@@ -2259,7 +2315,7 @@ app.open_canvas_dialog(d == "resolution")
             self.viewer_view = ((v >> 8) as u8, v as u8);
         }
         let o = &mut self.opts;
-        for (k, v) in [("opt.dbl_props", &mut o.dbl_props), ("opt.swap_zoom", &mut o.swap_zoom), ("opt.size_relative", &mut o.size_relative), ("opt.spring_tools", &mut o.spring_tools), ("opt.spring_color", &mut o.spring_color), ("opt.spring_funcs", &mut o.spring_funcs), ("opt.duplex_revert", &mut o.duplex_revert), ("opt.popup_palette", &mut o.popup_palette), ("opt.psd16", &mut o.psd16), ("opt.psd_exact", &mut o.psd_exact)] {
+        for (k, v) in [("opt.dbl_props", &mut o.dbl_props), ("opt.swap_zoom", &mut o.swap_zoom), ("opt.esc_nav", &mut o.esc_nav), ("opt.size_relative", &mut o.size_relative), ("opt.spring_tools", &mut o.spring_tools), ("opt.spring_color", &mut o.spring_color), ("opt.spring_funcs", &mut o.spring_funcs), ("opt.duplex_revert", &mut o.duplex_revert), ("opt.popup_palette", &mut o.popup_palette), ("opt.psd16", &mut o.psd16), ("opt.psd_exact", &mut o.psd_exact)] {
             s.read_bool(k, v);
         }
         for (k, v) in [("opt.spring_ms", &mut o.spring_ms), ("opt.move_guard_ms", &mut o.move_guard_ms), ("opt.history_mb", &mut o.history_mb), ("opt.recovery_min", &mut o.recovery_min)] {
@@ -2342,6 +2398,9 @@ app.open_canvas_dialog(d == "resolution")
         }
         if let Some(v) = s.f32("willow.opacity") {
             self.willow_opacity = v.clamp(0.0, 100.0) as u8;
+        }
+        if let Some(v) = s.f32("willow.jitter") {
+            self.willow_jitter = v.clamp(0.0, 100.0) as u8;
         }
         s.read_bool("willow.aa", &mut self.willow_aa);
         if let Some(v) = s.bool("fill_omissions") {
@@ -2446,6 +2505,7 @@ app.open_canvas_dialog(d == "resolution")
         let mut s = settings::Settings::load();
         s.set("tools.count", self.brushes.len());
         s.set("tools.liquify_willow", 1);
+        s.set("tools.liquify_willow_v2", 1);
         for (i, b) in self.brushes.iter().enumerate() {
             s.set(&format!("tool.{i}.kind"), b.kind.key());
             s.set(&format!("tool.{i}.name"), b.custom.as_deref().unwrap_or(""));
@@ -2478,6 +2538,7 @@ app.open_canvas_dialog(d == "resolution")
         self.lassofill.save(&mut s);
         s.set("liquify.target", self.liquify_target);
         s.set("willow.opacity", self.willow_opacity);
+        s.set("willow.jitter", self.willow_jitter);
         s.set("willow.aa", self.willow_aa as u8);
         s.set("fill_gap", self.fill_gap);
         s.set("fill_omissions", self.fill_omissions as u8);
@@ -2502,7 +2563,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         s.set("viewer.view", ((self.viewer_view.0 as u16) << 8) | self.viewer_view.1 as u16);
         let o = self.opts;
-        for (k, v) in [("opt.dbl_props", o.dbl_props), ("opt.swap_zoom", o.swap_zoom), ("opt.size_relative", o.size_relative), ("opt.spring_tools", o.spring_tools), ("opt.spring_color", o.spring_color), ("opt.spring_funcs", o.spring_funcs), ("opt.duplex_revert", o.duplex_revert), ("opt.popup_palette", o.popup_palette), ("opt.psd16", o.psd16), ("opt.psd_exact", o.psd_exact)] {
+        for (k, v) in [("opt.dbl_props", o.dbl_props), ("opt.swap_zoom", o.swap_zoom), ("opt.esc_nav", o.esc_nav), ("opt.size_relative", o.size_relative), ("opt.spring_tools", o.spring_tools), ("opt.spring_color", o.spring_color), ("opt.spring_funcs", o.spring_funcs), ("opt.duplex_revert", o.duplex_revert), ("opt.popup_palette", o.popup_palette), ("opt.psd16", o.psd16), ("opt.psd_exact", o.psd_exact)] {
             s.set(k, v as u8);
         }
         for (k, v) in [("opt.spring_ms", o.spring_ms), ("opt.move_guard_ms", o.move_guard_ms), ("opt.history_mb", o.history_mb), ("opt.recovery_min", o.recovery_min)] {
@@ -7714,6 +7775,41 @@ app.open_canvas_dialog(d == "resolution")
         self.zoom = zoom;
     }
 
+    /// Масштаб, при котором холст целиком виден в области `rect` (как первый показ).
+    fn fit_zoom_for(&self, rect: Rect) -> f32 {
+        let (w, h) = (self.doc.width as f32, self.doc.height as f32);
+        (rect.width() / w).min(rect.height() / h).min(1.0) * 0.95
+    }
+
+    /// Сменить угол вида, оставив центр холста на том же месте экрана (как в C3).
+    fn set_view_angle_about_center(&mut self, rect: Rect, angle: f32) {
+        if !rect.is_positive() {
+            self.view_angle = angle;
+            return;
+        }
+        let doc_center = Vec2::new(self.doc.width as f32 / 2.0, self.doc.height as f32 / 2.0);
+        let before = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+        let screen = before.to_screen(doc_center);
+        self.view_angle = angle;
+        let after = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+        self.offset += doc_center - after.to_canvas(screen);
+    }
+
+    /// Двойной короткий Esc: вписанный масштаб ↔ 100 % (как C3 `toggleFitAndActualSize`).
+    fn toggle_fit_actual(&mut self, rect: Rect) {
+        if !rect.is_positive() {
+            return;
+        }
+        let fit = self.fit_zoom_for(rect).clamp(0.02, 32.0);
+        if (self.zoom - fit).abs() <= (fit * 0.02).max(1e-4) {
+            self.set_zoom(1.0 / self.ppp);
+        } else {
+            self.zoom = fit;
+            let (w, h) = (self.doc.width as f32, self.doc.height as f32);
+            self.offset = Vec2::new((w - rect.width() / fit) / 2.0, (h - rect.height() / fit) / 2.0);
+        }
+    }
+
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::menu::bar(ui, |ui| {
             ui.menu_button(menu_title(keys::hint(tr("Файл(F)"))), |ui| {
@@ -10685,7 +10781,7 @@ app.open_canvas_dialog(d == "resolution")
         let to_canvas = |p: Pos2, zoom: f32, offset: Vec2| -> Vec2 { ViewXf::new(rect, zoom, offset, vang, vflip).to_canvas(p) };
 
         // Масштаб колесом — вокруг указателя; перетаскивание средней кнопкой или «Рукой» — сдвиг.
-        let (mut scroll, mut zoom_delta, mut middle, space, pointer, mut moves, mut pressed, mut released, touches) = ui
+        let (mut scroll, mut zoom_delta, mut middle, space, pointer, mut moves, mut pressed, mut released, touches, touch_moves) = ui
             .input(|i| {
                 let moves: Vec<Pos2> = i
                     .events
@@ -10709,6 +10805,16 @@ app.open_canvas_dialog(d == "resolution")
                         }
                     })
                     .collect();
+                // Позиции касаний/пера отдельно от PointerMoved: на Windows Ink перо может
+                // приходить только Touch, и без них у «Листка» был бы один прыжок за кадр.
+                let touch_moves: Vec<Pos2> = i
+                    .events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Touch { phase: egui::TouchPhase::Start | egui::TouchPhase::Move, pos, .. } => Some(*pos),
+                        _ => None,
+                    })
+                    .collect();
                 (
                     i.smooth_scroll_delta.y,
                     i.zoom_delta(),
@@ -10719,6 +10825,7 @@ app.open_canvas_dialog(d == "resolution")
                     i.pointer.primary_pressed(),
                     i.pointer.primary_released(),
                     touches,
+                    touch_moves,
                 )
             });
         // Перо через Windows Ink приходит касанием с силой нажима.
@@ -10758,6 +10865,101 @@ app.open_canvas_dialog(d == "resolution")
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => self.touch_down = false,
             }
         }
+        // Esc — как в C3: короткий тап возвращает угол, двойной переключает вписанный
+        // масштаб и 100 %, удержание с нажатой мышью даёт только масштаб/поворот.
+        // Клавиатурный автоповтор не считается новым нажатием; long press без мыши ничего не делает.
+        let (esc_press, esc_release, esc_down, now) = ui.input(|i| {
+            let press = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+            let release = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: false, .. }));
+            (press, release, i.key_down(egui::Key::Escape), i.time)
+        });
+        let esc_idle = self.live.is_none()
+            && self.transform.is_none()
+            && self.gradient.is_none()
+            && self.line_plot.is_none()
+            && self.sel_poly.is_none()
+            && self.text_edit.is_none()
+            && self.opts_edit.is_none()
+            && !ui.ctx().wants_keyboard_input();
+        let esc_enabled = self.opts.esc_nav && esc_idle;
+        if esc_press {
+            self.esc_state = EscState { down_at: Some(now), last_tap: self.esc_state.last_tap, used: false, nav: None };
+        }
+        if esc_enabled && esc_down {
+            if pressed && response.hovered() && !covered && self.esc_state.nav.is_none() {
+                if let Some(p) = pointer {
+                    let xf = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+                    self.esc_state.nav = Some(EscNav { anchor: p, doc: xf.to_canvas(p), last: p, axis: None });
+                    self.esc_state.used = true;
+                }
+            }
+            if let (Some(nav), Some(p)) = (self.esc_state.nav.as_mut(), pointer) {
+                let mouse_down = ui.input(|i| i.pointer.primary_down());
+                if mouse_down {
+                    let moved = p - nav.last;
+                    if moved.x.is_finite() && moved.y.is_finite() && moved.length() >= 2.0 {
+                        let vertical = match nav.axis {
+                            Some(prev) => {
+                                let (kept, other) = if prev { (moved.y.abs(), moved.x.abs()) } else { (moved.x.abs(), moved.y.abs()) };
+                                if other > kept * 1.4 { !prev } else { prev }
+                            }
+                            None => moved.y.abs() >= moved.x.abs(),
+                        };
+                        nav.last = p;
+                        nav.axis = Some(vertical);
+                        if vertical {
+                            // Масштаб — вокруг точки нажатия: она остаётся под пером.
+                            self.zoom = (self.zoom * (-moved.y / 100.0).exp2()).clamp(0.02, 32.0);
+                            let after = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+                            self.offset += nav.doc - after.to_canvas(nav.anchor);
+                        } else {
+                            // Поворот — вокруг центра холста на экране (как просили после C3).
+                            let mut deg = self.view_angle.to_degrees() + moved.x * 0.5;
+                            if ui.input(|i| i.modifiers.shift) {
+                                deg = (deg / 15.0).round() * 15.0;
+                            }
+                            let angle = wrap_angle(deg).to_radians();
+                            let doc_center = Vec2::new(self.doc.width as f32 / 2.0, self.doc.height as f32 / 2.0);
+                            let before = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+                            let pivot = before.to_screen(doc_center);
+                            self.view_angle = angle;
+                            let after = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+                            self.offset += doc_center - after.to_canvas(pivot);
+                        }
+                    }
+                }
+                if !mouse_down {
+                    self.esc_state.nav = None;
+                }
+            }
+            pressed = false;
+            released = false;
+            moves.clear();
+        } else if !esc_down {
+            self.esc_state.nav = None;
+        }
+        if esc_release {
+            let held = self.esc_state.down_at.map_or(0.0, |t| now - t);
+            let used = self.esc_state.used;
+            self.esc_state.down_at = None;
+            self.esc_state.nav = None;
+            if esc_enabled && !used && held <= 0.35 {
+                let double = self.esc_state.last_tap.is_some_and(|t| now - t <= 0.35);
+                if double {
+                    self.esc_state.last_tap = None;
+                    self.toggle_fit_actual(rect);
+                } else {
+                    self.esc_state.last_tap = Some(now);
+                    self.set_view_angle_about_center(rect, 0.0);
+                }
+            } else {
+                self.esc_state.last_tap = None;
+            }
+        }
+        if !esc_down && !esc_press && !esc_release {
+            self.esc_state.down_at = None;
+            self.esc_state.nav = None;
+        }
         if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
             let factor = if zoom_delta != 1.0 {
                 zoom_delta
@@ -10773,7 +10975,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.offset += anchor - to_canvas(pos, self.zoom, self.offset);
             }
         }
-        let panning = middle || space || self.tool == Tool::Hand;
+        let panning = middle || space || self.tool == Tool::Hand || (esc_enabled && esc_down);
         let ctrl = ui.input(|i| i.modifiers.command);
         if self.puppet_takes_mouse(pressed && response.hovered() && !panning) {
             // марионетка: булавки
@@ -10986,13 +11188,41 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             if self.willow_last.is_some() {
-                for pos in &moves {
-                    let c = to_canvas(*pos, self.zoom, self.offset);
-                    self.willow_move(c);
+                let before = self.willow_points.len();
+                // Windows склеивает движения мыши в несколько точек за кадр. Если поток
+                // курсора дал больше одной позиции, берём весь его путь и не добавляем
+                // кадровые концы: иначе путь идёт назад и веер треугольников рвётся.
+                let mut tracked = Vec::new();
+                if touch_moves.is_empty() {
+                    tracked = self.willow_track_points(ui.ctx(), pointer);
+                    tracked.retain(|p| rect.contains(*p));
+                }
+                if tracked.len() >= 2 {
+                    for pos in tracked {
+                        let c = to_canvas(pos, self.zoom, self.offset);
+                        self.willow_move(c);
+                    }
+                } else {
+                    for pos in &moves {
+                        let c = to_canvas(*pos, self.zoom, self.offset);
+                        self.willow_move(c);
+                    }
+                    for pos in &touch_moves {
+                        let c = to_canvas(*pos, self.zoom, self.offset);
+                        self.willow_move(c);
+                    }
+                    if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
+                        let c = to_canvas(pos, self.zoom, self.offset);
+                        self.willow_move(c);
+                    }
+                }
+                // Один пересчёт маски на кадр, а не на каждую точку пути.
+                if self.willow_points.len() > before {
+                    self.willow_refresh();
                 }
             }
             if released {
-                if let Some(pos) = pointer.filter(|_| response.hovered()) {
+                if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
                     let c = to_canvas(pos, self.zoom, self.offset);
                     self.willow_finish_point(c);
                 }
@@ -12863,6 +13093,7 @@ impl PaintApp {
             head(ui, tr("Общие"));
             ui.checkbox(&mut o.dbl_props, tr("Двойной щелчок по слою открывает свойства"));
             ui.checkbox(&mut o.swap_zoom, tr("Колесо мыши масштабирует наоборот"));
+            ui.checkbox(&mut o.esc_nav, tr("Esc — навигация вида: масштаб и поворот")).on_hover_text(tr("Короткий Esc возвращает угол, двойной — вписанный масштаб / 100 %, удержание с мышью — только масштаб и поворот"));
             ui.checkbox(&mut o.size_relative, tr("Клавиши размера кисти меняют его на четверть, а не по списку"));
             head(ui, tr("Клавиши инструментов и функций"));
             ui.checkbox(&mut o.spring_tools, tr("Удержание клавиши инструмента — временный выбор до отпускания"));
@@ -14295,6 +14526,7 @@ fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result
                     _ => 0,
                 };
                 pen::spawn(feed, cc.egui_ctx.clone(), hwnd, app.opts.wintab);
+                mouse_track::start();
             }
             #[cfg(not(windows))]
             pen::spawn(feed, cc.egui_ctx.clone());

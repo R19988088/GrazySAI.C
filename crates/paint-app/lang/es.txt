@@ -1545,6 +1545,7 @@ PNG-кадры… = Fotogramas PNG…
 # Пластика и листок
 Пластика = Licuar
 Листок = Hoja
+Цветовой разброс = Variación de color
 Группа = Grupo
 Область: = Ámbito:
 Текущий слой = Capa actual
@@ -1572,3 +1573,7 @@ PNG-кадры… = Fotogramas PNG…
 Холст слишком велик для листка на этой видеокарте = Lienzo demasiado grande para Hoja en esta GPU
 Пластика недоступна: {e} = Licuar no disponible: {e}
 Листок недоступен: {e} = Hoja no disponible: {e}
+
+# Esc view navigation
+Esc — навигация вида: масштаб и поворот = Esc: navegación de vista: zoom y rotación
+Короткий Esc возвращает угол, двойной — вписанный масштаб / 100 %, удержание с мышью — только масштаб и поворот = Esc breve restablece el ángulo; Esc doble alterna ajuste / 100 %; mantener con el ratón solo zoom y rotación

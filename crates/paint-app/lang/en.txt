@@ -1546,6 +1546,7 @@ PNG-кадры… = PNG frames…
 # Пластика и листок
 Пластика = Liquify
 Листок = Willow
+Цветовой разброс = Color jitter
 Группа = Group
 Область: = Scope:
 Текущий слой = Current layer
@@ -1573,3 +1574,7 @@ PNG-кадры… = PNG frames…
 Холст слишком велик для листка на этой видеокарте = Canvas too large for Willow on this GPU
 Пластика недоступна: {e} = Liquify unavailable: {e}
 Листок недоступен: {e} = Willow unavailable: {e}
+
+# Esc view navigation
+Esc — навигация вида: масштаб и поворот = Esc — view navigation: zoom and rotate
+Короткий Esc возвращает угол, двойной — вписанный масштаб / 100 %, удержание с мышью — только масштаб и поворот = Short Esc resets the angle; double Esc toggles fit / 100%; holding with the mouse gives zoom and rotation only

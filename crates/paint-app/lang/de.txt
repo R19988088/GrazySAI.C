@@ -1545,6 +1545,7 @@ PNG-кадры… = PNG-Einzelbilder…
 # Пластика и листок
 Пластика = Verflüssigen
 Листок = Blatt
+Цветовой разброс = Farbstreuung
 Группа = Gruppe
 Область: = Bereich:
 Текущий слой = Aktuelle Ebene
@@ -1572,3 +1573,7 @@ PNG-кадры… = PNG-Einzelbilder…
 Холст слишком велик для листка на этой видеокарте = Leinwand zu groß für Blatt auf dieser GPU
 Пластика недоступна: {e} = Verflüssigen nicht verfügbar: {e}
 Листок недоступен: {e} = Blatt nicht verfügbar: {e}
+
+# Esc view navigation
+Esc — навигация вида: масштаб и поворот = Esc — Ansichtsnavigation: Zoom und Drehen
+Короткий Esc возвращает угол, двойной — вписанный масштаб / 100 %, удержание с мышью — только масштаб и поворот = Kurzes Esc setzt den Winkel zurück; doppeltes Esc wechselt zwischen Einpassen / 100 %; Halten mit der Maus nur Zoom und Drehen

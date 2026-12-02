@@ -110,9 +110,12 @@ pub struct Session {
     next_slot: u32,
     mask_view: wgpu::TextureView,
     mask_resolved_view: wgpu::TextureView,
+    mask_stencil_view: wgpu::TextureView,
+    cover: wgpu::Buffer,
     mask_uniform: wgpu::Buffer,
     render_layout: wgpu::BindGroupLayout,
-    render_pipeline: wgpu::RenderPipeline,
+    stencil_pipeline: wgpu::RenderPipeline,
+    cover_pipeline: wgpu::RenderPipeline,
     paint_layout: wgpu::BindGroupLayout,
     paint_pipeline: wgpu::ComputePipeline,
     layer: LayerCache,
@@ -194,6 +197,19 @@ impl Session {
         let mask_view = mask.create_view(&Default::default());
         let mask_resolved = texture(&device, doc.width, doc.height, wgpu::TextureFormat::R8Unorm, 1, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, "willow_mask");
         let mask_resolved_view = mask_resolved.create_view(&Default::default());
+        // Трафарет хранит чётность треугольников: каждая грань переворачивает бит. Так
+        // самопересечение обводки даёт «щель» (чётность), как even-odd в C3, а не сплошную
+        // заливку веера.
+        let mask_stencil = texture(&device, doc.width, doc.height, wgpu::TextureFormat::Depth24PlusStencil8, 4, wgpu::TextureUsages::RENDER_ATTACHMENT, "willow_mask_stencil");
+        let mask_stencil_view = mask_stencil.create_view(&Default::default());
+        let cover = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("willow_cover"),
+            contents: &[
+                0.0f32, 0.0, doc.width as f32, 0.0, doc.width as f32, doc.height as f32,
+                0.0, 0.0, doc.width as f32, doc.height as f32, 0.0, doc.height as f32,
+            ].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu_willow"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -201,19 +217,60 @@ impl Session {
             entries: &[bind_entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, wgpu::ShaderStages::VERTEX)],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("willow_render"), bind_group_layouts: &[&render_layout], push_constant_ranges: &[] });
-        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("willow_render"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: "vs",
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 8,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2],
-                }],
+        let vertex = wgpu::VertexState {
+            module: &module,
+            entry_point: "vs",
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: 8,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+            }],
+        };
+        let stencil_faces = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Invert,
+        };
+        let cover_faces = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::NotEqual,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Keep,
+        };
+        let depth_stencil = |faces: wgpu::StencilFaceState, write_mask: u32| wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth24PlusStencil8,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            stencil: wgpu::StencilState {
+                front: faces,
+                back: faces,
+                read_mask: 0xFF,
+                write_mask,
             },
+            bias: Default::default(),
+        };
+        let stencil_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("willow_stencil"),
+            layout: Some(&pipeline_layout),
+            vertex: vertex.clone(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::empty() })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            depth_stencil: Some(depth_stencil(stencil_faces, 0xFF)),
+            multisample: wgpu::MultisampleState { count: 4, mask: !0, alpha_to_coverage_enabled: false },
+            multiview: None,
+            cache: None,
+        });
+        let cover_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("willow_cover"),
+            layout: Some(&pipeline_layout),
+            vertex,
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: "fs",
@@ -221,7 +278,7 @@ impl Session {
                 targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-            depth_stencil: None,
+            depth_stencil: Some(depth_stencil(cover_faces, 0)),
             multisample: wgpu::MultisampleState { count: 4, mask: !0, alpha_to_coverage_enabled: false },
             multiview: None,
             cache: None,
@@ -245,7 +302,7 @@ impl Session {
 
         let session = Self {
             device, queue, slots_row, grid, canvas: [doc.width, doc.height], atlas, atlas_view, table: table_buf, slots, next_slot: slot,
-            mask_view, mask_resolved_view, mask_uniform, render_layout, render_pipeline, paint_layout, paint_pipeline,
+            mask_view, mask_resolved_view, mask_stencil_view, cover, mask_uniform, render_layout, stencil_pipeline, cover_pipeline, paint_layout, paint_pipeline,
             layer: LayerCache { path, original: pixels }, mask_ready: false, drawn_points: 0, mark: doc.history_mark(), tab, changed: false,
         };
         let device = session.device.clone();
@@ -353,18 +410,35 @@ impl Session {
                     view: &self.mask_view,
                     resolve_target: Some(&self.mask_resolved_view),
                     ops: wgpu::Operations {
-                        load: if full { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load },
+                        // Маску каждый кадр собираем заново из трафарета; трафарет хранит
+                        // накопленную чётность и очищается только в начале штриха.
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: None,
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.mask_stencil_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: if full { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load },
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: Some(wgpu::Operations {
+                        load: if full { wgpu::LoadOp::Clear(0) } else { wgpu::LoadOp::Load },
+                        store: wgpu::StoreOp::Store,
+                    }),
+                }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.render_pipeline);
+            pass.set_stencil_reference(0);
+            pass.set_pipeline(&self.stencil_pipeline);
             pass.set_bind_group(0, &render_bg, &[]);
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.draw(0..vertices.len() as u32, 0..1);
+            // Сплошной прямоугольник холста: цвет остаётся там, где чётность трафарета нечётна.
+            pass.set_pipeline(&self.cover_pipeline);
+            pass.set_vertex_buffer(0, self.cover.slice(..));
+            pass.draw(0..6, 0..1);
         }
         self.queue.submit(Some(enc.finish()));
         self.mask_ready = true;
