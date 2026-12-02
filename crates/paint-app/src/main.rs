@@ -14583,6 +14583,9 @@ fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result
             }
             #[cfg(not(windows))]
             pen::spawn(feed, cc.egui_ctx.clone());
+            // Фоновый сырой путь курсора нужен и на macOS: без него быстрый штрих
+            // снова берёт по одной точке на кадр.
+            mouse_track::start();
             // после настроек: тема берётся из них
             sai_ui::apply_style(&cc.egui_ctx);
             update::cleanup();
