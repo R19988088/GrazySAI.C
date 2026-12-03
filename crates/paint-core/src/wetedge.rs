@@ -25,7 +25,7 @@ pub struct WetEdge {
 
 impl Default for WetEdge {
     fn default() -> Self {
-        Self { width: 1.0, strength: 0.6, softness: 0.0, darken: 0.1, saturation: 0.0, solid: false }
+        Self { width: 1.0, strength: 1.0, softness: 0.0, darken: 0.0, saturation: 0.0, solid: false }
     }
 }
 
