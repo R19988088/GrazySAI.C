@@ -10,6 +10,30 @@ use paint_core::{
 use std::{hint::black_box, time::Instant};
 
 #[test]
+fn repeated_large_move_preview_matches_fresh_shift() {
+    let mut original = ColorMap::new();
+    for y in 0..18 {
+        for x in 0..18 {
+            let alpha = if (x + y) % 7 == 0 { 0 } else { 255 };
+            original.tiles.insert((x, y), Tile::filled(from_rgba8([(x * 11) as u8, (y * 9) as u8, 80, alpha])));
+        }
+    }
+    let selection = Selection::default();
+    let mut doc = Document::new(2048, 2048);
+    let mut layer = Layer::new("dense");
+    layer.pixels = original.clone();
+    doc.layers = vec![layer];
+    for (dx, dy) in [(1, 0), (12, 8), (-19, 65), (0, 0), (123, -45)] {
+        let before: std::collections::HashSet<_> = doc.layers[0].pixels.tiles.keys().copied().collect();
+        let invalidated = doc.move_preview(&[0], &original, None, &selection, dx, dy);
+        let expected = paint_core::selection::shift_pixels(&original, &selection, dx, dy);
+        let affected: std::collections::HashSet<_> = before.into_iter().chain(expected.tiles.keys().copied()).collect();
+        assert_eq!(doc.layers[0].pixels, expected, "offset {dx}, {dy}");
+        assert_eq!(invalidated.into_iter().collect::<std::collections::HashSet<_>>(), affected);
+    }
+}
+
+#[test]
 fn parallel_snapshot_matches_clone() {
     let mut original = ColorMap::new();
     for y in 0..20 {

@@ -54,8 +54,20 @@ impl<T: Copy + Default> TileMap<T> {
     /// строками плиток, а не поиском плитки на каждую точку.
     pub fn read_rect(&self, x0: i32, y0: i32, w: usize, h: usize) -> Vec<T> {
         let mut out = vec![T::default(); w * h];
+        self.copy_rect_into(x0, y0, w, h, &mut out);
+        out
+    }
+
+    /// Как `read_rect`, но с повторным использованием буфера прежней плитки.
+    pub fn read_rect_into(&self, x0: i32, y0: i32, w: usize, h: usize, out: &mut [T]) {
+        assert_eq!(out.len(), w * h);
+        out.fill(T::default());
+        self.copy_rect_into(x0, y0, w, h, out);
+    }
+
+    fn copy_rect_into(&self, x0: i32, y0: i32, w: usize, h: usize, out: &mut [T]) {
         if w == 0 || h == 0 {
-            return out;
+            return;
         }
         let (x1, y1) = (x0 + w as i32, y0 + h as i32);
         let (k0, k1) = (key_of(x0, y0), key_of(x1 - 1, y1 - 1));
@@ -72,7 +84,6 @@ impl<T: Copy + Default> TileMap<T> {
                 }
             }
         }
-        out
     }
 
     /// Записать прямоугольник `w`×`h` от (`x0`, `y0`) из построчного буфера (обратное к

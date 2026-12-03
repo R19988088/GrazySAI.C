@@ -818,6 +818,20 @@ fn shift_whole_pixels(src: &ColorMap, dx: i32, dy: i32) -> ColorMap {
 
 /// Большой слой: каждая выходная плитка собирается независимо из не более четырёх исходных.
 fn shift_whole_pixels_parallel(src: &ColorMap, dx: i32, dy: i32) -> ColorMap {
+    shift_whole_pixels_parallel_reusing(src, dx, dy, ColorMap::new())
+}
+
+/// Move preview can recycle the previous preview's tile allocations. The source remains the
+/// original layer, so repeated drags cannot accumulate rounding errors.
+pub fn shift_pixels_reusing(src: &ColorMap, sel: &Selection, dx: i32, dy: i32, previous: ColorMap) -> ColorMap {
+    if sel.mask.tiles.is_empty() && src.tiles.len() >= 256 && crate::threads() >= 2 {
+        shift_whole_pixels_parallel_reusing(src, dx, dy, previous)
+    } else {
+        shift_pixels(src, sel, dx, dy)
+    }
+}
+
+fn shift_whole_pixels_parallel_reusing(src: &ColorMap, dx: i32, dy: i32, previous: ColorMap) -> ColorMap {
     let (qx, rx) = (dx.div_euclid(TILE), dx.rem_euclid(TILE));
     let (qy, ry) = (dy.div_euclid(TILE), dy.rem_euclid(TILE));
     let mut keys = HashSet::with_capacity(src.tiles.len() * 2);
@@ -836,11 +850,16 @@ fn shift_whole_pixels_parallel(src: &ColorMap, dx: i32, dy: i32) -> ColorMap {
     let keys: Vec<Key> = keys.into_iter().collect();
     let workers = crate::threads().min(keys.len().div_ceil(96)).max(1);
     let part = keys.len().div_ceil(workers);
+    let mut pools: Vec<Vec<Tile<Px>>> = (0..workers).map(|_| Vec::new()).collect();
+    for (index, (_, tile)) in previous.tiles.into_iter().enumerate() {
+        pools[index % workers].push(tile);
+    }
     let tiles = std::thread::scope(|scope| {
-        let workers: Vec<_> = keys.chunks(part).map(|chunk| {
+        let workers: Vec<_> = keys.chunks(part).zip(pools).map(|(chunk, mut pool)| {
             scope.spawn(move || {
                 chunk.iter().filter_map(|&key| {
-                    let mut pixels = src.read_rect(key.0 * TILE - dx, key.1 * TILE - dy, TILE as usize, TILE as usize);
+                    let mut pixels = pool.pop().map(|tile| tile.0.into_vec()).unwrap_or_else(|| vec![[0; 4]; (TILE * TILE) as usize]);
+                    src.read_rect_into(key.0 * TILE - dx, key.1 * TILE - dy, TILE as usize, TILE as usize, &mut pixels);
                     let mut visible = false;
                     for pixel in &mut pixels {
                         if pixel[3] == 0 {

@@ -679,7 +679,17 @@ impl Document {
     /// (`original`, `orig_sel`) и сдвигаются на (`dx`, `dy`); маска слоя (`orig_mask` — какой она
     /// была до сдвига) едет вместе с ними. Возвращает плитки для перерисовки.
     pub fn move_preview(&mut self, path: &[usize], original: &ColorMap, orig_mask: Option<&MaskMap>, orig_sel: &Selection, dx: i32, dy: i32) -> Vec<Key> {
-        let moved = crate::selection::shift_pixels(original, orig_sel, dx, dy);
+        let previous = if orig_sel.mask.tiles.is_empty() && original.tiles.len() >= 256 && crate::threads() >= 2 {
+            self.layer_mut(path).map(|layer| std::mem::take(&mut layer.pixels))
+        } else {
+            None
+        };
+        let old_keys: Vec<Key> = previous.as_ref().map(|pixels| pixels.tiles.keys().copied().collect()).unwrap_or_default();
+        let moved = if let Some(previous) = previous {
+            crate::selection::shift_pixels_reusing(original, orig_sel, dx, dy, previous)
+        } else {
+            crate::selection::shift_pixels(original, orig_sel, dx, dy)
+        };
         let mask = orig_mask.map(|m| {
             if orig_sel.mask.tiles.is_empty() {
                 crate::selection::shift_mask(m, dx, dy)
@@ -689,7 +699,11 @@ impl Document {
         });
         let new_sel = if orig_sel.mask.tiles.is_empty() { MaskMap::new() } else { crate::selection::shift_mask(&orig_sel.mask, dx, dy) };
         self.selection.mask = new_sel;
-        self.replace_preview(path, moved, mask)
+        let mut keys = self.replace_preview(path, moved, mask);
+        keys.extend(old_keys);
+        keys.sort_unstable();
+        keys.dedup();
+        keys
     }
 
     /// Показ трансформации без записи в историю (как `move_preview`): матрица `m` переводит точку
