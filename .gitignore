@@ -1,0 +1,6 @@
+/target
+/dist
+build-win*.log
+test-wet.log
+._*
+.DS_Store

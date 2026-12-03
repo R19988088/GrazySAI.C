@@ -1,0 +1,12 @@
+[package]
+name = "paint-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+paint-core = { path = "../paint-core" }
+paint-formats = { path = "../paint-formats" }
+
+[lints]
+workspace = true

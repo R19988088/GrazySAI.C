@@ -1,0 +1,49 @@
+[package]
+name = "paint-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "GrazySAI"
+path = "src/main.rs"
+
+[dependencies]
+paint-core = { path = "../paint-core" }
+paint-formats = { path = "../paint-formats" }
+paint-3d = { path = "../paint-3d" }
+glam = "0.34"
+eframe = { version = "0.29", default-features = false, features = ["glow", "wgpu", "default_fonts", "x11", "wayland", "persistence"] }
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+arboard = { version = "3.6.1", default-features = false, features = ["image-data", "wayland-data-control"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+pollster = "0.3"
+paint-brush = { path = "../paint-brush" }
+paint-plugin = { path = "../paint-plugin" }
+egui-phosphor = "0.7.3"
+egui_dock = { version = "0.14.0", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+photocraft-tablet = { path = "../../vendor/photocraft-tablet" }
+ttf-parser = "0.25"
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSMenu", "NSMenuItem", "NSApplication", "NSResponder", "NSControl", "NSButton", "NSView", "NSImage", "NSButtonCell", "NSCell", "NSTitlebarAccessoryViewController", "NSViewController", "NSLayoutConstraint", "NSWindow"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+x11rb = { version = "0.13", features = ["xinput"] }
+
+[lints]
+workspace = true
+
+# DirectX 12 для отрисовки через wgpu (egui-wgpu включает только Vulkan). Не для сборки Windows 7:
+# он тянет d3dcompiler_47.dll, которой там может не быть, и программа не запустилась бы вовсе.
+[target.'cfg(all(windows, not(target_vendor = "win7")))'.dependencies.wgpu]
+version = "22.1"
+default-features = false
+features = ["dx12"]

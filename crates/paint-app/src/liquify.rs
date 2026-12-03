@@ -1,0 +1,253 @@
+//! Инструмент «Пластика» в интерфейсе: настройки, сбор слоёв, мазки и одна запись истории.
+
+use crate::gpu_filter;
+use crate::gpu_liquify;
+use crate::i18n::{tr, trf};
+use eframe::egui::{self, Vec2};
+use crate::{PaintApp, Tool};
+use paint_core::tile::ColorMap;
+use paint_core::Layer;
+use paint_brush::ToolKind;
+
+/// Обычные растровые слои под «пластику»: текущий, группа или все видимые.
+fn collect_all(layers: &[Layer], prefix: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, ColorMap)>) {
+    for (i, layer) in layers.iter().enumerate() {
+        prefix.push(i);
+        match &layer.children {
+            Some(children) => collect_all(children, prefix, out),
+            None if layer.visible && layer.paintable() && layer.adjust.is_none() => {
+                out.push((prefix.clone(), layer.pixels.clone()));
+            }
+            _ => {}
+        }
+        prefix.pop();
+    }
+}
+
+fn collect_group(layers: &[Layer], prefix: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, ColorMap)>) {
+    collect_all(layers, prefix, out);
+}
+
+fn targets(doc: &paint_core::Document, selected: &[usize], target: u8) -> Result<Vec<(Vec<usize>, ColorMap)>, String> {
+    let mut out = Vec::new();
+    match target {
+        1 => {
+            // Группой может быть как сам выбранный узел, так и родитель выбранного слоя.
+            let mut group: Vec<usize> = if doc.layer(selected).map(|l| l.children.is_some()).unwrap_or(false) {
+                selected.to_vec()
+            } else if selected.len() >= 2 {
+                selected[..selected.len() - 1].to_vec()
+            } else {
+                return Err("Нет группы: выберите слой внутри группы".into());
+            };
+            let Some(layer) = doc.layer(&group) else {
+                return Err("Группа не найдена".into());
+            };
+            let Some(children) = &layer.children else {
+                return Err("Выбранный слой не в группе".into());
+            };
+            collect_group(children, &mut group, &mut out);
+        }
+        2 => {
+            collect_all(&doc.layers, &mut Vec::new(), &mut out);
+        }
+        _ => {
+            let Some(layer) = doc.layer(selected) else {
+                return Err("Слой не найден".into());
+            };
+            if !layer.paintable() || layer.adjust.is_some() || layer.children.is_some() {
+                return Err("Пластика работает с обычным слоем без запрета рисования".into());
+            }
+            out.push((selected.to_vec(), layer.pixels.clone()));
+        }
+    }
+    if out.is_empty() {
+        Err("Нет слоёв для пластики".into())
+    } else {
+        Ok(out)
+    }
+}
+
+impl PaintApp {
+    /// Начать сессию: все плитки целевых слоёв уходят в видеопамять.
+    pub(crate) fn liquify_begin(&mut self) -> bool {
+        if self.liquify_session.is_some() {
+            return true;
+        }
+        let Some(gpu) = gpu_filter::current() else {
+            self.status = tr("Пластике нужна видеокарта (wgpu)").into();
+            return false;
+        };
+        let layers = match targets(&self.doc, &self.selected, self.liquify_target) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status = e;
+                return false;
+            }
+        };
+        match gpu_liquify::Session::new(gpu.device.clone(), gpu.queue.clone(), &self.doc, layers, self.selected.clone(), self.liquify_target, self.active_tab) {
+            Ok(mut session) => {
+                session.mode = self.liquify_mode;
+                self.liquify_session = Some(session);
+                true
+            }
+            Err(e) => {
+                self.status = e;
+                false
+            }
+        }
+    }
+
+    /// Одна запись истории; вызывается при смене инструмента или вкладки.
+    pub(crate) fn liquify_commit(&mut self) {
+        let Some(session) = self.liquify_session.take() else { return };
+        self.liquify_last = None;
+        if session.tab != self.active_tab {
+            return;
+        }
+        if session.mark != self.doc.history_mark() {
+            return;
+        }
+        let changes = session.commit_changes(&self.doc);
+        if !changes.is_empty() {
+            self.doc.commit_tiles_many(changes);
+            self.dirty = true;
+            self.thumbs.clear();
+        }
+    }
+
+    /// Отмена: исходные пиксели возвращаются на место.
+    pub(crate) fn liquify_cancel(&mut self) {
+        let Some(session) = self.liquify_session.take() else { return };
+        self.liquify_last = None;
+        if session.tab != self.active_tab || session.mark != self.doc.history_mark() {
+            return;
+        }
+        let keys = session.restore(&mut self.doc);
+        self.invalidate(keys);
+        self.dirty = true;
+        self.thumbs.clear();
+    }
+
+    /// Сменить/закрыть инструмент, слой, вкладку, отменить — здесь же ставится запись истории.
+    pub(crate) fn liquify_tick(&mut self) {
+        let active = self.tool == Tool::Brush && self.kind() == ToolKind::Liquify;
+        if !active {
+            self.liquify_commit();
+            return;
+        }
+        if self.liquify_session.is_none() {
+            // Как в C3: при включении инструмента содержимое слоёв сразу уходит в видеопамять.
+            self.liquify_begin();
+        }
+        let Some(session) = &self.liquify_session else { return };
+        if session.tab != self.active_tab {
+            self.liquify_session = None;
+            self.liquify_last = None;
+            return;
+        }
+        if session.mark != self.doc.history_mark() {
+            // историю изменили (отмена/повтор): показ уже вернулся, сессию просто бросаем
+            self.liquify_session = None;
+            self.liquify_last = None;
+            return;
+        }
+        if session.selected != self.selected || session.target != self.liquify_target || session.mode != self.liquify_mode {
+            self.liquify_commit();
+        }
+    }
+
+    /// Нажатие: начинаем мазок (сессия могла ещё не быть создана).
+    pub(crate) fn liquify_press(&mut self, p: Vec2) {
+        if self.liquify_begin() {
+            self.liquify_last = Some(p);
+        }
+    }
+
+    /// Движение: шаги как в C3 — не чаще минимального расстояния, не больше двух на кадр.
+    pub(crate) fn liquify_move(&mut self, p: Vec2) {
+        let Some(last) = self.liquify_last else { return };
+        let size = self.brushes[self.brush].params.size;
+        let hardness = self.brushes[self.brush].params.hardness;
+        let strength = self.brushes[self.brush].params.density;
+        let radius = (size * 0.5).max(4.0);
+        let minimum = (1.25f32).max((6.0f32).min(radius * 0.012));
+        let (dx, dy) = (p.x - last.x, p.y - last.y);
+        let distance = (dx * dx + dy * dy).sqrt();
+        if distance < minimum {
+            return;
+        }
+        let steps = ((distance / 64.0).ceil() as usize).clamp(1, 2);
+        let mut changed = Vec::new();
+        {
+            let Some(session) = self.liquify_session.as_mut() else { return };
+            for i in 1..=steps {
+                let center = [last.x + dx * (i as f32 / steps as f32), last.y + dy * (i as f32 / steps as f32)];
+                let delta = [dx / steps as f32, dy / steps as f32];
+                match session.step(&mut self.doc, center, delta, radius, hardness, strength, self.liquify_mode) {
+                    Ok(list) => changed.extend(list),
+                    Err(e) => {
+                        self.status = e;
+                        break;
+                    }
+                }
+            }
+        }
+        for (_, keys) in changed {
+            self.invalidate(keys);
+        }
+        self.dirty = true;
+        self.thumbs.clear();
+        self.liquify_last = Some(p);
+    }
+
+    pub(crate) fn liquify_end(&mut self) {
+        self.liquify_last = None;
+    }
+
+    /// Панель настроек: только размер, жёсткость и область действия.
+    pub(crate) fn liquify_panel(&mut self, ui: &mut egui::Ui, lw: f32, w: f32) {
+        ui.label(tr("Пластика"));
+        let params = &mut self.brushes[self.brush].params;
+        crate::sai_ui::row(ui, tr("Размер"), lw, true, |ui| {
+            let mut v = params.size;
+            let text = format!("{v:.0}");
+            if crate::sai_ui::bar(ui, &mut v, 1.0, 1000.0, text, w, true).changed() {
+                params.size = v.round().clamp(1.0, 1000.0);
+            }
+        });
+        crate::sai_ui::row(ui, tr("Плотность"), lw, true, |ui| {
+            let mut v = params.density * 100.0;
+            let text = format!("{v:.0}");
+            if crate::sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w, true).changed() {
+                params.density = (v / 100.0).clamp(0.0, 1.0);
+            }
+        });
+        crate::sai_ui::row(ui, tr("Жесткость"), lw, true, |ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            for (i, step) in paint_core::brush::HARDNESS_STEPS.iter().enumerate() {
+                let sel = (params.hardness - step).abs() < 0.01;
+                if crate::sai_ui::icon_button(
+                    ui,
+                    Vec2::new(w / 5.0 - 1.0, 16.0),
+                    sel,
+                    true,
+                    &trf("Ступень {0}", &[&(i + 1)]),
+                    |p, r, c| crate::sai_ui::hardness_icon(p, r, i, c),
+                )
+                .clicked()
+                {
+                    params.hardness = *step;
+                }
+            }
+        });
+        ui.label(tr("Область:"));
+        ui.radio_value(&mut self.liquify_target, 0, tr("Текущий слой"));
+        ui.radio_value(&mut self.liquify_target, 1, tr("Группа"));
+        ui.radio_value(&mut self.liquify_target, 2, tr("Все слои"));
+        ui.label(tr("Режим:"));
+        ui.radio_value(&mut self.liquify_mode, 0, tr("Перемещение"));
+        ui.radio_value(&mut self.liquify_mode, 1, tr("Расширение"));
+        ui.radio_value(&mut self.liquify_mode, 2, tr("Сжатие"));
+    }
+}

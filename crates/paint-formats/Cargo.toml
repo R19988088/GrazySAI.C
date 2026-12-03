@@ -1,0 +1,19 @@
+[package]
+name = "paint-formats"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+paint-core = { path = "../paint-core" }
+ab_glyph = "0.2.32"
+ttf-parser = "0.25.1"
+miniz_oxide = "0.8.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+zip = { version = "9", default-features = false, features = ["aes-crypto", "deflate"] }
+png = "0.17"
+gif = "0.14"
+resvg = { version = "0.45.1", default-features = false }
+
+[lints]
+workspace = true
