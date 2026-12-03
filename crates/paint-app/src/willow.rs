@@ -202,9 +202,10 @@ impl PaintApp {
         let rgba = [color.r() as f32 / 255.0, color.g() as f32 / 255.0, color.b() as f32 / 255.0];
         let opacity = self.willow_opacity as f32 / 100.0;
         let aa = self.willow_aa;
+        let closed = self.willow_closed;
         let points = self.willow_points.clone();
         let Some(session) = self.willow_session.as_mut() else { return };
-        match session.preview(&mut self.doc, &points, rgba, opacity, aa) {
+        match session.preview(&mut self.doc, &points, rgba, opacity, aa, closed) {
             Ok(keys) => {
                 self.invalidate(keys);
                 self.dirty = true;
@@ -268,8 +269,11 @@ impl PaintApp {
             }
         });
         ui.checkbox(&mut self.willow_aa, tr("Сглаживание края"));
-        ui.add_space(4.0);
-        ui.label(tr("Пиксели слоя уходят в видеопамять; одна запись истории — при отпускании."));
+        let was_closed = self.willow_closed;
+        ui.checkbox(&mut self.willow_closed, tr("Замкнутый контур"));
+        if self.willow_closed != was_closed {
+            self.willow_drop_session();
+        }
     }
 }
 

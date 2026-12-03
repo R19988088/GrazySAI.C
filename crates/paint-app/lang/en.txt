@@ -398,6 +398,7 @@ S-кривая = S-Curve Gradation
 Расширить выделение = Dilate Selection
 Сузить выделение = Erode Selection
 Сглаживание края = Anti-Aliasing
+Замкнутый контур = Closed contour
 
 # Трансформация: режимы и перспектива (0.8.15)
 Изменить размер = Resize
@@ -510,6 +511,8 @@ S-кривая = S-Curve Gradation
 Клавиша: = Shortcut Key:
 Масштаб (инструмент) = Zoom (tool)
 Перемещение = Move
+Расширение = Expand
+Сжатие = Shrink
 Пипетка = Color Picker
 Поиск: = Search:
 Рука = Hand

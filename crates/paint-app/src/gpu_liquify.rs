@@ -266,6 +266,8 @@ pub struct Session {
     pub changed: bool,
     pub selected: Vec<usize>,
     pub target: u8,
+    /// 0 — перемещение, 1 — расширение, 2 — сжатие.
+    pub mode: u8,
     pub tab: usize,
 }
 
@@ -397,7 +399,7 @@ impl Session {
         let session = Self {
             device, queue, span, slots_row, grid, canvas: [doc.width, doc.height], atlas, atlas_view, lookup, layers, disp, disp_view, disp_tmp, disp_tmp_view, disp_table, disp_map, disp_slots,
             clear_pipeline, clear_layout, clear_uniform, update_pipeline, update_layout, copy_pipeline, copy_layout, warp_pipeline, warp_layout,
-            mark: doc.history_mark(), changed: false, selected, target, tab,
+            mark: doc.history_mark(), changed: false, selected, target, mode: 0, tab,
         };
         session.clear_disp();
         let device = session.device.clone();
@@ -450,10 +452,10 @@ impl Session {
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("liquify_tiles"), contents: &data, usage: wgpu::BufferUsages::STORAGE })
     }
 
-    fn uni(&self, center: [f32; 2], delta: [f32; 2], radius: f32, hardness: f32, strength: f32, layer: u32) -> Uni {
+    fn uni(&self, center: [f32; 2], delta: [f32; 2], radius: f32, hardness: f32, strength: f32, mode: u8, layer: u32) -> Uni {
         Uni {
             cd: [center[0], center[1], delta[0], delta[1]],
-            pr: [radius, radius * hardness.clamp(0.0, 1.0), strength.clamp(0.0, 1.0), 0.0],
+            pr: [radius, radius * hardness.clamp(0.0, 1.0), strength.clamp(0.0, 1.0), mode as f32],
             cv: [self.canvas[0], self.canvas[1], self.grid[0], self.grid[1]],
             at: [self.span, self.slots_row, layer, 0],
         }
@@ -464,7 +466,7 @@ impl Session {
     }
 
     /// Один шаг пластики: сдвиг поля и пересчёт плиток вокруг кисти.
-    pub fn step(&mut self, doc: &mut Document, center: [f32; 2], delta: [f32; 2], radius: f32, hardness: f32, strength: f32) -> Result<Vec<(Vec<usize>, Vec<Key>)>, String> {
+    pub fn step(&mut self, doc: &mut Document, center: [f32; 2], delta: [f32; 2], radius: f32, hardness: f32, strength: f32, mode: u8) -> Result<Vec<(Vec<usize>, Vec<Key>)>, String> {
         // Как в C3 (`encodeStep`): страницы только вокруг кисти, без раздувания на весь
         // максимальный сдвиг поля. Источник всё равно читается по глобальным координатам.
         let padding = radius + (delta[0] * delta[0] + delta[1] * delta[1]).sqrt() + 3.0;
@@ -478,7 +480,7 @@ impl Session {
         let tiles: Vec<Key> = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (x, y))).collect();
         self.ensure_disp(&tiles)?;
         let list = self.tile_list(&tiles);
-        let u = self.uniform(self.uni(center, delta, radius, hardness, strength, 0));
+        let u = self.uniform(self.uni(center, delta, radius, hardness, strength, mode, 0));
 
         // Поле смещения: считаем во временную текстуру, затем переносим только эти плитки.
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -502,7 +504,7 @@ impl Session {
         // Копирование обновлённых плиток обратно в постоянное поле.
         let copy_u = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("liquify_copy_u"),
-            contents: &self.uni(center, delta, radius, hardness, strength, 0).bytes(),
+            contents: &self.uni(center, delta, radius, hardness, strength, mode, 0).bytes(),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let copy_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -526,10 +528,10 @@ impl Session {
         // Не ждём CPU-синхронизацией: warp-проход читает это поле в том же queue и будет
         // отправлен сразу следом, так что GPU успевает выполнить update+copy, пока CPU
         // кодирует следующий проход. Раньше здесь стоял полный `poll(Wait)` на каждый шаг.
-        self.warp_layers(doc, &tiles, &list, center, delta, radius, hardness, strength)
+        self.warp_layers(doc, &tiles, &list, center, delta, radius, hardness, strength, mode)
     }
 
-    fn warp_layers(&mut self, doc: &mut Document, tiles: &[Key], list: &wgpu::Buffer, center: [f32; 2], delta: [f32; 2], radius: f32, hardness: f32, strength: f32) -> Result<Vec<(Vec<usize>, Vec<Key>)>, String> {
+    fn warp_layers(&mut self, doc: &mut Document, tiles: &[Key], list: &wgpu::Buffer, center: [f32; 2], delta: [f32; 2], radius: f32, hardness: f32, strength: f32, mode: u8) -> Result<Vec<(Vec<usize>, Vec<Key>)>, String> {
         let mut changed = Vec::new();
         let byte_len = tiles.len() as u64 * TILE_LEN as u64 * 16;
         let read = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("liquify_read"), size: byte_len, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
@@ -540,7 +542,7 @@ impl Session {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            let u = self.uniform(self.uni(center, delta, radius, hardness, strength, li as u32));
+            let u = self.uniform(self.uni(center, delta, radius, hardness, strength, mode, li as u32));
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("liquify_warp"),
                 layout: &self.warp_layout,

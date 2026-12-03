@@ -1725,12 +1725,16 @@ struct PaintApp {
     lassofill: lassofill::Settings,
     /// Пластика: куда действует (0 — текущий слой, 1 — группа, 2 — все слои).
     liquify_target: u8,
+    /// Режим пластики: 0 — перемещение, 1 — расширение, 2 — сжатие.
+    liquify_mode: u8,
     /// Сессия пластики: содержимое слоёв уже в видеопамяти.
     liquify_session: Option<gpu_liquify::Session>,
     /// Точка прошлого шага мазка пластики.
     liquify_last: Option<Vec2>,
     /// Настройки листовой кисти (заливка внутри обводки).
     willow_aa: bool,
+    /// Замкнутый контур: чётность пересечений, как interlace в C3.
+    willow_closed: bool,
     willow_opacity: u8,
     /// Разброс цвета одной заливки, % (0 — цвет переднего плана без изменений).
     willow_jitter: u8,
@@ -2020,9 +2024,11 @@ impl PaintApp {
             fill_expand: 0,
             lassofill: Default::default(),
             liquify_target: 0,
+            liquify_mode: 0,
             liquify_session: None,
             liquify_last: None,
             willow_aa: true,
+            willow_closed: true,
             willow_opacity: 100,
             willow_jitter: 0,
             willow_stroke_color: None,
@@ -2398,6 +2404,9 @@ app.open_canvas_dialog(d == "resolution")
         s.read_bool("gradient_reverse", &mut self.grad_opts.reverse);
         s.read_bool("gradient_s_curve", &mut self.grad_opts.s_curve);
         self.lassofill.load(&s);
+        if let Some(v) = s.f32("liquify.mode") {
+            self.liquify_mode = v.clamp(0.0, 2.0) as u8;
+        }
         if let Some(v) = s.f32("liquify.target") {
             self.liquify_target = v.clamp(0.0, 2.0) as u8;
         }
@@ -2408,6 +2417,7 @@ app.open_canvas_dialog(d == "resolution")
             self.willow_jitter = v.clamp(0.0, 100.0) as u8;
         }
         s.read_bool("willow.aa", &mut self.willow_aa);
+        s.read_bool("willow.closed", &mut self.willow_closed);
         if let Some(v) = s.bool("fill_omissions") {
             self.fill_omissions = v;
         }
@@ -2542,9 +2552,11 @@ app.open_canvas_dialog(d == "resolution")
         s.set("wand_tolerance", self.wand_tolerance);
         self.lassofill.save(&mut s);
         s.set("liquify.target", self.liquify_target);
+        s.set("liquify.mode", self.liquify_mode);
         s.set("willow.opacity", self.willow_opacity);
         s.set("willow.jitter", self.willow_jitter);
         s.set("willow.aa", self.willow_aa as u8);
+        s.set("willow.closed", self.willow_closed as u8);
         s.set("fill_gap", self.fill_gap);
         s.set("fill_omissions", self.fill_omissions as u8);
         s.set("fill_expand", self.fill_expand);

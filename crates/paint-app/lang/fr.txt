@@ -397,6 +397,7 @@ S-кривая = Courbe en S
 Расширить выделение = Dilater la sélection
 Сузить выделение = Éroder la sélection
 Сглаживание края = Anticrénelage
+Замкнутый контур = Contour fermé
 
 # Трансформация: режимы и перспектива (0.8.15)
 Изменить размер = Redimensionner
@@ -509,6 +510,8 @@ S-кривая = Courbe en S
 Клавиша: = Touche :
 Масштаб (инструмент) = Zoom (outil)
 Перемещение = Déplacer
+Расширение = Dilater
+Сжатие = Contracter
 Пипетка = Pipette
 Поиск: = Recherche :
 Рука = Main

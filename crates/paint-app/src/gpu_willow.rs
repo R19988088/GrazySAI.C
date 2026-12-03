@@ -115,7 +115,10 @@ pub struct Session {
     mask_uniform: wgpu::Buffer,
     render_layout: wgpu::BindGroupLayout,
     stencil_pipeline: wgpu::RenderPipeline,
+    union_pipeline: wgpu::RenderPipeline,
     cover_pipeline: wgpu::RenderPipeline,
+    /// Замкнутый контур: сплошной веер; иначе — чётность пересечений.
+    fill_closed: bool,
     paint_layout: wgpu::BindGroupLayout,
     paint_pipeline: wgpu::ComputePipeline,
     layer: LayerCache,
@@ -233,6 +236,12 @@ impl Session {
             depth_fail_op: wgpu::StencilOperation::Keep,
             pass_op: wgpu::StencilOperation::Invert,
         };
+        let union_faces = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Replace,
+        };
         let cover_faces = wgpu::StencilFaceState {
             compare: wgpu::CompareFunction::NotEqual,
             fail_op: wgpu::StencilOperation::Keep,
@@ -263,6 +272,22 @@ impl Session {
             }),
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
             depth_stencil: Some(depth_stencil(stencil_faces, 0xFF)),
+            multisample: wgpu::MultisampleState { count: 4, mask: !0, alpha_to_coverage_enabled: false },
+            multiview: None,
+            cache: None,
+        });
+        let union_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("willow_union"),
+            layout: Some(&pipeline_layout),
+            vertex: vertex.clone(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::empty() })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            depth_stencil: Some(depth_stencil(union_faces, 0xFF)),
             multisample: wgpu::MultisampleState { count: 4, mask: !0, alpha_to_coverage_enabled: false },
             multiview: None,
             cache: None,
@@ -302,7 +327,8 @@ impl Session {
 
         let session = Self {
             device, queue, slots_row, grid, canvas: [doc.width, doc.height], atlas, atlas_view, table: table_buf, slots, next_slot: slot,
-            mask_view, mask_resolved_view, mask_stencil_view, cover, mask_uniform, render_layout, stencil_pipeline, cover_pipeline, paint_layout, paint_pipeline,
+            mask_view, mask_resolved_view, mask_stencil_view, cover, mask_uniform, render_layout, stencil_pipeline, union_pipeline, cover_pipeline, paint_layout, paint_pipeline,
+            fill_closed: true,
             layer: LayerCache { path, original: pixels }, mask_ready: false, drawn_points: 0, mark: doc.history_mark(), tab, changed: false,
         };
         let device = session.device.clone();
@@ -360,9 +386,14 @@ impl Session {
         Some((x0, y0, x1, y1))
     }
 
-    pub(crate) fn preview(&mut self, doc: &mut Document, points: &[Vec2], color: [f32; 3], opacity: f32, aa: bool) -> Result<Vec<Key>, String> {
+    pub(crate) fn preview(&mut self, doc: &mut Document, points: &[Vec2], color: [f32; 3], opacity: f32, aa: bool, closed: bool) -> Result<Vec<Key>, String> {
         if points.len() < 3 {
             return Ok(Vec::new());
+        }
+        if closed != self.fill_closed {
+            self.fill_closed = closed;
+            self.mask_ready = false;
+            self.drawn_points = 0;
         }
         // Обводка: веер треугольников в порядке точек (как c2LassoFan в C3). Маска живёт
         // в видеопамяти между движениями: каждый шаг дописывает только новые треугольники.
@@ -430,12 +461,20 @@ impl Session {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_stencil_reference(0);
-            pass.set_pipeline(&self.stencil_pipeline);
+            // «Замкнутый контур» (галка) — сплошная заливка веером, как в самой первой версии.
+            // Без галки — чётность самопересечений (even-odd), как interlace в C3.
+            let (fill_pipeline, fill_reference) = if closed {
+                (&self.union_pipeline, 1)
+            } else {
+                (&self.stencil_pipeline, 0)
+            };
+            pass.set_stencil_reference(fill_reference);
+            pass.set_pipeline(fill_pipeline);
             pass.set_bind_group(0, &render_bg, &[]);
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.draw(0..vertices.len() as u32, 0..1);
-            // Сплошной прямоугольник холста: цвет остаётся там, где чётность трафарета нечётна.
+            // Сплошной прямоугольник холста: цвет остаётся там, где трафарет непустой.
+            pass.set_stencil_reference(0);
             pass.set_pipeline(&self.cover_pipeline);
             pass.set_vertex_buffer(0, self.cover.slice(..));
             pass.draw(0..6, 0..1);

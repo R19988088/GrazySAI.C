@@ -397,6 +397,7 @@ S-кривая = S-Kurve
 Расширить выделение = Auswahl erweitern
 Сузить выделение = Auswahl verkleinern
 Сглаживание края = Kantenglättung
+Замкнутый контур = Geschlossene Kontur
 
 # Трансформация: режимы и перспектива (0.8.15)
 Изменить размер = Größe ändern
@@ -509,6 +510,8 @@ S-кривая = S-Kurve
 Клавиша: = Taste:
 Масштаб (инструмент) = Zoom (Werkzeug)
 Перемещение = Verschieben
+Расширение = Erweitern
+Сжатие = Verkleinern
 Пипетка = Pipette
 Поиск: = Suche:
 Рука = Hand

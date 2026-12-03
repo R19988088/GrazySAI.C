@@ -397,6 +397,7 @@ S-кривая = Curva en S
 Расширить выделение = Expandir selección
 Сузить выделение = Contraer selección
 Сглаживание края = Suavizado de bordes
+Замкнутый контур = Contorno cerrado
 
 # Трансформация: режимы и перспектива (0.8.15)
 Изменить размер = Cambiar tamaño
@@ -509,6 +510,8 @@ S-кривая = Curva en S
 Клавиша: = Tecla:
 Масштаб (инструмент) = Zoom (herramienta)
 Перемещение = Mover
+Расширение = Expandir
+Сжатие = Contraer
 Пипетка = Cuentagotas
 Поиск: = Buscar:
 Рука = Mano

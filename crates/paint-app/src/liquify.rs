@@ -86,7 +86,8 @@ impl PaintApp {
             }
         };
         match gpu_liquify::Session::new(gpu.device.clone(), gpu.queue.clone(), &self.doc, layers, self.selected.clone(), self.liquify_target, self.active_tab) {
-            Ok(session) => {
+            Ok(mut session) => {
+                session.mode = self.liquify_mode;
                 self.liquify_session = Some(session);
                 true
             }
@@ -151,7 +152,7 @@ impl PaintApp {
             self.liquify_last = None;
             return;
         }
-        if session.selected != self.selected || session.target != self.liquify_target {
+        if session.selected != self.selected || session.target != self.liquify_target || session.mode != self.liquify_mode {
             self.liquify_commit();
         }
     }
@@ -183,7 +184,7 @@ impl PaintApp {
             for i in 1..=steps {
                 let center = [last.x + dx * (i as f32 / steps as f32), last.y + dy * (i as f32 / steps as f32)];
                 let delta = [dx / steps as f32, dy / steps as f32];
-                match session.step(&mut self.doc, center, delta, radius, hardness, strength) {
+                match session.step(&mut self.doc, center, delta, radius, hardness, strength, self.liquify_mode) {
                     Ok(list) => changed.extend(list),
                     Err(e) => {
                         self.status = e;
@@ -244,7 +245,9 @@ impl PaintApp {
         ui.radio_value(&mut self.liquify_target, 0, tr("Текущий слой"));
         ui.radio_value(&mut self.liquify_target, 1, tr("Группа"));
         ui.radio_value(&mut self.liquify_target, 2, tr("Все слои"));
-        ui.add_space(4.0);
-        ui.label(tr("Пиксели слоёв уходят в видеопамять; запись в историю — при смене инструмента."));
+        ui.label(tr("Режим:"));
+        ui.radio_value(&mut self.liquify_mode, 0, tr("Перемещение"));
+        ui.radio_value(&mut self.liquify_mode, 1, tr("Расширение"));
+        ui.radio_value(&mut self.liquify_mode, 2, tr("Сжатие"));
     }
 }
