@@ -6,7 +6,7 @@
 use eframe::wgpu;
 use paint_core::tile::{Key, TILE, TILE_LEN};
 use paint_core::Document;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const SHADER: &str = r#"
 struct E { slot: u32, mode: u32, op: f32, pad: u32 };
@@ -160,10 +160,9 @@ pub struct Composer {
     layout: wgpu::BindGroupLayout,
     atlas: wgpu::Texture,
     atlas_view: wgpu::TextureView,
-    /// Отпечаток → место в атласе и когда плитка нужна была в последний раз.
-    slots: HashMap<u64, (u32, u64)>,
+    /// Отпечаток → место в атласе.
+    slots: HashMap<u64, u32>,
     free: Vec<u32>,
-    frame: u64,
 }
 
 impl Composer {
@@ -214,28 +213,33 @@ impl Composer {
             eprintln!("сведение на видеокарте: {e}");
             return None;
         }
-        Some(Composer { device, queue, pipeline, layout, atlas, atlas_view, slots: HashMap::new(), free: (0..pages * PER_PAGE).rev().collect(), frame: 0 })
+        Some(Composer { device, queue, pipeline, layout, atlas, atlas_view, slots: HashMap::new(), free: (0..pages * PER_PAGE).rev().collect() })
     }
 
     /// Загрузить недостающее из `need` (отпечаток → пиксели). `false` — атлас мал, считает процессор.
     fn ensure(&mut self, need: &[(u64, &[[u16; 4]])]) -> bool {
-        let frame = self.frame;
+        let wanted: HashSet<u64> = need.iter().map(|(hash, _)| *hash).collect();
+        let missing = wanted.iter().filter(|hash| !self.slots.contains_key(hash)).count();
+        if wanted.len() > self.free.len() + self.slots.len() {
+            return false;
+        }
+        if self.free.len() < missing {
+            let free = &mut self.free;
+            self.slots.retain(|hash, slot| {
+                if free.len() < missing && !wanted.contains(hash) {
+                    free.push(*slot);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         for (h, px) in need {
-            if let Some(s) = self.slots.get_mut(h) {
-                s.1 = frame;
+            if self.slots.contains_key(h) {
                 continue;
             }
-            if self.free.is_empty() {
-                // плитки, не нужные этой пачке, уступают место (самые старые не ищем: дорого)
-                let old: Vec<u64> = self.slots.iter().filter(|(_, v)| v.1 + 1 < frame).map(|(k, _)| *k).collect();
-                for k in old {
-                    if let Some((slot, _)) = self.slots.remove(&k) {
-                        self.free.push(slot);
-                    }
-                }
-            }
             let Some(slot) = self.free.pop() else { return false };
-            self.slots.insert(*h, (slot, frame));
+            self.slots.insert(*h, slot);
             let origin = wgpu::Origin3d { x: (slot % 64) * 64, y: ((slot / 64) % 64) * 64, z: slot / PER_PAGE };
             // SAFETY: [u16; 4] без промежутков, срез живёт весь вызов
             let bytes = unsafe { std::slice::from_raw_parts(px.as_ptr() as *const u8, px.len() * 8) };
@@ -253,7 +257,6 @@ impl Composer {
     pub fn render(&mut self, doc: &Document, keys: &[Key]) -> Option<Vec<(Key, Vec<u8>)>> {
         use wgpu::util::DeviceExt;
         let (bg, stack) = doc.gpu_stack()?;
-        self.frame += 1;
         let timing = std::env::var_os("PAINT_TIMING").is_some();
         let t0 = std::time::Instant::now();
         // отпечатки — во всех потоках: это единственное, что приходится читать у каждой плитки
@@ -302,7 +305,7 @@ impl Composer {
             }
             r[1] += 1;
             let (_, mode, op) = stack[it.layer];
-            entries.push([self.slots[&it.hash].0, mode, op.to_bits(), 0]);
+            entries.push([self.slots[&it.hash], mode, op.to_bits(), 0]);
         }
         if entries.is_empty() {
             entries.push([0; 4]);
@@ -425,8 +428,10 @@ impl Race {
                 return None;
             };
             let (_, stack) = doc.gpu_stack()?;
-            let tiles: usize = stack.iter().map(|(l, _, _)| l.pixels.tiles.len()).sum();
-            let pages = (tiles as u32 * 3 / 2 / PER_PAGE + 1).min(16);
+            // За один вызов на GPU попадает не больше BATCH плиток холста. Не резервировать
+            // атлас под все слои всего документа: на iGPU это может занять гигабайты общей ОЗУ.
+            let needed = (BATCH as u64).saturating_mul(stack.len() as u64);
+            let pages = needed.div_ceil(PER_PAGE as u64).clamp(1, 16) as u32;
             self.composer = Composer::new(gpu.device, gpu.queue, pages);
             if self.composer.is_none() {
                 self.off = true;
@@ -468,14 +473,26 @@ mod tests {
     use super::*;
     use paint_core::{blend::BlendMode, layer::Layer, pixel::from_rgba8};
 
-    fn composer() -> Option<Composer> {
+    fn composer(pages: u32) -> Option<Composer> {
         let backends = wgpu::util::backend_bits_from_env().unwrap_or(wgpu::Backends::PRIMARY);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends, ..Default::default() });
         let name = std::env::var("PAINT_GPU_TEST_NAME").unwrap_or_default();
         let adapter = instance.enumerate_adapters(backends).into_iter().find(|a| a.get_info().name.contains(&name))?;
         eprintln!("устройство: {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
         let (d, q) = pollster::block_on(adapter.request_device(&Default::default(), None)).ok()?;
-        Some(Composer::new(std::sync::Arc::new(d), std::sync::Arc::new(q), 16).expect("шейдер собирается"))
+        Some(Composer::new(std::sync::Arc::new(d), std::sync::Arc::new(q), pages).expect("шейдер собирается"))
+    }
+
+    #[test]
+    fn atlas_reuses_slots_from_previous_batches() {
+        let Some(mut c) = composer(1) else { return };
+        c.slots = (0..PER_PAGE).map(|slot| (slot as u64, slot)).collect();
+        c.free.clear();
+        let tile = [[0u16; 4]; TILE_LEN];
+        assert!(c.ensure(&[(PER_PAGE as u64, &tile), (0, &tile)]));
+        assert!(c.slots.contains_key(&(PER_PAGE as u64)));
+        assert!(c.slots.contains_key(&0));
+        assert_eq!(c.slots.len(), PER_PAGE as usize);
     }
 
     fn layer(seed: i32, w: i32, h: i32, mode: BlendMode, opacity: f32) -> Layer {
@@ -496,7 +513,7 @@ mod tests {
     /// Все режимы на видеокарте — как на процессоре, с разной непрозрачностью и альфой.
     #[test]
     fn all_modes_match_cpu() {
-        let Some(mut c) = composer() else { return };
+        let Some(mut c) = composer(1) else { return };
         let keys: Vec<Key> = (0..2).flat_map(|y| (0..2).map(move |x| (x, y))).collect();
         for background in [Some([255, 255, 255]), Some([40, 90, 200])] {
             for (i, &mode) in BlendMode::ALL.iter().enumerate() {
@@ -523,7 +540,7 @@ mod tests {
     /// Смена содержимого плитки видна сразу, повторная загрузка не нужна для неизменного.
     #[test]
     fn changed_pixels_show_up() {
-        let Some(mut c) = composer() else { return };
+        let Some(mut c) = composer(1) else { return };
         let mut d = Document::new(64, 64);
         d.background = Some([255, 255, 255]);
         d.layers.push(layer(1, 64, 64, BlendMode::Normal, 1.0));
@@ -543,7 +560,7 @@ mod tests {
     #[test]
     #[ignore = "замер"]
     fn composite_speed() {
-        let Some(mut c) = composer() else { return };
+        let Some(mut c) = composer(16) else { return };
         let keys: Vec<Key> = (0..34).flat_map(|y| (0..60).map(move |x| (x, y))).collect();
         for n in [3, 20] {
             let mut d = Document::new(3840, 2160);
