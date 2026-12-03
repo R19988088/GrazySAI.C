@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="GrazySAI">
+  <defs>
+    <linearGradient id="ground" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#253349"/>
+      <stop offset="1" stop-color="#121b2c"/>
+    </linearGradient>
+    <linearGradient id="paint" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#74e6d9"/>
+      <stop offset="1" stop-color="#3999da"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#ground)"/>
+  <path d="M181 83C168 65 149 55 124 55C83 55 52 88 52 128C52 169 83 201 124 201C150 201 170 191 185 173V130H132"
+        fill="none" stroke="#f5f7fb" stroke-width="27" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M101 154C134 157 164 151 204 126" fill="none" stroke="url(#paint)" stroke-width="15" stroke-linecap="round"/>
+  <path d="M193 128L209 115L207 134Z" fill="#74e6d9"/>
+</svg>

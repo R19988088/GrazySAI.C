@@ -3309,7 +3309,7 @@ app.open_canvas_dialog(d == "resolution")
                         }
                         _ => {
                             ui.horizontal(|ui| {
-                                if r.asset.is_some() && ui.button(tr("Скачать и установить")).clicked() {
+                                if r.asset.is_some() && update::can_install_in_place() && ui.button(tr("Скачать и установить")).clicked() {
                                     update::install(&self.update, r.clone(), ctx);
                                 }
                                 if ui.button(tr("Страница выпуска")).clicked() {
@@ -14200,6 +14200,8 @@ fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 900.0])
             .with_fullscreen(std::env::var_os("PAINT_FULLSCREEN").is_some())
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/grazysai-window.png")).expect("embedded GrazySAI icon is valid"))
+            .with_app_id("io.github.grazyping.GrazySAI")
             .with_title("GrazySAI"),
         persist_window: settings::dir().is_some(),
         // без настроек — файл во временной папке, чтобы прогоны проверок не трогали папку eframe

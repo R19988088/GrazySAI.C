@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GrazySAI
+GenericName=Painting program
+GenericName[ru]=Программа для рисования
+Comment=Painting and animation editor
+Exec=GrazySAI %F
+Icon=io.github.grazyping.GrazySAI
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+MimeType=image/png;image/jpeg;image/x-psd;image/openraster;

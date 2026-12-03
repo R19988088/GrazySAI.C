@@ -223,6 +223,13 @@ pub fn install(state: &Shared, rel: Release, ctx: &eframe::egui::Context) {
     });
 }
 
+/// Пакеты с неизменяемым содержимым обновляются пакетным менеджером или новой загрузкой.
+pub fn can_install_in_place() -> bool {
+    std::env::var_os("APPIMAGE").is_none()
+        && std::env::var_os("FLATPAK_ID").is_none()
+        && !std::path::Path::new("/.flatpak-info").exists()
+}
+
 fn target_exe() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("PAINT_UPDATE_EXE") {
         return Ok(p.into());

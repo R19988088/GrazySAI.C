@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.grazyping.GrazySAI</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>GrazySAI</name>
+  <summary>Paint and animate with tablet-friendly brushes</summary>
+  <developer id="io.github.grazyping"><name>grazyping</name></developer>
+  <description>
+    <p>GrazySAI is a painting and animation editor with layers, brushes, tablet pressure, and support for SAI 2, PSD, OpenRaster, and common image formats.</p>
+  </description>
+  <launchable type="desktop-id">io.github.grazyping.GrazySAI.desktop</launchable>
+  <url type="homepage">https://github.com/grazyping/GrazySAI</url>
+  <url type="bugtracker">https://github.com/grazyping/GrazySAI/issues</url>
+  <provides><binary>GrazySAI</binary></provides>
+  <content_rating type="oars-1.1"/>
+</component>
