@@ -1583,15 +1583,25 @@ fn water_blur(
         crate::mix::box_blur(&mut buf, w, h, r, false);
         crate::mix::box_blur(&mut buf, w, h, r, true);
     }
+    // В каждой строке дробная координата Y одинакова, а в каждом столбце — X.
+    // Сохраняем те же операции f64 и порядок интерполяции, только не повторяем деление и floor
+    // для каждого пикселя большого отпечатка.
+    let axis = |start: i32, end: i32, origin: i32| -> Vec<(usize, f64)> {
+        (start..=end).map(|p| {
+            let q = (p as f64 + 0.5) / k as f64 - 0.5 - origin as f64;
+            let floor = q.floor();
+            (floor as usize, q - floor)
+        }).collect()
+    };
+    let xs = if k == 1 { Vec::new() } else { axis(x0, x1, lx0) };
+    let ys = if k == 1 { Vec::new() } else { axis(y0, y1, ly0) };
     // Размытое в точке слоя: на уровне 0 — сама точка копии, выше — двулинейно между центрами.
     let at = |x: i32, y: i32| -> [f64; 4] {
         if k == 1 {
             return buf[(y - ly0) as usize * w + (x - lx0) as usize];
         }
-        let u = (x as f64 + 0.5) / k as f64 - 0.5 - lx0 as f64;
-        let v = (y as f64 + 0.5) / k as f64 - 0.5 - ly0 as f64;
-        let (i, j) = (u.floor() as usize, v.floor() as usize);
-        let (fu, fv) = (u - u.floor(), v - v.floor());
+        let (i, fu) = xs[(x - x0) as usize];
+        let (j, fv) = ys[(y - y0) as usize];
         let p = |i: usize, j: usize| buf[j * w + i];
         let (a, b, c, d) = (p(i, j), p(i + 1, j), p(i, j + 1), p(i + 1, j + 1));
         std::array::from_fn(|n| {

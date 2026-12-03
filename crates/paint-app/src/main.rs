@@ -11539,6 +11539,10 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 if self.win.dot_cursor {
                     painter.circle_filled(pos, 1.5, Color32::from_gray(40));
+                }
+                // Круг или точка уже служат курсором кисти. Системная стрелка поверх них
+                // особенно заметна при работе с планшетом через XInput 2.
+                if self.win.brush_circle || self.win.dot_cursor {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::None);
                 }
             }
