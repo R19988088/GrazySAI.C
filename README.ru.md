@@ -109,7 +109,7 @@ cargo test --workspace --release
 
 ## Об имени и лицензии
 
-До версии 0.8.42 программа называлась **SOsai**; старые версии сами обновляются до GrazySAI.
+До версии 0.8.42 программа называлась **SOsai**. Последний переходный архив SOsai ведёт к [новым выпускам GrazySAI](https://github.com/grazyping/GrazySAI/releases/latest); дальнейшие выпуски будут только под именем GrazySAI.
 
 MIT — см. [LICENSE](LICENSE). GrazySAI — независимый проект и не связан с SYSTEMAX Software
 Development, автором PaintTool SAI; названия SAI и PaintTool SAI принадлежат их владельцу.

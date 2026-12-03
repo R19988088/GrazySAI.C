@@ -112,7 +112,7 @@ translation in every file. Corrections and new languages are welcome as pull req
 
 ## About the name and the license
 
-GrazySAI was called **SOsai** before version 0.8.42; older versions update to GrazySAI by themselves.
+GrazySAI was called **SOsai** before version 0.8.42. The final SOsai compatibility archive links to [new GrazySAI releases](https://github.com/grazyping/GrazySAI/releases/latest); future releases use the GrazySAI name only.
 
 MIT — see [LICENSE](LICENSE). GrazySAI is an independent project and is not affiliated with
 SYSTEMAX Software Development, the author of PaintTool SAI; the names SAI and PaintTool SAI

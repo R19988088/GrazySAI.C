@@ -44,7 +44,7 @@ use paint_core::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Диапазоны полоски размера кисти, как в SAI 2: имя, наименьший и наибольший размер.
@@ -55,6 +55,16 @@ const DT: i32 = 256;
 
 /// Наибольшая сторона холста в окне программы.
 const MAX_SIDE: u32 = 30_000;
+
+fn running_as_sosai() -> bool {
+    static LEGACY_NAME: OnceLock<bool> = OnceLock::new();
+    *LEGACY_NAME.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| path.file_stem().map(|name| name.to_string_lossy().into_owned()))
+            .is_some_and(|name| name.eq_ignore_ascii_case("SOsai"))
+    })
+}
 
 /// Режимы в том же порядке, что в списке образца.
 const MODES: [(BlendMode, &str); 28] = [
@@ -8301,6 +8311,13 @@ app.open_canvas_dialog(d == "resolution")
                 ui.checkbox(&mut w.size_list_top, tr("Список размеров — над настройками кисти"));
             });
             ui.menu_button(keys::hint(tr("Помощь(H)")), |ui| {
+                if running_as_sosai() {
+                    if ui.button("SOsai → GrazySAI: скачать новую версию…").clicked() {
+                        update::open_url(&format!("{}/releases/latest", update::REPO));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                }
                 if ui.add(menu_icons::button("Клавиши…")).clicked() {
                     self.show_keys = true;
                     ui.close_menu();
