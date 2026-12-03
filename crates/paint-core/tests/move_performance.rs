@@ -10,6 +10,17 @@ use paint_core::{
 use std::{hint::black_box, time::Instant};
 
 #[test]
+fn parallel_snapshot_matches_clone() {
+    let mut original = ColorMap::new();
+    for y in 0..20 {
+        for x in 0..20 {
+            original.tiles.insert((x, y), Tile::filled(from_rgba8([(x * 11) as u8, (y * 9) as u8, 80, 255])));
+        }
+    }
+    assert_eq!(original.clone_parallel(), original.clone());
+}
+
+#[test]
 #[ignore = "manual performance probe: cargo test -p paint-core --release --test move_performance -- --ignored --nocapture"]
 fn dense_2480x3508_move() {
     let mut original = ColorMap::new();
@@ -18,6 +29,19 @@ fn dense_2480x3508_move() {
         for x in 0..(2480 + TILE - 1) / TILE {
             original.tiles.insert((x, y), Tile::filled(fill));
         }
+    }
+    for (name, clone) in [
+        ("sequential clone", ColorMap::clone as fn(&ColorMap) -> ColorMap),
+        ("parallel clone", ColorMap::clone_parallel as fn(&ColorMap) -> ColorMap),
+    ] {
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            black_box(clone(&original));
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        println!("{name}: median {:.1} ms", times[2]);
     }
     let selection = Selection::default();
     for (dx, dy) in [(1, 0), (12, 8), (123, 45)] {

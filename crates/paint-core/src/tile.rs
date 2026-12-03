@@ -98,6 +98,30 @@ impl<T: Copy + Default> TileMap<T> {
     }
 }
 
+impl<T: Copy + Default + Send + Sync> TileMap<T> {
+    /// Независимые плитки большого слоя копируются на нескольких ядрах перед переносом.
+    pub fn clone_parallel(&self) -> Self {
+        let len = self.tiles.len();
+        if len < 256 || crate::threads() < 2 {
+            return self.clone();
+        }
+        let workers = crate::threads().min(len.div_ceil(128)).min(8);
+        let entries: Vec<_> = self.tiles.iter().collect();
+        let chunk = entries.len().div_ceil(workers);
+        let tiles = std::thread::scope(|scope| {
+            let handles: Vec<_> = entries.chunks(chunk).map(|part| {
+                scope.spawn(move || part.iter().map(|(&key, tile)| (key, (*tile).clone())).collect::<Vec<_>>())
+            }).collect();
+            let mut out = HashMap::with_capacity(len);
+            for handle in handles {
+                out.extend(handle.join().expect("tile copy worker panicked"));
+            }
+            out
+        });
+        Self { tiles }
+    }
+}
+
 pub type ColorMap = TileMap<Px>;
 pub type MaskMap = TileMap<u16>;
 

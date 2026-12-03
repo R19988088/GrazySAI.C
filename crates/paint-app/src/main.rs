@@ -6853,7 +6853,7 @@ app.open_canvas_dialog(d == "resolution")
         self.move_drag = Some(MoveDrag {
             path: self.selected.clone(),
             start: at,
-            original: layer.pixels.clone(),
+            original: layer.pixels.clone_parallel(),
             orig_mask: self.doc.mask_snapshot(&self.selected),
             orig_sel: self.doc.selection.clone(),
             offset: (0, 0),
