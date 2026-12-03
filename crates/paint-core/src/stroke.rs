@@ -592,8 +592,8 @@ pub struct Stroke {
     level_cache: HashMap<(u32, Key), Box<[[f64; 4]]>>,
     /// Самая жёсткая ступень от 20 px: максимум «жёстких» форм отпечатков (0..=16384).
     hard_mask: MaskMap,
-    /// Мягкое покрытие мазка по точкам (максимум, 0..=16384) — для «влажного края» смешивающих
-    /// кистей: край считается по силуэту всего мазка, а не по краю отдельного отпечатка.
+    /// Альфа краски смешивающих кистей (0..=16384): `stroke.a` из C3, считаем на `emit`, потому
+    /// что `paint_mixed` кладёт краску мимо `Stroke::mask`.
     wet_cov: MaskMap,
     /// «Влажный край» уже пересобран на отпускании пера (повторно не трогаем).
     wet_done: bool,
@@ -729,13 +729,78 @@ impl Stroke {
     }
 
     /// Покрытие силуэта мазка в плитке — для предпросмотра «влажного края» на видеокарте.
+    /// C3 V1 берёт `stroke.a` — накопленную альфу краски (с плотностью/opacity), а не максимум
+    /// геометрического покрытия: иначе на жёсткой кисти весь мазок уже 1 и полоса края
+    /// сжимается до одного пикселя (лесенка, ширина «не работает»).
+    /// Карта альфы для «влажного края»: у смешивающих кистей — своя, у обычных — покрытие штриха.
+    fn wet_map(&self) -> &MaskMap {
+        if self.is_mixing() { &self.wet_cov } else { &self.mask }
+    }
+
     pub fn wet_cov_tile(&self, key: Key) -> Option<&Tile<u16>> {
-        self.wet_cov.tiles.get(&key)
+        self.wet_map().tiles.get(&key)
     }
 
     /// Плитки, у которых уже есть покрытие силуэта мазка.
     pub fn wet_cov_keys(&self) -> impl Iterator<Item = &Key> {
-        self.wet_cov.tiles.keys()
+        self.wet_map().tiles.keys()
+    }
+
+    /// Сглаженная альфа для фильтра края: бинарный/однопиксельный край после растушёвки даёт
+    /// непрерывную полосу 0…1 шириной в пару пикселей, поэтому цвет края не «лесенкой».
+    /// Соседние плитки читаются из той же карты — швов на границах плиток нет.
+    pub fn wet_cov_blur_tile(&self, key: Key) -> Option<Tile<u16>> {
+        const R: i32 = 4;
+        let map = self.wet_map();
+        if !map.tiles.contains_key(&key) {
+            return None;
+        }
+        let d = (TILE + 2 * R) as usize;
+        let (bx, by) = (key.0 * TILE, key.1 * TILE);
+        let mut raw = vec![0u32; d * d];
+        for yy in 0..d {
+            let gy = by - R + yy as i32;
+            for xx in 0..d {
+                let gx = bx - R + xx as i32;
+                let nk = (gx.div_euclid(TILE), gy.div_euclid(TILE));
+                if let Some(t) = map.tiles.get(&nk) {
+                    let i = (gy.rem_euclid(TILE) * TILE + gx.rem_euclid(TILE)) as usize;
+                    raw[yy * d + xx] = t.0[i] as u32;
+                }
+            }
+        }
+        // два прохода коробки 9×9: горизонтальный, затем вертикальный
+        let mut hor = vec![0u32; d * d];
+        for yy in 0..d {
+            for xx in 0..d {
+                let mut s = 0u32;
+                for k in -R..=R {
+                    let nx = xx as i32 + k;
+                    if nx >= 0 && nx < d as i32 {
+                        s += raw[yy * d + nx as usize];
+                    }
+                }
+                hor[yy * d + xx] = s;
+            }
+        }
+        let mut out = Tile::filled(0u16);
+        for y in 0..TILE as usize {
+            for x in 0..TILE as usize {
+                let mut s = 0u32;
+                for k in -R..=R {
+                    let ny = y as i32 + R + k;
+                    if ny >= 0 && ny < d as i32 {
+                        s += hor[ny as usize * d + (x + R as usize)];
+                    }
+                }
+                let v = s / ((2 * R + 1) * (2 * R + 1)) as u32;
+                // Только внутрь силуэта: размытие не должно «дорисовывать» край на пустом месте
+                // (иначе вокруг мазка появляется тёмный ореол и та самая лесенка).
+                let center = raw[(y + R as usize) * d + (x + R as usize)];
+                out.0[y * TILE as usize + x] = v.min(center) as u16;
+            }
+        }
+        Some(out)
     }
 
     /// Кисть-разброс кладёт каждую форму своим цветом; цветной отпечаток — своими цветами.
@@ -988,11 +1053,12 @@ impl Stroke {
             }
             c => c,
         };
-        let wet_here = self.params.wet.is_some_and(|w| w.active()) && !self.params.erase && self.params.effect.is_none();
         for q in self.mirror.images(p, shape.outer() + 1.0) {
             add_to_hard_mask(&mut self.hard_mask, q.x, q.y, &shape);
-            if wet_here {
-                add_to_wet_cov(&mut self.wet_cov, q.x, q.y, &shape);
+            if self.is_mixing() && self.params.wet.is_some_and(|w| w.active()) && !self.params.erase && self.params.effect.is_none() {
+                // C3 V1 берёт `stroke.a` — накопленную альфу краски, а не максимум покрытия.
+                let placed = Placed::new(q, shape.clone(), density, None);
+                add_to_wet_cov(&mut self.wet_cov, &self.hard_mask, &placed);
             }
             self.dab_count += 1;
             let grain = if with_grain { self.dab_grain(q, diameter, shape.outer() + 1.0) } else { None };
@@ -1291,16 +1357,21 @@ impl Stroke {
         self.wet_done = true;
         let sel_all = sel.mask.tiles.is_empty();
         // плитки мазка — по карте покрытия: `touched` к отпусканию пера уже забрали наружу
-        let tiles: HashSet<Key> = self.wet_cov.tiles.keys().chain(changed.iter()).copied().collect();
+        let mixing = self.is_mixing();
+        let tiles: HashSet<Key> = if mixing {
+            self.wet_cov.tiles.keys().chain(changed.iter()).copied().collect()
+        } else {
+            self.mask.tiles.keys().chain(changed.iter()).copied().collect()
+        };
         for key in tiles {
-            let Some(sc) = self.wet_cov.tiles.get(&key) else { continue };
+            let Some(sc) = self.wet_cov_blur_tile(key) else { continue };
             let Some(orig) = originals.get(&key) else { continue };
             let orig = orig.as_ref();
             let sel_tile = if sel_all { None } else { sel.mask.tiles.get(&key) };
             let Some(tile) = pixels.tiles.get_mut(&key) else { continue };
             // тот же пиксельный проход, что и предпросмотр во время штриха (`wet_preview_tile`),
             // чтобы край не менялся в момент отпускания пера
-            let out = crate::layer::wet_preview_tile(tile, orig, sc, &w, bg, sel_tile);
+            let out = crate::layer::wet_preview_tile(tile, orig, &sc, &w, bg, sel_tile);
             let mut hit = false;
             for i in 0..tile.0.len() {
                 if out.0[i] != tile.0[i] {
@@ -1748,39 +1819,18 @@ fn water_blur(
     BUF.with(|b| *b.borrow_mut() = buf);
 }
 
-/// Мягкое покрытие мазка для «влажного края»: максимум настоящего покрытия отпечатков (без
-/// обрезки жёсткой маской) — край считается по силуэту краски, а не по краю одной точки.
-fn add_to_wet_cov(mask: &mut MaskMap, px: f32, py: f32, shape: &Shape) {
-    let reach = shape.outer() + 1.0;
-    let (x0, x1) = ((px - reach).floor() as i32, (px + reach).ceil() as i32);
-    let (y0, y1) = ((py - reach).floor() as i32, (py + reach).ceil() as i32);
-    let flat_cov = shape.coverage(0.0);
-    let flat_r2 = shape.flat_r2();
-    for ty in y0.div_euclid(TILE)..=y1.div_euclid(TILE) {
-        for tx in x0.div_euclid(TILE)..=x1.div_euclid(TILE) {
+/// Альфа краски смешивающей кисти в плитках «влажного края» — тем же наложением, что и
+/// `Placed::paint_tile` (покрытие × opacity, потолок density), но в отдельную карту.
+fn add_to_wet_cov(mask: &mut MaskMap, hard: &MaskMap, placed: &Placed) {
+    for ty in placed.y0.div_euclid(TILE)..=placed.y1.div_euclid(TILE) {
+        for tx in placed.x0.div_euclid(TILE)..=placed.x1.div_euclid(TILE) {
             let key = (tx, ty);
-            let (bx, by) = (tx * TILE, ty * TILE);
-            let mut hit = false;
-            let mut t = mask.tiles.remove(&key).unwrap_or_else(|| Tile::filled(0));
-            for y in y0.max(by)..=y1.min(by + TILE - 1) {
-                let cy = y as f32 + 0.5 - py;
-                for x in x0.max(bx)..=x1.min(bx + TILE - 1) {
-                    let cx = x as f32 + 0.5 - px;
-                    let d2 = cx * cx + cy * cy;
-                    let cov = if d2 < flat_r2 { flat_cov } else { shape.coverage_at(cx, cy, d2) };
-                    if cov <= 0.0 {
-                        continue;
-                    }
-                    let v = (cov.clamp(0.0, 1.0) * ONE as f32 + 0.5) as u16;
-                    let i = ((y - by) * TILE + x - bx) as usize;
-                    if v > t.0[i] {
-                        t.0[i] = v;
-                        hit = true;
-                    }
+            let mut tile = mask.tiles.remove(&key);
+            let hit = placed.paint_tile(key, &mut tile, hard.tiles.get(&key));
+            if hit || tile.is_some() {
+                if let Some(t) = tile {
+                    mask.tiles.insert(key, t);
                 }
-            }
-            if hit || !mask.tiles.contains_key(&key) {
-                mask.tiles.insert(key, t);
             }
         }
     }

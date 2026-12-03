@@ -333,7 +333,7 @@ pub fn mask_into_tile_wet(tile: &mut Tile<Px>, mask: &Tile<u16>, rgb: [u8; 3], p
 /// Один пиксель композитного прохода «влажного края» C3 V1: `pigment` — краска мазка (как она
 /// лежит в слое), `base` — слой до мазка, `a` — покрытие силуэта мазка (0…1).
 /// `None` — пиксель не меняется (внутри краски или вне её).
-pub fn wet_pixel(pigment: Px, base: Option<Px>, a: f32, wet: &crate::wetedge::WetEdge, bg: Option<[u8; 3]>) -> Option<Px> {
+pub fn wet_pixel(pigment: Px, base: Option<Px>, a: f32, wet: &crate::wetedge::WetEdge, _bg: Option<[u8; 3]>) -> Option<Px> {
     if a <= 0.0005 || a >= 0.999 {
         return None;
     }
@@ -344,18 +344,19 @@ pub fn wet_pixel(pigment: Px, base: Option<Px>, a: f32, wet: &crate::wetedge::We
     let alpha = pigment[3] as f32 / k;
     let paint = [pigment[0] as f32 / k / alpha, pigment[1] as f32 / k / alpha, pigment[2] as f32 / k / alpha];
     let b = base.map(|p| p.map(|c| c as f32 / k)).unwrap_or([0.0; 4]);
+    // C3 `weFilterColor` смешивает цвет краски с цветом **слоя под мазком**, а не с фоном холста:
+    // на прозрачном слое base.a = 0, поэтому край не получает чужой цвет (иначе вокруг мазка
+    // появляется тёмный ореол от белой подложки).
     let (base_rgb, base_a) = if b[3] > 1e-5 {
         ([b[0] / b[3], b[1] / b[3], b[2] / b[3]], b[3])
-    } else if let Some(c) = bg {
-        ([c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0], 1.0)
     } else {
-        return None;
+        ([0.0; 3], 0.0)
     };
     let (out_a, edge) = wet.coverage(a);
     if (out_a - a).abs() < 0.002 && edge < 0.002 {
         return None;
     }
-    let tinted = wet.color(paint, base_rgb, base_a, edge);
+    let tinted = wet.color(paint, base_rgb, base_a, edge * a);
     let out_alpha = (out_a + b[3] * (1.0 - out_a)).clamp(0.0, 1.0);
     let mut out = [0u16; 4];
     for c in 0..3 {

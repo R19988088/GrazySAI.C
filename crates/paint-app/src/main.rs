@@ -6410,7 +6410,7 @@ app.open_canvas_dialog(d == "resolution")
         let sel_all = self.doc.selection.mask.tiles.is_empty();
         let mut jobs: Vec<gpu_wet::Job> = Vec::new();
         for &key in keys {
-            let (Some(pigment), Some(cov)) = (self.doc.layer_tile(&live.path, key), live.stroke.wet_cov_tile(key)) else { continue };
+            let (Some(pigment), Some(cov)) = (self.doc.layer_tile(&live.path, key), live.stroke.wet_cov_blur_tile(key)) else { continue };
             jobs.push(gpu_wet::Job {
                 key,
                 pigment: pigment.clone(),
@@ -14154,6 +14154,11 @@ impl eframe::App for PaintApp {
         if finished {
             self.virtual_done += 1;
             if self.virtual_done == 20 {
+                // проверочный сценарий мог не получить отпускание пера отдельным кадром —
+                // доводим штрих до конца, чтобы сохранить именно финальное сведение
+                if self.live.is_some() {
+                    self.end_stroke();
+                }
                 self.status = String::from(tr("Виртуальное перо: сценарий закончен"));
                 if let Ok(out) = std::env::var("PAINT_VIRTUAL_PEN_OUT") {
                     let r = paint_core::io::save_png(std::path::Path::new(&out), self.doc.width, self.doc.height, &self.doc.flatten());

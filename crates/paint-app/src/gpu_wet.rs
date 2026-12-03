@@ -138,11 +138,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if ((flags & 1u) != 0u && base.a > 1e-5) {
         base_rgb = base.rgb / base.a;
         base_a = base.a;
-    } else if (p.b.y > 0.5) {
-        base_rgb = vec3<f32>(p.b.z, p.b.w, p.c.x);
-        base_a = 1.0;
-    } else {
-        return;
     }
     let strength = strength01(p.a.y * 1.4);
     let width = p.a.x * 0.7;
@@ -156,7 +151,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (p.d.x != 0u) { out_a = filtered; }
     if (abs(out_a - cov) < 0.002 && edge < 0.002) { return; }
     var tinted = paint;
-    let effect = strength * clamp(edge, 0.0, 1.0) * base_a;
+    // цвет края считается по цвету слоя под мазком (C3), а не по фону холста
+    let effect = strength * clamp(edge * cov, 0.0, 1.0) * base_a;
     if (effect > 0.0001 && base_a > 0.0001) {
         let c = clamp(base_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         let hsl = rgb_to_hsl(c);
