@@ -5455,6 +5455,44 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// При перетаскивании оставляем в очереди только экранные плитки, пересекающие окно.
+    /// Старые запросы тоже проверяем: они могли остаться от предыдущего положения слоя.
+    fn invalidate_move(&mut self, keys: impl IntoIterator<Item = Key>) {
+        if self.view_tiles.is_none() {
+            self.invalidate(keys);
+            return;
+        }
+        let n = paint_core::document::style_ring(&self.doc.layers);
+        let mut affected: HashSet<Key> = self.queue.drain(..).collect();
+        self.queued.clear();
+        for key in keys {
+            for dy in -n..=n {
+                for dx in -n..=n {
+                    affected.insert((key.0 + dx, key.1 + dy));
+                }
+            }
+        }
+        let [x0, y0, x1, y1] = self.view_tiles.unwrap();
+        let per = SUB << self.disp_level;
+        let mut visible = Vec::new();
+        for key in affected {
+            let dk = self.disp_key(key);
+            let shown = (dk.0 + 1) * per > x0 && dk.0 * per <= x1
+                && (dk.1 + 1) * per > y0 && dk.1 * per <= y1;
+            if shown {
+                visible.push(key);
+            } else if self.display.remove(&dk).is_some() {
+                self.disp_evicted.insert(dk);
+            }
+        }
+        visible.sort_unstable_by_key(|key| !self.tile_visible(*key));
+        for key in visible {
+            self.queued.insert(key);
+            self.queue.push_back(key);
+        }
+        self.hold = None;
+    }
+
     /// Пересчитывает часть ожидающих плиток, не дольше `budget`.
     fn render_pending(&mut self, budget: Duration) -> bool {
         let started = Instant::now();
@@ -6832,7 +6870,7 @@ app.open_canvas_dialog(d == "resolution")
         let keys = self.doc.move_preview(&d.path, &d.original, d.orig_mask.as_ref(), &d.orig_sel, off.0, off.1);
         self.status = trf("Сдвиг: {0}, {1}", &[&off.0, &off.1]);
         self.sel_dirty = true;
-        self.invalidate(keys);
+        self.invalidate_move(keys);
     }
 
     fn end_move(&mut self) {
@@ -14433,6 +14471,65 @@ fn scatter_panel(ui: &mut egui::Ui, sc: &mut paint_core::scatter::ScatterParams,
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn move_queue_keeps_view_and_evicts_stale_offscreen_tile() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(512, 512);
+        app.view_tiles = Some([0, 0, 3, 3]);
+        app.queue.clear();
+        app.queued.clear();
+        app.display.insert((1, 0), DisplayTile {
+            pixels: vec![Color32::TRANSPARENT; (DT * DT) as usize],
+            texture: None,
+            dirty: 0,
+            options: None,
+        });
+        app.queued.insert((4, 0));
+        app.queue.push_back((4, 0));
+        app.invalidate_move([(0, 0)]);
+        assert!(app.queued.contains(&(0, 0)));
+        assert!(!app.queued.contains(&(4, 0)));
+        assert!(!app.display.contains_key(&(1, 0)));
+        assert!(app.disp_evicted.contains(&(1, 0)));
+    }
+
+    #[test]
+    #[ignore = "manual performance probe for issue #117"]
+    fn dense_move_frame_probe() {
+        use paint_core::{layer::Layer, pixel::from_rgba8, tile::Tile};
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(2480, 3508);
+        let mut layer = Layer::new("dense");
+        let fill = from_rgba8([80, 120, 180, 255]);
+        for y in 0..55 {
+            for x in 0..39 {
+                layer.pixels.tiles.insert((x, y), Tile::filled(fill));
+            }
+        }
+        app.doc.layers = vec![layer];
+        app.selected = vec![0];
+        app.view_tiles = Some([0, 0, 20, 12]);
+        app.queue.clear();
+        app.queued.clear();
+        let start = Instant::now();
+        app.begin_move(Vec2::ZERO);
+        println!("begin_move: {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+        for (x, y) in [(1.0, 0.0), (12.0, 8.0), (123.0, 45.0)] {
+            let start = Instant::now();
+            app.update_move(Vec2::new(x, y));
+            let prep = start.elapsed();
+            let queued = app.queue.len();
+            let start = Instant::now();
+            app.render_pending(Duration::from_millis(12));
+            println!(
+                "move ({x},{y}): prep {:.1} ms, queued {queued}, render {:.1} ms, remaining {}",
+                prep.as_secs_f64() * 1000.0,
+                start.elapsed().as_secs_f64() * 1000.0,
+                app.queue.len()
+            );
+        }
+    }
 
     #[test]
     fn zoom_level_defers_offscreen_tiles() {
