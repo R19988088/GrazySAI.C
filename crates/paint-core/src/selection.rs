@@ -5,6 +5,7 @@
 
 use crate::pixel::{to_rgba8, Px, CLEAR, ONE};
 use crate::tile::{ColorMap, Key, MaskMap, Tile, TileMap, TILE};
+use std::collections::HashSet;
 use crate::vector::{coverage, Pt};
 
 /// Как новая область соединяется с прежним выделением.
@@ -793,6 +794,9 @@ fn shift_tiles<T: Copy + Default>(src: &TileMap<T>, dx: i32, dy: i32) -> TileMap
 }
 
 fn shift_whole_pixels(src: &ColorMap, dx: i32, dy: i32) -> ColorMap {
+    if src.tiles.len() >= 256 && crate::threads() >= 2 {
+        return shift_whole_pixels_parallel(src, dx, dy);
+    }
     let mut out = shift_tiles(src, dx, dy);
     // Как старый попиксельный путь: прозрачные пиксели не переносятся, пустые плитки не хранятся.
     out.tiles.retain(|_, tile| {
@@ -810,6 +814,54 @@ fn shift_whole_pixels(src: &ColorMap, dx: i32, dy: i32) -> ColorMap {
         visible
     });
     out
+}
+
+/// Большой слой: каждая выходная плитка собирается независимо из не более четырёх исходных.
+fn shift_whole_pixels_parallel(src: &ColorMap, dx: i32, dy: i32) -> ColorMap {
+    let (qx, rx) = (dx.div_euclid(TILE), dx.rem_euclid(TILE));
+    let (qy, ry) = (dy.div_euclid(TILE), dy.rem_euclid(TILE));
+    let mut keys = HashSet::with_capacity(src.tiles.len() * 2);
+    for &(x, y) in src.tiles.keys() {
+        keys.insert((x + qx, y + qy));
+        if rx != 0 {
+            keys.insert((x + qx + 1, y + qy));
+        }
+        if ry != 0 {
+            keys.insert((x + qx, y + qy + 1));
+            if rx != 0 {
+                keys.insert((x + qx + 1, y + qy + 1));
+            }
+        }
+    }
+    let keys: Vec<Key> = keys.into_iter().collect();
+    let workers = crate::threads().min(keys.len().div_ceil(96)).max(1);
+    let part = keys.len().div_ceil(workers);
+    let tiles = std::thread::scope(|scope| {
+        let workers: Vec<_> = keys.chunks(part).map(|chunk| {
+            scope.spawn(move || {
+                chunk.iter().filter_map(|&key| {
+                    let mut pixels = src.read_rect(key.0 * TILE - dx, key.1 * TILE - dy, TILE as usize, TILE as usize);
+                    let mut visible = false;
+                    for pixel in &mut pixels {
+                        if pixel[3] == 0 {
+                            *pixel = [0; 4];
+                        } else {
+                            for channel in pixel.iter_mut() {
+                                *channel = (*channel).min(ONE as u16);
+                            }
+                            visible = true;
+                        }
+                    }
+                    visible.then(|| (key, Tile(pixels.into_boxed_slice())))
+                }).collect::<Vec<_>>()
+            })
+        }).collect();
+        workers.into_iter().flat_map(|worker| match worker.join() {
+            Ok(tiles) => tiles,
+            Err(error) => std::panic::resume_unwind(error),
+        }).collect::<Vec<_>>()
+    });
+    ColorMap { tiles: tiles.into_iter().collect() }
 }
 
 /// Пиксели слоя после сдвига на (`dx`, `dy`): без выделения сдвигается всё; с выделением
@@ -1122,6 +1174,32 @@ mod tests {
                 }
             }
             assert_eq!(shift_mask(&source, dx, dy), expected, "offset {dx}, {dy}");
+        }
+    }
+
+    #[test]
+    fn parallel_shift_matches_tile_shift() {
+        let mut source = ColorMap::new();
+        for y in -10..10 {
+            for x in -10..10 {
+                let mut tile = Tile::filled(from_rgba8([30, 80, 120, 160]));
+                tile.0[((x * x + y * y) as usize) % (TILE * TILE) as usize] = [40, 50, 60, 0];
+                source.tiles.insert((x, y), tile);
+            }
+        }
+        for (dx, dy) in [(0, 0), (1, -1), (64, 63), (-71, 130)] {
+            let expected = {
+                let mut out = shift_tiles(&source, dx, dy);
+                out.tiles.retain(|_, tile| {
+                    let mut visible = false;
+                    for pixel in tile.0.iter_mut() {
+                        if pixel[3] == 0 { *pixel = [0; 4]; } else { visible = true; }
+                    }
+                    visible
+                });
+                out
+            };
+            assert_eq!(shift_whole_pixels(&source, dx, dy), expected, "offset {dx}, {dy}");
         }
     }
 
