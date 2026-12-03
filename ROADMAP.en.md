@@ -356,6 +356,8 @@ Not in 1.4.0.
 
 ### From the tester's feedback
 
+- [ ] [#117: lag on large canvases](https://github.com/grazyping/GrazySAI/issues/117) — reproduce on a 2480×3508 px, 300 DPI canvas on Linux/CachyOS; measure scrolling, zooming and moving a large drawing separately, identify the bottleneck, and verify frame rate and latency after the fix
+- [ ] [#117: mouse cursor visible while using a tablet](https://github.com/grazyping/GrazySAI/issues/117) — reproduce with a pen and inspect system versus drawn cursor selection and Linux tablet events; computer and tablet details have been requested in the issue
 - [ ] A less bulky interface — waiting for the tester's details
 - [ ] Clip Studio brushes that import poorly — need `.sut` samples
 
