@@ -3,6 +3,9 @@
 
 pub mod anim_export;
 pub mod brush_tip;
+pub mod clip_3d;
+mod clip_3d_cipher;
+mod clip_3d_mesh;
 pub mod clip_doc;
 pub mod convert;
 pub mod csp;

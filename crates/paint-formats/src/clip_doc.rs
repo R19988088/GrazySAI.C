@@ -2,7 +2,12 @@
 //! сохраняются для просмотра через встроенный предварительный рендер холста.
 
 use clipfile::{ClipFile, Database, LayerTree, Limits, PixelFormat, RasterDataState};
-use paint_core::{blend::BlendMode, document::Document, layer::Layer, pixel::from_rgba8};
+use paint_core::{
+    blend::BlendMode,
+    document::Document,
+    layer::{Layer, LayerMask},
+    pixel::from_rgba8,
+};
 use std::{error::Error, fs::File, path::Path};
 
 type Res<T> = Result<T, Box<dyn Error>>;
@@ -42,6 +47,33 @@ pub fn load(path: &Path) -> Res<(Document, Vec<String>)> {
     doc.bg_code = 0;
     if canvas.resolution().is_finite() && canvas.resolution() > 0.0 {
         doc.resolution = (canvas.resolution() / 2.54 * 65536.0).clamp(0.0, u32::MAX as f64) as u32;
+    }
+    if database.schema().table("Canvas3DModelLoader").is_some() {
+        let count: i64 = database.connection().query_row(
+            "SELECT COUNT(*) FROM Canvas3DModelLoader",
+            [],
+            |row| row.get(0),
+        )?;
+        if count > 0 {
+            match crate::clip_3d::load_model(path).and_then(|model| {
+                let glb = paint_3d::export::glb(&model)?;
+                let (scene, _) = paint_3d::new_layer_data(vec![("CLIP 3D.glb".into(), glb)])?;
+                let pixels = paint_3d::render_layer(&scene, width, height, 1)?;
+                Ok((scene, pixels))
+            }) {
+                Ok((scene, pixels)) => {
+                    let mut layer = Layer::new("3D из CLIP — редактируемая модель");
+                    layer.scene3d = Some(Box::new(scene));
+                    layer.pixels = pixels;
+                    layer.visible = false;
+                    doc.layers.push(layer);
+                    warnings.push("Встроенная 3D-модель CLIP добавлена отдельным скрытым слоем: скройте верхний предпросмотр и включите видимость 3D-слоя, чтобы изменить модель и камеру в GrazySAI.".into());
+                }
+                Err(error) => warnings.push(format!(
+                    "3D-модель CLIP не удалось перенести как редактируемый слой: {error}"
+                )),
+            }
+        }
     }
     if unsupported {
         if let Some(preview) = database.canvas_preview(canvas.id(), Limits::default())? {
@@ -91,10 +123,26 @@ fn read_children(
             *unsupported = true;
         }
         if source.mask_mipmap_id().is_some() {
-            *unsupported = true;
-            warnings.push(format!(
-                "Маска слоя «{name}» показана через предпросмотр .clip"
-            ));
+            match database.layer_mask_raster_source(id)? {
+                Some(mask_source) => {
+                    let raster = clip.decode_raster(database, &mask_source)?;
+                    if raster.data_state() == RasterDataState::MissingExternalChunk {
+                        *unsupported = true;
+                        warnings.push(format!(
+                            "Для маски слоя «{name}» отсутствует блок пикселей .clip"
+                        ));
+                    } else if raster.format() == PixelFormat::Gray8 {
+                        layer.mask = Some(mask_from_gray8(&raster));
+                    } else {
+                        *unsupported = true;
+                        warnings.push(format!("Формат маски слоя «{name}» пока не читается"));
+                    }
+                }
+                None => {
+                    *unsupported = true;
+                    warnings.push(format!("Маска слоя «{name}» не найдена в .clip"));
+                }
+            }
         }
         if source.is_folder() {
             layer.children = Some(read_children(
@@ -147,6 +195,21 @@ fn read_children(
         output.push(layer);
     }
     Ok(output)
+}
+
+fn mask_from_gray8(raster: &clipfile::RasterImage) -> LayerMask {
+    let mut hide = paint_core::tile::MaskMap::new();
+    let width = raster.width();
+    for (i, &visible) in raster.pixels().iter().enumerate() {
+        let value = ((255 - u32::from(visible)) * 0x4000 / 255) as u16;
+        if value > 0 {
+            hide.set((i as u32 % width) as i32, (i as u32 / width) as i32, value);
+        }
+    }
+    LayerMask {
+        hide,
+        flags: [1, 1, 1, 0],
+    }
 }
 
 fn pixels(raster: &clipfile::RasterImage) -> Res<paint_core::tile::ColorMap> {
@@ -253,6 +316,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clip_gray_mask_maps_white_to_visible() {
+        let raster =
+            clipfile::RasterImage::from_pixels(3, 1, PixelFormat::Gray8, vec![255, 128, 0])
+                .unwrap();
+        let mask = mask_from_gray8(&raster);
+        assert_eq!(mask.hide.get(0, 0), 0);
+        assert_eq!(mask.hide.get(1, 0), (127 * 0x4000 / 255) as u16);
+        assert_eq!(mask.hide.get(2, 0), 0x4000);
+    }
+
+    #[test]
     #[ignore = "set CLIP_SAMPLE to a locally available .clip file"]
     fn sample_import_and_thumbnail() {
         let path = std::env::var_os("CLIP_SAMPLE").expect("CLIP_SAMPLE");
@@ -263,6 +337,22 @@ mod tests {
         let (width, height, rgba) = crate::preview::thumbnail(path, 128).expect("CLIP thumbnail");
         assert_eq!(width.max(height), 128);
         assert_eq!(rgba.len(), (width * height * 4) as usize);
+        let native = doc
+            .layers
+            .iter()
+            .find(|layer| layer.scene3d.is_some())
+            .expect("editable 3D layer");
+        assert!(
+            !native.visible,
+            "source CLIP preview remains visible on import"
+        );
+        assert!(
+            !native.pixels.tiles.is_empty(),
+            "the editable 3D layer has an initial render"
+        );
+        let scene = native.scene3d.as_ref().unwrap();
+        let model = paint_3d::model_of(&scene.assets[0]).expect("editable 3D asset");
+        assert_eq!(model.triangles, 154_944);
         println!(
             "{}x{}, {} layers, {} warnings",
             doc.width,
@@ -270,5 +360,28 @@ mod tests {
             doc.layers.len(),
             warnings.len()
         );
+    }
+
+    #[test]
+    #[ignore = "set CLIP_SAMPLE to a locally available .clip with a 3D model"]
+    fn sample_3d_layer_survives_sai2_save() {
+        let path = std::env::var_os("CLIP_SAMPLE").expect("CLIP_SAMPLE");
+        let (doc, _) = load(Path::new(&path)).expect("CLIP import");
+        let output =
+            std::env::temp_dir().join(format!("grazysai-clip-3d-{}.sai2", std::process::id()));
+        crate::sai2_write::save(&doc, &output).expect("save SAI 2");
+        let restored = crate::sai2_doc::load(&output)
+            .expect("reopen SAI 2")
+            .document;
+        std::fs::remove_file(output).ok();
+        let native = restored
+            .layers
+            .iter()
+            .find(|layer| layer.scene3d.is_some())
+            .expect("restored 3D layer");
+        assert!(!native.visible);
+        let model = paint_3d::model_of(&native.scene3d.as_ref().unwrap().assets[0])
+            .expect("restored 3D asset");
+        assert_eq!(model.triangles, 154_944);
     }
 }

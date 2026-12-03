@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 paint-core = { path = "../paint-core" }
+paint-3d = { path = "../paint-3d" }
+glam = "0.34"
 ab_glyph = "0.2.32"
 ttf-parser = "0.25.1"
 miniz_oxide = "0.8.9"

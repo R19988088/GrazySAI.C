@@ -52,9 +52,10 @@ The interface speaks 10 languages and picks yours automatically.
 - Reads and writes `.sai2` (SAI 2 opens these files too), PSD and PSB with layers,
   OpenRaster, PNG, JPEG, WebP, TIFF, BMP, TGA and QOI.
 - Opens Clip Studio Paint `.clip` files: raster layers and folders remain editable;
-  objects without a decoded raster use the embedded preview. Save edits as `.sai2`, PSD or OpenRaster.
+  embedded 3D models become hidden editable 3D layers; other objects without a decoded raster
+  use the embedded preview. Save edits as `.sai2`, PSD or OpenRaster.
 - **GrazySAI Convert** (`GrazySAI-Convert`) converts whole batches of pictures and 3D models
-  from one format to another.
+  from one format to another, including embedded `.clip` 3D models to OBJ or GLB.
 
 **Tablets**: pen pressure, tilt and rotation work on Linux (XInput 2) and Windows (Windows Ink,
 WinTab). A virtual pen and tablet are included for testing without hardware.

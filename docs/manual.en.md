@@ -952,7 +952,7 @@ layout — `docs/40-recording.en.md`.
 
 A separate program next to GrazySAI: `GrazySAI-Convert` (`GrazySAI-Convert.exe` on Windows). It
 converts a batch of files: drop files into the window (or use “Add files…”), choose the target
-format for pictures and for 3D models, and press “Convert”. Results go next to the originals or
+format for pictures, 3D models and `.clip`, and press “Convert”. Results go next to the originals or
 into a chosen folder; the original is never overwritten (a name clash adds “-converted”, equal names
 within one batch get “-2”, “-3”).
 
@@ -960,9 +960,15 @@ within one batch get “-2”, “-3”).
   SAI 2, PSD, PSB, OpenRaster (with layers) and PNG, JPEG, WebP, TIFF, BMP, TGA, QOI (flattened).
   PSD and OpenRaster can't hold layer styles (stroke, shadow, glow), so they are written as pixels,
   like “Apply style”; the painter itself now saves them the same way.
-  CLIP raster layers, folders and common layer properties are imported. 3D and other objects
-  without a decoded raster use the embedded preview; they cannot be edited as Clip Studio objects.
+  CLIP raster layers, folders and common layer properties are imported. An embedded 3D model is
+  added as a separate hidden, editable layer: hide the top preview layer and show the 3D layer to
+  edit the model and camera. The original
+  camera view and other objects without a decoded raster use the embedded preview.
   The source `.clip` stays intact; save your work as `.sai2`.
+- **3D from `.clip`**: select `obj` or `glb` in the “.clip →” selector. The converter extracts
+  actual meshes, nodes, part transforms and material colors; OBJ also writes an `.mtl` file.
+  Embedded `catalog_object` version 2 has been checked. Clip Studio's pose and camera view, and
+  textures from other 3D object variants, are not transferred yet.
 - **3D models**: reads glTF/GLB, VRM, OBJ, FBX, PMX, COLLADA; writes GLB (nodes, skeleton, morphs,
   textures, material colors) and OBJ with MTL and PNG textures (the mesh in its rest pose only: OBJ
   has no skeleton or morphs). Animations are not carried over — the model comes out in its rest
@@ -971,8 +977,8 @@ within one batch get “-2”, “-3”).
   which reads glTF and OBJ). The output was checked by importing it into Blender 5.2; it was not
   tested in Cinema 4D.
 
-Without a window: `GrazySAI-Convert --to psd [--out FOLDER] FILES…` (for models `--to glb` or
-`--to obj`); the exit code is 1 if any file failed.
+Without a window: `GrazySAI-Convert --to psd [--out FOLDER] FILES…` (for models and embedded CLIP
+3D, use `--to glb` or `--to obj`); the exit code is 1 if any file failed.
 
 ## Making it yours
 

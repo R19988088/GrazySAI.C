@@ -4,7 +4,10 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[allow(dead_code, reason = "модуль общий с GrazySAI, конвертер берёт из него часть")]
+#[allow(
+    dead_code,
+    reason = "модуль общий с GrazySAI, конвертер берёт из него часть"
+)]
 #[path = "../../paint-app/src/i18n.rs"]
 mod i18n;
 
@@ -15,21 +18,32 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
 /// Во что переводятся рисунки (со слоями — первые четыре) и модели.
-const PICTURE_OUT: [&str; 11] = ["sai2", "psd", "psb", "ora", "png", "jpg", "webp", "tiff", "bmp", "tga", "qoi"];
+const PICTURE_OUT: [&str; 11] = [
+    "sai2", "psd", "psb", "ora", "png", "jpg", "webp", "tiff", "bmp", "tga", "qoi",
+];
 const MODEL_OUT: [&str; 2] = ["glb", "obj"];
+const CLIP_OUT: [&str; 13] = [
+    "sai2", "psd", "psb", "ora", "png", "jpg", "webp", "tiff", "bmp", "tga", "qoi", "glb", "obj",
+];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Picture,
     Model,
+    Clip,
 }
 
 fn ext(p: &Path) -> String {
-    p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+    p.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 fn kind(p: &Path) -> Option<Kind> {
-    if paint_formats::convert::can_read(p) {
+    if ext(p) == "clip" {
+        Some(Kind::Clip)
+    } else if paint_formats::convert::can_read(p) {
         Some(Kind::Picture)
     } else if paint_3d::MODEL_EXTS.contains(&ext(p).as_str()) {
         Some(Kind::Model)
@@ -41,8 +55,14 @@ fn kind(p: &Path) -> Option<Kind> {
 /// Куда писать: в папку `out` или рядом с исходным, с новым расширением; исходный файл не
 /// затирается никогда — при совпадении имени к нему добавляется «-converted».
 fn out_path(src: &Path, out: Option<&Path>, to: &str) -> PathBuf {
-    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-    let dir = out.map(Path::to_path_buf).or_else(|| src.parent().map(Path::to_path_buf)).unwrap_or_default();
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let dir = out
+        .map(Path::to_path_buf)
+        .or_else(|| src.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
     let p = dir.join(format!("{stem}.{to}"));
     if same_file(&p, src) {
         dir.join(format!("{stem}-converted.{to}"))
@@ -56,7 +76,10 @@ fn unique(dst: PathBuf, used: &mut Vec<PathBuf>) -> PathBuf {
     let mut p = dst.clone();
     let mut n = 2;
     while used.contains(&p) {
-        let stem = dst.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let stem = dst
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
         p = dst.with_file_name(format!("{stem}-{n}.{}", ext(&dst)));
         n += 1;
     }
@@ -74,13 +97,47 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Записать через временный файл рядом (то же расширение — запись выбирается по нему), потом
 /// подменить: сбой не оставляет половину файла.
 fn via_temp(dst: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
-    let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let tmp = dst.with_file_name(format!(".part-{name}"));
-    let r = write(&tmp).and_then(|_| paint_core::io::replace_with(&tmp, dst).map_err(|e| e.to_string()));
+    let r = write(&tmp)
+        .and_then(|_| paint_core::io::replace_with(&tmp, dst).map_err(|e| e.to_string()));
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     r
+}
+
+fn save_model(model: &paint_3d::Model, dst: &Path) -> Result<Vec<String>, String> {
+    let to = ext(dst);
+    let mut notes = vec![tr("модель — в позе покоя: анимации не переносятся").to_string()];
+    match to.as_str() {
+        "glb" => {
+            let bytes = paint_3d::export::glb(model).map_err(|e| e.to_string())?;
+            paint_core::io::write_atomic(dst, &bytes).map_err(|e| e.to_string())?;
+        }
+        "obj" => {
+            let stem = dst
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (obj, mtl, tex) = paint_3d::export::obj(model, &stem).map_err(|e| e.to_string())?;
+            for (name, bytes) in &tex {
+                paint_core::io::write_atomic(&dst.with_file_name(name), bytes)
+                    .map_err(|e| e.to_string())?;
+            }
+            paint_core::io::write_atomic(&dst.with_extension("mtl"), mtl.as_bytes())
+                .map_err(|e| e.to_string())?;
+            paint_core::io::write_atomic(dst, obj.as_bytes()).map_err(|e| e.to_string())?;
+            if !model.skins.is_empty() || model.meshes.iter().any(|m| !m.morph_names.is_empty()) {
+                notes.push(tr("в OBJ нет скелета и морфов — записана только сетка").into());
+            }
+        }
+        _ => return Err(trf("модель нельзя записать в .{0}", &[&to])),
+    }
+    Ok(notes)
 }
 
 /// Один файл: заметки о приближённом или ошибка. Сбой внутри чтения чужого файла не роняет
@@ -92,43 +149,38 @@ fn convert(src: &Path, dst: &Path) -> Result<Vec<String>, String> {
     let to = ext(dst);
     let job = || -> Result<Vec<String>, String> {
         match kind(src) {
-            Some(Kind::Picture) => {
+            Some(Kind::Clip) if MODEL_OUT.contains(&to.as_str()) => {
+                let model = paint_formats::clip_3d::load_model(src).map_err(|e| e.to_string())?;
+                save_model(&model, dst)
+            }
+            Some(Kind::Picture | Kind::Clip) => {
                 if !PICTURE_OUT.contains(&to.as_str()) {
                     return Err(trf("рисунок нельзя записать в .{0}", &[&to]));
                 }
                 let (doc, notes) = paint_formats::convert::load(src).map_err(|e| e.to_string())?;
-                via_temp(dst, |t| paint_formats::convert::save(&doc, t, paint_formats::psd::SaveOptions { exact: true, ..Default::default() }).map_err(|e| e.to_string()))?;
+                via_temp(dst, |t| {
+                    paint_formats::convert::save(
+                        &doc,
+                        t,
+                        paint_formats::psd::SaveOptions {
+                            exact: true,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
                 Ok(notes)
             }
             Some(Kind::Model) => {
                 let files = paint_3d::gather(src).map_err(|e| e.to_string())?;
                 let model = paint_3d::model::load(&files).map_err(|e| e.to_string())?;
-                let mut notes = vec![tr("модель — в позе покоя: анимации не переносятся").to_string()];
-                match to.as_str() {
-                    "glb" => {
-                        let bytes = paint_3d::export::glb(&model).map_err(|e| e.to_string())?;
-                        paint_core::io::write_atomic(dst, &bytes).map_err(|e| e.to_string())?;
-                    }
-                    "obj" => {
-                        let stem = dst.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                        let (obj, mtl, tex) = paint_3d::export::obj(&model, &stem).map_err(|e| e.to_string())?;
-                        for (name, bytes) in &tex {
-                            paint_core::io::write_atomic(&dst.with_file_name(name), bytes).map_err(|e| e.to_string())?;
-                        }
-                        paint_core::io::write_atomic(&dst.with_extension("mtl"), mtl.as_bytes()).map_err(|e| e.to_string())?;
-                        paint_core::io::write_atomic(dst, obj.as_bytes()).map_err(|e| e.to_string())?;
-                        if !model.skins.is_empty() || model.meshes.iter().any(|m| !m.morph_names.is_empty()) {
-                            notes.push(tr("в OBJ нет скелета и морфов — записана только сетка").into());
-                        }
-                    }
-                    _ => return Err(trf("модель нельзя записать в .{0}", &[&to])),
-                }
-                Ok(notes)
+                save_model(&model, dst)
             }
             None => Err(trf("формат .{0} не читается", &[&ext(src)])),
         }
     };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|_| Err(tr("сбой при разборе файла").into()))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+        .unwrap_or_else(|_| Err(tr("сбой при разборе файла").into()))
 }
 
 /// Куда писать отчёт без окна. Программа для Windows собрана оконной: своей консоли у неё нет,
@@ -158,7 +210,11 @@ fn cli(args: &[String]) -> i32 {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--to" => to = it.next().map(|s| s.trim_start_matches('.').to_ascii_lowercase()),
+            "--to" => {
+                to = it
+                    .next()
+                    .map(|s| s.trim_start_matches('.').to_ascii_lowercase())
+            }
             "--out" => out = it.next().map(PathBuf::from),
             _ => files.push(PathBuf::from(a)),
         }
@@ -198,6 +254,7 @@ struct App {
     items: Vec<Item>,
     picture_to: usize,
     model_to: usize,
+    clip_to: usize,
     out: Option<PathBuf>,
     work: Option<Receiver<(usize, Result<String, String>)>>,
     picked: Option<Receiver<Vec<PathBuf>>>,
@@ -212,7 +269,11 @@ impl App {
                 continue;
             }
             match kind(&p) {
-                Some(k) => self.items.push(Item { path: p, kind: k, done: None }),
+                Some(k) => self.items.push(Item {
+                    path: p,
+                    kind: k,
+                    done: None,
+                }),
                 None => self.skipped.push(p),
             }
         }
@@ -226,8 +287,16 @@ impl App {
             .iter()
             .enumerate()
             .map(|(i, it)| {
-                let to = if it.kind == Kind::Picture { PICTURE_OUT[self.picture_to] } else { MODEL_OUT[self.model_to] };
-                (i, it.path.clone(), unique(out_path(&it.path, self.out.as_deref(), to), &mut used))
+                let to = match it.kind {
+                    Kind::Picture => PICTURE_OUT[self.picture_to],
+                    Kind::Model => MODEL_OUT[self.model_to],
+                    Kind::Clip => CLIP_OUT[self.clip_to],
+                };
+                (
+                    i,
+                    it.path.clone(),
+                    unique(out_path(&it.path, self.out.as_deref(), to), &mut used),
+                )
             })
             .collect();
         for it in &mut self.items {
@@ -237,7 +306,10 @@ impl App {
             for (i, src, dst) in jobs {
                 let r = convert(&src, &dst).map(|notes| {
                     // в списке — имя готового файла; папка видна в строке «Куда»
-                    let mut s = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let mut s = dst
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     for n in notes {
                         s.push_str("; ");
                         s.push_str(&n);
@@ -255,7 +327,13 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
         self.add(dropped);
         if let Some(rx) = &self.picked {
             if let Ok(v) = rx.try_recv() {
@@ -307,6 +385,8 @@ impl eframe::App for App {
                 egui::ComboBox::from_id_salt("pic").selected_text(PICTURE_OUT[self.picture_to]).show_index(ui, &mut self.picture_to, PICTURE_OUT.len(), |i| PICTURE_OUT[i].to_string());
                 ui.label(tr("Модели 3D в"));
                 egui::ComboBox::from_id_salt("model").selected_text(MODEL_OUT[self.model_to]).show_index(ui, &mut self.model_to, MODEL_OUT.len(), |i| MODEL_OUT[i].to_string());
+                ui.label(".clip →");
+                egui::ComboBox::from_id_salt("clip").selected_text(CLIP_OUT[self.clip_to]).show_index(ui, &mut self.clip_to, CLIP_OUT.len(), |i| CLIP_OUT[i].to_string());
             });
             ui.horizontal(|ui| {
                 ui.label(tr("Куда:"));
@@ -336,7 +416,9 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.items.is_empty() {
-                ui.centered_and_justified(|ui| ui.label(tr("Перетащите сюда рисунки или модели 3D")));
+                ui.centered_and_justified(|ui| {
+                    ui.label(tr("Перетащите сюда рисунки или модели 3D"))
+                });
                 return;
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -348,7 +430,11 @@ impl eframe::App for App {
                             Some(Err(_)) => ("✖", egui::Color32::from_rgb(210, 60, 60)),
                         };
                         ui.colored_label(color, mark);
-                        let name = it.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let name = it
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
                         ui.label(name).on_hover_text(it.path.display().to_string());
                         match &it.done {
                             Some(Ok(s)) => {
@@ -371,14 +457,31 @@ impl eframe::App for App {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let lang = std::env::var("PAINT_LANG").ok().unwrap_or_else(|| i18n::system().to_string());
+    let lang = std::env::var("PAINT_LANG")
+        .ok()
+        .unwrap_or_else(|| i18n::system().to_string());
     i18n::set(&lang);
     if args.iter().any(|a| a == "--to") {
         std::process::exit(cli(&args));
     }
-    let mut app = App { items: Vec::new(), picture_to: 1, model_to: 0, out: None, work: None, picked: None, folder: None, skipped: Vec::new() };
+    let mut app = App {
+        items: Vec::new(),
+        picture_to: 1,
+        model_to: 0,
+        clip_to: 1,
+        out: None,
+        work: None,
+        picked: None,
+        folder: None,
+        skipped: Vec::new(),
+    };
     app.add(args.into_iter().map(PathBuf::from));
-    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("GrazySAI-Convert").with_inner_size([760.0, 460.0]), ..Default::default() };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("GrazySAI-Convert")
+            .with_inner_size([760.0, 460.0]),
+        ..Default::default()
+    };
     let _ = eframe::run_native(
         "GrazySAI-Convert",
         options,
@@ -408,7 +511,10 @@ mod tests {
         convert(&src, &out_path(&src, None, "psd")).unwrap();
         let (doc, _) = paint_formats::convert::load(&dir.join("a.psd")).unwrap();
         assert_eq!((doc.width, doc.height), (2, 2));
-        assert!(convert(&dir.join("a.psd"), &dir.join("a.glb")).is_err(), "рисунок — не модель");
+        assert!(
+            convert(&dir.join("a.psd"), &dir.join("a.glb")).is_err(),
+            "рисунок — не модель"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
