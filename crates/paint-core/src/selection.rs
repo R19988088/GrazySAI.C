@@ -4,7 +4,7 @@
 //! с Shift добавляется, с Alt вычитается, с Shift+Alt остаётся пересечение.
 
 use crate::pixel::{to_rgba8, Px, CLEAR, ONE};
-use crate::tile::{ColorMap, Key, MaskMap, Tile, TILE};
+use crate::tile::{ColorMap, Key, MaskMap, Tile, TileMap, TILE};
 use crate::vector::{coverage, Pt};
 
 /// Как новая область соединяется с прежним выделением.
@@ -760,23 +760,66 @@ pub fn mask_bounds(m: &MaskMap) -> Option<(i32, i32, i32, i32)> {
 
 /// Маска, сдвинутая на целые (`dx`, `dy`).
 pub fn shift_mask(src: &MaskMap, dx: i32, dy: i32) -> MaskMap {
-    let mut out = MaskMap::new();
-    for (&(tx, ty), t) in &src.tiles {
-        for (i, &v) in t.0.iter().enumerate() {
-            if v != 0 {
-                out.set(tx * TILE + i as i32 % TILE + dx, ty * TILE + i as i32 / TILE + dy, v);
+    let mut out = shift_tiles(src, dx, dy);
+    out.tiles.retain(|_, tile| tile.0.iter().any(|&value| value != 0));
+    out
+}
+
+/// Переносит прямоугольники внутри плиток вместо поиска плитки на каждый пиксель.
+fn shift_tiles<T: Copy + Default>(src: &TileMap<T>, dx: i32, dy: i32) -> TileMap<T> {
+    let (qx, rx) = (dx.div_euclid(TILE), dx.rem_euclid(TILE));
+    let (qy, ry) = (dy.div_euclid(TILE), dy.rem_euclid(TILE));
+    let mut out = TileMap::new();
+    for (&(tx, ty), source) in &src.tiles {
+        for (sy0, sy1, dy0, ky) in [(0, TILE - ry, ry, qy), (TILE - ry, TILE, 0, qy + 1)] {
+            if sy0 == sy1 {
+                continue;
+            }
+            for (sx0, sx1, dx0, kx) in [(0, TILE - rx, rx, qx), (TILE - rx, TILE, 0, qx + 1)] {
+                if sx0 == sx1 {
+                    continue;
+                }
+                let target = out.tile_mut((tx + kx, ty + ky));
+                let width = (sx1 - sx0) as usize;
+                for sy in sy0..sy1 {
+                    let from = (sy * TILE + sx0) as usize;
+                    let to = ((dy0 + sy - sy0) * TILE + dx0) as usize;
+                    target.0[to..to + width].copy_from_slice(&source.0[from..from + width]);
+                }
             }
         }
     }
     out
 }
 
+fn shift_whole_pixels(src: &ColorMap, dx: i32, dy: i32) -> ColorMap {
+    let mut out = shift_tiles(src, dx, dy);
+    // Как старый попиксельный путь: прозрачные пиксели не переносятся, пустые плитки не хранятся.
+    out.tiles.retain(|_, tile| {
+        let mut visible = false;
+        for pixel in tile.0.iter_mut() {
+            if pixel[3] == 0 {
+                *pixel = [0; 4];
+            } else {
+                for channel in pixel.iter_mut() {
+                    *channel = (*channel).min(ONE as u16);
+                }
+                visible = true;
+            }
+        }
+        visible
+    });
+    out
+}
+
 /// Пиксели слоя после сдвига на (`dx`, `dy`): без выделения сдвигается всё; с выделением
 /// выделенная часть вырезается и кладётся поверх остального на новом месте.
 pub fn shift_pixels(src: &ColorMap, sel: &Selection, dx: i32, dy: i32) -> ColorMap {
+    if sel.mask.tiles.is_empty() {
+        return shift_whole_pixels(src, dx, dy);
+    }
     let mut out = ColorMap::new();
-    let whole = sel.mask.tiles.is_empty();
-    if !whole {
+    {
         // то, что остаётся на месте
         for (&(tx, ty), t) in &src.tiles {
             for (i, &p) in t.0.iter().enumerate() {
@@ -794,7 +837,7 @@ pub fn shift_pixels(src: &ColorMap, sel: &Selection, dx: i32, dy: i32) -> ColorM
                 continue;
             }
             let (x, y) = (tx * TILE + i as i32 % TILE, ty * TILE + i as i32 / TILE);
-            let k = if whole { ONE } else { sel.amount(x, y) };
+            let k = sel.amount(x, y);
             if k == 0 {
                 continue;
             }
@@ -1025,6 +1068,62 @@ pub fn limit(m: u32, sel: u16) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::pixel::from_rgba8;
+
+    #[test]
+    fn whole_layer_shift_matches_pixel_reference() {
+        let mut source = ColorMap::new();
+        for (x, y, rgba) in [
+            (-65, -65, [18, 30, 45, 255]),
+            (-64, 0, [100, 50, 20, 128]),
+            (-1, 63, [40, 90, 150, 255]),
+            (0, 0, [0, 0, 0, 255]),
+            (63, 63, [255, 0, 0, 64]),
+            (64, 64, [0, 255, 0, 255]),
+            (129, -2, [0, 0, 255, 192]),
+        ] {
+            source.set(x, y, from_rgba8(rgba));
+        }
+        source.set(4, 4, [100, 200, 300, 0]);
+        for (dx, dy) in [
+            (0, 0), (1, 0), (0, 1), (-1, -1), (12, 8), (63, 63), (64, -64), (65, -65),
+        ] {
+            let mut expected = ColorMap::new();
+            for (&(tx, ty), tile) in &source.tiles {
+                for (i, &pixel) in tile.0.iter().enumerate() {
+                    if pixel[3] != 0 {
+                        expected.set(
+                            tx * TILE + i as i32 % TILE + dx,
+                            ty * TILE + i as i32 / TILE + dy,
+                            pixel.map(|channel| channel.min(ONE as u16)),
+                        );
+                    }
+                }
+            }
+            assert_eq!(shift_pixels(&source, &Selection::default(), dx, dy), expected, "offset {dx}, {dy}");
+        }
+    }
+
+    #[test]
+    fn mask_shift_matches_pixel_reference() {
+        let mut source = MaskMap::new();
+        for (x, y, value) in [(-65, 63, 1), (-1, -64, 0x2000), (0, 0, 0x4000), (64, 64, 31)] {
+            source.set(x, y, value);
+        }
+        source.set(4, 4, 0);
+        for (dx, dy) in [(0, 0), (1, -1), (-63, 65), (64, -64)] {
+            let mut expected = MaskMap::new();
+            for (&(tx, ty), tile) in &source.tiles {
+                for (i, &value) in tile.0.iter().enumerate() {
+                    if value != 0 {
+                        expected.set(tx * TILE + i as i32 % TILE + dx, ty * TILE + i as i32 / TILE + dy, value);
+                    }
+                }
+            }
+            assert_eq!(shift_mask(&source, dx, dy), expected, "offset {dx}, {dy}");
+        }
+    }
 
     /// Кольцо с разрывом (как в живой проверке SAI 2026): без замкнутых областей — залита вся
     /// обводка; с ними и допуском 0 — ничего (кольцо открыто); с допуском больше половины
@@ -1062,8 +1161,6 @@ mod tests {
         o.ignore_painted = true;
         assert_eq!(lasso_fill(&lasso, &layer, w, h, (20, 20), o).get(150, 50), 0);
     }
-
-    use super::*;
 
     #[test]
     fn rectangle_and_modes() {

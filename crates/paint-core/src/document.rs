@@ -680,7 +680,13 @@ impl Document {
     /// была до сдвига) едет вместе с ними. Возвращает плитки для перерисовки.
     pub fn move_preview(&mut self, path: &[usize], original: &ColorMap, orig_mask: Option<&MaskMap>, orig_sel: &Selection, dx: i32, dy: i32) -> Vec<Key> {
         let moved = crate::selection::shift_pixels(original, orig_sel, dx, dy);
-        let mask = orig_mask.map(|m| color_as_mask(&crate::selection::shift_pixels(&mask_as_color(m), orig_sel, dx, dy)));
+        let mask = orig_mask.map(|m| {
+            if orig_sel.mask.tiles.is_empty() {
+                crate::selection::shift_mask(m, dx, dy)
+            } else {
+                color_as_mask(&crate::selection::shift_pixels(&mask_as_color(m), orig_sel, dx, dy))
+            }
+        });
         let new_sel = if orig_sel.mask.tiles.is_empty() { MaskMap::new() } else { crate::selection::shift_mask(&orig_sel.mask, dx, dy) };
         self.selection.mask = new_sel;
         self.replace_preview(path, moved, mask)

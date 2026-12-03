@@ -5456,8 +5456,9 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// Пересчитывает часть ожидающих плиток, не дольше `budget`.
-    fn render_pending(&mut self, budget: Duration) {
+    fn render_pending(&mut self, budget: Duration) -> bool {
         let started = Instant::now();
+        let mut changed = false;
         let (w, h) = (self.doc.width as i32, self.doc.height as i32);
         let threads = paint_core::threads();
         loop {
@@ -5517,6 +5518,7 @@ app.open_canvas_dialog(d == "resolution")
             }
             let level = self.disp_level;
             for (key, rgba) in rendered {
+                changed = true;
                 let dkey = self.disp_key(key);
                 self.disp_evicted.remove(&dkey);
                 let tile = self.display.entry(dkey).or_insert_with(|| DisplayTile {
@@ -5560,12 +5562,29 @@ app.open_canvas_dialog(d == "resolution")
                 break;
             }
         }
+        changed
     }
 
     /// Экранная плитка текущего уровня, в которую ложится плитка холста `key`.
     fn disp_key(&self, key: Key) -> (i32, i32) {
         let span = DT << self.disp_level;
         ((key.0 * TILE).div_euclid(span), (key.1 * TILE).div_euclid(span))
+    }
+
+    /// После смены масштаба или сдвига вида запрашивать только отсутствующие плитки окна.
+    fn mark_missing_visible_tiles(&mut self) {
+        let Some([x0, y0, x1, y1]) = self.view_tiles else { return };
+        let per = SUB << self.disp_level;
+        let span = DT << self.disp_level;
+        let nx = (self.doc.width as i32 + span - 1) / span;
+        let ny = (self.doc.height as i32 + span - 1) / span;
+        for dy in y0.div_euclid(per).max(0)..=y1.div_euclid(per).min(ny - 1) {
+            for dx in x0.div_euclid(per).max(0)..=x1.div_euclid(per).min(nx - 1) {
+                if !self.display.contains_key(&(dx, dy)) {
+                    self.disp_evicted.insert((dx, dy));
+                }
+            }
+        }
     }
 
     /// Плитка холста — в виде или рядом (в пределах экранной плитки вокруг); без сведений о виде —
@@ -5590,7 +5609,16 @@ app.open_canvas_dialog(d == "resolution")
         }
         self.disp_level = next;
         self.disp_evicted.clear();
-        self.refresh_all();
+        if self.view_tiles.is_none() {
+            // Бесшовный вид показывает и копии холста; нужны все плитки.
+            self.refresh_all();
+        } else {
+            // Новый уровень строим по мере появления экранных плиток в окне. Очередь старого
+            // уровня больше не нужна; пересчёт всего холста при каждом переходе тормозил зум.
+            self.queue.clear();
+            self.queued.clear();
+            self.mark_missing_visible_tiles();
+        }
     }
 
     fn can_paint(&self) -> bool {
@@ -10867,10 +10895,9 @@ app.open_canvas_dialog(d == "resolution")
                 if let Some(pos) = pointer {
                     self.begin_move(to_canvas(pos, self.zoom, self.offset));
                 }
-            } else {
-                for pos in &moves {
-                    self.update_move(to_canvas(*pos, self.zoom, self.offset));
-                }
+            } else if let Some(pos) = moves.last() {
+                // За один кадр виден только итоговый сдвиг: промежуточные события не пересчитывать.
+                self.update_move(to_canvas(*pos, self.zoom, self.offset));
             }
             if released {
                 self.end_move();
@@ -11145,7 +11172,8 @@ app.open_canvas_dialog(d == "resolution")
         if self.disp_fallback.is_some() && !self.visible_pending() {
             self.disp_fallback = None;
         }
-        // выброшенные ради памяти плитки снова в виду — пересчитать
+        // Выброшенные или ещё не построенные плитки, попавшие в окно, пересчитать.
+        self.mark_missing_visible_tiles();
         if !self.disp_evicted.is_empty() {
             if let Some([x0, y0, x1, y1]) = self.view_tiles {
                 let span = DT << self.disp_level;
@@ -14010,12 +14038,12 @@ impl eframe::App for PaintApp {
         self.dialogs(ctx);
 
         let t = Instant::now();
-        self.render_pending(Duration::from_millis(12));
+        let rendered = self.render_pending(Duration::from_millis(12));
         self.update_hold();
         if let Some(s) = &self.frame_stats {
             s.borrow_mut().render += t.elapsed().as_secs_f32() * 1000.0;
         }
-        if !self.queue.is_empty() {
+        if rendered || !self.queue.is_empty() {
             ctx.request_repaint();
         }
     }
@@ -14405,6 +14433,31 @@ fn scatter_panel(ui: &mut egui::Ui, sc: &mut paint_core::scatter::ScatterParams,
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn zoom_level_defers_offscreen_tiles() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(2480, 3508);
+        app.view_tiles = Some([0, 0, 10, 10]);
+        app.queue.clear();
+        app.queued.clear();
+        app.pick_level(0.2);
+        assert_eq!(app.disp_level, 2);
+        assert!(app.queue.is_empty(), "new level waits for visible tiles");
+        assert_eq!(app.disp_evicted.len(), 1, "only the visible display tile is marked missing");
+        assert!(app.disp_evicted.contains(&(0, 0)));
+    }
+
+    #[test]
+    fn wrapped_zoom_still_rebuilds_every_tile() {
+        let mut app = PaintApp::new(None, pen::new_feed());
+        app.doc = Document::new(512, 512);
+        app.view_tiles = None;
+        app.queue.clear();
+        app.queued.clear();
+        app.pick_level(0.2);
+        assert_eq!(app.queue.len(), 64);
+    }
 
     #[test]
     fn numbered_names_count_up_and_skip_taken() {
