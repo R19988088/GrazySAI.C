@@ -6410,7 +6410,7 @@ app.open_canvas_dialog(d == "resolution")
         let sel_all = self.doc.selection.mask.tiles.is_empty();
         let mut jobs: Vec<gpu_wet::Job> = Vec::new();
         for &key in keys {
-            let (Some(pigment), Some(cov)) = (self.doc.layer_tile(&live.path, key), live.stroke.wet_cov_blur_tile(key)) else { continue };
+            let (Some(pigment), Some(cov)) = (self.doc.layer_tile(&live.path, key), live.stroke.wet_cov_tile(key)) else { continue };
             jobs.push(gpu_wet::Job {
                 key,
                 pigment: pigment.clone(),

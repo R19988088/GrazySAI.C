@@ -130,7 +130,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     out[i * 2u] = inp[o];
     out[i * 2u + 1u] = inp[o + 1u];
     if (sel == 0u) { return; }
-    if (cov <= 0.0005 || cov >= 0.999) { return; }
+    let a = cov;
+    if (a <= 0.0005 || a >= 0.999) { return; }
     if (pig.a <= 0.0) { return; }
     let paint = pig.rgb / pig.a;
     var base_rgb = vec3<f32>(0.0);
@@ -141,18 +142,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let strength = strength01(p.a.y * 1.4);
     let width = p.a.x * 0.7;
-    let edge = color_mask(cov, width);
-    let soft = softness_mask(cov, width);
+    let edge = color_mask(a, width);
+    let soft = softness_mask(a, width);
     let lift = strength * lift_max(width) * edge;
-    let wet = 1.0 - pow(1.0 - cov, 1.0 + 3.0 * lift);
+    let wet = 1.0 - pow(1.0 - a, 1.0 + 3.0 * lift);
     let transparency = clamp(p.a.z * soft * 0.75, 0.0, 1.0);
     let filtered = clamp(wet * (1.0 - transparency), 0.0, 1.0);
-    var out_a = max(cov, filtered);
+    var out_a = max(a, filtered);
     if (p.d.x != 0u) { out_a = filtered; }
-    if (abs(out_a - cov) < 0.002 && edge < 0.002) { return; }
+    if (abs(out_a - a) < 0.002 && edge < 0.002) { return; }
     var tinted = paint;
     // цвет края считается по цвету слоя под мазком (C3), а не по фону холста
-    let effect = strength * clamp(edge * cov, 0.0, 1.0) * base_a;
+    let effect = strength * clamp(edge, 0.0, 1.0) * base_a;
     if (effect > 0.0001 && base_a > 0.0001) {
         let c = clamp(base_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         let hsl = rgb_to_hsl(c);

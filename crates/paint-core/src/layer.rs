@@ -356,7 +356,7 @@ pub fn wet_pixel(pigment: Px, base: Option<Px>, a: f32, wet: &crate::wetedge::We
     if (out_a - a).abs() < 0.002 && edge < 0.002 {
         return None;
     }
-    let tinted = wet.color(paint, base_rgb, base_a, edge * a);
+    let tinted = wet.color(paint, base_rgb, base_a, edge);
     let out_alpha = (out_a + b[3] * (1.0 - out_a)).clamp(0.0, 1.0);
     let mut out = [0u16; 4];
     for c in 0..3 {
@@ -385,6 +385,7 @@ pub fn wet_preview_tile(
         if sel.is_some_and(|s| s.0[i] == 0) {
             continue;
         }
+        // C3 `stroke.a` — отдельная карта штриха: потолок плотности, нажим и поток уже в ней.
         let a = cov.0[i] as f32 / ONE as f32;
         if let Some(px) = wet_pixel(pigment.0[i], base.map(|t| t.0[i]), a, wet, bg) {
             out.0[i] = px;

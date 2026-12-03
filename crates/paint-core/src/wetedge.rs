@@ -125,9 +125,9 @@ impl WetEdge {
             return paint;
         }
         let c = [
-            (base[0].clamp(0.0, 1.0) / base_alpha).clamp(0.0, 1.0),
-            (base[1].clamp(0.0, 1.0) / base_alpha).clamp(0.0, 1.0),
-            (base[2].clamp(0.0, 1.0) / base_alpha).clamp(0.0, 1.0),
+            base[0].clamp(0.0, 1.0),
+            base[1].clamp(0.0, 1.0),
+            base[2].clamp(0.0, 1.0),
         ];
         let hsl = rgb_to_hsl(c);
         let max_sat = 0.27 + (self.saturation * 2.0).clamp(0.0, 2.0);
