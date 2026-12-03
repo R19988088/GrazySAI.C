@@ -141,6 +141,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 const PER_PAGE: u32 = 4096;
 /// Сколько плиток считается за одну отправку: длинная работа одним куском — сброс драйвера (TDR).
 const CHUNK: usize = 256;
+/// Автоматическая проба не должна занимать больше 256 МиБ общей памяти iGPU.
+const AUTO_ATLAS_PAGES: u64 = 2;
 
 /// Отпечаток плитки: от него зависит, загружать ли её заново.
 fn tile_hash(px: &[[u16; 4]]) -> u64 {
@@ -385,8 +387,20 @@ const _: () = assert!(TILE == 64);
 /// С какой длины очереди плиток вообще пробовать видеокарту: при рисовании их единицы.
 pub const MIN_QUEUE: usize = 512;
 
-/// Плиток в пачке для видеокарты.
-pub const BATCH: usize = 1024;
+/// Плиток в пачке для видеокарты: короткие порции уменьшают задержку кадра и атлас.
+pub const BATCH: usize = 128;
+/// Если CPU уже сводит GPU-порцию за бюджет кадра, проба с пустым атласом не нужна.
+const CPU_BATCH_BUDGET: f64 = 0.012;
+
+fn pages_for_batch(layers: usize, forced: bool) -> u32 {
+    let needed = (BATCH as u64).saturating_mul(layers as u64);
+    let max_pages = if forced { 16 } else { AUTO_ATLAS_PAGES };
+    needed.div_ceil(PER_PAGE as u64).clamp(1, max_pages) as u32
+}
+
+fn cpu_needs_gpu(per_tile: f64) -> bool {
+    per_tile * BATCH as f64 > CPU_BATCH_BUDGET
+}
 
 /// Кто быстрее, выясняется замером на этой машине и этой картинке: на сильном процессоре со
 /// встроенной видеокартой выигрывает процессор (4K, 20 слоёв: 96 мс против 140 мс). Проигравшая
@@ -404,7 +418,7 @@ impl Race {
     /// Нужно ли сейчас попробовать видеокарту при длине очереди `queue`.
     pub fn wanted(&self, queue: usize) -> bool {
         let forced = std::env::var("PAINT_GPU_COMPOSITE").as_deref() == Ok("force");
-        !self.off && queue >= MIN_QUEUE && (forced || self.decided || self.cpu_per_tile.is_some())
+        !self.off && queue >= MIN_QUEUE && (forced || self.decided || self.cpu_per_tile.is_some_and(cpu_needs_gpu))
     }
 
     /// Запомнить замер процессора на большой пачке.
@@ -430,8 +444,7 @@ impl Race {
             let (_, stack) = doc.gpu_stack()?;
             // За один вызов на GPU попадает не больше BATCH плиток холста. Не резервировать
             // атлас под все слои всего документа: на iGPU это может занять гигабайты общей ОЗУ.
-            let needed = (BATCH as u64).saturating_mul(stack.len() as u64);
-            let pages = needed.div_ceil(PER_PAGE as u64).clamp(1, 16) as u32;
+            let pages = pages_for_batch(stack.len(), forced);
             self.composer = Composer::new(gpu.device, gpu.queue, pages);
             if self.composer.is_none() {
                 self.off = true;
@@ -471,7 +484,7 @@ impl Race {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paint_core::{blend::BlendMode, layer::Layer, pixel::from_rgba8};
+    use paint_core::{blend::BlendMode, layer::Layer, pixel::from_rgba8, tile::Tile};
 
     fn composer(pages: u32) -> Option<Composer> {
         let backends = wgpu::util::backend_bits_from_env().unwrap_or(wgpu::Backends::PRIMARY);
@@ -481,6 +494,60 @@ mod tests {
         eprintln!("устройство: {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
         let (d, q) = pollster::block_on(adapter.request_device(&Default::default(), None)).ok()?;
         Some(Composer::new(std::sync::Arc::new(d), std::sync::Arc::new(q), pages).expect("шейдер собирается"))
+    }
+
+    #[test]
+    fn automatic_atlas_stays_within_shared_memory_budget() {
+        assert_eq!(pages_for_batch(25, false), 1);
+        assert_eq!(pages_for_batch(64, false), 2);
+        assert_eq!(pages_for_batch(191, false), 2);
+        assert_eq!(pages_for_batch(191, true), 6);
+    }
+
+    #[test]
+    fn fast_cpu_skips_cold_gpu_probe() {
+        assert!(!cpu_needs_gpu(0.006 / BATCH as f64));
+        assert!(cpu_needs_gpu(0.020 / BATCH as f64));
+    }
+
+    /// Одна экранная порция с 25 плотными слоями; CPU ограничить через `taskset` для пробы.
+    #[test]
+    #[ignore = "manual GPU/CPU timing probe for issue #117"]
+    fn dense_batch_speed() {
+        let Some(mut c) = composer(pages_for_batch(25, false)) else { return };
+        let mut d = Document::new(1024, 512);
+        d.layers.clear();
+        let keys: Vec<Key> = (0..8).flat_map(|y| (0..16).map(move |x| (x, y))).collect();
+        for n in 0..25 {
+            let mut l = Layer::new("dense");
+            l.opacity = 0.8;
+            for &key in &keys {
+                let color = from_rgba8([((key.0 * 13 + n * 7) % 255) as u8, ((key.1 * 23 + n * 11) % 255) as u8, (n * 9) as u8, 255]);
+                l.pixels.tiles.insert(key, Tile::filled(color));
+            }
+            d.layers.push(l);
+        }
+        for pass in 0..2 {
+            let start = std::time::Instant::now();
+            let gpu = c.render(&d, &keys).expect("GPU batch fits in one page");
+            eprintln!("GPU pass {pass}: {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(gpu);
+        }
+        let start = std::time::Instant::now();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..paint_core::threads() {
+                let keys = &keys;
+                let d = &d;
+                let next = &next;
+                scope.spawn(move || loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&key) = keys.get(i) else { break };
+                    std::hint::black_box(d.render_tile(key));
+                });
+            }
+        });
+        eprintln!("CPU: {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
     }
 
     #[test]
