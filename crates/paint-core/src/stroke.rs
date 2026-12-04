@@ -1167,53 +1167,29 @@ impl Stroke {
             // Средний цвет холста под пачкой — по всем пикселям, которых она касается.
             // Полосы строк — параллельно; сумма целая (точка — доли 2^-15), поэтому порядок
             // сложения не важен и итог тот же, что при обходе по очереди.
-            let tiles = &*pixels;
-            let (_, parts) = Bands::run(&batch, false, |ya, yb, part: &mut [bool]| -> ([u64; 4], u32) {
-                let gw = part.len() / (yb - ya).max(1) as usize;
-                let gx0 = batch_bounds(&batch).0;
-                let (mut sum, mut count) = ([0u64; 4], 0u32);
-                for d in &batch {
-                    for_rows(d, mask, ya..yb, i32::MIN..i32::MAX, |y, ra, rb, covs| {
-                        let row = (y - ya) as usize * gw;
-                        let mut cached: (Key, Option<&Tile<Px>>) = ((i32::MIN, 0), None);
-                        for x in ra..=rb {
-                            if covs[(x - ra) as usize] <= 0.0 {
-                                continue;
-                            }
-                            let first = &mut part[row + (x - gx0) as usize];
-                            if *first {
-                                continue;
-                            }
-                            *first = true;
-                            let key = key_of(x, y);
-                            if cached.0 != key {
-                                cached = (key, tiles.tiles.get(&key));
-                            }
-                            let px = cached.1.map_or([0; 4], |t| t.0[(y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize]);
-                            for c in 0..4 {
-                                sum[c] += px[c] as u64;
-                            }
-                            count += 1;
-                        }
-                    });
-                }
-                (sum, count)
-            });
-            let k = 1.0 / ONE as f64;
-            let mut sample = Sample::default();
-            for (sum, count) in parts {
-                for (acc, v) in sample.sum.iter_mut().zip(sum) {
-                    *acc += v as f64 * k;
-                }
-                sample.count += count;
-            }
+            let (sample, weight) = if mix.blur {
+                let (weight, sample, bounds) = sample_batch::<f64, true>(&batch, mask, pixels, -1.0, |w, cov, opacity| {
+                    let first = *w < 0.0;
+                    if first { *w = 0.0; }
+                    *w += (1.0 - *w) * (cov * opacity) as f64;
+                    first
+                });
+                (sample, Some((weight, bounds)))
+            } else {
+                let (_, sample, _) = sample_batch::<bool, false>(&batch, mask, pixels, false, |seen, _, _| {
+                    let first = !*seen;
+                    *seen = true;
+                    first
+                });
+                (sample, None)
+            };
             let paint = mixer.paint(sample, n, batch[0].pressure);
-            if mix.blur {
+            if let Some((weight, bounds)) = weight {
                 // «Размытие»: ширина 50 % — 0,88 размера отпечатка (сверено с живой SAI 2026,
                 // paint-brush/tests/blur_tool_live.rs); у Акварели — как было
                 let k = if mix.blur_only { (mix.blur_width / 0.5).clamp(0.02, 2.0) * 0.88 } else { 1.0 };
                 let size = self.params.diameter_at(batch[0].pressure) * k;
-                water_blur(pixels, &batch, mask, size, sel, originals, &mut changed, &mut self.level_cache);
+                water_blur(pixels, &weight, bounds, size, sel, originals, &mut changed, &mut self.level_cache);
             }
             let marker = (mix.marker && !preserve_opacity).then(|| rgb.map(|c| c as f64 / 255.0));
             // Акварель при нажиме не выше порога размытия только размывает — краску не кладёт
@@ -1455,12 +1431,68 @@ fn lay_batch(
     }
 }
 
+/// Средний цвет под пачкой. Для Акварели та же сетка одновременно накапливает вес размытия:
+/// покрытие каждой точки не приходится пересчитывать второй раз.
+fn sample_batch<T: Copy + Send + Sync, const BOUNDS: bool>(
+    batch: &[Pending],
+    mask: &MaskMap,
+    pixels: &ColorMap,
+    fill: T,
+    update: impl Fn(&mut T, f32, f32) -> bool + Sync,
+) -> (Bands<T>, Sample, (i32, i32, i32, i32)) {
+    let gx0 = batch_bounds(batch).0;
+    let (weight, parts) = Bands::run(batch, fill, |ya, yb, part: &mut [T]| {
+        let gw = part.len() / (yb - ya).max(1) as usize;
+        let (mut sum, mut count) = ([0u64; 4], 0u32);
+        let mut bounds = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for d in batch {
+            let opacity = d.shape.opacity();
+            for_rows(d, mask, ya..yb, i32::MIN..i32::MAX, |y, ra, rb, covs| {
+                let row = (y - ya) as usize * gw;
+                let mut cached: (Key, Option<&Tile<Px>>) = ((i32::MIN, 0), None);
+                for x in ra..=rb {
+                    let cov = covs[(x - ra) as usize];
+                    if cov <= 0.0 { continue; }
+                    let first = update(&mut part[row + (x - gx0) as usize], cov, opacity);
+                    if !first { continue; }
+                    if BOUNDS {
+                        bounds = (bounds.0.min(x), bounds.1.min(y), bounds.2.max(x), bounds.3.max(y));
+                    }
+                    let key = key_of(x, y);
+                    if cached.0 != key {
+                        cached = (key, pixels.tiles.get(&key));
+                    }
+                    let px = cached.1.map_or([0; 4], |t| t.0[(y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize]);
+                    for c in 0..4 {
+                        sum[c] += px[c] as u64;
+                    }
+                    count += 1;
+                }
+            });
+        }
+        (sum, count, bounds)
+    });
+    let k = 1.0 / ONE as f64;
+    let mut sample = Sample::default();
+    let mut bounds = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for (sum, count, b) in parts {
+        for (acc, v) in sample.sum.iter_mut().zip(sum) {
+            *acc += v as f64 * k;
+        }
+        sample.count += count;
+        if BOUNDS {
+            bounds = (bounds.0.min(b.0), bounds.1.min(b.1), bounds.2.max(b.2), bounds.3.max(b.3));
+        }
+    }
+    (weight, sample, bounds)
+}
+
 /// Акварель: пиксели под пачкой сдвигаются к размытому слою на долю, набранную отпечатками.
 #[allow(clippy::too_many_arguments, reason = "внутренняя функция горячего цикла: параметры раздельно")]
 fn water_blur(
     pixels: &mut ColorMap,
-    batch: &[Pending],
-    mask: &MaskMap,
+    weight: &Bands<f64>,
+    bounds: (i32, i32, i32, i32),
     size: f32,
     sel: &crate::selection::Selection,
     originals: &mut HashMap<Key, Option<Tile<Px>>>,
@@ -1469,36 +1501,9 @@ fn water_blur(
 ) {
     let (level, r1, r2) = crate::mix::water_blur_level(size);
     let k = 1i32 << level;
-    // Доля размытия в каждом пикселе: отпечатки пачки накладываются «поверх».
-    // вес < 0 — точку не задел ни один отпечаток
-    let (gx0, _, gw, _) = batch_bounds(batch);
     let threads = crate::threads();
-    let (weight, parts) = Bands::run(batch, -1.0f64, |ya, yb, part: &mut [f64]| -> (i32, i32, i32, i32) {
-        let mut r = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for d in batch {
-            let o = d.shape.opacity();
-            for_rows(d, mask, ya..yb, i32::MIN..i32::MAX, |y, ra, rb, covs| {
-                let row = (y - ya) as usize * gw;
-                for x in ra..=rb {
-                    let cov = covs[(x - ra) as usize];
-                    if cov <= 0.0 {
-                        continue;
-                    }
-                    let w = &mut part[row + (x - gx0) as usize];
-                    if *w < 0.0 {
-                        *w = 0.0;
-                    }
-                    *w += (1.0 - *w) * (cov * o) as f64;
-                    r = (r.0.min(x), r.1.min(y), r.2.max(x), r.3.max(y));
-                }
-            });
-        }
-        r
-    });
-    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-    for r in parts {
-        (x0, y0, x1, y1) = (x0.min(r.0), y0.min(r.1), x1.max(r.2), y1.max(r.3));
-    }
+    // Отрицательный вес означает точку вне всех отпечатков.
+    let (x0, y0, x1, y1) = bounds;
     if x0 > x1 {
         return;
     }
@@ -1627,8 +1632,9 @@ fn water_blur(
         let sel_all = sel.mask.tiles.is_empty();
         let sel_tile = if sel_all { None } else { sel.mask.tiles.get(&(*tx, *ty)) };
         for y in y0.max(ty0)..=y1.min(ty0 + TILE - 1) {
+            let weights = weight.row(y);
             for x in x0.max(tx0)..=x1.min(tx0 + TILE - 1) {
-                let a = weight.get(x, y);
+                let a = weights[(x - weight.x0) as usize];
                 if a < 0.0 {
                     continue;
                 }
@@ -1847,10 +1853,11 @@ impl<T: Copy + Send + Sync> Bands<T> {
         let (parts, res) = out.into_iter().unzip();
         (Bands { x0, y0, w, per, parts }, res)
     }
-    fn get(&self, x: i32, y: i32) -> T {
+    fn row(&self, y: i32) -> &[T] {
         let row = (y - self.y0) as usize;
         let b = row / self.per;
-        self.parts[b][(row - b * self.per) * self.w + (x - self.x0) as usize]
+        let start = (row - b * self.per) * self.w;
+        &self.parts[b][start..start + self.w]
     }
 }
 
