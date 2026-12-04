@@ -24,6 +24,7 @@ mod scene3d;
 mod actions;
 mod gpu_3d;
 mod gpu_composite;
+mod gpu_device;
 mod gpu_filter;
 mod gpu_wet;
 mod gpu_liquify;
@@ -169,10 +170,61 @@ fn draw_pixel_grid(painter: &egui::Painter, xf: ViewXf, rect: Rect, w: f32, h: f
     }
 }
 
-/// Расширение формата со слоями, в который программа сохраняет (`sai2`, `ora`, `psd`, `psb`).
+/// Расширение формата со слоями, в который программа сохраняет
+/// (`sai2`, `ora`, `psd`, `psb`, `sssp`); TIFF пишется сведённым.
 fn layered_ext(path: &std::path::Path) -> Option<&'static str> {
     let e = path.extension()?.to_string_lossy().to_ascii_lowercase();
-    ["sai2", "ora", "psd", "psb"].into_iter().find(|x| *x == e)
+    match e.as_str() {
+        "sai2" => Some("sai2"),
+        "ora" => Some("ora"),
+        "psd" => Some("psd"),
+        "psb" => Some("psb"),
+        "sssp" => Some("sssp"),
+        "tif" | "tiff" => Some("tif"),
+        _ => None,
+    }
+}
+
+/// Включён ли у слоя (или у вложенных) водяной край «watr»: только `.sai2`
+/// хранит его числа, PSD и TIFF — нет. Важен сам включённый режим, а не текущая сила:
+/// при силе 0 он всё равно должен остаться в проекте, а не пропасть при сохранении.
+fn has_watercolor_edge(layers: &[paint_core::Layer]) -> bool {
+    layers.iter().any(|layer| match &layer.effect {
+        Some(paint_core::effects::Effect::Fringe { kind, .. }) => kind == b"watr",
+        _ => layer.children.as_deref().is_some_and(has_watercolor_edge),
+    })
+}
+
+/// Один простой растровый слой без эффектов, стилей, коррекции, маски, бумаги и вложений.
+fn plain_single_layer(doc: &paint_core::Document) -> bool {
+    let [layer] = doc.layers.as_slice() else { return false };
+    layer.children.is_none()
+        && layer.adjust.is_none()
+        && layer.effect.is_none()
+        && layer.styles.is_none()
+        && layer.vector.is_none()
+        && layer.scene3d.is_none()
+        && layer.anim.is_none()
+        && layer.puppet.is_none()
+        && layer.mask.is_none()
+        && layer.paper.is_none()
+}
+
+/// Формат сохранения по умолчанию: водяной край требует `.sai2`, иначе PSD — он хранит слои,
+/// прозрачность и совместим с другими программами; TIFF остаётся в списке «Сохранить как».
+fn default_doc_ext(doc: &paint_core::Document) -> &'static str {
+    if has_watercolor_edge(&doc.layers) {
+        "sai2"
+    } else if plain_single_layer(doc) && has_pixels(&doc.layers[0].pixels) {
+        // законченная картинка одним слоем — TIFF без потерь
+        "tif"
+    } else {
+        "psd"
+    }
+}
+
+fn has_pixels(pixels: &paint_core::tile::ColorMap) -> bool {
+    pixels.tiles.values().any(|tile| tile.0.iter().any(|p| p[3] != 0))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -711,13 +763,11 @@ struct Options {
     /// Windows: брать перо через WinTab, если драйвер его даёт (иначе — Windows Ink). Пока
     /// выключено по умолчанию: на настоящем планшете ещё не проверено.
     wintab: bool,
-    /// Отрисовка окна через wgpu (Vulkan, DirectX 12), а не OpenGL; действует после перезапуска.
-    renderer_wgpu: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dbl_props: true, swap_zoom: false, esc_nav: true, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, renderer_wgpu: true, btn_middle: 1, btn_right: 0 }
+        Self { dbl_props: true, swap_zoom: false, esc_nav: true, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, btn_middle: 1, btn_right: 0 }
     }
 }
 
@@ -1445,6 +1495,9 @@ struct PaintApp {
     s3d_mode: scene3d::MouseMode,
     /// Перетаскивание слоя в списке: какой слой и строки списка (путь, прямоугольник, папка ли).
     layer_drag: Option<LayerDrag>,
+    /// Перетаскивание полоски режим/непрозрачность в строке слоя: путь, непрозрачность
+    /// в начале и X указателя в начале (egui drag_delta — смещение за кадр, не от старта).
+    layer_prop_drag: Option<(Vec<usize>, f32, f32)>,
     /// Линейка (прямая или эллипс) и её правка Ctrl + перетаскиванием: что взяли и где было.
     ruler: ruler::Ruler,
     ruler_drag: Option<(ruler::Grip, [f32; 2])>,
@@ -1865,6 +1918,7 @@ impl PaintApp {
             puppet: Default::default(),
             s3d_mode: scene3d::MouseMode::Camera,
             layer_drag: None,
+            layer_prop_drag: None,
             ruler: ruler::Ruler::default(),
             ruler_drag: None,
             color_views: [true, false, true, false, false, false],
@@ -2388,7 +2442,6 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(v) = s.f32("opt.btn_right") {
             o.btn_right = (v as u8).min(4);
         }
-        o.renderer_wgpu = s.str("renderer_v2") != Some("glow");
         if let Some(v) = s.bool("opt.wintab") {
             o.wintab = v;
         }
@@ -2566,6 +2619,8 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         let mut s = settings::Settings::load();
+        // В старых настройках мог остаться выбор рисовалки окна (`glow`); теперь только wgpu.
+        s.remove("renderer_v2");
         s.set("tools.count", self.brushes.len());
         s.set("tools.liquify_willow", 1);
         s.set("tools.liquify_willow_v2", 1);
@@ -2638,7 +2693,6 @@ app.open_canvas_dialog(d == "resolution")
         s.set("opt.pressure_curve", format!("{x1:.3},{y1:.3},{x2:.3},{y2:.3}"));
         s.set("opt.min_pressure", o.min_pressure);
         s.set("opt.wintab", o.wintab as u8);
-        s.set("renderer_v2", if o.renderer_wgpu { "wgpu" } else { "glow" });
         s.set("opt.btn_middle", o.btn_middle);
         s.set("opt.btn_right", o.btn_right);
         s.set("layers_right", w.layers_right as u8);
@@ -5093,7 +5147,7 @@ app.open_canvas_dialog(d == "resolution")
 
     fn file_name(&self) -> String {
         self.file.as_ref().and_then(|f| f.file_name()).map_or_else(
-            || tr("НовыйХолст1.sai2").to_string(),
+            || format!("НовыйХолст1.{}", default_doc_ext(&self.doc)),
             |n| n.to_string_lossy().into_owned(),
         )
     }
@@ -5136,18 +5190,18 @@ app.open_canvas_dialog(d == "resolution")
             self.import_csp(&path);
             return;
         }
-        if ext == "psd" || ext == "psb" || ext == "ora" || paint_core::io::IMAGE_EXTS.contains(&ext.as_str()) {
+        if ext == "psd" || ext == "psb" || ext == "ora" || ext == "sssp" || paint_core::io::IMAGE_EXTS.contains(&ext.as_str()) {
             let started = Instant::now();
-            let loaded = read_guarded(|| paint_formats::convert::load(&path).map(|(doc, _)| doc));
+            let loaded = read_guarded(|| paint_formats::convert::load(&path));
             match loaded {
-                Ok(doc) if !self.shows(doc.width, doc.height) => {}
-                Ok(doc) => {
+                Ok((doc, _notes)) if !self.shows(doc.width, doc.height) => {}
+                Ok((doc, notes)) => {
                     self.prepare_tab();
                     self.stop_recording();
                     self.willow_drop_session();
                     self.doc = doc;
                     self.had_vectors = false;
-                    self.notes.clear();
+                    self.notes = notes;
                     self.status = trf(
                         "Открыт {0} — {1}×{2}, слоёв {3}, за {4} с",
                         &[&path.display(), &self.doc.width, &self.doc.height, &self.doc.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
@@ -5478,12 +5532,26 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn ask_save_as(&mut self) {
-        let base = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(tr("НовыйХолст1.sai2")));
+        let fallback = default_doc_ext(&self.doc);
+        let base = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(format!("НовыйХолст1.{fallback}")));
         let suggested = if self.had_vectors {
             let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             base.with_file_name(format!("{stem}-paint-rs.sai2"))
+        } else if let Some(current) = layered_ext(&base) {
+            // Не даём молча потерять содержимое при сохранении поверх старого файла:
+            // водяной край требует .sai2, многослойный рисунок — не однослойный TIFF.
+            let target = if fallback == "sai2" && current != "sai2" {
+                "sai2"
+            } else if current == "tif" && fallback != "tif" {
+                fallback
+            } else if current == "sai2" && fallback != "sai2" {
+                fallback
+            } else {
+                current
+            };
+            base.with_extension(target)
         } else {
-            base.with_extension(layered_ext(&base).unwrap_or("sai2"))
+            base.with_extension(fallback)
         };
         self.save_path = suggested.display().to_string();
         if self.always_viewer {
@@ -5505,7 +5573,11 @@ app.open_canvas_dialog(d == "resolution")
             .or_else(|| self.viewer_dir.clone())
             .unwrap_or_else(file_viewer::home);
         let name = if mode == file_viewer::Mode::Save {
-            self.file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tr("НовыйХолст1.sai2").to_string())
+            self.file
+                .as_ref()
+                .and_then(|f| f.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("НовыйХолст1.{}", default_doc_ext(&self.doc)))
         } else {
             String::new()
         };
@@ -5572,7 +5644,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.open(p);
             }
             (files::Answer::Path(p), files::Ask::SaveAs) => {
-                let ext = layered_ext(&p).unwrap_or("sai2");
+                let ext = layered_ext(&p).unwrap_or_else(|| default_doc_ext(&self.doc));
                 self.save_to(files::with_ext(p, ext));
             }
             (files::Answer::Path(p), files::Ask::Export(ext)) => self.export_to(files::with_ext(p, ext), ext),
@@ -5634,14 +5706,15 @@ app.open_canvas_dialog(d == "resolution")
             self.finish_transform(true);
         }
         let started = Instant::now();
-        let result: Result<(), Box<dyn std::error::Error>> = match layered_ext(&path) {
-            // стили слоя PSD и OpenRaster не хранят — в файл они идут пикселями (в рисовалке остаются стилями)
-            Some("ora" | "psd" | "psb") => paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact }),
-            _ => paint_formats::sai2_write::save(&self.doc, &path).map_err(Into::into),
-        };
+        let result: Result<Vec<String>, Box<dyn std::error::Error>> =
+            paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact });
         match result {
-            Ok(()) => {
-                self.status = trf("Сохранено: {0} (за {1} с)", &[&path.display(), &format!("{:.1}", started.elapsed().as_secs_f32())]);
+            Ok(notes) => {
+                let mut msg = trf("Сохранено: {0} (за {1} с)", &[&path.display(), &format!("{:.1}", started.elapsed().as_secs_f32())]);
+                if !notes.is_empty() {
+                    msg += &trf("; упрощено: {0}", &[&notes.join("; ")]);
+                }
+                self.status = msg;
                 self.remember_recent(&path);
                 self.recording_saved_as(&path);
                 self.file = Some(path);
@@ -5675,19 +5748,20 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn export_to(&mut self, path: PathBuf, ext: &str) {
-        let result: Result<(), Box<dyn std::error::Error>> = match ext {
-            "psd" | "psb" | "ora" => paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact }),
+        let result: Result<Vec<String>, Box<dyn std::error::Error>> = match ext {
+            "psd" | "psb" | "ora" | "sssp" => paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact }),
             _ if !self.doc.fits_flat() => Err(trf("Холст {0}×{1} слишком велик для этого действия: нужно больше 2 ГБ памяти разом", &[&self.doc.width, &self.doc.height]).into()),
             _ => {
                 let mut img = self.doc.flatten();
                 if self.watermark_on {
                     paint_formats::watermark::apply(&mut img, self.doc.width, self.doc.height, &self.watermark);
                 }
-                paint_core::io::save_image(&path, self.doc.width, self.doc.height, &img)
+                paint_core::io::save_image(&path, self.doc.width, self.doc.height, &img).map(|_| Vec::new())
             }
         };
         self.status = match result {
-            Ok(()) => trf("Сохранено: {0}", &[&path.display()]),
+            Ok(notes) if notes.is_empty() => trf("Сохранено: {0}", &[&path.display()]),
+            Ok(notes) => trf("Сохранено: {0}; упрощено: {1}", &[&path.display(), &notes.join("; ")]),
             Err(e) => trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
         };
     }
@@ -8438,7 +8512,13 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 ui.menu_button(menu_icons::label("Новый слой коррекции"), |ui| {
                     for a in layer_style::kinds() {
-                        if ui.button(layer_style::adjust_name(&a)).clicked() {
+                        let name = layer_style::adjust_name(&a);
+                        let clicked = if layer_style::sssp_only(&a) {
+                            ui.add(egui::Button::new(menu_icons::badge(name, "sssp"))).clicked()
+                        } else {
+                            ui.button(name).clicked()
+                        };
+                        if clicked {
                             self.add_adjust_layer(a);
                             ui.close_menu();
                         }
@@ -9656,7 +9736,7 @@ app.open_canvas_dialog(d == "resolution")
         self.size_range = size_range as u8;
         // нажим на размер и на плотность — значок пера у строки, как в SAI 2
         let pen_toggle = |ui: &mut egui::Ui, on: &mut bool, tip: &str| {
-            if sai_ui::icon_button(ui, Vec2::new(16.0, 16.0), *on, true, tip, |p, r, c| sai_ui::glyph(p, r, c, "pen")).clicked() {
+            if sai_ui::icon_button(ui, Vec2::new(16.0, 16.0), *on, true, tip, |p, r, c| sai_ui::glyph(p, r, c, "p")).clicked() {
                 *on = !*on;
             }
         };
@@ -9664,16 +9744,18 @@ app.open_canvas_dialog(d == "resolution")
             ui,
             tr("Минимальный"),
             lw,
-            brush.size_by_pressure,
+            true,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 pen_toggle(ui, &mut brush.size_by_pressure, tr("Нажим меняет размер"));
                 let on = brush.size_by_pressure;
-                let mut v = brush.min_size * 100.0;
-                let text = format!("{:.0}%", v);
-                if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w - 18.0, on).changed() {
-                    brush.min_size = (v.round() / 100.0).clamp(0.0, 1.0);
-                }
+                ui.add_enabled_ui(on, |ui| {
+                    let mut v = brush.min_size * 100.0;
+                    let text = format!("{:.0}%", v);
+                    if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w - 18.0, on).changed() {
+                        brush.min_size = (v.round() / 100.0).clamp(0.0, 1.0);
+                    }
+                });
             },
         );
         sai_ui::row(ui, tr("Плотн."), lw, true, |ui| {
@@ -9687,17 +9769,18 @@ app.open_canvas_dialog(d == "resolution")
             ui,
             tr("Мин. Плотн."),
             lw,
-            brush.density_by_pressure,
+            true,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 pen_toggle(ui, &mut brush.density_by_pressure, tr("Нажим меняет плотность"));
                 let on = brush.density_by_pressure;
-                let mut v = brush.min_density * 100.0;
-                let text = format!("{:.0}%", v);
-                if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w - 18.0, on).changed()
-                {
-                    brush.min_density = (v.round() / 100.0).clamp(0.0, 1.0);
-                }
+                ui.add_enabled_ui(on, |ui| {
+                    let mut v = brush.min_density * 100.0;
+                    let text = format!("{:.0}%", v);
+                    if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w - 18.0, on).changed() {
+                        brush.min_density = (v.round() / 100.0).clamp(0.0, 1.0);
+                    }
+                });
             },
         );
         if let Some(mix) = brush.mix.as_mut() {
@@ -10170,6 +10253,8 @@ app.open_canvas_dialog(d == "resolution")
             };
             let is_folder = layer.children.is_some();
             let has_style = layer.styles.is_some();
+            let is_adjust = layer.adjust.is_some();
+            let is_sssp = layer.adjust.as_ref().is_some_and(layer_style::sssp_only);
             let (name, visible, clipping) = (layer.name.clone(), layer.visible, layer.clipping);
             let mode = MODES
                 .iter()
@@ -10238,7 +10323,7 @@ app.open_canvas_dialog(d == "resolution")
                     egui::FontId::proportional(12.0),
                     sai_ui::ink(),
                 );
-            } else if layer.adjust.is_some() {
+            } else if is_adjust {
                 // слой коррекции: круг наполовину тёмный
                 p.rect_filled(thumb, 0.0, Color32::WHITE);
                 let c = thumb.center();
@@ -10310,23 +10395,104 @@ app.open_canvas_dialog(d == "resolution")
                 egui::FontId::proportional(12.0),
                 sai_ui::ink(),
             );
-            p.text(
-                Pos2::new(tx, rect.top() + 18.0),
-                egui::Align2::LEFT_TOP,
-                mode,
-                egui::FontId::proportional(10.0),
-                sai_ui::ink(),
+            if is_sssp {
+                // параметры этих коррекций C3 сохраняет только SSSP
+                p.text(
+                    Pos2::new(rect.right() - 4.0, rect.top() + 3.0),
+                    egui::Align2::RIGHT_TOP,
+                    "sssp",
+                    egui::FontId::proportional(9.0),
+                    sai_ui::gray(120),
+                );
+            }
+            let prop_rect = Rect::from_min_max(
+                Pos2::new(tx, rect.top() + 17.0),
+                Pos2::new(rect.right() - 3.0, rect.bottom() - 3.0),
             );
-            p.text(
-                Pos2::new(tx, rect.top() + 29.0),
-                egui::Align2::LEFT_TOP,
-                &opacity,
-                egui::FontId::proportional(10.0),
-                sai_ui::ink(),
-            );
+            if selected {
+                // Как в C3: одна полоска; протяжка влево/вправо меняет непрозрачность,
+                // щелчок открывает выбор режима наложения.
+                p.rect_filled(prop_rect, 2.0, Color32::from_rgb(252, 252, 255));
+                p.rect_stroke(prop_rect, 2.0, egui::Stroke::new(1.0_f32, sai_ui::border()));
+                p.text(
+                    Pos2::new(prop_rect.left() + 5.0, prop_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    mode,
+                    egui::FontId::proportional(11.0),
+                    sai_ui::ink(),
+                );
+                p.text(
+                    Pos2::new(prop_rect.right() - 5.0, prop_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{:.0}%", (self.doc.layer(path).map_or(1.0, |l| l.opacity) * 100.0)),
+                    egui::FontId::proportional(11.0),
+                    sai_ui::ink(),
+                );
+            } else {
+                p.text(
+                    Pos2::new(tx, rect.top() + 18.0),
+                    egui::Align2::LEFT_TOP,
+                    mode,
+                    egui::FontId::proportional(10.0),
+                    sai_ui::ink(),
+                );
+                p.text(
+                    Pos2::new(tx, rect.top() + 29.0),
+                    egui::Align2::LEFT_TOP,
+                    &opacity,
+                    egui::FontId::proportional(10.0),
+                    sai_ui::ink(),
+                );
+            }
             if has_style {
                 // у слоя есть стиль: «fx» справа внизу
                 p.text(rect.right_bottom() - Vec2::new(4.0, 3.0), egui::Align2::RIGHT_BOTTOM, "fx", egui::FontId::proportional(11.0), sai_ui::gray(80));
+            }
+            if selected {
+                let prop_resp = ui.interact(
+                    prop_rect,
+                    ui.id().with(("layer_prop", path.clone())),
+                    egui::Sense::click_and_drag(),
+                );
+                if prop_resp.drag_started() {
+                    if let Some(l) = self.doc.layer(path) {
+                        let x0 = prop_resp.interact_pointer_pos().map_or(prop_rect.center().x, |p| p.x);
+                        self.layer_prop_drag = Some((path.clone(), l.opacity, x0));
+                    }
+                }
+                if prop_resp.dragged() {
+                    if let Some((drag_path, base, x0)) = self.layer_prop_drag.clone() {
+                        if drag_path == *path {
+                            let x = prop_resp.interact_pointer_pos().map_or(x0, |p| p.x);
+                            let next = (base + (x - x0) / prop_rect.width().max(1.0)).clamp(0.0, 1.0);
+                            if let Some(l) = self.doc.layer_mut(path) {
+                                if (l.opacity - next).abs() > 1e-4 {
+                                    l.opacity = next;
+                                    *changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if prop_resp.drag_stopped() {
+                    self.layer_prop_drag = None;
+                }
+                let popup = ui.make_persistent_id(("layer_mode", path.clone()));
+                if prop_resp.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(popup));
+                }
+                egui::popup_below_widget(ui, popup, &prop_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                    ui.set_min_width(150.0);
+                    let Some(layer) = self.doc.layer_mut(path) else { return };
+                    let current = layer.mode;
+                    for (mode, name) in MODES {
+                        if ui.selectable_label(current == mode, tr(name)).clicked() {
+                            layer.mode = mode;
+                            *changed = true;
+                            ui.close_menu();
+                        }
+                    }
+                });
             }
             if response.clicked() {
                 let at = response.interact_pointer_pos().unwrap_or_default();
@@ -10364,7 +10530,7 @@ app.open_canvas_dialog(d == "resolution")
             }
             if response.drag_started() {
                 let at = response.interact_pointer_pos().unwrap_or_default();
-                if !eye.contains(at) {
+                if !eye.contains(at) && !(selected && prop_rect.contains(at)) {
                     self.layer_drag = Some(LayerDrag { path: path.clone(), width: rect.width() });
                 }
             }
@@ -10379,9 +10545,16 @@ app.open_canvas_dialog(d == "resolution")
             if response.double_clicked() && is_folder {
                 open = !open;
                 ui.data_mut(|d| d.insert_persisted(fid, open));
-            } else if response.double_clicked() && self.opts.dbl_props {
-                // двойной щелчок по слою — «Свойства слоя» (имя), как в SAI
-                self.layer_props = self.doc.layer(path).map(|l| (path.clone(), l.name.clone()));
+            } else if response.double_clicked() {
+                let at = response.interact_pointer_pos().unwrap_or_default();
+                if is_adjust && layer_thumb.contains(at) {
+                    // двойной щелчок по миниатюре слоя коррекции — его параметры
+                    self.selected = path.clone();
+                    self.show_style = true;
+                } else if self.opts.dbl_props {
+                    // двойной щелчок по остальному — «Свойства слоя» (имя), как в SAI
+                    self.layer_props = self.doc.layer(path).map(|l| (path.clone(), l.name.clone()));
+                }
             }
             if is_folder && open {
                 self.layer_rows(ui, path, depth + 1, changed);
@@ -10561,39 +10734,13 @@ app.open_canvas_dialog(d == "resolution")
         if !layers {
             return;
         }
-        if sai_ui::section(ui, "sec_effect", tr("Эффекты слоя")) {
-            changed |= self.effect_panel(ui, lw_fx);
-        }
+        changed |= self.effect_panel(ui, lw_fx);
         if sai_ui::section(ui, "sec_paper", tr("Текстура")) {
             changed |= self.paper_panel(ui, lw_fx);
         }
-        let lw2 = sai_ui::label_w(ui, 46.0, &[tr("Режим"), tr("Непроз."), tr("Замок")]);
-        let w2 = ui.available_width() - lw2 - 8.0;
+        let lw2 = sai_ui::label_w(ui, 46.0, &[tr("Замок")]);
         let path = self.selected.clone();
         if let Some(layer) = self.doc.layer_mut(&path) {
-            let current = MODES
-                .iter()
-                .find(|(m, _)| *m == layer.mode)
-                .map_or(tr("Обычный"), |(_, n)| tr(n));
-            sai_ui::row(ui, tr("Режим"), lw2, true, |ui| {
-                egui::ComboBox::from_id_salt("mode")
-                    .selected_text(current)
-                    .width(w2 - 4.0)
-                    .height(420.0)
-                    .show_ui(ui, |ui| {
-                        for (mode, name) in MODES {
-                            changed |= ui.selectable_value(&mut layer.mode, mode, tr(name)).changed();
-                        }
-                    });
-            });
-            sai_ui::row(ui, tr("Непроз."), lw2, true, |ui| {
-                let mut v = layer.opacity * 100.0;
-                let text = format!("{:.0}%", v);
-                if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w2, true).changed() {
-                    layer.opacity = v.round() / 100.0;
-                    changed = true;
-                }
-            });
             sai_ui::row(ui, tr("Замок"), lw2, true, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if sai_ui::icon_button(
@@ -13220,7 +13367,7 @@ impl PaintApp {
         if self.show_save_as {
             let mut open = true;
             egui::Window::new(tr("Сохранить как")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(tr("Путь к файлу .sai2:"));
+                ui.label(tr("Путь к файлу проекта:"));
                 ui.add(egui::TextEdit::singleline(&mut self.save_path).desired_width(460.0));
                 if self.had_vectors {
                     ui.colored_label(egui::Color32::from_rgb(170, 60, 20), tr("В открытом файле есть слои контура или фигур: их кривые пока сохраняются\nрастром. Поэтому предложен новый файл — исходный останется нетронутым."));
@@ -13232,7 +13379,7 @@ impl PaintApp {
                 }
                 ui.horizontal(|ui| {
                     if ui.button(if exists { tr("Заменить") } else { tr("Сохранить") }).clicked() && !self.save_path.trim().is_empty() {
-                        let ext = layered_ext(&path).unwrap_or("sai2");
+                        let ext = layered_ext(&path).unwrap_or_else(|| default_doc_ext(&self.doc));
                         self.save_to(path.with_extension(ext));
                         self.show_save_as = false;
                     }
@@ -13621,7 +13768,6 @@ impl PaintApp {
                 }
             }).response.on_hover_text(tr("Слабее — перо не рисует (защита от случайных касаний); нажим отсчитывается от этого порога"));
             ui.checkbox(&mut o.wintab, tr("Windows: перо через WinTab (нужен перезапуск)")).on_hover_text(tr("WinTab даёт нажим, наклон и поворот пера, если драйвер планшета его поддерживает; выключено или без WinTab — Windows Ink"));
-            ui.checkbox(&mut o.renderer_wgpu, tr("Отрисовка через Vulkan / DirectX 12 (нужен перезапуск)")).on_hover_text(tr("Окно программы рисует wgpu вместо OpenGL; если не запустится — программа вернётся к OpenGL. Если видеодрайвер сбоит в OpenGL, попробуйте этот способ"));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ok = ui.button("OK").clicked();
@@ -14061,6 +14207,10 @@ impl eframe::App for PaintApp {
 
     /// Для проверок: `PAINT_EXPORT_ON_EXIT=файл.png` — сохранить холст и вывести сводку по перу.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // штатный выход: метка «wgpu проверяется» больше не нужна
+        if let Some(d) = settings::dir() {
+            let _ = std::fs::remove_file(d.join("wgpu-starting"));
+        }
         self.save_settings();
         self.stop_recording();
         for t in self.tabs.iter_mut().flatten() {
@@ -14174,6 +14324,12 @@ impl eframe::App for PaintApp {
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
             gpu_wet::set_current(&rs.device, &rs.queue);
+        } else if gpu_filter::current().is_none() || gpu_wet::current().is_none() {
+            // окно рисуется через glow: вычисления всё равно должны получить wgpu-устройство
+            if let Some((device, queue)) = gpu_device::device() {
+                gpu_filter::set_current(&device, &queue);
+                gpu_wet::set_current(&device, &queue);
+            }
         }
         // готовый предпросмотр влажного края с видеокарты (считался в прошлом кадре)
         if let Some(g) = gpu_wet::current() {
@@ -14991,52 +15147,52 @@ fn main() -> eframe::Result {
         .or_else(|| settings::Settings::load().str("lang").map(str::to_string))
         .unwrap_or_else(|| i18n::system().to_string());
     i18n::set(&lang);
-    // отрисовка: wgpu (по умолчанию) — Vulkan, DirectX 12, Metal — или OpenGL; выбор в настройках,
-    // ключ renderer_v2: старый renderer записан «glow» у всех, кто ничего не выбирал;
-    // `PAINT_RENDERER=wgpu|glow` — для проверок. wgpu не поднялся — запуск заново через OpenGL.
-    use settings::SettingsFile;
+    // Окно по умолчанию рисует wgpu (Metal / Vulkan / DirectX 12). OpenGL — только запасной
+    // вариант: его включаем, если wgpu не смог запуститься, и больше по умолчанию не трогаем.
+    // `PAINT_RENDERER=glow` — принудительно для проверки запасного пути.
     let forced = std::env::var("PAINT_RENDERER").ok();
-    let wanted = forced.clone().or_else(|| settings::Settings::load().str("renderer_v2").map(str::to_string)).unwrap_or_else(|| "wgpu".to_string());
-    // Метка на время первых кадров: если wgpu уронит программу при запуске, следующий запуск
-    // увидит метку и вернётся к OpenGL — иначе галочку было бы негде снять.
-    let marker = settings::dir().filter(|_| forced.is_none()).map(|d| d.join("wgpu-starting"));
-    let back_to_opengl = || {
-        let mut s = settings::Settings::load();
-        s.set("renderer_v2", "glow");
-        s.save();
-    };
-    if wanted == "wgpu" {
-        if marker.as_ref().is_some_and(|m| m.exists()) {
-            eprintln!("прошлый запуск через wgpu не удался, отрисовка через OpenGL");
+    if forced.as_deref() == Some("glow") {
+        return run_with(eframe::Renderer::Glow, path);
+    }
+    // Метка на время первых кадров: если wgpu уронит программу, следующий запуск поднимется
+    // через OpenGL, а не будет падать снова.
+    let marker = settings::dir().map(|d| d.join("wgpu-starting"));
+    if marker.as_ref().is_some_and(|m| m.exists()) {
+        eprintln!("прошлый запуск через wgpu не удался, отрисовка через OpenGL");
+        if let Some(m) = &marker {
+            let _ = std::fs::remove_file(m);
+        }
+        return run_with(eframe::Renderer::Glow, path);
+    }
+    if let Some(m) = &marker {
+        let _ = std::fs::write(m, b"");
+    }
+    match run_with(eframe::Renderer::Wgpu, path.clone()) {
+        Ok(()) => {
             if let Some(m) = &marker {
                 let _ = std::fs::remove_file(m);
             }
-            back_to_opengl();
-        } else {
+            Ok(())
+        }
+        Err(e) => {
             if let Some(m) = &marker {
-                let _ = std::fs::write(m, b"");
+                let _ = std::fs::remove_file(m);
             }
-            match run_with(eframe::Renderer::Wgpu, path.clone()) {
-                Err(e) => {
-                    eprintln!("wgpu не запустился ({e}), отрисовка через OpenGL");
-                    if let Some(m) = &marker {
-                        let _ = std::fs::remove_file(m);
-                    }
-                    if forced.is_none() {
-                        back_to_opengl();
-                        // winit не создаёт цикл событий второй раз в одном процессе — новый запуск
-                        if let Ok(exe) = std::env::current_exe() {
-                            if std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn().is_ok() {
-                                return Ok(());
-                            }
-                        }
-                    }
+            eprintln!("wgpu не запустился ({e}), отрисовка через OpenGL");
+            // winit не создаёт цикл событий второй раз в одном процессе — запускаем себя заново
+            if let Ok(exe) = std::env::current_exe() {
+                let mut cmd = std::process::Command::new(exe);
+                if let Some(p) = &path {
+                    cmd.arg(p);
                 }
-                ok => return ok,
+                cmd.env("PAINT_RENDERER", "glow");
+                if cmd.spawn().is_ok() {
+                    return Ok(());
+                }
             }
+            Err(e)
         }
     }
-    run_with(eframe::Renderer::Glow, path)
 }
 
 fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result<()> {
@@ -15049,6 +15205,12 @@ fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result
         // без настроек — файл во временной папке, чтобы прогоны проверок не трогали папку eframe
         persistence_path: Some(settings::dir().unwrap_or_else(std::env::temp_dir).join(if settings::dir().is_some() { "window.ron" } else { "grazysai-test-window.ron" })),
         renderer,
+        // Для wgpu — только настоящие GPU-бэкенды (Metal / Vulkan / DirectX 12); GL в список
+        // не входит. В запасном glow-режиме поле не используется.
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            supported_backends: eframe::wgpu::Backends::PRIMARY,
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native(

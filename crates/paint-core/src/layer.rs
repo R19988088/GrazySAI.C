@@ -76,6 +76,9 @@ pub struct Layer {
     pub styles: Option<Box<crate::style::Styles>>,
     /// Слой коррекции: вместо пикселей — коррекция цвета всего, что ниже (`adjust.rs`).
     pub adjust: Option<crate::adjust::Adjust>,
+    /// Исходный JSON слоя C3 (`.sssp`): виды коррекции, которых у нас ещё нет, и прочие поля
+    /// C3 сохраняются как были и пишутся обратно при сохранении в `.sssp`.
+    pub sssp_meta: Option<String>,
     /// Папка анимации: метки кадров с cel (`anim.rs`).
     pub anim: Option<Box<crate::anim::AnimTrack>>,
     /// Марионетка: исходник и булавки; пиксели слоя — её кадр (`puppet.rs`).
@@ -147,6 +150,7 @@ impl Layer {
             effect: None,
             styles: None,
             adjust: None,
+            sssp_meta: None,
             anim: None,
             puppet: None,
             mask: None,

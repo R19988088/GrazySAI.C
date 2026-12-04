@@ -685,6 +685,27 @@ fn encode_intg_reference(rgba: &[u8], w: usize, h: usize, planes: usize) -> Vec<
     }
 
     #[test]
+    fn new_adjustments_roundtrip_through_sai2_recovery() {
+        use paint_core::adjust::{Adjust, CmykScreen, Halftone, HalftoneShape, LineArt, LineArtBlend};
+        let path = std::env::temp_dir().join(format!("grazysai-adjust-recovery-{}.sai2", std::process::id()));
+        let mut doc = Document::new(32, 32);
+        doc.layers.clear();
+        let mut cmyk = Layer::new("CMYK");
+        cmyk.adjust = Some(Adjust::CmykScreenPrint(CmykScreen { dot_size: 9.0, angle: 48.0, cyan: -4.0, magenta: -73.0, yellow: -74.0, black: -80.0 }));
+        let mut line = Layer::new("Line Art");
+        line.adjust = Some(Adjust::LineArt(LineArt { intensity: 111.0, sharpness: 22.0, thickness: 7.0, shadows: 33.0, midtones: 44.0, highlights: 55.0, color: [12, 34, 56], blend: LineArtBlend::Screen }));
+        let mut dots = Layer::new("Halftone");
+        dots.adjust = Some(Adjust::Halftone(Halftone { size: 7.5, angle: 33.0, density: 44.0, contrast: 55.0, brightness: 66.0, jitter: 77.0, white: 88.0, black: 99.0, shape: HalftoneShape::Cross, color: true, preserve_white: true }));
+        doc.layers.extend([cmyk.clone(), line.clone(), dots.clone()]);
+        save(&doc, &path).unwrap();
+        let loaded = crate::sai2_doc::load(&path).unwrap();
+        for (i, want) in [&cmyk, &line, &dots].into_iter().enumerate() {
+            assert_eq!(loaded.document.layers[i].adjust.as_ref(), want.adjust.as_ref(), "layer {i}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn banded_flat_blocks_match_the_whole_picture() {
         // 700×600: три полосы intg, миниатюра в 2 раза; с фоном и без
         for opaque in [true, false] {

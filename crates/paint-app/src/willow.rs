@@ -2,7 +2,7 @@
 
 use crate::gpu_filter;
 use crate::gpu_willow;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_any};
 use eframe::egui::{self, Color32, Pos2, Vec2};
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::{PaintApp, Tool};
@@ -17,6 +17,14 @@ const WILLOW_CLEAN_DISTANCE: f32 = 0.75;
 /// C3's `webUILassoFillJitteredColor`: hue ±180°, saturation ±45 and value ±35 (of 255),
 /// scaled by the jitter strength. One colour per stroke, resolved at the press.
 static NEXT_WILLOW_SEED: AtomicU64 = AtomicU64::new(1);
+
+/// Ошибки gpu_willow — русские ключи переводов; динамическую причину подставляем в шаблон.
+fn status_text(error: &str) -> String {
+    if let Some(rest) = error.strip_prefix("Листок недоступен: ") {
+        return tr("Листок недоступен: {e}").replace("{e}", rest);
+    }
+    tr_any(error)
+}
 
 impl PaintApp {
     /// Полный сброс видеопамяти листка. Нужен после очистки/отмены/смены документа:
@@ -63,7 +71,7 @@ impl PaintApp {
                 true
             }
             Err(e) => {
-                self.status = e;
+                self.status = status_text(&e);
                 false
             }
         }
@@ -211,7 +219,7 @@ impl PaintApp {
                 self.dirty = true;
                 self.thumbs.clear();
             }
-            Err(e) => self.status = e,
+            Err(e) => self.status = status_text(&e),
         }
     }
 

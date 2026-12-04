@@ -1775,6 +1775,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzfse_rust"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5edeac3ec657925dececc672bdd58fa2212291886ddcb3e08aa46924c78340c6"
+
+[[package]]
 name = "malloc_buf"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2403,12 +2409,15 @@ name = "paint-formats"
 version = "1.4.6"
 dependencies = [
  "ab_glyph",
+ "base64 0.22.1",
  "gif",
+ "lzfse_rust",
  "miniz_oxide 0.8.9",
  "paint-core",
  "png 0.17.16",
  "resvg",
  "rusqlite",
+ "serde_json",
  "ttf-parser",
  "zip",
 ]

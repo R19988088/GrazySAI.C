@@ -2,7 +2,7 @@
 
 use crate::gpu_filter;
 use crate::gpu_liquify;
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, tr_any, trf};
 use eframe::egui::{self, Vec2};
 use crate::{PaintApp, Tool};
 use paint_core::tile::ColorMap;
@@ -68,6 +68,15 @@ fn targets(doc: &paint_core::Document, selected: &[usize], target: u8) -> Result
     }
 }
 
+/// Ошибки gpu_liquify приходят строками на русском (они же ключи переводов).
+/// Для строки с динамической причиной переводим шаблон и подставляем причину.
+fn status_text(error: &str) -> String {
+    if let Some(rest) = error.strip_prefix("Пластика недоступна: ") {
+        return tr("Пластика недоступна: {e}").replace("{e}", rest);
+    }
+    tr_any(error)
+}
+
 impl PaintApp {
     /// Начать сессию: все плитки целевых слоёв уходят в видеопамять.
     pub(crate) fn liquify_begin(&mut self) -> bool {
@@ -81,7 +90,7 @@ impl PaintApp {
         let layers = match targets(&self.doc, &self.selected, self.liquify_target) {
             Ok(v) => v,
             Err(e) => {
-                self.status = e;
+                self.status = status_text(&e);
                 return false;
             }
         };
@@ -92,7 +101,7 @@ impl PaintApp {
                 true
             }
             Err(e) => {
-                self.status = e;
+                self.status = status_text(&e);
                 false
             }
         }
@@ -187,7 +196,7 @@ impl PaintApp {
                 match session.step(&mut self.doc, center, delta, radius, hardness, strength, self.liquify_mode) {
                     Ok(list) => changed.extend(list),
                     Err(e) => {
-                        self.status = e;
+                        self.status = status_text(&e);
                         break;
                     }
                 }

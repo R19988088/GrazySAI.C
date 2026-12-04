@@ -155,6 +155,9 @@ pub struct Document {
     pub resolution: u32,
     /// Выделение; пустое — рисовать можно везде.
     pub selection: Selection,
+    /// Корень JSON проекта C3 (`.sssp`) без списка слоёв: бумага холста и прочие поля
+    /// сохраняются и пишутся обратно при сохранении в `.sssp`.
+    pub sssp_root: Option<String>,
     undo: Vec<HistoryEntry>,
     /// Сколько шагов записано в историю с начала (метки автодействий).
     pushes: u64,
@@ -177,6 +180,7 @@ impl Document {
             timeline: Default::default(),
             resolution: (96.0f64 / 2.54 * 65536.0).round() as u32,
             selection: Selection::default(),
+            sssp_root: None,
             undo: Vec::new(),
             pushes: 0,
             redo: Vec::new(),
@@ -198,6 +202,7 @@ impl Document {
             timeline: self.timeline.clone(),
             resolution: self.resolution,
             selection: self.selection.clone(),
+            sssp_root: self.sssp_root.clone(),
             undo: Vec::new(),
             pushes: 0,
             redo: Vec::new(),
@@ -1837,12 +1842,18 @@ impl Document {
         let cx = Rcx { frame: Some(frame), ..self.rcx() };
         let (w, h) = (self.width as i32, self.height as i32);
         let bg = self.background_f32();
+        let isolate_adjust = self.has_adjust();
+        let paper = self.paper_backdrop();
+        let render_bg = paper.unwrap_or(if isolate_adjust { [0.0; 4] } else { bg });
         // размер — в usize: w·h·4 в i32 переполнялся уже на холсте 23170×23170
         let mut out = vec![0u8; w as usize * h as usize * 4];
         for ty in 0..(h + TILE - 1) / TILE {
             for tx in 0..(w + TILE - 1) / TILE {
-                let mut buf = vec![bg; TILE_LEN];
+                let mut buf = vec![render_bg; TILE_LEN];
                 render_group(&self.layers, (tx, ty), &mut buf, &cx);
+                if isolate_adjust {
+                    composite_background(&mut buf, paper.unwrap_or(bg));
+                }
                 for y in 0..TILE {
                     let py = ty * TILE + y;
                     if py >= h {
@@ -1871,6 +1882,30 @@ impl Document {
             Some(c) => [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0],
             None => [0.0; 4],
         }
+    }
+
+    /// Есть ли в стопке слой коррекции. Коррекция должна видеть только рисунок слоёв,
+    /// а не фон холста или шашку прозрачности: иначе CMYK/сетка печатают сам фон.
+    fn has_adjust(&self) -> bool {
+        fn walk(layers: &[Layer]) -> bool {
+            layers.iter().any(|l| l.adjust.is_some() || l.children.as_deref().is_some_and(walk))
+        }
+        walk(&self.layers)
+    }
+
+    /// Печатная коррекция (CMYK или «网点») кладёт краску на бумагу, а не на шашку
+    /// прозрачности. На прозрачном холсте бумага белая; на цветном — цвет холста.
+    fn paper_backdrop(&self) -> Option<[f32; 4]> {
+        fn walk(layers: &[Layer]) -> bool {
+            layers.iter().any(|l| {
+                matches!(l.adjust, Some(crate::adjust::Adjust::CmykScreenPrint(_) | crate::adjust::Adjust::Halftone(_)))
+                    || l.children.as_deref().is_some_and(walk)
+            })
+        }
+        if !walk(&self.layers) {
+            return None;
+        }
+        Some(if self.background.is_some() { self.background_f32() } else { [1.0, 1.0, 1.0, 1.0] })
     }
 
     /// Для сведения на видеокарте: фон и слои снизу вверх со своими номером режима
@@ -1911,14 +1946,33 @@ impl Document {
     /// Сведённая плитка для показа: RGBA по 8 бит, 64×64.
     pub fn render_tile(&self, key: Key) -> Vec<u8> {
         let cx = self.rcx_display();
-        let mut buf = vec![self.background_f32(); TILE_LEN];
-        if self.background.is_none() {
-            // прозрачный холст на экране — шашкой или цветом, как выбрано в «Фоне холста»
-            for (i, b) in buf.iter_mut().enumerate() {
-                *b = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+        let isolate_adjust = self.has_adjust();
+        let paper = self.paper_backdrop();
+        let mut buf = if isolate_adjust {
+            vec![paper.unwrap_or([0.0; 4]); TILE_LEN]
+        } else {
+            let mut buf = vec![self.background_f32(); TILE_LEN];
+            if self.background.is_none() {
+                // прозрачный холст на экране — шашкой или цветом, как выбрано в «Фоне холста»
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+                }
+            }
+            buf
+        };
+        render_group_over(&self.layers, key, &mut buf, &cx, self.live_over.as_ref());
+        if isolate_adjust {
+            // Коррекция уже применена к рисунку; бумага ложится под него и не печатается.
+            match paper {
+                Some(paper) => composite_background(&mut buf, paper),
+                None => {
+                    for (i, b) in buf.iter_mut().enumerate() {
+                        let bg = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+                        composite_background(std::slice::from_mut(b), bg);
+                    }
+                }
             }
         }
-        render_group_over(&self.layers, key, &mut buf, &cx, self.live_over.as_ref());
         let mut out = vec![0u8; TILE_LEN * 4];
         for (px, o) in buf.iter().zip(out.as_chunks_mut::<4>().0) {
             *o = to_rgba8(from_f32(*px));
@@ -1978,6 +2032,9 @@ impl Document {
         let rows = (h + TILE - 1) / TILE;
         let cols = (w + TILE - 1) / TILE;
         let row_bytes = w as usize * 4 * TILE as usize;
+        let isolate_adjust = self.has_adjust();
+        let paper = self.paper_backdrop();
+        let render_bg = paper.unwrap_or(if isolate_adjust { [0.0; 4] } else { bg });
         // полосы по высоте плитки — каждая в своём потоке
         let threads = crate::threads();
         let next = std::sync::atomic::AtomicI32::new(0);
@@ -1985,7 +2042,7 @@ impl Document {
         std::thread::scope(|scope| {
             for _ in 0..threads.min(rows.max(1) as usize) {
                 scope.spawn(|| {
-                    let mut buf = vec![bg; TILE_LEN];
+                    let mut buf = vec![render_bg; TILE_LEN];
                     loop {
                         let ty = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if ty >= rows {
@@ -1993,8 +2050,11 @@ impl Document {
                         }
                         let mut strip = strips[ty as usize].lock().unwrap();
                         for tx in 0..cols {
-                            buf.fill(bg);
+                            buf.fill(render_bg);
                             render_group(&self.layers, (tx, y0 / TILE + ty), &mut buf, &self.rcx());
+                            if isolate_adjust {
+                                composite_background(&mut buf, paper.unwrap_or(bg));
+                            }
                             for y in 0..TILE {
                                 if ty * TILE + y >= h {
                                     break;
@@ -2111,6 +2171,8 @@ pub fn style_ring(layers: &[Layer]) -> i32 {
 /// непрозрачностью слоя, альфа прежняя.
 fn adjust_into(layer: &Layer, a: &crate::adjust::Adjust, key: Key, buf: &mut [[f32; 4]]) {
     let mask = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
+    let x0 = key.0 * TILE;
+    let y0 = key.1 * TILE;
     for (i, b) in buf.iter_mut().enumerate() {
         if b[3] <= 0.0 {
             continue;
@@ -2120,7 +2182,79 @@ fn adjust_into(layer: &Layer, a: &crate::adjust::Adjust, key: Key, buf: &mut [[f
             continue;
         }
         let al = b[3];
-        let adj = crate::pixel::to_f32(a.apply(crate::pixel::from_f32(*b)));
+        let x = x0 + i as i32 % TILE;
+        let y = y0 + i as i32 / TILE;
+        let adj = crate::pixel::to_f32(a.apply_at(crate::pixel::from_f32(*b), x, y));
+        let opaque = [b[0] / al, b[1] / al, b[2] / al, 1.0];
+        let top = [adj[0] / al, adj[1] / al, adj[2] / al, 1.0];
+        let mixed = composite(layer.mode, opaque, top, k);
+        *b = [mixed[0] * al, mixed[1] * al, mixed[2] * al, al];
+    }
+}
+
+/// «线条强化»: поле края считается по рисунку под слоем с запасом в 10 px, поэтому
+/// линии не рвутся на стыках плиток. Соседние плитки рисуются тем же стеком ниже
+/// слоя; для обычной папки базой служит её фон, для сквозной — то, что уже под папкой.
+#[allow(clippy::too_many_arguments)]
+fn line_art_into(
+    layer: &Layer,
+    la: &crate::adjust::LineArt,
+    layers: &[Layer],
+    index: usize,
+    key: Key,
+    buf: &mut [[f32; 4]],
+    cx: &Rcx,
+    over: Option<&LiveOver>,
+    base: &[[f32; 4]],
+) {
+    const PAD: usize = 10;
+    const PW: usize = TILE as usize + PAD * 2;
+    let mut padded = vec![[0.0f32; 4]; PW * PW];
+    // центральная плитка уже сведена в `buf`
+    for y in 0..TILE as usize {
+        for x in 0..TILE as usize {
+            padded[(y + PAD) * PW + x + PAD] = buf[y * TILE as usize + x];
+        }
+    }
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nk = (key.0 + dx, key.1 + dy);
+            let mut nb = base.to_vec();
+            render_group_over_base(&layers[..index], nk, &mut nb, cx, over, base);
+            let ox = (dx * TILE as i32) as isize;
+            let oy = (dy * TILE as i32) as isize;
+            for py in 0..PW {
+                let sy = py as isize - PAD as isize - oy;
+                if !(0..TILE as isize).contains(&sy) {
+                    continue;
+                }
+                for px in 0..PW {
+                    let sx = px as isize - PAD as isize - ox;
+                    if !(0..TILE as isize).contains(&sx) {
+                        continue;
+                    }
+                    padded[py * PW + px] = nb[sy as usize * TILE as usize + sx as usize];
+                }
+            }
+        }
+    }
+    let field = crate::adjust_fx::line_art_field(&padded, PW, PW, PAD, PAD, TILE as usize, TILE as usize, la.thickness);
+    let mask = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
+    let mut adjusted = buf.to_vec();
+    crate::adjust_fx::line_art_apply(&mut adjusted, &field, la);
+    for (i, b) in buf.iter_mut().enumerate() {
+        if b[3] <= 0.0 {
+            continue;
+        }
+        let k = mask.map_or(1.0, |t| 1.0 - t.0[i].min(0x4000) as f32 / 16384.0) * layer.opacity;
+        if k <= 0.0 {
+            continue;
+        }
+        let al = b[3];
+        let adj = adjusted[i];
         let opaque = [b[0] / al, b[1] / al, b[2] / al, 1.0];
         let top = [adj[0] / al, adj[1] / al, adj[2] / al, 1.0];
         let mixed = composite(layer.mode, opaque, top, k);
@@ -2255,29 +2389,54 @@ fn color_as_mask(c: &ColorMap) -> MaskMap {
 
 /// Сведение группы слоёв в буфер плитки; `over` — плитки-заместители незавершённого штриха
 /// с «влажным краем» (для показа, не для сохранения).
+/// Накладывает однотонный фон под уже сведённые слои (фон не должен проходить через
+/// корректирующие слои, поэтому его кладут после них).
+fn composite_background(buf: &mut [[f32; 4]], bg: [f32; 4]) {
+    if bg[3] <= 0.0 {
+        return;
+    }
+    for p in buf.iter_mut() {
+        let a = p[3];
+        *p = [p[0] + bg[0] * (1.0 - a), p[1] + bg[1] * (1.0 - a), p[2] + bg[2] * (1.0 - a), a + bg[3] * (1.0 - a)];
+    }
+}
+
 fn render_group_over(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: &Rcx, over: Option<&LiveOver>) {
+    let base = backdrop.to_vec();
+    render_group_over_base(layers, key, backdrop, cx, over, &base)
+}
+
+fn render_group_over_base(
+    layers: &[Layer],
+    key: Key,
+    backdrop: &mut [[f32; 4]],
+    cx: &Rcx,
+    over: Option<&LiveOver>,
+    base: &[[f32; 4]],
+) {
     let mut i = 0;
     while i < layers.len() {
-        let base = &layers[i];
+        let base_layer = &layers[i];
+        let base_index = i;
         // Слои с обтравкой, лежащие сразу над этим, привязаны к нему.
         let mut end = i + 1;
-        if !base.clipping {
+        if !base_layer.clipping {
             while end < layers.len() && layers[end].clipping {
                 end += 1;
             }
         }
         let clips = &layers[i + 1..end];
         i = end;
-        if !base.visible || base.opacity <= 0.0 {
+        if !base_layer.visible || base_layer.opacity <= 0.0 {
             continue;
         }
-        if base.children.is_some() && base.pass_through && clips.is_empty() {
-            if !touches(base, key) {
+        if base_layer.children.is_some() && base_layer.pass_through && clips.is_empty() {
+            if !touches(base_layer, key) {
                 continue;
             }
             let mut inner = backdrop.to_vec();
-            render_group_over(base.children.as_deref().unwrap_or(&[]), key, &mut inner, cx, over);
-            let k = base.opacity.clamp(0.0, 1.0);
+            render_group_over(base_layer.children.as_deref().unwrap_or(&[]), key, &mut inner, cx, over);
+            let k = base_layer.opacity.clamp(0.0, 1.0);
             for (dst, src) in backdrop.iter_mut().zip(inner.iter()) {
                 for c in 0..4 {
                     dst[c] += (src[c] - dst[c]) * k;
@@ -2285,22 +2444,26 @@ fn render_group_over(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: 
             }
             continue;
         }
-        if let (Some(a), None) = (&base.adjust, &base.children) {
-            adjust_into(base, a, key, backdrop);
+        if let (Some(a), None) = (&base_layer.adjust, &base_layer.children) {
+            if let crate::adjust::Adjust::LineArt(la) = a {
+                line_art_into(base_layer, la, layers, base_index, key, backdrop, cx, over, base);
+            } else {
+                adjust_into(base_layer, a, key, backdrop);
+            }
             continue;
         }
         // обычный слой без маски, эффекта, бумаги, стиля и прикреплённых — прямо из плитки,
         // без промежуточного буфера (самый частый случай: на 4K с десятками слоёв — основное время)
-        if clips.is_empty() && base.children.is_none() && base.mask.is_none() && base.effect.is_none() && base.paper.is_none() && base.styles.is_none() {
-            let tile = match over.filter(|o| o.uid == base.uid).and_then(|o| o.tiles.get(&key)) {
+        if clips.is_empty() && base_layer.children.is_none() && base_layer.mask.is_none() && base_layer.effect.is_none() && base_layer.paper.is_none() && base_layer.styles.is_none() {
+            let tile = match over.filter(|o| o.uid == base_layer.uid).and_then(|o| o.tiles.get(&key)) {
                 Some(t) => t,
                 None => {
-                    let Some(t) = base.pixels.tiles.get(&key) else { continue };
+                    let Some(t) = base_layer.pixels.tiles.get(&key) else { continue };
                     t
                 }
             };
-            let op = base.opacity;
-            if base.mode == crate::blend::BlendMode::Normal {
+            let op = base_layer.opacity;
+            if base_layer.mode == crate::blend::BlendMode::Normal {
                 for (dst, p) in backdrop.iter_mut().zip(tile.0.iter()) {
                     if p[3] == 0 {
                         continue;
@@ -2313,18 +2476,18 @@ fn render_group_over(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: 
             } else {
                 for (dst, p) in backdrop.iter_mut().zip(tile.0.iter()) {
                     if p[3] != 0 {
-                        *dst = composite(base.mode, *dst, to_f32(*p), op);
+                        *dst = composite(base_layer.mode, *dst, to_f32(*p), op);
                     }
                 }
             }
             continue;
         }
-        let src = layer_source(base, key, cx).or_else(|| styled_near(base, key).then(|| vec![[0.0f32; 4]; TILE_LEN]));
+        let src = layer_source(base_layer, key, cx).or_else(|| styled_near(base_layer, key).then(|| vec![[0.0f32; 4]; TILE_LEN]));
         let Some(mut src) = src else { continue };
         // эффект и бумага — до прикреплённых слоёв (бумага сверена со сведённой картинкой образца)
-        crate::effects::apply(base, key, &mut src, cx.size, cx.fx);
-        apply_paper(base, key, &mut src, cx.fx);
-        crate::style::overlay(base, &mut src);
+        crate::effects::apply(base_layer, key, &mut src, cx.size, cx.fx);
+        apply_paper(base_layer, key, &mut src, cx.fx);
+        crate::style::overlay(base_layer, &mut src);
         for clip in clips.iter().filter(|c| c.visible && c.opacity > 0.0) {
             if let (Some(a), None) = (&clip.adjust, &clip.children) {
                 // коррекция с обтравкой — только рисунок слоя под ней
@@ -2346,10 +2509,10 @@ fn render_group_over(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: 
             }
         }
         // обводка, тень, свечение — под рисунком вместе с прикреплёнными слоями
-        crate::style::outer(base, key, &mut src);
+        crate::style::outer(base_layer, key, &mut src);
         for (dst, s) in backdrop.iter_mut().zip(src.iter()) {
             if s[3] > 0.0 {
-                *dst = composite(base.mode, *dst, *s, base.opacity);
+                *dst = composite(base_layer.mode, *dst, *s, base_layer.opacity);
             }
         }
     }
@@ -2382,4 +2545,64 @@ pub(crate) fn blend_paint(px: Px, rgb: [u8; 3], m: u32, preserve: bool) -> Px {
         out[3] = (m + (px[3] as u32 * inv + ONE / 2) / ONE).min(ONE) as u16;
     }
     out
+}
+#[cfg(test)]
+mod smoke_tests {
+    use super::*;
+
+    #[test]
+    fn line_art_flatten_does_not_hang() {
+        let mut doc = Document::new(128, 96);
+        doc.layers.clear();
+        let mut base = Layer::new("base");
+        let mut px = vec![from_f32([0.5, 0.5, 0.5, 1.0]); 128 * 96];
+        for y in 0..96 {
+            for x in 64..128 {
+                px[y * 128 + x] = from_f32([0.02, 0.02, 0.02, 1.0]);
+            }
+        }
+        base.pixels.write_rect(0, 0, 128, 96, &px);
+        let mut la = Layer::new("line");
+        la.adjust = Some(crate::adjust::Adjust::LineArt(crate::adjust::LineArt::default()));
+        doc.layers.push(base);
+        doc.layers.push(la);
+        let rgba = doc.flatten();
+        assert_eq!(rgba.len(), 128 * 96 * 4);
+    }
+
+    #[test]
+    fn cmyk_adjustment_prints_on_white_paper_not_the_transparent_canvas() {
+        let mut doc = Document::new(64, 64);
+        doc.layers.clear();
+        doc.background = None;
+        let mut adj = Layer::new("CMYK");
+        adj.adjust = Some(crate::adjust::Adjust::CmykScreenPrint(crate::adjust::CmykScreen::default()));
+        doc.layers.push(adj);
+        let tile = doc.render_tile((0, 0));
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let i = (y * TILE + x) as usize;
+                assert_eq!(&tile[i * 4..i * 4 + 4], &[255, 255, 255, 255], "CMYK must lay white paper at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_print_adjustment_keeps_the_transparent_canvas() {
+        let mut doc = Document::new(64, 64);
+        doc.layers.clear();
+        doc.background = None;
+        let mut adj = Layer::new("Invert");
+        adj.adjust = Some(crate::adjust::Adjust::Invert);
+        doc.layers.push(adj);
+        let tile = doc.render_tile((0, 0));
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let i = (y * TILE + x) as usize;
+                let bg = doc.display_bg(x, y);
+                let expected = to_rgba8(from_f32(bg));
+                assert_eq!(&tile[i * 4..i * 4 + 4], &expected, "checkerboard at {x},{y} must stay untouched");
+            }
+        }
+    }
 }

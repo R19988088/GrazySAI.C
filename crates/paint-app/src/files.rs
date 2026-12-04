@@ -74,7 +74,7 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
         Ask::Open => (
             tr("Открыть"),
             vec![
-                (tr("Рисунки").to_string(), vec!["sai2", "psd", "psb", "ora", "png", "jpg", "jpeg", "bmp", "tga", "tif", "tiff", "webp", "qoi"]),
+                (tr("Рисунки").to_string(), vec!["sai2", "sssp", "psd", "psb", "ora", "png", "jpg", "jpeg", "bmp", "tga", "tif", "tiff", "webp", "qoi"]),
                 (tr("Модели 3D (glTF, VRM, OBJ, FBX, PMX, DAE)").to_string(), vec!["glb", "gltf", "vrm", "obj", "fbx", "pmx", "dae"] /* = paint_3d::MODEL_EXTS (Studio без paint-3d) */),
                 (tr("Палитры (GIMP, Krita)").to_string(), vec!["gpl", "kpl"]),
                 (tr("Кисти GrazySAI").to_string(), vec!["gsbrush", "gsbrushes"]),
@@ -116,7 +116,14 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
         ),
         Ask::SaveAs => (
             tr("Сохранить как"),
-            vec![("SAI 2 (.sai2)".to_string(), vec!["sai2"]), ("OpenRaster (.ora)".to_string(), vec!["ora"]), ("Photoshop (.psd)".to_string(), vec!["psd"]), ("Photoshop PSB (.psb)".to_string(), vec!["psb"])],
+            vec![
+                ("SAI 2 (.sai2)".to_string(), vec!["sai2"]),
+                ("Проект C3 (.sssp)".to_string(), vec!["sssp"]),
+                ("Photoshop (.psd)".to_string(), vec!["psd"]),
+                ("Photoshop PSB (.psb)".to_string(), vec!["psb"]),
+                ("OpenRaster (.ora)".to_string(), vec!["ora"]),
+                ("TIFF, сведённый (.tif)".to_string(), vec!["tif", "tiff"]),
+            ],
         ),
         Ask::Export(ext) => (
             tr("Экспорт"),

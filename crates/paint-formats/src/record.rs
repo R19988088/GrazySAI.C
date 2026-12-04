@@ -6,6 +6,7 @@
 //! слоёв со свойствами. Поэтому при выгрузке любой слой можно исключить, даже добавленный позже.
 //! **В записи есть все слои, в том числе скрываемые** — передавать нужно только выгрузку.
 
+use paint_core::adjust::Adjust;
 use paint_core::blend::BlendMode;
 use paint_core::document::Change;
 use paint_core::pixel::{from_rgba8, to_rgba8};
@@ -24,6 +25,8 @@ const CLEAR: u8 = b'C';
 const TILE_REC: u8 = b'T';
 const FRAME: u8 = b'F';
 const STOP: u8 = b'S';
+/// Необязательный хвост кадра: параметры слоёв коррекции. Старый читатель его пропускает.
+const ADJ_META: &[u8; 4] = b"ADJ1";
 /// Одна запись не больше этого (испорченный файл не займёт память без меры).
 const MAX_RECORD: usize = 64 << 20;
 
@@ -40,6 +43,8 @@ pub struct Node {
     pub pass_through: bool,
     pub opacity: u8,
     pub mode: u8,
+    /// Параметры слоя коррекции. В старых записях (`GSREC` без секции `ADJ1`) — `None`.
+    pub adjust: Option<Adjust>,
 }
 
 fn tree(layers: &[Layer], depth: u8, out: &mut Vec<Node>) {
@@ -54,6 +59,7 @@ fn tree(layers: &[Layer], depth: u8, out: &mut Vec<Node>) {
             pass_through: l.pass_through,
             opacity: (l.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
             mode: BlendMode::ALL.iter().position(|m| *m == l.mode).unwrap_or(0) as u8,
+            adjust: l.adjust.clone(),
         });
         if let Some(ch) = &l.children {
             tree(ch, depth.saturating_add(1), out);
@@ -200,7 +206,7 @@ impl Recorder {
                         let mut v = ms.to_le_bytes().to_vec();
                         v.extend(bg);
                         v.extend((nodes.len() as u32).to_le_bytes());
-                        for n in nodes {
+                        for n in &nodes {
                             v.extend(n.uid.to_le_bytes());
                             v.push(n.depth);
                             v.push(n.visible as u8 | (n.folder as u8) << 1 | (n.clipping as u8) << 2 | (n.pass_through as u8) << 3);
@@ -209,6 +215,18 @@ impl Recorder {
                             let name = n.name.as_bytes();
                             v.extend((name.len() as u16).to_le_bytes());
                             v.extend(name);
+                        }
+                        // Параметры коррекций — отдельным хвостом. Старые записи его не имеют,
+                        // поэтому чтение остаётся совместимым с прежними .gsrec.
+                        v.extend(ADJ_META);
+                        let adjusted: Vec<&Node> = nodes.iter().filter(|n| n.adjust.is_some()).collect();
+                        v.extend((adjusted.len() as u32).to_le_bytes());
+                        for n in adjusted {
+                            let text = n.adjust.as_ref().map(Adjust::to_text).unwrap_or_default();
+                            let body = text.as_bytes();
+                            v.extend(n.uid.to_le_bytes());
+                            v.extend((body.len() as u32).to_le_bytes());
+                            v.extend(body);
                         }
                         put(&mut w, FRAME, &v)?;
                         // кадр — конец шага: на диск, чтобы сбой программы не терял запись
@@ -432,8 +450,24 @@ fn parse(kind: u8, b: Vec<u8>) -> Option<Event> {
                     pass_through: flags & 8 != 0,
                     opacity,
                     mode,
+                    adjust: None,
                 });
                 p += 14 + nl;
+            }
+            if b.get(p..p + 4) == Some(ADJ_META.as_slice()) {
+                p += 4;
+                if let Some(count) = u32_at(p) {
+                    p += 4;
+                    for _ in 0..count.min(10_000) {
+                        let (Some(uid), Some(len)) = (u64_at(p), u32_at(p + 8)) else { break };
+                        let len = len as usize;
+                        let Some(text) = b.get(p + 12..p + 12 + len) else { break };
+                        if let Some(node) = nodes.iter_mut().find(|n| n.uid == uid) {
+                            node.adjust = Adjust::from_text(&String::from_utf8_lossy(text));
+                        }
+                        p += 12 + len;
+                    }
+                }
             }
             Event::Frame(ms, bg, nodes)
         }
@@ -530,6 +564,7 @@ fn build(nodes: &[Node], state: &mut HashMap<u64, ColorMap>, exclude: &HashSet<u
             l.visible = n.visible && !exclude.contains(&n.uid);
             l.opacity = n.opacity as f32 / 255.0;
             l.mode = BlendMode::ALL.get(n.mode as usize).copied().unwrap_or(BlendMode::Normal);
+            l.adjust = n.adjust.clone();
             l.clipping = n.clipping;
             l.pass_through = n.pass_through;
             if n.folder {
@@ -906,6 +941,29 @@ mod tests {
         let at = |y: usize| canvas[(y * 160 + 80) * 4];
         assert!(at(80) < 80, "обычный слой виден");
         assert!(at(20) > 200 && at(50) > 200, "опоры нет ни из первой, ни из второй части");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Слой коррекции должен попадать в запись процесса вместе со своими параметрами:
+    /// иначе после закрытия программы временный `.gsrec` показывает его как пустой слой.
+    #[test]
+    fn adjustment_parameters_survive_recording() {
+        use paint_core::adjust::{Adjust, CmykScreen};
+        let dir = std::env::temp_dir().join(format!("grazysai-reca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("a.gsrec");
+        let _ = std::fs::remove_file(&rec);
+        let mut doc = Document::new(32, 32);
+        doc.layers.clear();
+        let mut adj = Layer::new("CMYK");
+        adj.adjust = Some(Adjust::CmykScreenPrint(CmykScreen { dot_size: 9.0, angle: 48.0, cyan: -4.0, magenta: -73.0, yellow: -74.0, black: -80.0 }));
+        doc.layers.push(adj);
+        let mut r = Recorder::start(&rec, &mut doc).unwrap();
+        r.capture(&mut doc);
+        r.stop(&mut doc, false).unwrap();
+        let i = info(&rec).unwrap();
+        assert_eq!(i.last_nodes.len(), 1);
+        assert_eq!(i.last_nodes[0].adjust, doc.layers[0].adjust);
         std::fs::remove_dir_all(dir).ok();
     }
 

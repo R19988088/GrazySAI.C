@@ -1,0 +1,1226 @@
+//! `.sssp` — проект C3 (SSSP): контейнер SQLite или один файл JSON.
+//!
+//! Формат описан в `docs/custom/SSSP.md` C3 и повторяет `SSSPDocumentContainer.swift`:
+//! контейнер — таблицы `document`, `heads`, `metadata`, `tile_payloads`/`tile_refs`,
+//! `resource_payloads`/`resource_refs`, `previews`, `color_identity`; плитки 256×256,
+//! RGBA16Float с предумноженной альфой, 8 байт на точку, `raw` или `lzfse`.
+//! Одиночный файл — тот же JSON проекта (`formatName: "sssp"`), пиксели слоёв в
+//! `imageDataBase64` (PNG).
+//!
+//! Слои C3 лежат сверху вниз, у нас — снизу вверх: при чтении и записи порядок обращается.
+//! Стек коррекции C3 (несколько видов в одном слое) целиком сохраняется в `Layer::sssp_meta`,
+//! знакомые виды переводятся в `Adjust`, незнакомые остаются как есть — это задел под полные
+//! слои коррекции.
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use paint_core::adjust::{Adjust, CmykScreen, Halftone, HalftoneShape, LineArt, LineArtBlend, Stop};
+use paint_core::blend::BlendMode;
+use paint_core::document::Document;
+use paint_core::filters::{BrightnessContrast, HueSaturation, Levels};
+use paint_core::layer::Layer;
+use paint_core::pixel::{from_f32, from_rgba8, Px, ONE};
+use rusqlite::{params, Connection, OpenFlags};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+const APPLICATION_ID: u32 = 0x5353_5350;
+const SCHEMA_VERSION: i64 = 1;
+const SIGNATURE: &[u8] = b"SQLite format 3\0";
+const TILE_SIZE: u32 = 256;
+
+pub struct Loaded {
+    pub document: Document,
+    pub warnings: Vec<String>,
+    pub dpi: f32,
+}
+
+/// Похоже ли содержимое файла на контейнер SSSP.
+pub fn is_container(path: &Path) -> bool {
+    std::fs::read(path).map(|b| b.starts_with(SIGNATURE)).unwrap_or(false)
+}
+
+/// Прочитать `.sssp`: контейнер C3 или одиночный JSON.
+pub fn load(path: &Path) -> Res<Loaded> {
+    let bytes = std::fs::read(path)?;
+    if bytes.starts_with(SIGNATURE) {
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        let id: i64 = connection.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        if u32::try_from(id).unwrap_or(0) != APPLICATION_ID {
+            return Err("это не SSSP-контейнер".into());
+        }
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(format!("версия SSSP {version} не поддерживается").into());
+        }
+        let head = resolve_head(&connection)?;
+        let metadata = read_metadata(&connection, &head)?;
+        let tiles = read_tiles(&connection, &head)?;
+        build(metadata, Some((&connection, &tiles)))
+    } else {
+        let metadata: Value = serde_json::from_slice(&bytes)?;
+        if metadata.get("formatName").and_then(Value::as_str) != Some("sssp") {
+            return Err("в JSON нет formatName = sssp".into());
+        }
+        build(metadata, None)
+    }
+}
+
+fn resolve_head(connection: &Connection) -> Res<String> {
+    let mut statement = connection.prepare("SELECT kind FROM heads")?;
+    let mut rows = statement.query([])?;
+    let mut kinds = Vec::new();
+    while let Some(row) = rows.next()? {
+        kinds.push(row.get::<_, String>(0)?);
+    }
+    if kinds.iter().any(|k| k == "manual") {
+        return Ok("manual".into());
+    }
+    if kinds.iter().any(|k| k == "automatic") {
+        return Ok("automatic".into());
+    }
+    Err("в контейнере нет ни одного сохранения".into())
+}
+
+/// Собрать JSON проекта из строк `metadata`; ресурсы `$ssspResource` вставляются base64.
+fn read_metadata(connection: &Connection, head: &str) -> Res<Value> {
+    let mut root = Map::new();
+    let mut layers: BTreeMap<String, Value> = BTreeMap::new();
+    let mut groups: BTreeMap<String, Value> = BTreeMap::new();
+    let mut layouts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    {
+        let mut statement = connection.prepare("SELECT scope, entity_id, json FROM metadata WHERE head=?")?;
+        let mut rows = statement.query(params![head])?;
+        while let Some(row) = rows.next()? {
+            let scope: String = row.get(0)?;
+            let entity: String = row.get(1)?;
+            let bytes: Vec<u8> = row.get(2)?;
+            let value: Value = serde_json::from_slice(&bytes)?;
+            match scope.as_str() {
+                "root" => {
+                    root.insert(entity, value);
+                }
+                "layer" => {
+                    layers.insert(entity, value);
+                }
+                "group" => {
+                    groups.insert(entity, value);
+                }
+                "layout" => {
+                    let ids: Vec<String> = value
+                        .as_array()
+                        .ok_or("layout — не массив")?
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    layouts.insert(entity, ids);
+                }
+                other => return Err(format!("неизвестная область metadata: {other}").into()),
+            }
+        }
+    }
+    let mut resources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT r.resource_id, p.data FROM resource_refs r \
+             JOIN resource_payloads p ON p.payload_id = r.payload_id WHERE r.head=?",
+        )?;
+        let mut rows = statement.query(params![head])?;
+        while let Some(row) = rows.next()? {
+            resources.insert(row.get(0)?, row.get(1)?);
+        }
+    }
+    fn inline(value: &mut Value, resources: &BTreeMap<String, Vec<u8>>) -> Res<()> {
+        match value {
+            Value::Object(map) => {
+                if let Some(id) = map.get("$ssspResource").and_then(Value::as_str) {
+                    let bytes = resources.get(id).ok_or_else(|| format!("нет ресурса {id}"))?;
+                    *value = Value::String(BASE64.encode(bytes));
+                    return Ok(());
+                }
+                for v in map.values_mut() {
+                    inline(v, resources)?;
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    inline(v, resources)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    for value in root.values_mut() {
+        inline(value, &resources)?;
+    }
+    for value in layers.values_mut() {
+        inline(value, &resources)?;
+    }
+    for value in groups.values_mut() {
+        inline(value, &resources)?;
+    }
+    if let Some(order) = layouts.get("layers") {
+        let mut ordered = Vec::with_capacity(order.len());
+        for id in order {
+            ordered.push(layers.get(id).cloned().ok_or_else(|| format!("в layout нет слоя {id}"))?);
+        }
+        root.insert("layers".into(), Value::Array(ordered));
+    }
+    if let Some(order) = layouts.get("groups") {
+        let mut ordered = Vec::with_capacity(order.len());
+        for id in order {
+            ordered.push(groups.get(id).cloned().ok_or_else(|| format!("в layout нет группы {id}"))?);
+        }
+        root.insert("groups".into(), Value::Array(ordered));
+    }
+    Ok(Value::Object(root))
+}
+
+struct TileRecord {
+    layer_id: String,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    codec: String,
+    data: Vec<u8>,
+}
+
+fn read_tiles(connection: &Connection, head: &str) -> Res<Vec<TileRecord>> {
+    let mut statement = connection.prepare(
+        "SELECT r.layer_id, r.x, r.y, p.width, p.height, p.codec, p.data \
+         FROM tile_refs r JOIN tile_payloads p ON p.version_id = r.version_id WHERE r.head=?",
+    )?;
+    let mut rows = statement.query(params![head])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let x: i64 = row.get(1)?;
+        let y: i64 = row.get(2)?;
+        let width: i64 = row.get(3)?;
+        let height: i64 = row.get(4)?;
+        out.push(TileRecord {
+            layer_id: row.get(0)?,
+            x: u32::try_from(x).unwrap_or(0),
+            y: u32::try_from(y).unwrap_or(0),
+            width: u32::try_from(width).unwrap_or(0),
+            height: u32::try_from(height).unwrap_or(0),
+            codec: row.get(5)?,
+            data: row.get(6)?,
+        });
+    }
+    Ok(out)
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+fn number(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64)
+}
+
+fn boolean(v: &Value, key: &str, fallback: bool) -> bool {
+    v.get(key).and_then(Value::as_bool).unwrap_or(fallback)
+}
+
+fn build(metadata: Value, container: Option<(&Connection, &[TileRecord])>) -> Res<Loaded> {
+    let width = metadata.get("canvasWidth").and_then(Value::as_u64).unwrap_or(3508) as u32;
+    let height = metadata.get("canvasHeight").and_then(Value::as_u64).unwrap_or(2480) as u32;
+    if width == 0 || height == 0 {
+        return Err("пустой холст".into());
+    }
+    let dpi = metadata.get("canvasDPI").and_then(Value::as_f64).unwrap_or(72.0) as f32;
+    let mut doc = Document::new(width, height);
+    doc.layers.clear();
+    doc.background = None;
+    doc.bg_code = 0x00;
+    doc.resolution = (dpi as f64 / 2.54 * 65536.0).round() as u32;
+    doc.sssp_root = {
+        let mut root = metadata.clone();
+        if let Some(obj) = root.as_object_mut() {
+            obj.remove("layers");
+            obj.remove("groups");
+            obj.remove("layerOrder");
+        }
+        Some(serde_json::to_string(&root)?)
+    };
+
+    let mut warnings = Vec::new();
+    if metadata.get("groups").and_then(Value::as_array).is_some_and(|g| !g.is_empty()) {
+        warnings.push("группы C3 пока раскладываются плоско, без вложенности".into());
+    }
+
+    let arrays = metadata.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+    for layer in &arrays {
+        if let Some(id) = text(layer, "id") {
+            by_id.insert(id.to_string(), layer.clone());
+        }
+    }
+    let order: Vec<String> = metadata
+        .get("layerOrder")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_else(|| by_id.keys().cloned().collect());
+    // C3: сверху вниз. У нас слои снизу вверх.
+    let mut ids: Vec<String> = order.into_iter().filter(|id| by_id.contains_key(id)).collect();
+    for id in by_id.keys() {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    ids.reverse();
+
+    let container_by_layer = container.map(|(_, tiles)| {
+        let mut map: BTreeMap<&str, Vec<&TileRecord>> = BTreeMap::new();
+        for tile in tiles {
+            map.entry(tile.layer_id.as_str()).or_default().push(tile);
+        }
+        map
+    });
+
+    for id in ids {
+        let meta = by_id.get(&id).cloned().unwrap_or(Value::Null);
+        let mut layer = Layer::new(text(&meta, "name").unwrap_or("Слой"));
+        layer.visible = boolean(&meta, "visible", true);
+        layer.opacity = number(&meta, "opacity").unwrap_or(1.0) as f32;
+        layer.mode = blend_from_c3(text(&meta, "blendMode").unwrap_or("normal"), &mut warnings);
+        layer.clipping = boolean(&meta, "clipsToLayerBelow", false);
+        layer.lock_all = boolean(&meta, "locked", false);
+        layer.lock_paint = layer.lock_all;
+        layer.lock_move = layer.lock_all;
+        let kind = text(&meta, "type").unwrap_or("raster");
+        if kind == "adjustment" {
+            let adjustment = meta.get("adjustment").cloned().unwrap_or(Value::Null);
+            let (adj, recorded_kind) = adjust_from_c3(&adjustment, &mut warnings);
+            if let Some(label) = recorded_kind {
+                warnings.push(format!("{}: коррекция C3 «{label}» сохранена как есть, без расчёта", layer.name));
+            }
+            layer.adjust = Some(adj);
+        }
+        // Пиксели: из плиток контейнера или из PNG в JSON.
+        if kind != "adjustment" {
+            if let Some((connection, _)) = container {
+                let _ = connection;
+                if let Some(tiles) = container_by_layer.as_ref().and_then(|m| m.get(id.as_str())) {
+                    for tile in tiles {
+                        fill_tile(&mut layer, width, height, tile, &mut warnings);
+                    }
+                }
+            } else if let Some(base64) = text(&meta, "imageDataBase64").filter(|s| !s.is_empty()) {
+                if let Err(e) = fill_png(&mut layer, base64) {
+                    warnings.push(format!("{}: PNG не прочитан ({e})", layer.name));
+                }
+            }
+        }
+        layer.sssp_meta = {
+            let mut clean = meta.clone();
+            if let Some(obj) = clean.as_object_mut() {
+                obj.remove("imageDataBase64");
+            }
+            Some(serde_json::to_string(&clean)?)
+        };
+        doc.layers.push(layer);
+    }
+    Ok(Loaded { document: doc, warnings, dpi })
+}
+
+fn fill_tile(layer: &mut Layer, canvas_w: u32, canvas_h: u32, tile: &TileRecord, warnings: &mut Vec<String>) {
+    let w = tile.width.min(canvas_w.saturating_sub(tile.x * TILE_SIZE));
+    let h = tile.height.min(canvas_h.saturating_sub(tile.y * TILE_SIZE));
+    if w == 0 || h == 0 {
+        return;
+    }
+    let expected = w as usize * h as usize * 8;
+    let raw = match tile.codec.as_str() {
+        "raw" => tile.data.clone(),
+        "lzfse" => {
+            let mut raw = Vec::with_capacity(expected);
+            if let Err(e) = lzfse_rust::decode_bytes(&tile.data, &mut raw) {
+                warnings.push(format!("{}: lzfse не распакован ({e})", layer.name));
+                return;
+            }
+            raw
+        }
+        other => {
+            warnings.push(format!("{}: неизвестное сжатие плитки {other}", layer.name));
+            return;
+        }
+    };
+    if raw.len() != expected {
+        warnings.push(format!("{}: плитка {}×{} неполная ({} из {} байт)", layer.name, w, h, raw.len(), expected));
+        return;
+    }
+    let mut px = Vec::with_capacity(w as usize * h as usize);
+    for i in 0..(w as usize * h as usize) {
+        let base = i * 8;
+        let c = [
+            f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]])),
+            f16_to_f32(u16::from_le_bytes([raw[base + 2], raw[base + 3]])),
+            f16_to_f32(u16::from_le_bytes([raw[base + 4], raw[base + 5]])),
+            f16_to_f32(u16::from_le_bytes([raw[base + 6], raw[base + 7]])),
+        ];
+        px.push(from_f32(c));
+    }
+    layer.pixels.write_rect((tile.x * TILE_SIZE) as i32, (tile.y * TILE_SIZE) as i32, w as usize, h as usize, &px);
+}
+
+fn fill_png(layer: &mut Layer, encoded: &str) -> Res<()> {
+    let text = encoded.trim();
+    let text = text.strip_prefix("data:image/png;base64,").unwrap_or(text);
+    let bytes = BASE64.decode(text)?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf)?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => buf[..info.buffer_size()]
+            .chunks(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        png::ColorType::Grayscale => buf[..info.buffer_size()]
+            .iter()
+            .flat_map(|g| [*g, *g, *g, 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => buf[..info.buffer_size()]
+            .chunks(2)
+            .flat_map(|c| [c[0], c[0], c[0], c[1]])
+            .collect(),
+        png::ColorType::Indexed => return Err("PNG с палитрой не поддержан".into()),
+    };
+    let w = info.width as usize;
+    let h = info.height as usize;
+    for y in 0..h {
+        let row = &rgba[y * w * 4..(y + 1) * w * 4];
+        let px: Vec<Px> = row.chunks(4).map(|c| from_rgba8([c[0], c[1], c[2], c[3]])).collect();
+        layer.pixels.write_rect(0, y as i32, w, 1, &px);
+    }
+    Ok(())
+}
+
+fn blend_from_c3(name: &str, warnings: &mut Vec<String>) -> BlendMode {
+    match name {
+        "normal" => BlendMode::Normal,
+        "multiply" => BlendMode::Multiply,
+        "screen" => BlendMode::Screen,
+        "overlay" => BlendMode::Overlay,
+        "darken" => BlendMode::Darken,
+        "lighten" => BlendMode::Lighten,
+        "colorDodge" => BlendMode::ColorDodge,
+        "colorBurn" => BlendMode::ColorBurn,
+        "linearDodge" | "add" => BlendMode::LinearDodge,
+        "linearBurn" => BlendMode::LinearBurn,
+        "hardLight" => BlendMode::HardLight,
+        "softLight" => BlendMode::SoftLight,
+        "difference" => BlendMode::Difference,
+        "exclusion" => BlendMode::Exclusion,
+        "subtract" => BlendMode::Subtract,
+        "divide" => BlendMode::Divide,
+        "darkerColor" => BlendMode::DarkerColor,
+        "lighterColor" => BlendMode::LighterColor,
+        "vividLight" => BlendMode::VividLight,
+        "linearLight" => BlendMode::LinearLight,
+        "pinLight" => BlendMode::PinLight,
+        "hardMix" => BlendMode::HardMix,
+        "passThrough" => BlendMode::Normal,
+        other => {
+            warnings.push(format!("режим наложения C3 «{other}» заменён на normal"));
+            BlendMode::Normal
+        }
+    }
+}
+
+fn hex_color(text: &str) -> Option<[u8; 3]> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let mut out = [0; 3];
+    for (i, channel) in out.iter_mut().enumerate() {
+        *channel = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Знакомая коррекция C3 → наш `Adjust`; иначе `Unsupported` (вид вернётся в предупреждении).
+fn adjust_from_c3(adjustment: &Value, warnings: &mut Vec<String>) -> (Adjust, Option<String>) {
+    let kind = text(adjustment, "kind").unwrap_or("");
+    let enabled: Vec<&str> = adjustment
+        .get("enabledKinds")
+        .and_then(Value::as_array)
+        .map(|v| v.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let order: Vec<&str> = adjustment
+        .get("processingOrder")
+        .and_then(Value::as_array)
+        .map(|v| v.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut candidates: Vec<&str> = Vec::new();
+    for k in std::iter::once(kind).chain(order.iter().copied()).chain(enabled.iter().copied()) {
+        if !k.is_empty() && !candidates.contains(&k) {
+            candidates.push(k);
+        }
+    }
+    for candidate in &candidates {
+        let mapped = match *candidate {
+            "levels" => levels_from_c3(adjustment),
+            "psHueSaturation" => hue_from_c3(adjustment),
+            "colorAdjust" | "toneAdjust" => bright_from_c3(adjustment),
+            "posterize" => posterize_from_c3(adjustment),
+            "gradientMap" => gradient_from_c3(adjustment),
+            "cmykScreenPrint" => cmyk_from_c3(adjustment),
+            "lineArt" => lineart_from_c3(adjustment),
+            "halftone" => halftone_from_c3(adjustment),
+            _ => None,
+        };
+        if let Some(adjust) = mapped {
+            if enabled.len() > 1 {
+                warnings.push(format!(
+                    "C3 объединил {} коррекций в одном слое; показываем «{candidate}», остальные сохранены в стеке",
+                    enabled.len()
+                ));
+            }
+            if *candidate == "gradientMap" {
+                let intensity = adjustment.get("payload").and_then(|p| p.get("gradientMap")).and_then(|g| number(g, "intensity"));
+                if intensity.is_some_and(|v| (v - 65.0).abs() > 0.5) {
+                    warnings.push("у карты градиента C3 сила не применяется — узлы перенесены как есть".into());
+                }
+            }
+            return (adjust, None);
+        }
+    }
+    let label = if kind.is_empty() { "unknown" } else { kind };
+    (Adjust::Unsupported(label.to_string()), Some(label.to_string()))
+}
+
+fn levels_from_c3(adjustment: &Value) -> Option<Adjust> {
+    let p = adjustment.get("payload")?.get("levels")?;
+    let in_black = number(p, "inputBlack").unwrap_or(0.0).clamp(0.0, 254.0) as u8;
+    let in_white = number(p, "inputWhite").unwrap_or(255.0).clamp(1.0, 255.0) as u8;
+    let in_white = in_white.max(in_black + 1);
+    Some(Adjust::Levels(Levels {
+        in_black,
+        in_white,
+        gamma: number(p, "inputGamma").unwrap_or(1.0).clamp(0.1, 10.0),
+        out_black: number(p, "outputBlack").unwrap_or(0.0).clamp(0.0, 255.0) as u8,
+        out_white: number(p, "outputWhite").unwrap_or(255.0).clamp(0.0, 255.0) as u8,
+    }))
+}
+
+fn hue_from_c3(adjustment: &Value) -> Option<Adjust> {
+    let p = adjustment.get("payload")?.get("psHueSaturation")?;
+    Some(Adjust::HueSaturation(HueSaturation {
+        hue: number(p, "hue").unwrap_or(0.0).clamp(-180.0, 180.0) as i32,
+        saturation: number(p, "saturation").unwrap_or(0.0).clamp(-100.0, 100.0) as i32,
+        luminance: number(p, "lightness").unwrap_or(0.0).clamp(-100.0, 100.0) as i32,
+        colorize: boolean(p, "colorize", false),
+    }))
+}
+
+fn bright_from_c3(adjustment: &Value) -> Option<Adjust> {
+    let p = adjustment.get("payload")?.get("colorAdjust")?.get("global")?;
+    Some(Adjust::BrightnessContrast(BrightnessContrast {
+        brightness: number(p, "brightness").unwrap_or(0.0).clamp(-100.0, 100.0) as i32,
+        contrast: number(p, "contrast").unwrap_or(0.0).clamp(-100.0, 100.0) as i32,
+        depth: 0,
+    }))
+}
+
+fn posterize_from_c3(adjustment: &Value) -> Option<Adjust> {
+    let p = adjustment.get("payload")?.get("posterize")?;
+    Some(Adjust::Posterize(number(p, "levels").unwrap_or(4.0).clamp(2.0, 64.0) as u8))
+}
+
+fn gradient_from_c3(adjustment: &Value) -> Option<Adjust> {
+    let p = adjustment.get("payload")?.get("gradientMap")?;
+    let stops = p.get("stops")?.as_array()?;
+    let mut map: Vec<Stop> = stops
+        .iter()
+        .filter_map(|s| {
+            let at = number(s, "position")? as f32;
+            let color = hex_color(text(s, "color")?)?;
+            Some(Stop { at: at.clamp(0.0, 1.0), color })
+        })
+        .collect();
+    if map.len() < 2 {
+        return None;
+    }
+    map.sort_by(|a, b| a.at.total_cmp(&b.at));
+    Some(Adjust::GradientMap(map))
+}
+
+fn cmyk_from_c3(adjustment: &Value) -> Option<Adjust> {
+    // C3 keeps CMYK settings flat in `payload` (not under a `cmykScreenPrint` object).
+    let p = adjustment.get("payload")?;
+    Some(Adjust::CmykScreenPrint(CmykScreen {
+        dot_size: number(p, "cmykDotSize").unwrap_or(82.0).clamp(2.0, 96.0) as f32,
+        angle: number(p, "cmykAngle").unwrap_or(15.0) as f32,
+        cyan: number(p, "cmykCyan").unwrap_or(0.0).clamp(-100.0, 100.0) as f32,
+        magenta: number(p, "cmykMagenta").unwrap_or(0.0).clamp(-100.0, 100.0) as f32,
+        yellow: number(p, "cmykYellow").unwrap_or(0.0).clamp(-100.0, 100.0) as f32,
+        black: number(p, "cmykBlack").unwrap_or(0.0).clamp(-100.0, 100.0) as f32,
+    }))
+}
+
+fn lineart_from_c3(adjustment: &Value) -> Option<Adjust> {
+    let p = adjustment.get("payload")?.get("lineArt")?;
+    Some(Adjust::LineArt(LineArt {
+        intensity: number(p, "intensity").unwrap_or(100.0).clamp(0.0, 300.0) as f32,
+        sharpness: number(p, "sharpness").unwrap_or(100.0).clamp(0.0, 100.0) as f32,
+        thickness: number(p, "thickness").unwrap_or(13.0).clamp(0.1, 30.0) as f32,
+        shadows: number(p, "shadowsOpacity").unwrap_or(24.0).clamp(0.0, 100.0) as f32,
+        midtones: number(p, "midtonesOpacity").unwrap_or(32.0).clamp(0.0, 100.0) as f32,
+        highlights: number(p, "highlightsOpacity").unwrap_or(90.0).clamp(0.0, 100.0) as f32,
+        color: text(p, "color").and_then(hex_color).unwrap_or([0, 0, 0]),
+        blend: LineArtBlend::from_c3(text(p, "blendMode").unwrap_or("normal")),
+    }))
+}
+
+fn halftone_from_c3(adjustment: &Value) -> Option<Adjust> {
+    let p = adjustment.get("payload")?.get("halftone")?;
+    let frequency = number(p, "frequency").unwrap_or(32.0) as f32;
+    // C3's shader: cellSize = max(2, 180 / frequency).
+    let size = (180.0 / frequency.max(1.0)).max(2.0);
+    Some(Adjust::Halftone(Halftone {
+        size,
+        angle: number(p, "angle").unwrap_or(45.0) as f32,
+        density: number(p, "density").unwrap_or(50.0).clamp(0.0, 100.0) as f32,
+        contrast: number(p, "contrast").unwrap_or(0.0).clamp(-100.0, 100.0) as f32,
+        brightness: number(p, "brightness").unwrap_or(0.0).clamp(-100.0, 100.0) as f32,
+        jitter: number(p, "jitter").unwrap_or(0.0).clamp(0.0, 100.0) as f32,
+        shape: HalftoneShape::from_c3(text(p, "shape").unwrap_or("round")),
+        color: match text(p, "colorMode") {
+            Some("color") => true,
+            Some(_) => false,
+            None => boolean(p, "color", false),
+        },
+        preserve_white: boolean(p, "preserveWhite", true),
+        white: number(p, "white").unwrap_or(0.0).clamp(0.0, 100.0) as f32,
+        black: number(p, "black").unwrap_or(0.0).clamp(0.0, 100.0) as f32,
+    }))
+}
+
+fn blend_to_c3(mode: BlendMode) -> &'static str {
+    match mode {
+        BlendMode::Normal => "normal",
+        BlendMode::Multiply => "multiply",
+        BlendMode::Screen => "screen",
+        BlendMode::Overlay => "overlay",
+        BlendMode::Darken => "darken",
+        BlendMode::Lighten => "lighten",
+        BlendMode::ColorDodge => "colorDodge",
+        BlendMode::ColorBurn => "colorBurn",
+        BlendMode::LinearDodge | BlendMode::Shine => "linearDodge",
+        BlendMode::LinearBurn => "linearBurn",
+        BlendMode::HardLight => "hardLight",
+        BlendMode::SoftLight => "softLight",
+        BlendMode::Difference => "difference",
+        BlendMode::Exclusion => "exclusion",
+        BlendMode::Subtract | BlendMode::Shade => "subtract",
+        BlendMode::Divide => "divide",
+        BlendMode::DarkerColor => "darkerColor",
+        BlendMode::LighterColor => "lighterColor",
+        BlendMode::ShadeShine => "linearLight",
+        BlendMode::Burn => "colorBurn",
+        BlendMode::Dodge => "colorDodge",
+        BlendMode::BurnDodge => "vividLight",
+        BlendMode::VividLight => "vividLight",
+        BlendMode::LinearLight => "linearLight",
+        BlendMode::PinLight => "pinLight",
+        BlendMode::HardMix => "hardMix",
+    }
+}
+
+fn hex_of(color: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2])
+}
+
+/// Обновить стек C3 по текущей коррекции слоя; чужие виды и порядок сохраняются.
+fn stack_for(layer: &Layer, mut stack: Value) -> Value {
+    let Some(adjust) = &layer.adjust else {
+        return stack;
+    };
+    if !stack.is_object() {
+        stack = json!({});
+    }
+    let obj = stack.as_object_mut().expect("object");
+    let payload = obj.entry("payload").or_insert_with(|| json!({}));
+    if !payload.is_object() {
+        *payload = json!({});
+    }
+    let payload = payload.as_object_mut().expect("object");
+    let kind = match adjust {
+        Adjust::Levels(l) => {
+            payload.insert(
+                "levels".into(),
+                json!({
+                    "channel": "rgb",
+                    "inputBlack": l.in_black,
+                    "inputWhite": l.in_white,
+                    "inputGamma": l.gamma,
+                    "outputBlack": l.out_black,
+                    "outputWhite": l.out_white,
+                }),
+            );
+            Some("levels")
+        }
+        Adjust::HueSaturation(h) => {
+            payload.insert(
+                "psHueSaturation".into(),
+                json!({
+                    "range": "master",
+                    "hue": h.hue,
+                    "saturation": h.saturation,
+                    "lightness": h.luminance,
+                    "colorize": h.colorize,
+                }),
+            );
+            Some("psHueSaturation")
+        }
+        Adjust::BrightnessContrast(b) => {
+            let global = payload
+                .entry("colorAdjust")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .map(|m| m.entry("global").or_insert_with(|| json!({})));
+            if let Some(g) = global.and_then(Value::as_object_mut) {
+                g.insert("brightness".into(), json!(b.brightness));
+                g.insert("contrast".into(), json!(b.contrast));
+            }
+            Some("colorAdjust")
+        }
+        Adjust::Posterize(n) => {
+            payload.insert("posterize".into(), json!({ "levels": n }));
+            Some("posterize")
+        }
+        Adjust::GradientMap(stops) => {
+            let map = payload.entry("gradientMap").or_insert_with(|| json!({}));
+            if let Some(map) = map.as_object_mut() {
+                map.insert(
+                    "stops".into(),
+                    Value::Array(
+                        stops
+                            .iter()
+                            .map(|s| json!({ "position": s.at, "color": hex_of(s.color) }))
+                            .collect(),
+                    ),
+                );
+            }
+            Some("gradientMap")
+        }
+        Adjust::CmykScreenPrint(c) => {
+            payload.insert("cmykDotSize".into(), json!(c.dot_size));
+            payload.insert("cmykAngle".into(), json!(c.angle));
+            payload.insert("cmykCyan".into(), json!(c.cyan));
+            payload.insert("cmykMagenta".into(), json!(c.magenta));
+            payload.insert("cmykYellow".into(), json!(c.yellow));
+            payload.insert("cmykBlack".into(), json!(c.black));
+            payload.insert("cmykMode".into(), json!(true));
+            Some("cmykScreenPrint")
+        }
+        Adjust::LineArt(l) => {
+            let entry = payload.entry("lineArt").or_insert_with(|| json!({}));
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("intensity".into(), json!(l.intensity));
+                map.insert("sharpness".into(), json!(l.sharpness));
+                map.insert("thickness".into(), json!(l.thickness));
+                map.insert("shadowsOpacity".into(), json!(l.shadows));
+                map.insert("midtonesOpacity".into(), json!(l.midtones));
+                map.insert("highlightsOpacity".into(), json!(l.highlights));
+                map.insert("color".into(), json!(hex_of(l.color)));
+                map.insert("blendMode".into(), json!(l.blend.c3_name()));
+            }
+            Some("lineArt")
+        }
+        Adjust::Halftone(h) => {
+            let entry = payload.entry("halftone").or_insert_with(|| json!({}));
+            if let Some(map) = entry.as_object_mut() {
+                // C3 measures the screen in lines/inch; its shader uses cells of 180 / frequency px.
+                map.insert("frequency".into(), json!((180.0 / h.size.max(0.5)).clamp(1.0, 96.0)));
+                map.insert("angle".into(), json!(h.angle));
+                map.insert("density".into(), json!(h.density));
+                map.insert("contrast".into(), json!(h.contrast));
+                map.insert("brightness".into(), json!(h.brightness));
+                map.insert("jitter".into(), json!(h.jitter));
+                map.insert("shape".into(), json!(h.shape.c3_name()));
+                map.insert("colorMode".into(), json!(if h.color { "color" } else { "mono" }));
+                map.insert("preserveWhite".into(), json!(h.preserve_white));
+                map.insert("white".into(), json!(h.white));
+                map.insert("black".into(), json!(h.black));
+            }
+            Some("halftone")
+        }
+        Adjust::Unsupported(_) => return stack,
+        Adjust::Invert | Adjust::Threshold(_) => None,
+    };
+    if let Some(kind) = kind {
+        obj.insert("kind".into(), json!(kind));
+        let enabled = obj.entry("enabledKinds").or_insert_with(|| json!([]));
+        if !enabled.is_array() {
+            *enabled = json!([]);
+        }
+        let list = enabled.as_array_mut().expect("array");
+        if !list.iter().any(|v| v.as_str() == Some(kind)) {
+            list.push(json!(kind));
+        }
+        let strengths = obj.entry("strengths").or_insert_with(|| json!({}));
+        if let Some(map) = strengths.as_object_mut() {
+            map.entry(kind).or_insert_with(|| json!(1.0));
+        }
+        let order = obj.entry("processingOrder").or_insert_with(|| json!([]));
+        if !order.is_array() {
+            *order = json!([]);
+        }
+        let list = order.as_array_mut().expect("array");
+        if !list.iter().any(|v| v.as_str() == Some(kind)) {
+            list.push(json!(kind));
+        }
+    }
+    stack
+}
+
+/// Данные слоя для записи: JSON из `sssp_meta` или новый, с обновлёнными полями.
+fn layer_json(layer: &Layer, id: &str, warnings: &mut Vec<String>) -> Value {
+    let mut meta: Value = layer
+        .sssp_meta
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v: &Value| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    let obj = meta.as_object_mut().expect("object");
+    obj.insert("id".into(), json!(id));
+    obj.insert("name".into(), json!(layer.name));
+    obj.insert("visible".into(), json!(layer.visible));
+    obj.insert("locked".into(), json!(layer.lock_all));
+    obj.insert("opacity".into(), json!(layer.opacity));
+    obj.insert("blendMode".into(), json!(blend_to_c3(layer.mode)));
+    obj.insert("clipsToLayerBelow".into(), json!(layer.clipping));
+    obj.entry("isSolidBackground").or_insert_with(|| json!(false));
+    obj.entry("colorHex").or_insert_with(|| json!("#FFFFFF"));
+    obj.entry("style").or_insert_with(|| json!({}));
+    if layer.adjust.is_some() {
+        let stack = obj.get("adjustment").cloned().unwrap_or_else(|| {
+            json!({ "kind": "colorAdjust", "payload": {}, "enabledKinds": [], "strengths": {}, "processingOrder": [] })
+        });
+        let stack = stack_for(layer, stack);
+        if stack.get("kind").and_then(Value::as_str).is_none() {
+            warnings.push(format!("{}: коррекция не выражается в SSSP и пропущена", layer.name));
+            obj.remove("adjustment");
+        } else {
+            obj.insert("adjustment".into(), stack);
+        }
+        obj.insert("type".into(), json!("adjustment"));
+        obj.insert("imageDataBase64".into(), json!(""));
+    } else {
+        obj.insert("type".into(), json!("raster"));
+        obj.insert("imageDataBase64".into(), json!(""));
+    }
+    meta
+}
+
+/// Записать документ как контейнер SSSP. Возвращает замечания (что упрощено).
+pub fn save(doc: &Document, path: &Path) -> Res<Vec<String>> {
+    let mut warnings = Vec::new();
+    // У нас снизу вверх; C3 — сверху вниз.
+    let mut list: Vec<(&Layer, Vec<usize>)> = Vec::new();
+    fn collect<'a>(layers: &'a [Layer], prefix: &[usize], out: &mut Vec<(&'a Layer, Vec<usize>)>, warnings: &mut Vec<String>) {
+        for (i, layer) in layers.iter().enumerate() {
+            let mut path = prefix.to_vec();
+            path.push(i);
+            if let Some(children) = &layer.children {
+                warnings.push(format!("{}: папка в SSSP раскладывается плоско", layer.name));
+                collect(children, &path, out, warnings);
+            } else {
+                out.push((layer, path));
+            }
+        }
+    }
+    collect(&doc.layers, &[], &mut list, &mut warnings);
+    if doc.width > 32768 || doc.height > 32768 {
+        return Err("холст больше 32768 — SSSP хранит плитки, но такой размер не поддержан".into());
+    }
+
+    let temporary = path.with_extension("sssp-writing");
+    let _ = std::fs::remove_file(&temporary);
+    let result = write_container(doc, &temporary, &mut list, &mut warnings);
+    match result {
+        Ok(()) => {
+            std::fs::rename(&temporary, path)?;
+            Ok(warnings)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(e)
+        }
+    }
+}
+
+fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize>)], warnings: &mut Vec<String>) -> Res<()> {
+    let _ = std::fs::remove_file(path);
+    let connection = Connection::open(path)?;
+    connection.execute_batch(&format!(
+        "PRAGMA application_id={APPLICATION_ID};\n\
+         PRAGMA user_version={SCHEMA_VERSION};\n\
+         PRAGMA journal_mode=DELETE;\n\
+         PRAGMA synchronous=FULL;\n\
+         CREATE TABLE document(id INTEGER PRIMARY KEY CHECK(id=1),document_id TEXT NOT NULL);\n\
+         CREATE TABLE heads(kind TEXT PRIMARY KEY CHECK(kind IN ('manual','automatic')),generation TEXT NOT NULL,saved_at REAL NOT NULL);\n\
+         CREATE TABLE metadata(head TEXT NOT NULL REFERENCES heads(kind) ON DELETE CASCADE,scope TEXT NOT NULL,entity_id TEXT NOT NULL,json BLOB NOT NULL,PRIMARY KEY(head,scope,entity_id)) WITHOUT ROWID;\n\
+         CREATE TABLE tile_payloads(version_id TEXT PRIMARY KEY,width INTEGER NOT NULL,height INTEGER NOT NULL,tile_size INTEGER NOT NULL,codec TEXT NOT NULL,data BLOB NOT NULL);\n\
+         CREATE TABLE tile_refs(head TEXT NOT NULL REFERENCES heads(kind) ON DELETE CASCADE, layer_id TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, version_id TEXT NOT NULL REFERENCES tile_payloads(version_id), PRIMARY KEY(head,layer_id,x,y)) WITHOUT ROWID;\n\
+         CREATE INDEX tile_refs_payload ON tile_refs(version_id);\n\
+         CREATE TABLE resource_payloads(payload_id TEXT PRIMARY KEY,data BLOB NOT NULL);\n\
+         CREATE TABLE resource_refs(head TEXT NOT NULL REFERENCES heads(kind) ON DELETE CASCADE,resource_id TEXT NOT NULL,payload_id TEXT NOT NULL REFERENCES resource_payloads(payload_id),PRIMARY KEY(head,resource_id)) WITHOUT ROWID;\n\
+         CREATE INDEX resource_refs_payload ON resource_refs(payload_id);\n\
+         CREATE TABLE previews(head TEXT PRIMARY KEY REFERENCES heads(kind) ON DELETE CASCADE,generation TEXT NOT NULL,data BLOB NOT NULL);\n\
+         CREATE TABLE color_identity(head TEXT NOT NULL, layer_id TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(head,layer_id,x,y)) WITHOUT ROWID;"
+    ))?;
+    let head = "manual";
+    let document_id = doc
+        .sssp_root
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("documentID").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(new_document_id);
+    connection.execute("INSERT INTO document(id, document_id) VALUES(1, ?)", params![document_id.clone()])?;
+    let saved_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let generation = generation_now();
+    connection.execute(
+        "INSERT INTO heads(kind, generation, saved_at) VALUES(?, ?, ?)",
+        params![head, &generation, saved_at],
+    )?;
+
+    // Корень: всё из прошлого JSON, кроме списков, которые пишем заново.
+    let mut root: Map<String, Value> = doc
+        .sssp_root
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    root.remove("layers");
+    root.remove("groups");
+    root.remove("layerOrder");
+    root.insert("formatName".into(), json!("sssp"));
+    root.insert("formatVersion".into(), json!(1));
+    root.insert("savedAt".into(), json!(iso_now()));
+    root.entry("createdAt").or_insert_with(|| json!(iso_now()));
+    root.entry("documentID").or_insert_with(|| json!(document_id.clone()));
+    root.insert("canvasWidth".into(), json!(doc.width));
+    root.insert("canvasHeight".into(), json!(doc.height));
+    root.insert("canvasDPI".into(), json!((doc.resolution as f64 / 65536.0 * 2.54).round() as u32));
+    root.entry("canvasTexture").or_insert_with(|| {
+        json!({ "presetID": "blank", "textureID": Value::Null, "opacity": 1.0, "blendMode": "normal" })
+    });
+
+    let mut layer_values: Vec<Value> = Vec::new();
+    let mut tile_rows: Vec<(String, u32, u32, Vec<u8>, u32, u32)> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    // C3: сверху вниз.
+    for (index, (layer, _path)) in layers.iter().enumerate().rev() {
+        let id = layer
+            .sssp_meta
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| format!("g{:x}-{index}", layer.uid));
+        let json = layer_json(layer, &id, warnings);
+        if json.get("type").and_then(Value::as_str) == Some("adjustment") {
+            if layer.adjust.as_ref().is_some_and(|a| matches!(a, Adjust::Invert | Adjust::Threshold(_))) {
+                warnings.push(format!("{}: инверсия/порог не выражаются в SSSP и остаются только в .sai2", layer.name));
+            }
+        } else {
+            write_tiles(doc, layer, &id, &mut tile_rows, warnings)?;
+        }
+        ids.push(id);
+        layer_values.push(json);
+    }
+    root.insert("layerOrder".into(), json!(ids));
+    root.insert("activeLayerID".into(), json!(ids.first().cloned().unwrap_or_default()));
+
+    let root_value = Value::Object(root);
+    let mut entities: Vec<(&'static str, String, Value)> = Vec::new();
+    for (key, value) in root_value.as_object().expect("object") {
+        entities.push(("root", key.clone(), value.clone()));
+    }
+    for layer in layer_values {
+        let id = layer.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        entities.push(("layer", id, layer));
+    }
+    entities.push(("layout", "layers".into(), root_value.get("layerOrder").cloned().unwrap_or_else(|| json!([]))));
+    entities.push(("layout", "groups".into(), json!([])));
+    for (scope, entity, value) in entities {
+        connection.execute(
+            "INSERT INTO metadata(head, scope, entity_id, json) VALUES(?, ?, ?, ?)",
+            params![head, scope, entity, serde_json::to_vec(&value)?],
+        )?;
+    }
+    for (index, (layer_id, x, y, bytes, w, h)) in tile_rows.iter().enumerate() {
+        let version = format!("{layer_id}-{x}-{y}-{index}");
+        let (payload, codec) = encode_tile(bytes);
+        connection.execute(
+            "INSERT INTO tile_payloads(version_id, width, height, tile_size, codec, data) VALUES(?, ?, ?, ?, ?, ?)",
+            params![version, *w as i64, *h as i64, TILE_SIZE as i64, codec, payload],
+        )?;
+        connection.execute(
+            "INSERT INTO tile_refs(head, layer_id, x, y, version_id) VALUES(?, ?, ?, ?, ?)",
+            params![head, layer_id, *x as i64, *y as i64, version],
+        )?;
+    }
+    // Миниатюра для обозревателя C3: без неё файл в списке выглядит пустым. Сводим только
+    // холсты, которым хватает памяти на один плоский кадр; огромные проекты остаются без превью.
+    if doc.fits_flat() {
+        let (w, h, rgba) = crate::preview::shrink((doc.width, doc.height, doc.flatten()), 256);
+        let png = paint_core::io::encode_png(w, h, &rgba)?;
+        connection.execute(
+            "INSERT INTO previews(head, generation, data) VALUES(?, ?, ?)",
+            params![head, &generation, png],
+        )?;
+    }
+    Ok(())
+}
+
+fn write_tiles(doc: &Document, layer: &Layer, layer_id: &str, out: &mut Vec<(String, u32, u32, Vec<u8>, u32, u32)>, warnings: &mut Vec<String>) -> Res<()> {
+    if layer.children.is_some() {
+        warnings.push(format!("{}: папка записана как пустой слой — вложенные слои не выгружены", layer.name));
+    }
+    let mut count = 0;
+    let mut ty = 0;
+    while ty * TILE_SIZE < doc.height {
+        let mut tx = 0;
+        while tx * TILE_SIZE < doc.width {
+            let x = tx * TILE_SIZE;
+            let y = ty * TILE_SIZE;
+            let w = TILE_SIZE.min(doc.width - x);
+            let h = TILE_SIZE.min(doc.height - y);
+            let px = layer.pixels.read_rect(x as i32, y as i32, w as usize, h as usize);
+            if px.iter().any(|p| p[3] != 0) {
+                let mut raw = Vec::with_capacity(w as usize * h as usize * 8);
+                for p in &px {
+                    let f = [
+                        p[0] as f32 / ONE as f32,
+                        p[1] as f32 / ONE as f32,
+                        p[2] as f32 / ONE as f32,
+                        p[3] as f32 / ONE as f32,
+                    ];
+                    for v in f {
+                        raw.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+                    }
+                }
+                out.push((layer_id.to_string(), tx, ty, raw, w, h));
+                count += 1;
+            }
+            tx += 1;
+        }
+        ty += 1;
+    }
+    if count == 0 {
+        warnings.push(format!("{}: пустой слой без пикселей", layer.name));
+    }
+    Ok(())
+}
+
+fn encode_tile(raw: &[u8]) -> (Vec<u8>, &'static str) {
+    let mut compressed = Vec::new();
+    if let Ok(n) = lzfse_rust::encode_bytes(raw, &mut compressed) {
+        if n > 0 && compressed.len() < raw.len() {
+            return (compressed, "lzfse");
+        }
+    }
+    (raw.to_vec(), "raw")
+}
+
+fn new_document_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:016x}-sssp-{:08x}", std::process::id())
+}
+
+/// ISO8601 UTC без внешних крейтов: «2026-12-04T12:34:56Z».
+fn iso_now() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let secs = seconds.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, (secs / 60) % 60, secs % 60)
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = bits & 0x7F_FFFF;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let mant = (mant | 0x80_0000) >> (1 - exp);
+        return sign | (mant >> 13) as u16;
+    }
+    if exp >= 31 {
+        return sign | 0x7C00;
+    }
+    sign | ((exp as u32) << 10) as u16 | (mant >> 13) as u16
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = (bits >> 10) & 0x1F;
+    let mant = (bits & 0x3FF) as u32;
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut e = 127 - 15 + 1;
+            let mut m = mant;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | ((e as u32) << 23) | ((m & 0x3FF) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | (((exp as u32) + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
+fn generation_now() -> String {
+    // Поколение — номер сохранения; у нас его нет, берём время в микросекундах.
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros().to_string())
+        .unwrap_or_else(|_| "1".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paint_core::filters::HueSaturation;
+
+    #[test]
+    fn container_round_trip() {
+        let dir = std::env::temp_dir().join(format!("gs-sssp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sssp");
+        let mut doc = Document::new(200, 120);
+        doc.layers.clear();
+        let mut raster = Layer::new("низ");
+        let px = [from_rgba8([220, 40, 30, 255]); 16];
+        raster.pixels.write_rect(10, 10, 4, 4, &px);
+        let mut adjust = Layer::new("цвет");
+        adjust.adjust = Some(Adjust::HueSaturation(HueSaturation { hue: 30, saturation: 20, luminance: 0, colorize: false }));
+        doc.layers.push(raster);
+        doc.layers.push(adjust);
+        let notes = save(&doc, &path).expect("запись SSSP");
+        assert!(notes.is_empty() || notes.iter().all(|n| !n.contains("не")));
+        let loaded = load(&path).expect("чтение SSSP");
+        assert_eq!(loaded.document.layers.len(), 2);
+        assert_eq!(loaded.document.width, 200);
+        assert!(matches!(loaded.document.layers[1].adjust, Some(Adjust::HueSaturation(_))));
+        let mut copied = vec![[0u16; 4]; 16];
+        let got = loaded.document.layers[0].pixels.read_rect(10, 10, 4, 4);
+        copied.copy_from_slice(&got);
+        assert_eq!(copied[0][3], 32768);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn c3_screen_adjustments_round_trip() {
+        let mut cmyk = Layer::new("CMYK");
+        cmyk.adjust = Some(Adjust::CmykScreenPrint(CmykScreen { dot_size: 12.0, angle: 15.0, cyan: 20.0, magenta: -10.0, yellow: 5.0, black: 30.0 }));
+        let mut line = Layer::new("Line Art");
+        line.adjust = Some(Adjust::LineArt(LineArt { intensity: 140.0, sharpness: 75.0, thickness: 9.0, shadows: 30.0, midtones: 40.0, highlights: 80.0, color: [17, 34, 51], blend: LineArtBlend::Screen }));
+        let mut dots = Layer::new("Halftone");
+        dots.adjust = Some(Adjust::Halftone(Halftone { size: 7.0, angle: 30.0, density: 62.0, contrast: 8.0, brightness: -3.0, jitter: 12.0, shape: HalftoneShape::Diamond, color: true, preserve_white: false, white: 4.0, black: 9.0 }));
+        for layer in [&cmyk, &line, &dots] {
+            let stack = stack_for(layer, json!({ "kind": "colorAdjust", "payload": {}, "enabledKinds": [], "strengths": {}, "processingOrder": [] }));
+            let mut warnings = Vec::new();
+            let (read, _) = adjust_from_c3(&stack, &mut warnings);
+            match (layer.adjust.as_ref().unwrap(), read) {
+                (Adjust::CmykScreenPrint(want), Adjust::CmykScreenPrint(got)) => assert_eq!(*want, got),
+                (Adjust::LineArt(want), Adjust::LineArt(got)) => assert_eq!(*want, got),
+                (Adjust::Halftone(want), Adjust::Halftone(got)) => assert_eq!(*want, got),
+                _ => panic!("тип не совпал: {}", layer.name),
+            }
+        }
+    }
+
+    #[test]
+    fn c3_screen_adjustments_file_round_trip() {
+        let dir = std::env::temp_dir().join(format!("gs-sssp-fx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fx.sssp");
+        let mut doc = Document::new(64, 64);
+        doc.layers.clear();
+        let mut base = Layer::new("base");
+        base.pixels.write_rect(0, 0, 64, 64, &[from_rgba8([128, 128, 128, 255]); 4096]);
+        let mut cmyk = Layer::new("CMYK");
+        cmyk.adjust = Some(Adjust::CmykScreenPrint(CmykScreen { dot_size: 12.0, angle: 15.0, cyan: 20.0, magenta: -10.0, yellow: 5.0, black: 30.0 }));
+        let mut line = Layer::new("Line Art");
+        line.adjust = Some(Adjust::LineArt(LineArt { intensity: 140.0, sharpness: 75.0, thickness: 9.0, shadows: 30.0, midtones: 40.0, highlights: 80.0, color: [17, 34, 51], blend: LineArtBlend::Screen }));
+        let mut dots = Layer::new("Halftone");
+        dots.adjust = Some(Adjust::Halftone(Halftone { size: 7.0, angle: 30.0, density: 62.0, contrast: 8.0, brightness: -3.0, jitter: 12.0, shape: HalftoneShape::Diamond, color: true, preserve_white: false, white: 4.0, black: 9.0 }));
+        doc.layers.push(base);
+        doc.layers.push(cmyk);
+        doc.layers.push(line);
+        doc.layers.push(dots);
+        save(&doc, &path).expect("SSSP saved");
+        let loaded = load(&path).expect("SSSP loaded");
+        assert_eq!(loaded.document.layers.len(), 4);
+        assert!(matches!(loaded.document.layers[1].adjust, Some(Adjust::CmykScreenPrint(_))));
+        assert!(matches!(loaded.document.layers[2].adjust, Some(Adjust::LineArt(_))));
+        assert!(matches!(loaded.document.layers[3].adjust, Some(Adjust::Halftone(_))));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    #[ignore = "нужен настоящий файл: SSSP_SAMPLE=путь"]
+    fn reads_real_sample() {
+        let path = std::env::var("SSSP_SAMPLE").expect("SSSP_SAMPLE");
+        let loaded = load(Path::new(&path)).expect("файл прочитан");
+        assert!(loaded.document.width > 0);
+        println!("слоёв: {}, замечаний: {}", loaded.document.layers.len(), loaded.warnings.len());
+        for layer in &loaded.document.layers {
+            println!("  {} adjust={:?} плиток={}", layer.name, layer.adjust.as_ref().map(|a| format!("{a:?}")), layer.pixels.tiles.len());
+        }
+        for warning in &loaded.warnings {
+            println!("  ! {warning}");
+        }
+        let out = std::env::temp_dir().join(format!("gs-sssp-sample-{}.sssp", std::process::id()));
+        save(&loaded.document, &out).expect("перезапись SSSP");
+        let again = load(&out).expect("перечтение SSSP");
+        assert_eq!(again.document.layers.len(), 2);
+        assert!(again.document.layers[1].adjust.is_some());
+        println!("перезаписано: {} байт", std::fs::metadata(&out).unwrap().len());
+        std::fs::remove_file(out).ok();
+    }
+}

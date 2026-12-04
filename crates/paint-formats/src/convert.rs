@@ -5,8 +5,8 @@ use std::path::Path;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// Со слоями: SAI 2, PSD, PSB, OpenRaster; остальное — картинки одним слоем.
-pub const LAYERED: [&str; 4] = ["sai2", "psd", "psb", "ora"];
+/// Со слоями: SAI 2, PSD, PSB, OpenRaster, SSSP; остальное — картинки одним слоем.
+pub const LAYERED: [&str; 5] = ["sai2", "psd", "psb", "ora", "sssp"];
 
 fn ext(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
@@ -27,6 +27,10 @@ pub fn load(path: &Path) -> Res<(Document, Vec<String>)> {
         }
         "psd" | "psb" => (crate::psd::load(path)?, Vec::new()),
         "ora" => (crate::ora::load(path)?, Vec::new()),
+        "sssp" => {
+            let loaded = crate::sssp::load(path)?;
+            (loaded.document, loaded.warnings)
+        }
         _ => {
             let (w, h, rgba) = paint_core::io::load_image(path)?;
             (Document::from_rgba(w, h, &rgba), Vec::new())
@@ -60,21 +64,23 @@ fn with_baked_styles(doc: &Document) -> Option<Document> {
 }
 
 /// Записать рисунок по расширению: форматы со слоями — со слоями, остальные — сведённым.
-pub fn save(doc: &Document, path: &Path, psd: crate::psd::SaveOptions) -> Res<()> {
+/// Возвращает замечания о том, что записано приближённо (например, папки SSSP).
+pub fn save(doc: &Document, path: &Path, psd: crate::psd::SaveOptions) -> Res<Vec<String>> {
     let e = ext(path);
-    // всем форматам, кроме .sai2, нужна вся сведённая картинка разом
-    if e != "sai2" && !doc.fits_flat() {
-        return Err(format!("холст {}×{} слишком велик для .{e} — сохраните его в .sai2", doc.width, doc.height).into());
+    // всем форматам, кроме .sai2 и .sssp (плитки), нужна вся сведённая картинка разом
+    if e != "sai2" && e != "sssp" && !doc.fits_flat() {
+        return Err(format!("холст {}×{} слишком велик для .{e} — сохраните его в .sai2 или .sssp", doc.width, doc.height).into());
     }
-    let baked = if matches!(e.as_str(), "psd" | "psb" | "ora") { with_baked_styles(doc) } else { None };
+    let baked = if matches!(e.as_str(), "psd" | "psb" | "ora" | "sssp") { with_baked_styles(doc) } else { None };
     let doc = baked.as_ref().unwrap_or(doc);
     match e.as_str() {
         "sai2" => crate::sai2_write::save(doc, path)?,
+        "sssp" => return Ok(crate::sssp::save(doc, path)?),
         "psd" => crate::psd::save_with(doc, path, crate::psd::SaveOptions { big: false, ..psd })?,
         "psb" => crate::psd::save_with(doc, path, crate::psd::SaveOptions { big: true, ..psd })?,
         "ora" => crate::ora::save(doc, path)?,
         e if paint_core::io::IMAGE_EXTS.contains(&e) => paint_core::io::save_image(path, doc.width, doc.height, &doc.flatten())?,
         e => return Err(format!("не умею писать .{e}").into()),
     }
-    Ok(())
+    Ok(Vec::new())
 }

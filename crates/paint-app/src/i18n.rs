@@ -99,12 +99,28 @@ pub fn system() -> &'static str {
 fn system_locale() -> Option<String> {
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
+        fn GetUserDefaultUILanguage() -> u16;
     }
-    let mut buf = [0u16; 85];
-    // SAFETY: буфер на LOCALE_NAME_MAX_LENGTH знаков, функция пишет не больше `len`.
-    let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
-    (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
+    // Язык интерфейса Windows, а не региональный формат: иначе при русском формате
+    // даты/чисел и китайском интерфейсе программа открывалась по-русски.
+    let langid = unsafe { GetUserDefaultUILanguage() };
+    let primary = langid & 0x03ff;
+    let code = match primary {
+        0x04 => "zh",
+        0x07 => "de",
+        0x09 => "en",
+        0x0a => "es",
+        0x0c => "fr",
+        0x11 => "ja",
+        0x12 => "ko",
+        0x16 => "pt",
+        0x19 => "ru",
+        0x22 => "uk",
+        // белорусский и казахский интерфейс чаще читают по-русски
+        0x23 | 0x3f => "ru",
+        _ => "en",
+    };
+    Some(code.into())
 }
 
 #[cfg(target_os = "macos")]
@@ -142,6 +158,17 @@ pub fn tr(key: &'static str) -> &'static str {
     static INDENTED: OnceLock<Mutex<HashMap<(usize, &'static str), &'static str>>> = OnceLock::new();
     let mut cache = INDENTED.get_or_init(Default::default).lock().unwrap();
     cache.entry((lang, key)).or_insert_with(|| Box::leak(format!("{indent}{text}").into_boxed_str()))
+}
+
+/// Подпись для строки, полученной во время работы (например, ошибки инструмента).
+/// В отличие от [`tr`], принимает `&str`, а не только `&'static str`.
+pub fn tr_any(key: &str) -> String {
+    let lang = current();
+    if lang == RU {
+        return key.to_string();
+    }
+    let found = |l: usize| tables()[l].get(key).copied();
+    found(lang).or_else(|| found(EN)).unwrap_or(key).to_string()
 }
 
 /// Подпись с подстановкой `{0}`, `{1}`… (порядок в переводе может быть другим).

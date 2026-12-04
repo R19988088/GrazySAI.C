@@ -47,6 +47,32 @@ pub fn run(report: Option<PathBuf>) -> bool {
             Ok(format!("{dark} тёмных точек"))
         })),
         ("форматы: запись и чтение", Box::new(formats)),
+        ("выбор формата сохранения", Box::new(|_| {
+            let mut one = Document::new(64, 64);
+            // пустой новый холст — PSD: слои важнее, чем «картинка одним файлом»
+            if crate::default_doc_ext(&one) != "psd" {
+                return Err("пустой холст должен предлагать PSD".into());
+            }
+            let layer = &mut one.layers[0];
+            let px = [paint_core::pixel::from_rgba8([200, 100, 50, 255]); 4];
+            layer.pixels.write_rect(0, 0, 2, 2, &px);
+            if crate::default_doc_ext(&one) != "tif" {
+                return Err("картинка одним слоем должна предлагать TIFF".into());
+            }
+            one.layers.push(Layer::new("второй"));
+            if crate::default_doc_ext(&one) != "psd" {
+                return Err("несколько слоёв должны предлагать PSD".into());
+            }
+            one.layers[0].effect = Some(paint_core::effects::Effect::Fringe {
+                kind: *b"watr",
+                width: 10,
+                strength: 50,
+            });
+            if crate::default_doc_ext(&one) != "sai2" {
+                return Err("водяной край должен требовать .sai2".into());
+            }
+            Ok("psd → tif → psd → sai2".into())
+        })),
         ("сведение холста 4K, 8 слоёв (скорость)", Box::new(|_| {
             // около 130 МБ памяти: проверка идёт и на слабых машинах
             let mut doc = Document::new(3840, 2160);
@@ -370,16 +396,20 @@ fn formats(d: &Path) -> Res {
     let mut done = Vec::new();
     let close = |a: &[u8], b: &[u8], tol: i32| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (*x as i32 - *y as i32).abs() <= tol);
     // со слоями
-    for ext in ["sai2", "psd", "psb", "ora"] {
+    for ext in ["sai2", "sssp", "psd", "psb", "ora"] {
         let p = d.join(format!("рисунок.{ext}"));
         match ext {
             "sai2" => paint_formats::sai2_write::save(&doc, &p)?,
+            "sssp" => {
+                paint_formats::sssp::save(&doc, &p).map(|_| ())?;
+            }
             "psd" => paint_formats::psd::save(&doc, &p)?,
             "psb" => paint_formats::psd::save_psb(&doc, &p)?,
             _ => paint_formats::ora::save(&doc, &p)?,
         }
         let back = match ext {
             "sai2" => paint_formats::sai2_doc::load(&p)?.document,
+            "sssp" => paint_formats::sssp::load(&p)?.document,
             "psd" | "psb" => paint_formats::psd::load(&p)?,
             _ => paint_formats::ora::load(&p)?,
         };

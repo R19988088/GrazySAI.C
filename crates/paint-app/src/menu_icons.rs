@@ -190,3 +190,17 @@ pub fn with_icon(icon: Option<&str>, text: &str) -> LayoutJob {
 pub fn button(key: &'static str) -> egui::Button<'static> {
     egui::Button::new(label(key))
 }
+
+/// Подпись пункта меню с маленькой серой меткой справа (`sssp`).
+pub fn badge(text: &str, badge: &str) -> LayoutJob {
+    let font = FONT.lock().unwrap().clone().unwrap_or_else(|| FontId::proportional(14.0));
+    let mut job = LayoutJob::default();
+    job.append(text, 0.0, TextFormat { font_id: font.clone(), color: Color32::PLACEHOLDER, ..Default::default() });
+    job.append("   ", 0.0, TextFormat { font_id: font.clone(), ..Default::default() });
+    job.append(
+        badge,
+        0.0,
+        TextFormat { font_id: FontId::proportional((font.size * 0.68).max(8.0)), color: Color32::from_gray(125), ..Default::default() },
+    );
+    job
+}

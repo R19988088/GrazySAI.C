@@ -1537,8 +1537,6 @@ PNG-кадры… = Quadros PNG…
 # Большие холсты
 Холст {0}×{1} слишком велик для этого действия: нужно больше 2 ГБ памяти разом = A tela {0}×{1} é grande demais para isto: precisaria de mais de 2 GB de memória de uma vez
 Холст {0}×{1} слишком велик для окна программы (больше 30000 точек по стороне); перевести его в другой формат можно программой GrazySAI-Convert = A tela {0}×{1} é grande demais para a janela do programa (mais de 30000 pontos por lado); o GrazySAI-Convert pode convertê-la para outro formato
-Отрисовка через Vulkan / DirectX 12 (нужен перезапуск) = Desenhar com Vulkan / DirectX 12 (requer reinício)
-Окно программы рисует wgpu вместо OpenGL; если не запустится — программа вернётся к OpenGL. Если видеодрайвер сбоит в OpenGL, попробуйте этот способ = A janela é desenhada pelo wgpu em vez de OpenGL; se não iniciar, o programa volta ao OpenGL. Experimente se o driver de vídeo falha com OpenGL
 бинарные инструменты контура = ferramentas binárias de traço
 Линия = Linha
 Кривая = Curva
@@ -1586,3 +1584,15 @@ Esc — навигация вида: масштаб и поворот = Esc — 
 Влажный край = Borda úmida
 Смягчение = Suavização
 V1: акварель = V1: aquarela
+
+# CMYK / Line Art / Halftone (C3)
+CMYK = CMYK
+Line Art = Line Art
+Halftone = Halftone
+Тени = Sombras
+Средние тона = Tons médios
+Светлые тона = Realces
+Дрожание = Tremor
+Сохранять белый = Preservar branco
+Ромб = Losango
+Крест = Cruz

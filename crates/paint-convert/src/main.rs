@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
 /// Во что переводятся рисунки (со слоями — первые четыре) и модели.
-const PICTURE_OUT: [&str; 11] = ["sai2", "psd", "psb", "ora", "png", "jpg", "webp", "tiff", "bmp", "tga", "qoi"];
+const PICTURE_OUT: [&str; 12] = ["sai2", "sssp", "psd", "psb", "ora", "png", "jpg", "webp", "tiff", "bmp", "tga", "qoi"];
 const MODEL_OUT: [&str; 2] = ["glb", "obj"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -97,7 +97,7 @@ fn convert(src: &Path, dst: &Path) -> Result<Vec<String>, String> {
                     return Err(trf("рисунок нельзя записать в .{0}", &[&to]));
                 }
                 let (doc, notes) = paint_formats::convert::load(src).map_err(|e| e.to_string())?;
-                via_temp(dst, |t| paint_formats::convert::save(&doc, t, paint_formats::psd::SaveOptions { exact: true, ..Default::default() }).map_err(|e| e.to_string()))?;
+                via_temp(dst, |t| paint_formats::convert::save(&doc, t, paint_formats::psd::SaveOptions { exact: true, ..Default::default() }).map(|_| ()).map_err(|e| e.to_string()))?;
                 Ok(notes)
             }
             Some(Kind::Model) => {

@@ -2,6 +2,8 @@
 //! что ниже в своей папке (с обтравкой — только слой под собой). Цвет — прямой (не
 //! предумноженный), альфа не меняется; маска, непрозрачность и режим — как у обычного слоя.
 
+use crate::adjust_fx::{cmyk_pixel, halftone_pixel};
+pub use crate::adjust_fx::{CmykScreen, Halftone, HalftoneShape, LineArt, LineArtBlend};
 use crate::filters::{BrightnessContrast, HueSaturation, Levels};
 use crate::pixel::Px;
 
@@ -25,6 +27,15 @@ pub enum Adjust {
     Posterize(u8),
     /// Порог (двоичный): яркость выше — белое, ниже — чёрное (1–255).
     Threshold(u8),
+    /// CMYK-печать C3: четыре растровые сетки.
+    CmykScreenPrint(CmykScreen),
+    /// C3 «线条强化»: чернила вдоль краёв рисунка снизу.
+    LineArt(LineArt),
+    /// C3 «网点»: растровая сетка по тону.
+    Halftone(Halftone),
+    /// Коррекция C3, которой у нас ещё нет: вид хранится для показа и записи, считается
+    /// без изменений (пропускает цвет). Полные числа — в `Layer::sssp_meta`.
+    Unsupported(String),
 }
 
 impl Adjust {
@@ -55,8 +66,14 @@ impl Adjust {
         }
     }
 
-    /// Точка (предумноженная, единица `ONE`) после коррекции.
+    /// Точка (предумноженная, единица `ONE`) после коррекции. Для сеток нужен номер
+    /// пикселя холста; у старых коррекций он не важен.
     pub fn apply(&self, p: Px) -> Px {
+        self.apply_at(p, 0, 0)
+    }
+
+    /// То же с координатой пикселя холста: CMYK и «网点» строят сетку от неё.
+    pub fn apply_at(&self, p: Px, x: i32, y: i32) -> Px {
         if p[3] == 0 {
             return p;
         }
@@ -92,7 +109,23 @@ impl Adjust {
                 let v = if luma * 255.0 >= *t as f32 { 1.0 } else { 0.0 };
                 pack([v; 3], a)
             }
+            Adjust::CmykScreenPrint(c) => {
+                let (color, a) = straight(p);
+                pack(cmyk_pixel(color, x, y, c), a)
+            }
+            Adjust::Halftone(h) => {
+                let (color, a) = straight(p);
+                pack(halftone_pixel(color, x, y, h), a)
+            }
+            // «线条强化» читает соседей: его считает документ в `document.rs`, не точка.
+            Adjust::LineArt(_) => p,
+            Adjust::Unsupported(_) => p,
         }
+    }
+
+    /// Эти три вида C3 нельзя выразить в PSD/SAI: полные числа сохраняет только SSSP.
+    pub fn sssp_only(&self) -> bool {
+        matches!(self, Adjust::CmykScreenPrint(_) | Adjust::LineArt(_) | Adjust::Halftone(_))
     }
 
     /// Текст для блока файла: вид и числа через пробел.
@@ -111,6 +144,37 @@ impl Adjust {
             Adjust::Invert => "invert".into(),
             Adjust::Posterize(n) => format!("posterize {n}"),
             Adjust::Threshold(t) => format!("threshold {t}"),
+            Adjust::CmykScreenPrint(c) => {
+                format!("cmyk {} {} {} {} {} {}", c.dot_size, c.angle, c.cyan, c.magenta, c.yellow, c.black)
+            }
+            Adjust::LineArt(l) => format!(
+                "lineart {} {} {} {} {} {} {} {} {} {}",
+                l.intensity,
+                l.sharpness,
+                l.thickness,
+                l.shadows,
+                l.midtones,
+                l.highlights,
+                l.color[0],
+                l.color[1],
+                l.color[2],
+                l.blend.index()
+            ),
+            Adjust::Halftone(h) => format!(
+                "halftone {} {} {} {} {} {} {} {} {} {} {}",
+                h.size,
+                h.angle,
+                h.density,
+                h.contrast,
+                h.brightness,
+                h.jitter,
+                h.shape.index(),
+                h.color as u8,
+                h.preserve_white as u8,
+                h.white,
+                h.black
+            ),
+            Adjust::Unsupported(kind) => format!("c3 {kind}"),
         }
     }
 
@@ -120,6 +184,8 @@ impl Adjust {
         let nums: Vec<f64> = it.map(|v| v.parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Option<_>>()?;
         let u8_at = |i: usize| nums.get(i).map(|v| v.clamp(0.0, 255.0) as u8);
         let i32_at = |i: usize, lim: i32| nums.get(i).map(|v| (*v as i32).clamp(-lim, lim));
+        let f_at = |i: usize, fallback: f32| nums.get(i).map_or(fallback, |v| *v as f32);
+        let b_at = |i: usize, fallback: bool| nums.get(i).map_or(fallback, |v| *v != 0.0);
         Some(match kind {
             "gradient" => {
                 let mut stops: Vec<Stop> = nums
@@ -138,6 +204,41 @@ impl Adjust {
             "invert" => Adjust::Invert,
             "posterize" => Adjust::Posterize(u8_at(0)?.clamp(2, 64)),
             "threshold" => Adjust::Threshold(u8_at(0)?.max(1)),
+            "cmyk" => Adjust::CmykScreenPrint(CmykScreen {
+                dot_size: f_at(0, 82.0).clamp(2.0, 96.0),
+                angle: f_at(1, 15.0),
+                cyan: f_at(2, 0.0).clamp(-100.0, 100.0),
+                magenta: f_at(3, 0.0).clamp(-100.0, 100.0),
+                yellow: f_at(4, 0.0).clamp(-100.0, 100.0),
+                black: f_at(5, 0.0).clamp(-100.0, 100.0),
+            }),
+            "lineart" => Adjust::LineArt(LineArt {
+                intensity: f_at(0, 100.0).clamp(0.0, 300.0),
+                sharpness: f_at(1, 100.0).clamp(0.0, 100.0),
+                thickness: f_at(2, 13.0).clamp(0.1, 30.0),
+                shadows: f_at(3, 24.0).clamp(0.0, 100.0),
+                midtones: f_at(4, 32.0).clamp(0.0, 100.0),
+                highlights: f_at(5, 90.0).clamp(0.0, 100.0),
+                color: [u8_at(6).unwrap_or(0), u8_at(7).unwrap_or(0), u8_at(8).unwrap_or(0)],
+                blend: LineArtBlend::from_index(i32_at(9, 3).unwrap_or(1) as i64),
+            }),
+            "halftone" => {
+                let size = f_at(0, 5.625).clamp(1.0, 512.0);
+                Adjust::Halftone(Halftone {
+                    size,
+                    angle: f_at(1, 45.0),
+                    density: f_at(2, 50.0).clamp(0.0, 100.0),
+                    contrast: f_at(3, 0.0).clamp(-100.0, 100.0),
+                    brightness: f_at(4, 0.0).clamp(-100.0, 100.0),
+                    jitter: f_at(5, 0.0).clamp(0.0, 100.0),
+                    shape: HalftoneShape::from_index(i32_at(6, 5).unwrap_or(0) as i64),
+                    color: b_at(7, false),
+                    preserve_white: b_at(8, true),
+                    white: f_at(9, 0.0).clamp(0.0, 100.0),
+                    black: f_at(10, 0.0).clamp(0.0, 100.0),
+                })
+            }
+            "c3" => Adjust::Unsupported(s.split_once(' ')?.1.to_string()),
             _ => return None,
         })
     }

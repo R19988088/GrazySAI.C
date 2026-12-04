@@ -771,6 +771,15 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
                 Stroke::new(1.5_f32, c),
             );
         }
+        "p" => {
+            p.text(
+                ctr,
+                egui::Align2::CENTER_CENTER,
+                "p",
+                egui::FontId::proportional(r.height() * 0.9),
+                c,
+            );
+        }
         "pen" => {
             p.line_segment(
                 [
