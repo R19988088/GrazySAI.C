@@ -1,0 +1,46 @@
+{
+  "id": "io.github.grazyping.GrazySAI",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "26.08",
+  "sdk": "org.freedesktop.Sdk",
+  "sdk-extensions": ["org.freedesktop.Sdk.Extension.rust-stable"],
+  "command": "GrazySAI",
+  "build-options": {"no-debuginfo": true},
+  "appstream-compose": false,
+  "finish-args": [
+    "--share=ipc",
+    "--socket=x11",
+    "--socket=wayland",
+    "--device=dri",
+    "--filesystem=home",
+    "--share=network"
+  ],
+  "modules": [
+    {
+      "name": "grazysai",
+      "buildsystem": "simple",
+      "build-options": {
+        "append-path": "/usr/lib/sdk/rust-stable/bin",
+        "env": {
+          "CARGO_HOME": "/run/build/grazysai/cargo",
+          "CARGO_NET_OFFLINE": "true"
+        }
+      },
+      "build-commands": [
+        "cargo build --offline --locked --release -p paint-app --bin GrazySAI",
+        "install -Dm0755 target/release/GrazySAI /app/bin/GrazySAI",
+        "install -Dm0644 assets/grazysai.png /app/share/icons/hicolor/256x256/apps/io.github.grazyping.GrazySAI.png",
+        "install -Dm0644 assets/io.github.grazyping.GrazySAI.desktop /app/share/applications/io.github.grazyping.GrazySAI.desktop",
+        "install -Dm0644 assets/io.github.grazyping.GrazySAI.metainfo.xml /app/share/metainfo/io.github.grazyping.GrazySAI.metainfo.xml"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": ".",
+          "skip": [".git", "target", "dist", "fuzz", ".flatpak-builder", "flatpak-build", "flatpak-repo"]
+        },
+        "flatpak/cargo-sources.json"
+      ]
+    }
+  ]
+}
