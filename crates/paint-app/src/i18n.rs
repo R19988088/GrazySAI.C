@@ -145,6 +145,9 @@ pub fn trf(key: &'static str, args: &[&dyn Display]) -> String {
 /// Подгрузить системный шрифт с иероглифами для выбранного языка (или для любого, если
 /// язык не азиатский — чтобы имена слоёв из японских файлов не были квадратиками).
 pub fn install_fonts(ctx: &egui::Context) {
+    // egui по умолчанию масштабирует весь интерфейс по Ctrl+=/Ctrl+-, а эти же клавиши
+    // масштабируют холст. Отключаем только клавиатурный зум UI, чтобы панели не дёргались.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let mut fonts = egui::FontDefinitions::default();
     if let Some((data, index)) = cjk_font(code()) {
         let mut fd = egui::FontData::from_owned(data);
