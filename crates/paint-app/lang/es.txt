@@ -295,7 +295,6 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 Не удалось нарисовать кривую: {0} = No se pudo dibujar la curva: {0}
 Выделение снято = Selección quitada
 Выделение {0}×{1} в ({2}, {3}) = Selección {0}×{1} en ({2}, {3})
-Двигать можно видимый обычный слой без запрета перемещения = Se puede mover una capa normal visible sin protección de movimiento
 Сдвиг: {0}, {1} = Desplazamiento: {0}, {1}
 Трансформировать можно видимый обычный слой без запрета перемещения = Se puede transformar una capa normal visible sin protección de movimiento
 На слое нечего трансформировать = No hay nada que transformar en la capa
@@ -1545,3 +1544,8 @@ PNG-кадры… = Fotogramas PNG…
 
 SOsai → GrazySAI: скачать новую версию… = SOsai → GrazySAI: descargar la nueva versión…
 модуль общий с GrazySAI, конвертер берёт из него часть = módulo compartido con GrazySAI; el convertidor utiliza una parte
+
+Удалить набор из библиотеки… = Eliminar conjunto de la biblioteca…
+Удалить набор «{0}» ({1} кистей) из библиотеки? = ¿Eliminar el conjunto «{0}» ({1} pinceles) de la biblioteca?
+Для перемещения текста сначала снимите выделение = Para mover texto, primero anula la selección
+Двигать можно видимый обычный или текстовый слой без запрета перемещения = Puedes mover una capa normal o de texto visible que no esté bloqueada

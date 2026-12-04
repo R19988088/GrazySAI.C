@@ -43,7 +43,7 @@ if [ "${FINAL_SOSAI:-0}" = 1 ]; then
 fi
 # FreeBSD и Windows 7/8 — отдельные сборки (tools/build-freebsd.sh, tools/build-win7.sh), если
 # есть корень FreeBSD и ночной Rust; только рисовалка, справка — как у основных
-if [ -z "$NO_EXTRA" ]; then
+if [ -z "${NO_EXTRA:-}" ]; then
   (cd "$ROOT" && tools/build-freebsd.sh >/dev/null && tools/build-win7.sh >/dev/null)
   for os in freebsd windows7; do
     d=GrazySAI-$V-$os-x86_64; rm -rf $d; cp -r GrazySAI-$V-linux-x86_64 $d; rm -f $d/GrazySAI $d/GrazySAI-Studio $d/GrazySAI-Convert

@@ -17,16 +17,14 @@ grep -q "^version = \"$V\"" Cargo.toml
 export GIT_SSH_COMMAND="ssh -i ~/.ssh/github_ed25519 -o IdentitiesOnly=yes"
 R=grazyping/GrazySAI
 gh pr list -R $R
-cargo test -q --workspace >"$T/t.log" 2>&1 || { grep -E 'FAILED|panicked' -A8 "$T/t.log" | head -40; exit 1; }
+cargo test -q --workspace -- --test-threads=1 >"$T/t.log" 2>&1 || { grep -E 'FAILED|panicked' -A8 "$T/t.log" | head -40; exit 1; }
 cargo clippy -q --workspace --all-targets -- -D warnings
 tools/release.sh "$V" >"$T/rel.log" 2>&1 || { tail -20 "$T/rel.log"; exit 1; }
 git add -A
-git commit -q -m "GrazySAI $V: $TITLE
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+git commit -q -m "GrazySAI $V: $TITLE"
 git tag "v$V"
-git push -q origin HEAD "v$V"
+git push -q origin HEAD:main "v$V"
 EXTRA=$(ls dist/release/GrazySAI-$V-freebsd-x86_64.tar.gz dist/release/grazysai-$V.pkg dist/release/GrazySAI-$V-windows7-x86_64.zip 2>/dev/null || true)
-gh release create "v$V" -R $R -t "GrazySAI $V" -F "$NOTES" dist/release/GrazySAI-$V-windows-x86_64.zip dist/release/GrazySAI-$V-linux-x86_64.tar.gz dist/release/SOsai-$V-windows-x86_64.zip dist/release/SOsai-$V-linux-x86_64.tar.gz $EXTRA
+gh release create "v$V" -R $R -t "GrazySAI $V" -F "$NOTES" dist/release/GrazySAI-$V-windows-x86_64.zip dist/release/GrazySAI-$V-linux-x86_64.tar.gz $EXTRA
 for i in "$@"; do gh issue close "$i" -R $R -c "Сделано в $V / Done in $V"; done
 echo "выпущено $V"

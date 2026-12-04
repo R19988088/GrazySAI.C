@@ -200,6 +200,23 @@ pub fn to_bytes(layer: &TextLayer) -> Vec<u8> {
     out
 }
 
+/// Сдвинуть точку привязки текста, не переписывая остальные поля исходного блока `.sai2`.
+/// Это сохраняет неизвестные атрибуты импортированного текстового слоя.
+pub fn translated(raw: &[u8], dx: i32, dy: i32) -> Option<Vec<u8>> {
+    if raw.get(..4)? != b"text" {
+        return None;
+    }
+    let (x, y) = (f64_at(raw, 4)?, f64_at(raw, 12)?);
+    let (x, y) = (x + dx as f64, y + dy as f64);
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let mut out = raw.to_vec();
+    out[4..12].copy_from_slice(&x.to_le_bytes());
+    out[12..20].copy_from_slice(&y.to_le_bytes());
+    Some(out)
+}
+
 /// Шрифт по имени семейства (с начертанием, как в SAI: «Noto Sans Mono Black»).
 fn font(name: &str) -> Option<Arc<FontVec>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<FontVec>>>>> = OnceLock::new();

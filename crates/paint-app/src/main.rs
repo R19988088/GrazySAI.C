@@ -864,6 +864,7 @@ struct LibWindow {
     on_top: bool,
     rename: Option<String>,
     tag: String,
+    delete_set: Option<String>,
     /// Когда окно открылось: первые полторы секунды оно поднимается наверх (главное окно при
     /// запуске появляется позже и иначе закрывает его).
     shown: Option<std::time::Instant>,
@@ -871,7 +872,7 @@ struct LibWindow {
 
 impl Default for LibWindow {
     fn default() -> Self {
-        Self { open: false, filter: library::Filter::All, search: String::new(), card: 150.0, list: false, sel: None, separate: true, on_top: false, rename: None, tag: String::new(), shown: None }
+        Self { open: false, filter: library::Filter::All, search: String::new(), card: 150.0, list: false, sel: None, separate: true, on_top: false, rename: None, tag: String::new(), delete_set: None, shown: None }
     }
 }
 
@@ -1149,6 +1150,7 @@ struct MoveDrag {
     path: Vec<usize>,
     start: Vec2,
     original: paint_core::tile::ColorMap,
+    original_vector: Option<paint_core::layer::VectorData>,
     orig_mask: Option<paint_core::tile::MaskMap>,
     orig_sel: paint_core::selection::Selection,
     offset: (i32, i32),
@@ -2243,7 +2245,7 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(v) = s.f32("opt.btn_right") {
             o.btn_right = (v as u8).min(4);
         }
-        o.renderer_wgpu = s.str("renderer_v2") != Some("glow");
+        o.renderer_wgpu = s.str(renderer_setting_key()).map_or(!cfg!(windows), |v| v == "wgpu");
         if let Some(v) = s.bool("opt.wintab") {
             o.wintab = v;
         }
@@ -2471,7 +2473,7 @@ app.open_canvas_dialog(d == "resolution")
         s.set("opt.pressure_curve", format!("{x1:.3},{y1:.3},{x2:.3},{y2:.3}"));
         s.set("opt.min_pressure", o.min_pressure);
         s.set("opt.wintab", o.wintab as u8);
-        s.set("renderer_v2", if o.renderer_wgpu { "wgpu" } else { "glow" });
+        s.set(renderer_setting_key(), if o.renderer_wgpu { "wgpu" } else { "glow" });
         s.set("opt.btn_middle", o.btn_middle);
         s.set("opt.btn_right", o.btn_right);
         s.set("layers_right", w.layers_right as u8);
@@ -4504,6 +4506,7 @@ app.open_canvas_dialog(d == "resolution")
         });
         ui.separator();
         let mut pick_filter = None;
+        let mut ask_delete_set = None;
         let mut take = None;
         let mut act: Option<(String, u8)> = None;
         let filter = self.lib_win.filter.clone();
@@ -4536,7 +4539,23 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 };
                 block(ui, tr("Откуда"), &sources, &Filter::Source, &mut pick_filter);
-                block(ui, tr("Наборы"), &sets, &Filter::Set, &mut pick_filter);
+                if !sets.is_empty() {
+                    ui.add_space(4.0);
+                    ui.weak(tr("Наборы"));
+                    for set in &sets {
+                        let f = Filter::Set(set.clone());
+                        let n = count(&f);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("×").on_hover_text(tr("Удалить набор из библиотеки…")).clicked() {
+                                ask_delete_set = Some(set.clone());
+                            }
+                            let r = ui.selectable_label(filter == f, format!("  {set} ({n})"));
+                            if r.clicked() {
+                                pick_filter = Some(f);
+                            }
+                        });
+                    }
+                }
                 block(ui, tr("Метки"), &tags, &Filter::Tag, &mut pick_filter);
             });
             });
@@ -4648,6 +4667,33 @@ app.open_canvas_dialog(d == "resolution")
                 }
             });
         });
+        if let Some(set) = ask_delete_set {
+            self.lib_win.delete_set = Some(set);
+        }
+        if let Some(set) = self.lib_win.delete_set.clone() {
+            let n = entries.iter().filter(|e| e.set == set).count();
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(Color32::from_rgb(190, 50, 30), trf("Удалить набор «{0}» ({1} кистей) из библиотеки?", &[&set, &n]));
+                if ui.button(tr("Да")).clicked() {
+                    if let Some(lib) = self.lib.as_mut() {
+                        let ids = lib.remove_set(&set);
+                        lib.save();
+                        self.lib_tex.retain(|id, _| !ids.contains(id));
+                        if self.lib_win.sel.as_ref().is_some_and(|id| ids.contains(id)) {
+                            self.lib_win.sel = None;
+                        }
+                    }
+                    if self.lib_win.filter == Filter::Set(set.clone()) {
+                        self.lib_win.filter = Filter::All;
+                    }
+                    self.lib_win.delete_set = None;
+                }
+                if ui.button(tr("Нет")).clicked() {
+                    self.lib_win.delete_set = None;
+                }
+            });
+        }
         if let Some(f) = pick_filter {
             self.lib_win.filter = f;
         }
@@ -6845,15 +6891,25 @@ app.open_canvas_dialog(d == "resolution")
         if self.filter.is_some() {
             return;
         }
+        if self.tool == Tool::Move && self.text_edit.is_some() {
+            self.finish_text(true);
+        }
         let Some(layer) = self.doc.layer(&self.selected) else { return };
-        if layer.children.is_some() || !layer.visible || !layer.movable() {
-            self.status = String::from(tr("Двигать можно видимый обычный слой без запрета перемещения"));
+        let text = layer.vector.as_ref().filter(|v| &v.kind == b"text" && paint_formats::sai2_text::parse(&v.raw).is_some());
+        let text_movable = text.is_some() && !layer.lock_move && !layer.lock_all && layer.scene3d.is_none();
+        if layer.children.is_some() || !layer.visible || !(layer.movable() || text_movable) {
+            self.status = String::from(tr("Двигать можно видимый обычный или текстовый слой без запрета перемещения"));
+            return;
+        }
+        if text.is_some() && !self.doc.selection.is_empty() {
+            self.status = String::from(tr("Для перемещения текста сначала снимите выделение"));
             return;
         }
         self.move_drag = Some(MoveDrag {
             path: self.selected.clone(),
             start: at,
             original: layer.pixels.clone_parallel(),
+            original_vector: text.cloned(),
             orig_mask: self.doc.mask_snapshot(&self.selected),
             orig_sel: self.doc.selection.clone(),
             offset: (0, 0),
@@ -6866,8 +6922,19 @@ app.open_canvas_dialog(d == "resolution")
         if off == d.offset {
             return;
         }
+        let moved_vector = d.original_vector.as_ref().and_then(|v| {
+            paint_formats::sai2_text::translated(&v.raw, off.0, off.1).map(|raw| paint_core::layer::VectorData { kind: v.kind, raw })
+        });
+        if d.original_vector.is_some() && moved_vector.is_none() {
+            return;
+        }
         d.offset = off;
         let keys = self.doc.move_preview(&d.path, &d.original, d.orig_mask.as_ref(), &d.orig_sel, off.0, off.1);
+        if let Some(vector) = moved_vector {
+            if let Some(layer) = self.doc.layer_mut(&d.path) {
+                layer.vector = Some(vector);
+            }
+        }
         self.status = trf("Сдвиг: {0}, {1}", &[&off.0, &off.1]);
         self.sel_dirty = true;
         self.invalidate_move(keys);
@@ -6875,7 +6942,11 @@ app.open_canvas_dialog(d == "resolution")
 
     fn end_move(&mut self) {
         let Some(d) = self.move_drag.take() else { return };
-        self.doc.move_commit(&d.path, d.original, d.orig_mask, d.orig_sel);
+        if let Some(vector) = d.original_vector {
+            self.doc.move_commit_vector(&d.path, d.original, d.orig_mask, d.orig_sel, vector);
+        } else {
+            self.doc.move_commit(&d.path, d.original, d.orig_mask, d.orig_sel);
+        }
         self.thumbs.clear();
         self.dirty = true;
     }
@@ -14150,18 +14221,19 @@ fn main() -> eframe::Result {
         .or_else(|| settings::Settings::load().str("lang").map(str::to_string))
         .unwrap_or_else(|| i18n::system().to_string());
     i18n::set(&lang);
-    // отрисовка: wgpu (по умолчанию) — Vulkan, DirectX 12, Metal — или OpenGL; выбор в настройках,
+    // На Windows OpenGL по умолчанию: wgpu может добавить задержку пера на отдельных драйверах.
+    // Выбор пользователя в настройках сохраняется; на остальных системах по умолчанию wgpu.
     // ключ renderer_v2: старый renderer записан «glow» у всех, кто ничего не выбирал;
     // `PAINT_RENDERER=wgpu|glow` — для проверок. wgpu не поднялся — запуск заново через OpenGL.
     use settings::SettingsFile;
     let forced = std::env::var("PAINT_RENDERER").ok();
-    let wanted = forced.clone().or_else(|| settings::Settings::load().str("renderer_v2").map(str::to_string)).unwrap_or_else(|| "wgpu".to_string());
+    let wanted = forced.clone().or_else(|| settings::Settings::load().str(renderer_setting_key()).map(str::to_string)).unwrap_or_else(|| if cfg!(windows) { "glow" } else { "wgpu" }.to_string());
     // Метка на время первых кадров: если wgpu уронит программу при запуске, следующий запуск
     // увидит метку и вернётся к OpenGL — иначе галочку было бы негде снять.
     let marker = settings::dir().filter(|_| forced.is_none()).map(|d| d.join("wgpu-starting"));
     let back_to_opengl = || {
         let mut s = settings::Settings::load();
-        s.set("renderer_v2", "glow");
+        s.set(renderer_setting_key(), "glow");
         s.save();
     };
     if wanted == "wgpu" {
@@ -14196,6 +14268,12 @@ fn main() -> eframe::Result {
         }
     }
     run_with(eframe::Renderer::Glow, path)
+}
+
+fn renderer_setting_key() -> &'static str {
+    // v2 was written even when the user had not chosen a renderer. Start Windows users
+    // with the lower-latency OpenGL path once, then honor their explicit v3 choice.
+    if cfg!(windows) { "renderer_v3" } else { "renderer_v2" }
 }
 
 fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result<()> {
@@ -14480,6 +14558,43 @@ fn scatter_panel(ui: &mut egui::Ui, sc: &mut paint_core::scatter::ScatterParams,
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn move_tool_keeps_text_editable_and_undoes_in_one_step() {
+        use paint_formats::sai2_text::{self, TextLayer, TextRun};
+        let mut app = PaintApp::new(None, pen::new_feed());
+        let text = TextLayer::new(10.5, 20.25, TextRun {
+            font: "Arial".into(), size: 18.0, color: [20, 40, 60], style: 0, text: "GrazySAI".into(),
+        });
+        let original_raw = sai2_text::to_bytes(&text);
+        let mut layer = Layer::new("text");
+        layer.vector = Some(paint_core::layer::VectorData { kind: *b"text", raw: original_raw.clone() });
+        layer.pixels.set(12, 21, paint_core::pixel::from_rgba8([20, 40, 60, 255]));
+        let original_pixels = layer.pixels.clone();
+        app.doc = Document::new(100, 100);
+        app.doc.layers = vec![layer];
+        app.selected = vec![0];
+        app.tool = Tool::Move;
+        app.begin_move(Vec2::new(10.0, 20.0));
+        assert!(app.move_drag.is_some());
+        app.update_move(Vec2::new(15.0, 17.0));
+        let moved = app.doc.layer(&[0]).unwrap();
+        let raw = &moved.vector.as_ref().unwrap().raw;
+        assert_eq!((sai2_text::parse(raw).unwrap().x, sai2_text::parse(raw).unwrap().y), (15.5, 17.25));
+        assert_eq!(&raw[20..], &original_raw[20..], "other text metadata stays byte exact");
+        assert_eq!(moved.pixels.get(17, 18), original_pixels.get(12, 21));
+        app.update_move(Vec2::new(11.0, 21.0));
+        app.end_move();
+        assert_eq!(app.doc.undo_steps(), 1);
+        let final_layer = app.doc.layer(&[0]).unwrap();
+        assert_eq!(sai2_text::parse(&final_layer.vector.as_ref().unwrap().raw).unwrap().x, 11.5);
+        app.doc.undo().unwrap();
+        let restored = app.doc.layer(&[0]).unwrap();
+        assert_eq!(restored.vector.as_ref().unwrap().raw, original_raw);
+        assert_eq!(restored.pixels, original_pixels);
+        app.doc.redo().unwrap();
+        assert_eq!(sai2_text::parse(&app.doc.layer(&[0]).unwrap().vector.as_ref().unwrap().raw).unwrap().x, 11.5);
+    }
 
     #[test]
     fn move_queue_keeps_view_and_evicts_stale_offscreen_tile() {

@@ -135,6 +135,19 @@ impl Library {
         let _ = std::fs::remove_file(self.dir.join(format!("{id}.png")));
     }
 
+    /// Удалить все кисти выбранного раздела «Наборы»; исходные импортированные файлы
+    /// в `originals/` сохраняются как резервные копии.
+    pub fn remove_set(&mut self, set: &str) -> Vec<String> {
+        if set.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<String> = self.entries.iter().filter(|e| e.set == set).map(|e| e.id.clone()).collect();
+        for id in &ids {
+            self.remove(id);
+        }
+        ids
+    }
+
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Entry> {
         self.entries.iter_mut().find(|e| e.id == id)
     }
@@ -215,6 +228,30 @@ mod tests {
         let mut back = back;
         back.remove(&id);
         assert!(!dir.join(format!("{id}.gsbrush")).exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn remove_set_keeps_other_sets_and_originals() {
+        let dir = std::env::temp_dir().join(format!("gs-library-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lib = Library::at(dir.clone());
+        let brush = paint_brush::ToolKind::Pencil.new_brush();
+        let a = lib.add(&brush, "a", "CSP", "set A").unwrap();
+        let b = lib.add(&brush, "b", "CSP", "set A").unwrap();
+        let c = lib.add(&brush, "c", "Krita", "set B").unwrap();
+        std::fs::create_dir_all(dir.join("originals")).unwrap();
+        std::fs::write(dir.join("originals/source.sut"), b"backup").unwrap();
+        assert!(lib.remove_set("").is_empty());
+        assert_eq!(lib.remove_set("set A"), vec![a.clone(), b.clone()]);
+        lib.save();
+        assert!(!dir.join(format!("{a}.gsbrush")).exists());
+        assert!(!dir.join(format!("{b}.png")).exists());
+        assert!(dir.join(format!("{c}.gsbrush")).exists());
+        assert!(dir.join("originals/source.sut").exists());
+        let reopened = Library::at(dir.clone());
+        assert_eq!(reopened.entries.len(), 1);
+        assert_eq!(reopened.entries[0].id, c);
         std::fs::remove_dir_all(dir).ok();
     }
 }

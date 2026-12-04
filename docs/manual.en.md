@@ -791,6 +791,8 @@ in the settings folder; the original files are copied there too, into `originals
 - Click a card to select it (below — name and comma-separated tags); **double-click** or “Put into
   the Grid” puts the brush into the grid, in the “Library” tab, and selects it (again — it is just
   selected). Right-click — “Add to Favorites”, “Remove from Library”.
+- To remove an **entire set**, click “×” next to its name in “Sets” and confirm. Its brushes are
+  removed from the library; backup copies of imported files in `originals/` remain.
 
 SAI 2 (2020+) custom tools live in “Documents\SYSTEMAX Software Development\SAIv2\settings\
 custool”: `nrm` for normal layers, `ink` for linework, `shp` for shapes. A `.saitdat` file is a tool,
@@ -1143,7 +1145,7 @@ brush tips, system fonts. The result is OK/FAIL lines in the report (without a f
 
 ### Frequently asked
 
-- **The window draws with glitches, flickers, or the program crashes at start because of the video driver.** The settings can switch the drawing: “Draw with Vulkan / DirectX 12 (restart needed)”. This is on by default since 1.4.6; with it off the window uses OpenGL. The picture looks the same, only the way the window reaches the screen changes; the canvas itself does not get faster, but the Gaussian blur and unsharp mask preview runs on the graphics card (several times faster at 4K with a large radius); the result of “OK” is still computed by the CPU so it does not depend on the card. If such a start fails, the program returns to OpenGL by itself. The Windows 7 and 8 build has no DirectX 12, only Vulkan if the driver has it.
+- **The window draws with glitches, flickers, or the program crashes at start because of the video driver.** The settings can switch the drawing: “Draw with Vulkan / DirectX 12 (restart needed)”. On Windows, OpenGL is the default because Vulkan / DirectX 12 can increase pen latency with some drivers; the checkbox enables the alternative renderer. It remains enabled by default on other systems. The picture looks the same, only the way the window reaches the screen changes; the canvas itself does not get faster, but the Gaussian blur and unsharp mask preview runs on the graphics card (several times faster at 4K with a large radius); the result of “OK” is still computed by the CPU so it does not depend on the card. If such a start fails, the program returns to OpenGL by itself. The Windows 7 and 8 build has no DirectX 12, only Vulkan if the driver has it.
 - **No pen pressure.** The status bar shows where pressure comes from: “pen” or “mouse”. On Windows turn on Windows Ink in the tablet driver (or WinTab in the program settings); on Linux pressure is read directly.
 - **The brush paints nothing.** Check in order: the layer is not hidden or locked; an ordinary layer is selected (on linework, shape, text and 3D layers you can't paint with a brush — first “Layer → Rasterize Layer”); there is no selection elsewhere (the brush paints only inside it); on a layer with a mask you are not painting in the mask; the pressure is not below “Minimum pressure” in the options.
 - **A panel is gone.** Perhaps Tab was pressed (it hides all panels) — press it again. Otherwise “Window → Show”; with dockable panels, “Window → Reset panel layout”.

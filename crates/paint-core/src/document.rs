@@ -758,12 +758,23 @@ impl Document {
     /// Закончить сдвиг или трансформацию: одна запись истории, отмена возвращает исходные
     /// пиксели, маску (`orig_mask`, если она двигалась) и выделение.
     pub fn move_commit(&mut self, path: &[usize], original: ColorMap, orig_mask: Option<MaskMap>, orig_sel: Selection) {
+        self.move_commit_inner(path, original, orig_mask, orig_sel, None);
+    }
+
+    /// Закончить сдвиг редактируемого текстового слоя: координаты текста и пиксели
+    /// возвращаются одним шагом отмены.
+    pub fn move_commit_vector(&mut self, path: &[usize], original: ColorMap, orig_mask: Option<MaskMap>, orig_sel: Selection, original_vector: crate::layer::VectorData) {
+        self.move_commit_inner(path, original, orig_mask, orig_sel, Some(original_vector));
+    }
+
+    fn move_commit_inner(&mut self, path: &[usize], original: ColorMap, orig_mask: Option<MaskMap>, orig_sel: Selection, original_vector: Option<crate::layer::VectorData>) {
         let Some(layer) = self.layer(path) else { return };
         let mask_changed = match (&orig_mask, &layer.mask) {
             (Some(o), Some(m)) => *o != m.hide,
             _ => false,
         };
-        if layer.pixels == original && self.selection == orig_sel && !mask_changed {
+        let vector_changed = original_vector.as_ref().is_some_and(|v| layer.vector.as_ref() != Some(v));
+        if layer.pixels == original && self.selection == orig_sel && !mask_changed && !vector_changed {
             return;
         }
         let mut keys: Vec<Key> = layer.pixels.tiles.keys().copied().collect();
@@ -775,6 +786,9 @@ impl Document {
         if mask_changed {
             let flags = layer.mask.as_ref().map_or([1, 1, 1, 0], |m| m.flags);
             ops.push(Op::Mask { path: path.to_vec(), mask: orig_mask.map(|hide| crate::layer::LayerMask { hide, flags }) });
+        }
+        if vector_changed {
+            ops.push(Op::Vector { path: path.to_vec(), vector: original_vector });
         }
         self.push(ops);
     }

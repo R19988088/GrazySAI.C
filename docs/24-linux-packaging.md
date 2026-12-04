@@ -7,7 +7,7 @@
 
 ```bash
 cargo build --release -p paint-app --bin GrazySAI
-APPIMAGETOOL=/path/to/appimagetool tools/build-appimage.sh 1.4.7 /path/to/output
+APPIMAGETOOL=/path/to/appimagetool tools/build-appimage.sh 1.4.8 /path/to/output
 ```
 
 Скрипт собирает AppDir и AppImage с бинарником, ярлыком, значком, метаданными и лицензией.
