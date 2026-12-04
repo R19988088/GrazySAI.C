@@ -12,3 +12,8 @@ test-wet.log
 /check-*.bat
 /test-*.bat
 /test-*.log
+
+# macOS-сборка
+/target-mac-v24/
+/build-mac*.log
+/check-mac*.log

@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSAutoresizingMaskOptions, NSButton, NSButtonType, NSMenu, NSMenuItem,
@@ -39,6 +38,8 @@ pub enum Cmd {
     CanvasFlip(u8),
     CanvasTrim,
     CanvasBgColor,
+    CanvasBgMode(u8),
+    CanvasFxColor(u8),
     AnimFolder,
     AnimCel,
     AnimTimeline,
@@ -53,6 +54,27 @@ pub enum Cmd {
     History,
     Hints,
     Library,
+    SaveNumbered,
+    SaveBrushes,
+    Watermark,
+    Export(&'static str),
+    ViewerOpen,
+    ViewerSave,
+    ToggleViewer,
+    CopyBounds,
+    LayerNew(u8),
+    Layer3D,
+    Layer3DWindow,
+    LayerAdjust(u8),
+    LayerPuppet,
+    LayerStyle,
+    LayerAction(u8),
+    LayerTurn(u8),
+    LayerMask(u8),
+    LayerColorize,
+    LayerRasterize,
+    LayerOutline,
+    LayerLuminance,
 }
 
 static PENDING: Mutex<Option<Cmd>> = Mutex::new(None);
@@ -169,6 +191,10 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(Cmd::About),
             Entry::Sep,
             Entry::Cmd(Cmd::Settings),
+            Entry::Cmd(Cmd::Keys),
+            Entry::Sep,
+            Entry::Cmd(Cmd::Plugins),
+            Entry::Cmd(Cmd::PluginsFolder),
             Entry::Sep,
             Entry::Cmd(Cmd::Quit),
         ],
@@ -178,10 +204,22 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Sep,
             Entry::Cmd(C(A::Save)),
             Entry::Cmd(C(A::SaveAs)),
+            Entry::Cmd(Cmd::SaveNumbered),
+            Entry::Cmd(Cmd::SaveBrushes),
+            Entry::Sep,
+            Entry::Sub("Экспорт", export_entries()),
+            Entry::Sep,
+            Entry::Cmd(Cmd::ViewerOpen),
+            Entry::Cmd(Cmd::ViewerSave),
+            Entry::Cmd(Cmd::ToggleViewer),
+            Entry::Sep,
+            Entry::Cmd(Cmd::Watermark),
             Entry::Sep,
             Entry::Cmd(C(A::FromClipboard)),
             Entry::Sep,
             Entry::Cmd(C(A::Close)),
+            Entry::Sep,
+            Entry::Cmd(Cmd::Quit),
         ],
         Menu::Edit => vec![
             Entry::Cmd(C(A::Undo)),
@@ -190,6 +228,8 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(C(A::Cut)),
             Entry::Cmd(C(A::Copy)),
             Entry::Cmd(C(A::Paste)),
+            Entry::Sep,
+            Entry::Cmd(Cmd::CopyBounds),
         ],
         Menu::Canvas => vec![
             Entry::Cmd(Cmd::CanvasResize(true)),
@@ -204,22 +244,54 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(Cmd::CanvasTrim),
             Entry::Sep,
             Entry::Cmd(Cmd::CanvasBgColor),
+            Entry::Sub("Фон холста", bg_entries()),
+            Entry::Sub("Цвет эффектов слоя", fx_entries()),
         ],
         Menu::Layer => vec![
             Entry::Cmd(C(A::LayerAbove)),
             Entry::Cmd(C(A::LayerBelow)),
             Entry::Sep,
+            Entry::Cmd(Cmd::LayerNew(0)),
+            Entry::Cmd(Cmd::LayerNew(1)),
+            Entry::Cmd(Cmd::LayerNew(2)),
+            Entry::Cmd(Cmd::LayerNew(3)),
+            Entry::Cmd(Cmd::Layer3D),
+            Entry::Cmd(Cmd::Layer3DWindow),
+            Entry::Sub("Новый слой коррекции", adjust_entries()),
+            Entry::Cmd(Cmd::LayerPuppet),
+            Entry::Cmd(Cmd::LayerStyle),
+            Entry::Sep,
+            Entry::Cmd(Cmd::LayerAction(0)),
+            Entry::Cmd(Cmd::LayerAction(1)),
+            Entry::Cmd(Cmd::LayerAction(2)),
+            Entry::Cmd(Cmd::LayerAction(3)),
+            Entry::Cmd(Cmd::LayerAction(4)),
+            Entry::Cmd(Cmd::LayerAction(5)),
+            Entry::Cmd(Cmd::LayerAction(6)),
+            Entry::Sep,
             Entry::Cmd(C(A::LayerFront)),
             Entry::Cmd(C(A::LayerBack)),
-            Entry::Cmd(C(A::LayerRaise)),
-            Entry::Cmd(C(A::LayerLower)),
-            Entry::Sep,
-            Entry::Cmd(C(A::Merge)),
-            Entry::Sep,
             Entry::Cmd(C(A::ToggleFolder)),
             Entry::Cmd(C(A::ToggleVisible)),
             Entry::Cmd(C(A::ShowAlone)),
+            Entry::Sep,
+            Entry::Cmd(Cmd::LayerTurn(0)),
+            Entry::Cmd(Cmd::LayerTurn(1)),
+            Entry::Cmd(Cmd::LayerTurn(2)),
+            Entry::Cmd(Cmd::LayerTurn(3)),
+            Entry::Sep,
+            Entry::Cmd(Cmd::LayerMask(0)),
+            Entry::Cmd(Cmd::LayerMask(1)),
+            Entry::Cmd(Cmd::LayerMask(2)),
+            Entry::Sep,
+            Entry::Cmd(Cmd::LayerColorize),
+            Entry::Sep,
+            Entry::Cmd(Cmd::LayerRasterize),
+            Entry::Cmd(Cmd::LayerOutline),
+            Entry::Cmd(Cmd::LayerLuminance),
         ],
+        Menu::View => view_entries(),
+        Menu::Filter => filters_entries(),
         Menu::Animation => vec![
             Entry::Cmd(Cmd::AnimFolder),
             Entry::Cmd(Cmd::AnimCel),
@@ -256,8 +328,8 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(Cmd::PluginsFolder),
             Entry::Sep,
             Entry::Cmd(Cmd::Library),
-            Entry::Sub("Показать", (0..crate::SHOW_NAMES.len()).map(Entry::TogglePanel).collect()),
-            Entry::Sub("Отдельные панели", (0..4).map(Entry::SeparatePanel).collect()),
+            Entry::Sub("Показать", (0..crate::SHOW_NAMES.len()).map(|i| Entry::Cmd(Cmd::TogglePanel(i))).collect()),
+            Entry::Sub("Отдельные панели", (0..4).map(|i| Entry::Cmd(Cmd::SeparatePanel(i))).collect()),
             Entry::Sub("Язык", i18n_langs()),
             Entry::Sep,
             Entry::Cmd(Cmd::History),
@@ -283,15 +355,6 @@ fn entries(menu: Menu) -> Vec<Entry> {
 
 fn i18n_langs() -> Vec<Entry> {
     crate::i18n::LANGS.iter().map(|(code, _, _)| Entry::Cmd(Cmd::Lang(code))).collect()
-}
-
-impl Entry {
-    fn TogglePanel(i: usize) -> Entry {
-        Entry::Cmd(Cmd::TogglePanel(i))
-    }
-    fn SeparatePanel(i: usize) -> Entry {
-        Entry::Cmd(Cmd::SeparatePanel(i))
-    }
 }
 
 fn view_entries() -> Vec<Entry> {
@@ -369,13 +432,38 @@ fn filters_entries() -> Vec<Entry> {
     main
 }
 
+fn export_entries() -> Vec<Entry> {
+    [
+        "png", "jpg", "bmp", "tga", "tiff", "webp", "qoi", "psd", "psb", "ora",
+    ]
+    .into_iter()
+    .map(|ext| Entry::Cmd(Cmd::Export(ext)))
+    .collect()
+}
+
+fn bg_entries() -> Vec<Entry> {
+    (0..8).map(|i| Entry::Cmd(Cmd::CanvasBgMode(i))).collect()
+}
+
+fn fx_entries() -> Vec<Entry> {
+    (0..5).map(|i| Entry::Cmd(Cmd::CanvasFxColor(i))).collect()
+}
+
+fn adjust_entries() -> Vec<Entry> {
+    (0..crate::layer_style::kinds().len())
+        .map(|i| Entry::Cmd(Cmd::LayerAdjust(i as u8)))
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 enum Menu {
     App,
     File,
     Edit,
+    View,
     Canvas,
     Layer,
+    Filter,
     Animation,
     Selection,
     Ruler,
@@ -388,8 +476,10 @@ fn title(menu: Menu) -> String {
         Menu::App => String::from("GrazySAI"),
         Menu::File => bare("Файл(F)"),
         Menu::Edit => bare("Правка(E)"),
+        Menu::View => bare("Вид(V)"),
         Menu::Canvas => bare("Холст(C)"),
         Menu::Layer => bare("Слой(L)"),
+        Menu::Filter => bare("Фильтр(T)"),
         Menu::Animation => tr("Анимация").to_string(),
         Menu::Selection => tr("Выделение").to_string(),
         Menu::Ruler => bare("Линейка(R)"),
@@ -440,6 +530,90 @@ fn label(cmd: Cmd) -> String {
         Cmd::History => tr("История").to_string(),
         Cmd::Hints => tr("Показывать быстрые клавиши").to_string(),
         Cmd::Library => tr("Библиотека кистей…").to_string(),
+        Cmd::SaveNumbered => tr("Сохранить с номером").to_string(),
+        Cmd::SaveBrushes => tr("Сохранить набор кистей…").to_string(),
+        Cmd::Watermark => tr("Водяной знак…").to_string(),
+        Cmd::Export(ext) => tr(export_label(ext)).to_string(),
+        Cmd::ViewerOpen => tr("Открыть через обозреватель…").to_string(),
+        Cmd::ViewerSave => tr("Сохранить через обозреватель…").to_string(),
+        Cmd::ToggleViewer => tr("Всегда использовать обозреватель файлов").to_string(),
+        Cmd::CopyBounds => tr("Копировать по границам выделения").to_string(),
+        Cmd::CanvasBgMode(i) => tr(bg_label(i)).to_string(),
+        Cmd::CanvasFxColor(i) => tr(fx_label(i)).to_string(),
+        Cmd::LayerNew(0) => tr("Новый слой").to_string(),
+        Cmd::LayerNew(1) => tr("Новый слой контура").to_string(),
+        Cmd::LayerNew(2) => tr("Новый слой фигур").to_string(),
+        Cmd::LayerNew(_) => tr("Новая папка").to_string(),
+        Cmd::Layer3D => tr("Новый слой 3D…").to_string(),
+        Cmd::Layer3DWindow => tr("Окно 3D").to_string(),
+        Cmd::LayerAdjust(i) => crate::layer_style::kinds()
+            .get(i as usize)
+            .map(|a| crate::layer_style::adjust_name(a).to_string())
+            .unwrap_or_default(),
+        Cmd::LayerPuppet => tr("Марионетка (Puppet)…").to_string(),
+        Cmd::LayerStyle => tr("Стиль и коррекция слоя…").to_string(),
+        Cmd::LayerAction(i) => tr(layer_action_label(i)).to_string(),
+        Cmd::LayerTurn(0) => tr("Повернуть слой на 90° против часовой").to_string(),
+        Cmd::LayerTurn(1) => tr("Повернуть слой на 90° по часовой").to_string(),
+        Cmd::LayerTurn(2) => tr("Отразить слой по горизонтали").to_string(),
+        Cmd::LayerTurn(_) => tr("Отразить слой по вертикали").to_string(),
+        Cmd::LayerMask(0) => tr("Новая маска слоя").to_string(),
+        Cmd::LayerMask(1) => tr("Применить маску").to_string(),
+        Cmd::LayerMask(_) => tr("Удалить маску").to_string(),
+        Cmd::LayerColorize => tr("Раскрасить по контуру").to_string(),
+        Cmd::LayerRasterize => tr("Растеризовать слой").to_string(),
+        Cmd::LayerOutline => tr("Обводка…").to_string(),
+        Cmd::LayerLuminance => tr("Яркость в прозрачность").to_string(),
+    }
+}
+
+fn export_label(ext: &str) -> &'static str {
+    match ext {
+        "png" => "PNG (сведённая картинка)",
+        "jpg" => "JPEG (качество 92)",
+        "bmp" => "BMP",
+        "tga" => "TGA",
+        "tiff" => "TIFF",
+        "webp" => "WebP (без потерь)",
+        "qoi" => "QOI",
+        "psd" => "PSD (со слоями)",
+        "psb" => "PSB (большой PSD, со слоями)",
+        _ => "OpenRaster (.ora, со слоями)",
+    }
+}
+
+fn bg_label(i: u8) -> &'static str {
+    match i {
+        0 => "Прозрачный (цвет)",
+        1 => "Прозрачный (чёрный)",
+        2 => "Прозрачный (белый)",
+        3 => "Прозрачный (тёмная шашка)",
+        4 => "Прозрачный (светлая шашка)",
+        5 => "Цвет",
+        6 => "Чёрный",
+        _ => "Белый",
+    }
+}
+
+fn fx_label(i: u8) -> &'static str {
+    match i {
+        0 => "Как в версии 1",
+        1 => "Умножение",
+        2 => "Глубокий",
+        3 => "Яркий",
+        _ => "Обычный",
+    }
+}
+
+fn layer_action_label(i: u8) -> &'static str {
+    match i {
+        0 => "Копировать слой",
+        1 => "Удалить слой",
+        2 => "Очистить слой",
+        3 => "Перенести на нижний",
+        4 => "Слить с нижним",
+        5 => "Поднять слой",
+        _ => "Опустить слой",
     }
 }
 
@@ -483,6 +657,10 @@ fn build_entries(
 fn tr_sub(name: &str) -> String {
     match name {
         "Вид" => tr("Вид").to_string(),
+        "Экспорт" => tr("Экспорт").to_string(),
+        "Фон холста" => tr("Фон холста").to_string(),
+        "Цвет эффектов слоя" => tr("Цвет эффектов слоя").to_string(),
+        "Новый слой коррекции" => tr("Новый слой коррекции").to_string(),
         "Размытие" => tr("Размытие").to_string(),
         "Эффекты" => tr("Эффекты").to_string(),
         "Искажение" => tr("Искажение").to_string(),
@@ -521,8 +699,10 @@ pub fn install(ctx: &eframe::egui::Context) {
             Menu::App,
             Menu::File,
             Menu::Edit,
+            Menu::View,
             Menu::Canvas,
             Menu::Layer,
+            Menu::Filter,
             Menu::Animation,
             Menu::Selection,
             Menu::Ruler,

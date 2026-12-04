@@ -14163,6 +14163,112 @@ impl PaintApp {
                 s.save();
             }
             M::Library => self.lib_win.open = true,
+            M::SaveNumbered => self.save_numbered(),
+            M::SaveBrushes => self.ask_save_brush(None),
+            M::Watermark => {
+                self.watermark_preview = None;
+                self.show_watermark = true;
+            }
+            M::Export(ext) => self.export_as(ext),
+            M::ViewerOpen => self.open_viewer(file_viewer::Mode::Open),
+            M::ViewerSave => self.open_viewer(file_viewer::Mode::Save),
+            M::ToggleViewer => {
+                self.always_viewer = !self.always_viewer;
+                self.save_settings();
+            }
+            M::CopyBounds => self.copy(false, true),
+            M::CanvasBgMode(n) => {
+                let code = [0x40u8, 0x30, 0x20, 0x10, 0x00, 0x21, 0x11, 0x01][(n as usize).min(7)];
+                let color = self.doc.bg_color;
+                self.doc.set_background(code, color);
+                self.invalidate_all();
+                self.dirty = true;
+            }
+            M::CanvasFxColor(n) => {
+                let fx = [4u8, 3, 2, 1, 0][(n as usize).min(4)];
+                self.doc.effect_color = paint_core::paper::fx_tag(fx);
+                self.invalidate_all();
+                self.dirty = true;
+            }
+            M::LayerNew(n) => match n {
+                1 => self.add_linework_layer(),
+                2 => self.add_shape_layer(),
+                3 => self.add_layer(true),
+                _ => self.add_layer(false),
+            },
+            M::Layer3D => {
+                let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
+                if !self.native_dialog(files::Ask::Model3d(false), &dir) {
+                    self.status = String::from(tr("Окно выбора файла недоступно; перетащите файл модели в окно"));
+                }
+            }
+            M::Layer3DWindow => {
+                if self.s3d.is_some() {
+                    self.show_3d = true;
+                }
+            }
+            M::LayerAdjust(i) => {
+                if let Some(a) = layer_style::kinds().get(i as usize) {
+                    self.add_adjust_layer(a.clone());
+                }
+            }
+            M::LayerPuppet => self.puppet.show = true,
+            M::LayerStyle => self.show_style = true,
+            M::LayerAction(n) => {
+                use LayerAction as L;
+                if let Some(a) = [
+                    L::Duplicate,
+                    L::Delete,
+                    L::Clear,
+                    L::Transfer,
+                    L::Merge,
+                    L::Up,
+                    L::Down,
+                ]
+                .get(n as usize)
+                {
+                    self.layer_action(*a);
+                }
+            }
+            M::LayerTurn(n) => match n {
+                0 => self.layer_turn(Some(false), None),
+                1 => self.layer_turn(Some(true), None),
+                2 => self.layer_turn(None, Some(true)),
+                _ => self.layer_turn(None, Some(false)),
+            },
+            M::LayerMask(n) => self.mask_command(n),
+            M::LayerColorize => self.colorize_by_lines(),
+            M::LayerRasterize => {
+                self.s3d_finish();
+                let path = self.selected.clone();
+                let keys = self.doc.rasterize_layer(&path);
+                self.invalidate(keys);
+                self.thumbs.clear();
+                self.dirty = true;
+            }
+            M::LayerOutline => {
+                let can_outline = self.outline_dialog.is_none()
+                    && self.doc.layer(&self.selected).is_some_and(|l| l.children.is_none() && l.paintable());
+                if can_outline {
+                    if let Some(l) = self.doc.layer(&self.selected) {
+                        let (width, position, canvas_edges) = self.outline_last;
+                        self.outline_dialog = Some(OutlineDialog {
+                            path: self.selected.clone(),
+                            original: l.pixels.clone(),
+                            width,
+                            position,
+                            canvas_edges,
+                            preview: true,
+                            dirty: true,
+                        });
+                    }
+                }
+            }
+            M::LayerLuminance => {
+                let keys = self.doc.luminance_to_alpha(&self.selected.clone());
+                self.invalidate(keys);
+                self.thumbs.clear();
+            }
         }
     }
 }
