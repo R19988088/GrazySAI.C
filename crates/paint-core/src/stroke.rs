@@ -1377,6 +1377,9 @@ fn lay_batch(
         for &n in list.iter() {
             let d = &batch[n];
             let opacity = d.shape.opacity() * if marker.is_some() { marker_dab_scale() } else { 1.0 };
+            // У обычной круглой кисти нет цвета в отдельных точках отпечатка. Не ищем его
+            // у каждого пикселя большой Акварели; цветной stamp и свои цвета оставлены ниже.
+            let plain = d.color.is_none() && !matches!(&d.shape, Shape::Stamp(st, ..) if st.color.is_some());
             for_rows(d, mask, ty0..ty0 + TILE, tx0..tx0 + TILE, |y, ra, rb, covs| {
                 if y < ty0 || y >= ty0 + TILE {
                     return;
@@ -1394,14 +1397,17 @@ fn lay_batch(
                     let cov = cov * s as f32 / ONE as f32;
                     hit = true;
                     let t = tile.get_or_insert_with(|| Tile::filled([0; 4]));
-                    // цветной отпечаток: своя краска точки, плотность — в `d.color[3]`
-                    let own = d.shape.color_at(x as f32 + 0.5 - d.x, y as f32 + 0.5 - d.y).map(|c| {
-                        let k = d.color.map_or(1.0, |p| p[3]);
-                        [c[0] as f64 * k, c[1] as f64 * k, c[2] as f64 * k, k]
-                    });
                     t.0[i] = match marker {
                         Some(brush) => lay_marker(t.0[i], paint, brush, (cov * opacity) as f64),
-                        None => lay(t.0[i], own.or(d.color).unwrap_or(paint), (cov * opacity) as f64, preserve_opacity),
+                        None if plain => lay(t.0[i], paint, (cov * opacity) as f64, preserve_opacity),
+                        None => {
+                            // цветной отпечаток: своя краска точки, плотность — в `d.color[3]`
+                            let own = d.shape.color_at(x as f32 + 0.5 - d.x, y as f32 + 0.5 - d.y).map(|c| {
+                                let k = d.color.map_or(1.0, |p| p[3]);
+                                [c[0] as f64 * k, c[1] as f64 * k, c[2] as f64 * k, k]
+                            });
+                            lay(t.0[i], own.or(d.color).unwrap_or(paint), (cov * opacity) as f64, preserve_opacity)
+                        }
                     };
                 }
             });
