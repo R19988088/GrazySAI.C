@@ -10900,7 +10900,9 @@ app.open_canvas_dialog(d == "resolution")
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => self.touch_down = false,
             }
         }
-        if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
+        // Координата может лежать внутри холста, пока поверх него открыто меню;
+        // колесо над меню не должно менять масштаб холста.
+        if let Some(pos) = pointer.filter(|p| rect.contains(*p) && response.contains_pointer()) {
             let factor = if zoom_delta != 1.0 {
                 zoom_delta
             } else if scroll != 0.0 {
@@ -11576,8 +11578,9 @@ app.open_canvas_dialog(d == "resolution")
                 painter.rect_stroke(hr, 0.0, egui::Stroke::new(1.0_f32, Color32::BLACK));
             }
         }
-        // Кружок размера кисти.
-        if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
+        // Кружок размера кисти показываем только когда указатель действительно над холстом,
+        // а не над открытым меню, которое перекрывает холст.
+        if let Some(pos) = pointer.filter(|p| rect.contains(*p) && response.contains_pointer()) {
             if self.tool == Tool::Brush {
                 let size = self.brushes[self.brush].params.size;
                 let g = &self.brushes[self.brush].grain;
