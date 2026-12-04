@@ -4,3 +4,11 @@ build-win*.log
 test-wet.log
 ._*
 .DS_Store
+
+# локальные сборки и диагностика (не часть проекта)
+/target-v*/
+/build-v*.bat
+/build-v*.log
+/check-*.bat
+/test-*.bat
+/test-*.log
