@@ -237,7 +237,7 @@ fn font_index() -> &'static Vec<(String, std::path::PathBuf, u32)> {
             }
             if let Some(name) = gdi_family(&face) {
                 if !name.starts_with('@') {
-                    out.push((name, path.clone(), index));
+                    out.push((name, path, index));
                 }
             }
         }

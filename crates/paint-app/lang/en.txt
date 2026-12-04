@@ -787,7 +787,7 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, with layers)
 Порядок = Order
 Проводник = Explorer
 Путь: = Path:
-Рисунки (*.sai2, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Pictures (*.sai2, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
+Рисунки (*.sai2, *.clip, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Pictures (*.sai2, *.clip, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
 Сохранить сюда = Save here
 Сохранить через обозреватель… = Save by File Viewer…
 Список = List
@@ -1543,3 +1543,6 @@ PNG-кадры… = PNG frames…
 Щелчок по фигуре — перекрасить в основной цвет = Click a shape to recolour it with the main colour
 Двигать узлы = Move nodes
 Нужно больше точек = More points are needed
+
+SOsai → GrazySAI: скачать новую версию… = SOsai → GrazySAI: download the new version…
+модуль общий с GrazySAI, конвертер берёт из него часть = module shared with GrazySAI; the converter uses part of it

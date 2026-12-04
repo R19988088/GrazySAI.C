@@ -786,7 +786,7 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, com camadas)
 Порядок = Ordem
 Проводник = Explorador
 Путь: = Caminho:
-Рисунки (*.sai2, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Desenhos (*.sai2, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
+Рисунки (*.sai2, *.clip, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Desenhos (*.sai2, *.clip, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
 Сохранить сюда = Salvar aqui
 Сохранить через обозреватель… = Salvar pelo explorador…
 Список = Lista
@@ -1542,3 +1542,6 @@ PNG-кадры… = Quadros PNG…
 Щелчок по фигуре — перекрасить в основной цвет = Clique numa forma para a pintar com a cor principal
 Двигать узлы = Mover nós
 Нужно больше точек = São precisos mais pontos
+
+SOsai → GrazySAI: скачать новую версию… = SOsai → GrazySAI: baixar a nova versão…
+модуль общий с GrazySAI, конвертер берёт из него часть = módulo compartilhado com o GrazySAI; o conversor usa uma parte dele

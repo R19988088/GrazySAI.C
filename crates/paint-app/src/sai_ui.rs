@@ -219,6 +219,24 @@ fn text_w(p: &Painter, text: &str, size: f32) -> f32 {
     p.layout_no_wrap(text.to_string(), egui::FontId::proportional(size), ink()).size().x
 }
 
+/// Короткая подпись для поля с фиксированной шириной; полное имя остаётся в данных и подсказке.
+pub fn short_text(ui: &Ui, text: &str, max_w: f32) -> String {
+    let size = egui::TextStyle::Button.resolve(ui.style()).size;
+    if text_w(ui.painter(), text, size) <= max_w {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let next = format!("{out}{ch}…");
+        if text_w(ui.painter(), &next, size) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
 /// Текст не шире `max_w`: сначала мельче (до 3/4 размера), потом с многоточием.
 pub fn fit_text(p: &Painter, pos: egui::Pos2, align: egui::Align2, text: &str, max_w: f32, size: f32, color: Color32) {
     let mut s = size;
@@ -1417,14 +1435,14 @@ pub fn curve_editor(ui: &mut Ui, curve: &mut paint_core::curve::PressureCurve, s
     p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, select_edge())));
     p.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, border()));
     let mut changed = false;
-    for k in 0..2 {
-        let at = to_screen(curve.points[k]);
+    for (k, point) in curve.points.iter_mut().enumerate() {
+        let at = to_screen(*point);
         let hit = Rect::from_center_size(at, Vec2::splat(12.0));
         let resp = ui.interact(hit, ui.id().with(("curve_pt", k)), Sense::drag());
         if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
             let x = ((pos.x - rect.left()) / rect.width()).clamp(0.02, 0.98);
             let y = ((rect.bottom() - pos.y) / rect.height()).clamp(0.0, 1.0);
-            curve.points[k] = [x, y];
+            *point = [x, y];
             changed = true;
         }
         let fill = if resp.hovered() || resp.dragged() { select_bg() } else { gray(255) };

@@ -293,7 +293,7 @@ mod tests {
             }
             let mut d = d;
             d.translations.tab_context_menu.eject_button = "В отдельное окно".into();
-            let text = encode(&Saved { dock: d.clone(), windows: vec![(1, [10.0, 20.0, 200.0, 300.0])] });
+            let text = encode(&Saved { dock: d, windows: vec![(1, [10.0, 20.0, 200.0, 300.0])] });
             assert!(!text.contains(char::is_whitespace), "рабочее пространство делит строку по пробелам");
             let back = parse(&text).unwrap();
             assert_eq!(back.iter_all_tabs().count(), 5);

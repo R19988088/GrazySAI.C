@@ -820,8 +820,8 @@ pub fn from_files(files: &[(String, Vec<u8>)], texture_prefix: &str) -> Vec<Brus
             }
         }
         if !cells.is_empty() {
-            let base = if name.trim().is_empty() { "brush".to_string() } else { name.clone() };
-            if let Ok(saved) = paint_core::paper::save_tips(&base, &cells) {
+            let base = if name.trim().is_empty() { "brush" } else { &name };
+            if let Ok(saved) = paint_core::paper::save_tips(base, &cells) {
                 t.grain.tip = Some(saved);
             }
         }

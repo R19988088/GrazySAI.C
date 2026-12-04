@@ -2151,8 +2151,8 @@ app.open_canvas_dialog(d == "resolution")
                 self.brush = i;
             }
         }
-        for c in 0..3 {
-            s.read_f32(&format!("color.{c}"), &mut self.hsv[c]);
+        for (c, channel) in self.hsv.iter_mut().enumerate() {
+            s.read_f32(&format!("color.{c}"), channel);
         }
         if let (Some(r), Some(g), Some(b)) = (s.f32("back.r"), s.f32("back.g"), s.f32("back.b")) {
             self.back = Color32::from_rgb(r as u8, g as u8, b as u8);
@@ -2429,8 +2429,8 @@ app.open_canvas_dialog(d == "resolution")
             s.set(&format!("tool_groups.{g}"), n);
         }
         s.set("tool_group", self.tool_group);
-        for c in 0..3 {
-            s.set(&format!("color.{c}"), self.hsv[c]);
+        for (c, channel) in self.hsv.iter().enumerate() {
+            s.set(&format!("color.{c}"), *channel);
         }
         s.set("back.r", self.back.r());
         s.set("back.g", self.back.g());
@@ -9256,7 +9256,7 @@ app.open_canvas_dialog(d == "resolution")
             ui,
             tr("Минимальный"),
             lw,
-            brush.size_by_pressure,
+            true,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 pen_toggle(ui, &mut brush.size_by_pressure, tr("Нажим меняет размер"));
@@ -9279,7 +9279,7 @@ app.open_canvas_dialog(d == "resolution")
             ui,
             tr("Мин. Плотн."),
             lw,
-            brush.density_by_pressure,
+            true,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 pen_toggle(ui, &mut brush.density_by_pressure, tr("Нажим меняет плотность"));
@@ -9350,7 +9350,8 @@ app.open_canvas_dialog(d == "resolution")
             ui.label(tr("   Папка SAI (с blotmap и brushtex):"));
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.add(egui::TextEdit::singleline(dir).desired_width(150.0));
+                let width = (ui.available_width() - 52.0).max(40.0);
+                ui.add(egui::TextEdit::singleline(dir).desired_width(width));
                 if ui.button("OK").clicked() {
                     *set = true;
                 }
@@ -9361,7 +9362,7 @@ app.open_canvas_dialog(d == "resolution")
         let combo_w = ((lw + w) * 0.64).max(90.0);
         let form_open = sai_ui::section_row(ui, "sec_form", |ui| {
                 let shown = grain.bristle.clone().or_else(|| grain.form.clone()).unwrap_or_else(|| circle.to_string());
-                egui::ComboBox::from_id_salt("form").selected_text(shown).width(combo_w).height(400.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("form").selected_text(sai_ui::short_text(ui, &shown, combo_w - 32.0)).width(combo_w).truncate().height(400.0).show_ui(ui, |ui| {
                     if ui.selectable_label(grain.form.is_none() && grain.bristle.is_none(), circle).clicked() {
                         grain.form = None;
                         grain.bristle = None;
@@ -9382,7 +9383,7 @@ app.open_canvas_dialog(d == "resolution")
                             grain.form = None;
                         }
                     }
-                });
+                }).response.on_hover_text(&shown);
                 // сила формы — поле рядом, как в SAI
                 let on = grain.form.is_some();
                 let mut v = (grain.form_strength * 100.0).round();
@@ -9393,7 +9394,8 @@ app.open_canvas_dialog(d == "resolution")
         if form_open {
             sai_ui::row(ui, tr("   Отпечаток"), lw, true, |ui| {
                 let round = tr("[ Круг ]");
-                egui::ComboBox::from_id_salt("tip").selected_text(grain.tip.clone().unwrap_or_else(|| round.to_string())).width(w - 8.0).height(400.0).show_ui(ui, |ui| {
+                let shown = grain.tip.clone().unwrap_or_else(|| round.to_string());
+                egui::ComboBox::from_id_salt("tip").selected_text(sai_ui::short_text(ui, &shown, w - 40.0)).width(w - 8.0).truncate().height(400.0).show_ui(ui, |ui| {
                     if ui.selectable_label(grain.tip.is_none(), round).clicked() {
                         grain.tip = None;
                     }
@@ -9406,7 +9408,7 @@ app.open_canvas_dialog(d == "resolution")
                     if ui.button(tr("Добавить картинку…")).on_hover_text(tr("PNG, BMP и др.: тёмное на белом или непрозрачное на прозрачном; кисти GIMP .gbr")).clicked() {
                         add_tip = true;
                     }
-                });
+                }).response.on_hover_text(&shown);
             });
             pct_bar(ui, tr("   Толщина"), &mut grain.tip_ratio, true);
             grain.tip_ratio = grain.tip_ratio.max(0.01);
@@ -10477,7 +10479,8 @@ app.open_canvas_dialog(d == "resolution")
         if names.is_empty() {
             ui.label(tr("Папка с текстурами бумаги (papertex из SAI):"));
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.paper_dir).desired_width(150.0));
+                let width = (ui.available_width() - 48.0).max(40.0);
+                ui.add(egui::TextEdit::singleline(&mut self.paper_dir).desired_width(width));
                 if ui.button("OK").clicked() {
                     self.set_paper_dir();
                     changed = true;
@@ -10488,7 +10491,7 @@ app.open_canvas_dialog(d == "resolution")
         let Some(layer) = self.doc.layer_mut(&path) else { return changed };
         let current = layer.paper.as_ref().map_or(tr("[ Нет ]").to_string(), |p| p.name.clone());
         sai_ui::row(ui, tr("   Выбрать"), lw + 10.0, true, |ui| {
-            egui::ComboBox::from_id_salt("paper").selected_text(&current).width(100.0).height(400.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("paper").selected_text(sai_ui::short_text(ui, &current, 68.0)).width(100.0).truncate().height(400.0).show_ui(ui, |ui| {
                 if ui.selectable_label(layer.paper.is_none(), tr("[ Нет ]")).clicked() {
                     layer.paper = None;
                     changed = true;
@@ -10501,7 +10504,7 @@ app.open_canvas_dialog(d == "resolution")
                         changed = true;
                     }
                 }
-            });
+            }).response.on_hover_text(&current);
         });
         if let Some(p) = layer.paper.as_mut() {
             let w = ui.available_width() - lw - 18.0;
