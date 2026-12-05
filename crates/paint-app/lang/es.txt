@@ -5,7 +5,6 @@
 Правка(E) = Editar(E)
 Холст(C) = Lienzo(C)
 Слой(L) = Capa(L)
-Выделение(S) = Selección(S)
 Линейка(R) = Regla(R)
 Фильтр(T) = Filtro(T)
 Вид(V) = Ver(V)
@@ -180,8 +179,6 @@ PSD (со слоями) = PSD (con capas)
 # Navegador y capas
 Масштаб = Zoom
 Угол = Ángulo
-Эффекты слоя = Efectos de capa
-Непроз. = Opacidad
 Замок = Bloqueo
 Сохранять непрозрачность = Conservar opacidad
 Запрет рисования = Proteger de pintura
@@ -243,7 +240,7 @@ PSD (со слоями) = PSD (con capas)
 Привязка рисунка: = Anclaje:
 Путь к файлу .sai2 (или перетащите файл в окно): = Ruta del archivo .sai2 (o arrastre el archivo a la ventana):
 Новый холст = Nuevo lienzo
-Путь к файлу .sai2: = Ruta del archivo .sai2:
+Новый холст {0} = Nuevo lienzo {0}
 В открытом файле есть слои контура или фигур: их кривые пока сохраняются\nрастром. Поэтому предложен новый файл — исходный останется нетронутым. = El archivo abierto tiene capas de trazo o de formas: por ahora sus curvas se guardan\ncomo píxeles. Por eso se propone un archivo nuevo — el original queda intacto.
 Такой файл уже есть — он будет заменён. = Este archivo ya existe — será reemplazado.
 Заменить = Reemplazar
@@ -272,10 +269,6 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 Сбросить поворот вида = Restablecer giro de la vista
 
 # Barra de estado y mensajes
-Новый холст 1200×900 = Nuevo lienzo 1200×900
-Новый холст {0}×{1} = Nuevo lienzo {0}×{1}
-НовыйХолст1.sai2 = NuevoLienzo1.sai2
-Открыт {0} — {1}×{2}, слоёв {3}, за {4} с = Abierto {0} — {1}×{2}, {3} capas, en {4} s
 Не удалось открыть {0}: {1} = No se pudo abrir {0}: {1}
 Сохранено: {0} (за {1} с) = Guardado: {0} (en {1} s)
 Сохранено: {0} = Guardado: {0}
@@ -303,7 +296,6 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 Трансформация: углы и стороны — размер, Ctrl + угол — свободная деформация, внутри — сдвиг, снаружи — поворот; Enter — применить, Esc — отмена = Transformar: esquinas y lados — tamaño, Ctrl + esquina — deformación libre, dentro — mover, fuera — girar; Intro — aplicar, Esc — cancelar
 Трансформация применена = Transformación aplicada
 Трансформация отменена = Transformación cancelada
-Холст {0}×{1} = Lienzo {0}×{1}
 Фильтр применяется к обычному слою без запрета рисования = Los filtros se aplican a una capa normal sin protección de pintura
 Заливать можно видимый обычный слой без запрета рисования = Se puede rellenar una capa normal visible sin protección de pintura
 Контур{0} = Trazo{0}
@@ -323,8 +315,6 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 # Rulers
 Прямая = Recta
 Не замечать линейку = Ignorar regla
-Закрепить ось = Bloquear pivote
-Ctrl + перетаскивание полосы поворачивает линейку вокруг оси = Ctrl + arrastrar la banda gira la regla alrededor del pivote
 Сбросить линейку = Restablecer regla
 Показать/скрыть линейку = Mostrar/ocultar regla
 
@@ -692,13 +682,9 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, con capas)
 # Команды SAI: виды, слои, клавиши (0.8.48)
 Выбрать слой выше = Seleccionar capa superior
 Выбрать слой ниже = Seleccionar capa inferior
-Вычесть = Restar
-Добавить = Añadir
-Задать = Establecer
 Закрыть все виды = Cerrar todas las vistas
 Область по непрозрачности слоя = Región por opacidad de la capa
 Отдалить у курсора = Alejar en el cursor
-Пересечь = Intersecar
 Пипетка по сведённому = Cuentagotas de la imagen combinada
 Пипетка по текущему слою = Cuentagotas de la capa actual
 Показать только этот слой = Mostrar solo esta capa
@@ -789,7 +775,6 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, con capas)
 Порядок = Orden
 Проводник = Explorador
 Путь: = Ruta:
-Рисунки (*.sai2, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Dibujos (*.sai2, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
 Сохранить сюда = Guardar aquí
 Сохранить через обозреватель… = Guardar con el explorador…
 Список = Lista
@@ -852,10 +837,6 @@ PSB (большой PSD, со слоями) = PSB (PSD grande, con capas)
 Кривая: = Curva:
 Пиксельная сетка (от 800 %) = Cuadrícula de píxeles (desde 800 %)
 Симметрия = Simetría
-Выключена = Desactivada
-Лево ↔ право = Izquierda ↔ derecha
-Верх ↔ низ = Arriba ↔ abajo
-Обе оси = Ambos ejes
 Закрыть щели = Cerrar huecos
 Под линию = Bajo la línea
 Правый щелчок по холсту открывает палитру: цвета и кисти = Clic derecho en el lienzo abre una paleta: colores y pinceles
@@ -1122,11 +1103,6 @@ Zip с паролем = Zip con contraseña
 Растушёвка = Difuminar
 
 # симметрия по кругу
-С отражением = Con reflejo
-С отражением — столько осей, сколько частей; без — копии поворотом вокруг центра = Con reflejo — tantos ejes como partes; sin él — copias giradas alrededor del centro
-Центр = Centro
-Центр — середина холста = Centro — mitad del lienzo
-Частей = Partes
 
 # Кисть-разброс и перо эффектов
 В целых точках = Posición entera
@@ -1191,9 +1167,6 @@ Zip с паролем = Zip con contraseña
 Поставить заготовке текущий размер = Dar al preajuste el tamaño actual
 
 # Линейки 2017-11
-Концентрические эллипсы = Elipses concéntricas
-Параллельные линии = Líneas paralelas
-Точка схода (лучи) = Punto de fuga (rayos)
 
 # Менеджер ресурсов
 [ Без группы ] = [ Sin organizar ]
@@ -1365,7 +1338,6 @@ WinTab даёт нажим, наклон и поворот пера, если д
 В цвете (ARGB) = En color (ARGB)
 Отпечаток кладёт свои цвета, а не основной цвет = La punta pinta sus propios colores en lugar del color principal
 
-Действует на всё ниже в своей папке; с обтравкой — только на слой под собой. Непрозрачность, режим и маска — как у слоя. = Afecta a todo lo de abajo en su carpeta; con recorte, solo a la capa de debajo. Opacidad, modo y máscara como en una capa.
 Для SAI и PSD: стиль становится рисунком слоя = Para SAI y PSD: el estilo pasa a ser los píxeles de la capa
 Добавить узел = Añadir parada
 Закат = Atardecer
@@ -1553,8 +1525,6 @@ PNG-кадры… = Fotogramas PNG…
 Текущий слой = Capa actual
 Все слои = Todas las capas
 Слой не найден = Capa no encontrada
-Пиксели слоёв уходят в видеопамять; запись в историю — при смене инструмента. = Los píxeles de las capas van a la memoria de vídeo; el historial se escribe al cambiar de herramienta.
-Пиксели слоя уходят в видеопамять; одна запись истории — при отпускании. = Los píxeles de la capa van a la memoria de vídeo; una entrada de historial se escribe al soltar.
 Пластике нужна видеокарта (wgpu) = Licuar necesita una GPU (wgpu)
 Листку нужна видеокарта (wgpu) = Hoja necesita una GPU (wgpu)
 Листок работает с обычным слоем без запрета рисования = Hoja funciona en una capa normal sin bloqueo de dibujo
@@ -1578,7 +1548,7 @@ PNG-кадры… = Fotogramas PNG…
 
 # Esc view navigation
 Esc — навигация вида: масштаб и поворот = Esc: navegación de vista: zoom y rotación
-Короткий Esc возвращает угол, двойной — вписанный масштаб / 100 %, удержание с мышью — только масштаб и поворот = Esc breve restablece el ángulo; Esc doble alterna ajuste / 100 %; mantener con el ratón solo zoom y rotación
+Короткий Esc возвращает угол; удержание с мышью — только масштаб и поворот = Esc breve restablece el ángulo; mantener con el ratón solo zoom y rotación
 
 # Влажный край (C3 V1)
 Влажный край = Borde húmedo
@@ -1586,13 +1556,23 @@ Esc — навигация вида: масштаб и поворот = Esc: nav
 V1: акварель = V1: acuarela
 
 # CMYK / Line Art / Halftone (C3)
-CMYK = CMYK
-Line Art = Line Art
-Halftone = Halftone
 Тени = Sombras
 Средние тона = Tonos medios
 Светлые тона = Luces
 Дрожание = Vibración
 Сохранять белый = Conservar blanco
-Ромб = Rombo
-Крест = Cruz
+
+# --- Документы и фильтры ---
+; упрощено: {0} = ; simplificado: {0}
+CMYK: C+M — синий, C+Y — зелёный, M+Y — красный = CMYK: C+M — azul, C+Y — verde, M+Y — rojo
+TIFF, сведённый (.tif) = TIFF, aplanado (.tif)
+Завершить GrazySAI = Salir de GrazySAI
+Зеркало вида (H) = Espejo de la vista (H)
+Коррекция C3 = Corrección C3
+Проект C3 (.sssp) = Proyecto C3 (.sssp)
+Путь к файлу проекта: = Ruta del archivo de proyecto:
+Рисунки (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Dibujos (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
+Сохранено: {0}; упрощено: {1} = Guardado: {0}; simplificado: {1}
+Фильтры = Filtros
+Цветной (CMYK) = Color (CMYK)
+Этот вид коррекции C3 пока сохраняется в SSSP как есть и не меняет цвет. = Esta corrección C3 por ahora se guarda tal cual en SSSP y no cambia el color.

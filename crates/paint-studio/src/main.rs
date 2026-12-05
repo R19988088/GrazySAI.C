@@ -371,12 +371,17 @@ impl Studio {
             let none = tr("[ Нет текстуры ]");
             let shown = match &g.tex {
                 TexChoice::File(n) => n.clone(),
+                TexChoice::Canvas => tr("画布").to_string(),
                 TexChoice::Paper => tr("[ Бумага слоя ]").to_string(),
                 TexChoice::None => none.to_string(),
             };
             egui::ComboBox::from_id_salt("tex").selected_text(shown).show_ui(ui, |ui| {
                 if ui.selectable_label(g.tex == TexChoice::None, none).clicked() {
                     g.tex = TexChoice::None;
+                    changed = true;
+                }
+                if ui.selectable_label(g.tex == TexChoice::Canvas, tr("画布")).clicked() {
+                    g.tex = TexChoice::Canvas;
                     changed = true;
                 }
                 for n in &tex_names {

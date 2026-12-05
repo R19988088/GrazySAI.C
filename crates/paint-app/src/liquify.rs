@@ -71,7 +71,7 @@ fn targets(doc: &paint_core::Document, selected: &[usize], target: u8) -> Result
 /// Ошибки gpu_liquify приходят строками на русском (они же ключи переводов).
 /// Для строки с динамической причиной переводим шаблон и подставляем причину.
 fn status_text(error: &str) -> String {
-    if let Some(rest) = error.strip_prefix("Пластика недоступна: ") {
+    if let Some(rest) = error.strip_prefix("Пластика недоступна: ") { // не перевод
         return tr("Пластика недоступна: {e}").replace("{e}", rest);
     }
     tr_any(error)

@@ -175,6 +175,33 @@ fn hard_lines_sheet(out: &str, dx: f32, dy: f32) -> Result<(), Box<dyn std::erro
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("saitools") {
+        // `paint-cli saitools [каталог ...\custool\nrm]` — печатает группы SAI2 и их слоты.
+        let dir = match args.get(2) {
+            Some(path) => std::path::PathBuf::from(path),
+            None => paint_formats::sai2_tools::default_dir().ok_or("каталог SAI2 не найден: укажите путь")?,
+        };
+        let library = paint_formats::sai2_tools::Library::load(&dir)?;
+        println!("SAI2: {}", dir.display());
+        println!("页签组 {:?}，当前组 {:?}", library.tab_groups(), library.current_group_id());
+        for group in &library.groups {
+            println!("[{}] {} — {} 格 / {} 行", group.id, group.name, group.len(), group.rows());
+            for (&slot, &id) in &group.slots {
+                match library.resolve(id) {
+                    Some(tool) => println!(
+                        "  {slot:>2} ({}, {}) {} [{:?}] {:.1}px",
+                        slot / 4,
+                        slot % 4,
+                        tool.name(),
+                        tool.engine(),
+                        tool.size_px()
+                    ),
+                    None => println!("  {slot:>2} ({}, {}) → 工具 {id}（缺失）", slot / 4, slot % 4),
+                }
+            }
+        }
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("alpha") {
         // `paint-cli alpha <файл.sai2> <номер слоя сверху> [шаг]` — альфа слоя цифрами 0..9 (и # для 100%).
         let loaded = paint_formats::sai2_doc::load(Path::new(args.get(2).ok_or("нужен файл")?))?;

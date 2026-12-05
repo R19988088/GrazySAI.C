@@ -118,11 +118,11 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
             tr("Сохранить как"),
             vec![
                 ("SAI 2 (.sai2)".to_string(), vec!["sai2"]),
-                ("Проект C3 (.sssp)".to_string(), vec!["sssp"]),
+                (tr("Проект C3 (.sssp)").to_string(), vec!["sssp"]),
                 ("Photoshop (.psd)".to_string(), vec!["psd"]),
                 ("Photoshop PSB (.psb)".to_string(), vec!["psb"]),
                 ("OpenRaster (.ora)".to_string(), vec!["ora"]),
-                ("TIFF, сведённый (.tif)".to_string(), vec!["tif", "tiff"]),
+                (tr("TIFF, сведённый (.tif)").to_string(), vec!["tif", "tiff"]),
             ],
         ),
         Ask::Export(ext) => (

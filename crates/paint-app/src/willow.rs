@@ -20,7 +20,7 @@ static NEXT_WILLOW_SEED: AtomicU64 = AtomicU64::new(1);
 
 /// Ошибки gpu_willow — русские ключи переводов; динамическую причину подставляем в шаблон.
 fn status_text(error: &str) -> String {
-    if let Some(rest) = error.strip_prefix("Листок недоступен: ") {
+    if let Some(rest) = error.strip_prefix("Листок недоступен: ") { // не перевод
         return tr("Листок недоступен: {e}").replace("{e}", rest);
     }
     tr_any(error)
@@ -251,10 +251,11 @@ impl PaintApp {
         if span < 2.0 {
             return Vec::new();
         }
-        let scale = ctx.pixels_per_point().max(1e-3) as f32;
+        let scale = if cfg!(windows) { ctx.pixels_per_point().max(1e-3) as f32 } else { 1.0 };
+        let flip_y = if cfg!(windows) { 1.0 } else { -1.0 };
         samples
             .iter()
-            .map(|(x, y)| anchor + Vec2::new((*x - newest.0) / scale, (*y - newest.1) / scale))
+            .map(|(x, y)| anchor + Vec2::new((*x - newest.0) / scale, (*y - newest.1) * flip_y))
             .collect()
     }
 

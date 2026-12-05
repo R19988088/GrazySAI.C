@@ -6,7 +6,6 @@
 Правка(E) = Edit(E)
 Холст(C) = Canvas(C)
 Слой(L) = Layer(L)
-Выделение(S) = Selection(S)
 Линейка(R) = Ruler(R)
 Фильтр(T) = Filter(T)
 Вид(V) = View(V)
@@ -181,8 +180,6 @@ PSD (со слоями) = PSD (with layers)
 # Navigator and layer panel
 Масштаб = Zoom
 Угол = Angle
-Эффекты слоя = Layer Effects
-Непроз. = Opacity
 Замок = Lock
 Сохранять непрозрачность = Preserve Opacity
 Запрет рисования = Protect from Painting
@@ -244,7 +241,7 @@ PSD (со слоями) = PSD (with layers)
 Привязка рисунка: = Anchor:
 Путь к файлу .sai2 (или перетащите файл в окно): = Path to the .sai2 file (or drop the file onto the window):
 Новый холст = New Canvas
-Путь к файлу .sai2: = Path to the .sai2 file:
+Новый холст {0} = New Canvas {0}
 В открытом файле есть слои контура или фигур: их кривые пока сохраняются\nрастром. Поэтому предложен новый файл — исходный останется нетронутым. = The open file has linework or shape layers: their curves are saved\nas pixels for now. So a new file is suggested — the original stays untouched.
 Такой файл уже есть — он будет заменён. = This file already exists — it will be replaced.
 Заменить = Replace
@@ -273,10 +270,6 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 Сбросить поворот вида = Reset view rotation
 
 # Status bar and messages
-Новый холст 1200×900 = New canvas 1200×900
-Новый холст {0}×{1} = New canvas {0}×{1}
-НовыйХолст1.sai2 = NewCanvas1.sai2
-Открыт {0} — {1}×{2}, слоёв {3}, за {4} с = Opened {0} — {1}×{2}, {3} layers, in {4} s
 Не удалось открыть {0}: {1} = Could not open {0}: {1}
 Сохранено: {0} (за {1} с) = Saved: {0} (in {1} s)
 Сохранено: {0} = Saved: {0}
@@ -304,7 +297,6 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 Трансформация: углы и стороны — размер, Ctrl + угол — свободная деформация, внутри — сдвиг, снаружи — поворот; Enter — применить, Esc — отмена = Transform: corners and sides — size, Ctrl + corner — free deform, inside — move, outside — rotate; Enter — apply, Esc — cancel
 Трансформация применена = Transform applied
 Трансформация отменена = Transform cancelled
-Холст {0}×{1} = Canvas {0}×{1}
 Фильтр применяется к обычному слою без запрета рисования = Filters apply to a normal layer that is not protected from painting
 Заливать можно видимый обычный слой без запрета рисования = You can fill a visible normal layer that is not protected from painting
 Контур{0} = Linework{0}
@@ -324,8 +316,6 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 # Rulers
 Прямая = Straight
 Не замечать линейку = Ignore Ruler
-Закрепить ось = Lock Pivot
-Ctrl + перетаскивание полосы поворачивает линейку вокруг оси = Ctrl + dragging the band rotates the ruler around the pivot
 Сбросить линейку = Reset Ruler
 Показать/скрыть линейку = Show/hide ruler
 
@@ -693,13 +683,9 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, with layers)
 # Команды SAI: виды, слои, клавиши (0.8.48)
 Выбрать слой выше = Select layer above
 Выбрать слой ниже = Select layer below
-Вычесть = Subtract
-Добавить = Add
-Задать = Set
 Закрыть все виды = Close all views
 Область по непрозрачности слоя = Region from layer opacity
 Отдалить у курсора = Zoom out at cursor
-Пересечь = Intersect
 Пипетка по сведённому = Pick color from merged image
 Пипетка по текущему слою = Pick color from current layer
 Показать только этот слой = Show this layer alone
@@ -790,7 +776,6 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, with layers)
 Порядок = Order
 Проводник = Explorer
 Путь: = Path:
-Рисунки (*.sai2, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Pictures (*.sai2, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
 Сохранить сюда = Save here
 Сохранить через обозреватель… = Save by File Viewer…
 Список = List
@@ -853,10 +838,6 @@ PSB (большой PSD, со слоями) = PSB (large PSD, with layers)
 Кривая: = Curve:
 Пиксельная сетка (от 800 %) = Pixel grid (from 800%)
 Симметрия = Symmetry
-Выключена = Off
-Лево ↔ право = Left ↔ right
-Верх ↔ низ = Top ↔ bottom
-Обе оси = Both axes
 Закрыть щели = Close gaps
 Под линию = Under line
 Правый щелчок по холсту открывает палитру: цвета и кисти = Right-click on the canvas opens a palette: colors and brushes
@@ -1123,11 +1104,6 @@ Zip с паролем = Password-protected zip
 Растушёвка = Smudge
 
 # симметрия по кругу
-С отражением = Mirrored
-С отражением — столько осей, сколько частей; без — копии поворотом вокруг центра = Mirrored — as many axes as parts; without — copies rotated around the center
-Центр = Center
-Центр — середина холста = Center — middle of the canvas
-Частей = Parts
 
 # Кисть-разброс и перо эффектов
 В целых точках = Integer Pos.
@@ -1192,9 +1168,6 @@ Zip с паролем = Password-protected zip
 Поставить заготовке текущий размер = Give the preset the current size
 
 # Линейки 2017-11
-Концентрические эллипсы = Concentric Ellipses
-Параллельные линии = Parallel Lines
-Точка схода (лучи) = Vanishing Point (rays)
 
 # Менеджер ресурсов
 [ Без группы ] = [ Unorganized ]
@@ -1366,7 +1339,6 @@ WinTab даёт нажим, наклон и поворот пера, если д
 В цвете (ARGB) = Layer Image (ARGB)
 Отпечаток кладёт свои цвета, а не основной цвет = The tip paints its own colors instead of the main color
 
-Действует на всё ниже в своей папке; с обтравкой — только на слой под собой. Непрозрачность, режим и маска — как у слоя. = Affects everything below in its folder; with clipping — only the layer under it. Opacity, blend mode and mask work as for a layer.
 Для SAI и PSD: стиль становится рисунком слоя = For SAI and PSD: the style becomes the layer's pixels
 Добавить узел = Add stop
 Закат = Sunset
@@ -1554,8 +1526,6 @@ PNG-кадры… = PNG frames…
 Текущий слой = Current layer
 Все слои = All layers
 Слой не найден = Layer not found
-Пиксели слоёв уходят в видеопамять; запись в историю — при смене инструмента. = Layer pixels go to video memory; the history entry is written when the tool changes.
-Пиксели слоя уходят в видеопамять; одна запись истории — при отпускании. = Layer pixels go to video memory; one history entry is written on release.
 Пластике нужна видеокарта (wgpu) = Liquify needs a GPU (wgpu)
 Листку нужна видеокарта (wgpu) = Willow needs a GPU (wgpu)
 Листок работает с обычным слоем без запрета рисования = Willow works on a normal layer without a paint lock
@@ -1579,7 +1549,7 @@ PNG-кадры… = PNG frames…
 
 # Esc view navigation
 Esc — навигация вида: масштаб и поворот = Esc — view navigation: zoom and rotate
-Короткий Esc возвращает угол, двойной — вписанный масштаб / 100 %, удержание с мышью — только масштаб и поворот = Short Esc resets the angle; double Esc toggles fit / 100%; holding with the mouse gives zoom and rotation only
+Короткий Esc возвращает угол; удержание с мышью — только масштаб и поворот = Short Esc resets the angle; holding with the mouse gives zoom and rotation only
 
 # Влажный край (C3 V1)
 Влажный край = Wet edge
@@ -1587,13 +1557,23 @@ Esc — навигация вида: масштаб и поворот = Esc — 
 V1: акварель = V1: watercolor
 
 # CMYK / Line Art / Halftone (C3)
-CMYK = CMYK
-Line Art = Line Art
-Halftone = Halftone
 Тени = Shadows
 Средние тона = Midtones
 Светлые тона = Highlights
 Дрожание = Jitter
 Сохранять белый = Preserve white
-Ромб = Diamond
-Крест = Cross
+
+# --- Документы и фильтры ---
+; упрощено: {0} = ; simplified: {0}
+CMYK: C+M — синий, C+Y — зелёный, M+Y — красный = CMYK: C+M — blue, C+Y — green, M+Y — red
+TIFF, сведённый (.tif) = TIFF, flattened (.tif)
+Завершить GrazySAI = Quit GrazySAI
+Зеркало вида (H) = Mirror view (H)
+Коррекция C3 = C3 correction
+Проект C3 (.sssp) = C3 project (.sssp)
+Путь к файлу проекта: = Project file path:
+Рисунки (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Drawings (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
+Сохранено: {0}; упрощено: {1} = Saved: {0}; simplified: {1}
+Фильтры = Filters
+Цветной (CMYK) = Color (CMYK)
+Этот вид коррекции C3 пока сохраняется в SSSP как есть и не меняет цвет. = This C3 correction is currently stored in SSSP as is and does not change color.

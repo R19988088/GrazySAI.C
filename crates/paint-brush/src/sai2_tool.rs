@@ -123,7 +123,12 @@ pub fn to_brush(t: &Sai2Tool) -> Result<Brush, String> {
     let text = |k: &str| t.values.get(k).filter(|v| !v.is_empty()).cloned();
     let p = &mut b.params;
     if let Some(v) = int("cursize") {
-        p.size = (v as f32 / 10.0).clamp(0.1, 5000.0);
+        // `curszscl=0` — размер в десятых (70 → 7.0); нет ключа — старые наборы без единицы
+        let unit = match int("curszscl") {
+            Some(0) | None => 0.1,
+            Some(_) => 1.0,
+        };
+        p.size = (v as f32 * unit).clamp(0.1, 5000.0);
     }
     if let Some(v) = pct("minsize") {
         p.min_size = v;
@@ -134,15 +139,15 @@ pub fn to_brush(t: &Sai2Tool) -> Result<Brush, String> {
     if let Some(v) = pct("mindens") {
         p.min_density = v;
     }
-    if let Some(i) = int("wavno") {
+    // «Жёсткость» 0…100 — точнее ступени `wavno`; если ключа нет, берём ступень формы
+    if let Some(h) = pct("hardness") {
+        p.hardness = h;
+    } else if let Some(i) = int("wavno") {
         p.hardness = HARDNESS_STEPS[i.clamp(0, 4) as usize];
     }
     // у «Россыпи» жёсткость формы — своя, в процентах
     if let Some(h) = pct("scathard").filter(|_| kind == ToolKind::Scatter) {
         p.hardness = HARDNESS_STEPS.iter().copied().min_by(|a, b| (a - h).abs().total_cmp(&(b - h).abs())).unwrap_or(1.0);
-    }
-    if let Some(v) = pct("hardness") {
-        p.sharpness = v;
     }
     if let Some(v) = flag("szprsf") {
         p.size_by_pressure = v;
@@ -155,6 +160,15 @@ pub fn to_brush(t: &Sai2Tool) -> Result<Brush, String> {
     }
     if let Some(v) = pct("densamp") {
         p.amplify = v;
+    }
+    if let Some(v) = flag("flattenf") {
+        p.flat_ripple = v;
+    }
+    if let Some(v) = int("szsens") {
+        p.pressure_size = (v as f32 / 100.0).clamp(0.0, 2.0);
+    }
+    if let Some(v) = int("dnsens") {
+        p.pressure_density = (v as f32 / 100.0).clamp(0.0, 2.0);
     }
     if let Some(m) = p.mix.as_mut() {
         if let Some(v) = pct("blend") {
@@ -169,6 +183,9 @@ pub fn to_brush(t: &Sai2Tool) -> Result<Brush, String> {
         if let Some(v) = flag("blprsf") {
             m.blend_by_pressure = v;
         }
+        if let Some(v) = int("blsens") {
+            m.pressure_blending = (v as f32 / 100.0).clamp(0.0, 2.0);
+        }
         if let Some(v) = pct("blurthres") {
             m.blur_pressure = v;
         }
@@ -180,6 +197,19 @@ pub fn to_brush(t: &Sai2Tool) -> Result<Brush, String> {
         }
     } else if kind == ToolKind::Brush && (int("blend").is_some() || int("dilution").is_some()) {
         p.mix = Some(MixParams::new(pct("blend").unwrap_or(0.0), pct("dilution").unwrap_or(0.0), pct("persist").unwrap_or(0.5)));
+    }
+    // «Разброс» включается только при заметном отличии от нейтральных значений: у большинства
+    // инструментов SAI пишет `scatden=100/scatspc=25` просто как значения по умолчанию.
+    let scat_active = int("scatcnt").is_some_and(|v| v > 1)
+        || int("scatsct").is_some_and(|v| v > 0)
+        || int("scatanj").is_some_and(|v| v > 0)
+        || int("scatszj").is_some_and(|v| v > 0)
+        || int("scatwhj").is_some_and(|v| v != 0)
+        || int("scatscl").is_some_and(|v| v != 100)
+        || int("scatcolj").is_some_and(|v| v > 0)
+        || kind == ToolKind::Scatter;
+    if scat_active && p.scatter.is_none() {
+        p.scatter = Some(Default::default());
     }
     if let Some(sc) = p.scatter.as_mut() {
         let deg = |k: &str| int(k).map(|v| (v as f32).to_radians());
@@ -214,6 +244,11 @@ pub fn to_brush(t: &Sai2Tool) -> Result<Brush, String> {
         }
         if let Some(v) = int("scatcnt") {
             sc.count = v.clamp(1, 20) as u8;
+        } else if scat_active {
+            // «Плотность» SAI задаёт число форм на шаг: 100 — густо (20), 50 — вдвое реже
+            if let Some(d) = int("scatden") {
+                sc.count = (d as f32 / 10.0).round().clamp(2.0, 20.0) as u8;
+            }
         }
         for (field, k) in [(&mut sc.all_directions, "scataldf"), (&mut sc.gaussian, "scatgauf"), (&mut sc.absolute_size, "scatabsf"), (&mut sc.int_position, "scatintf"), (&mut sc.each_shape, "scataesf")] {
             if let Some(v) = flag(k) {
@@ -253,13 +288,44 @@ pub fn to_brush(t: &Sai2Tool) -> Result<Brush, String> {
         }
         _ => {}
     }
-    if let (Some(2), Some(n)) = (int("texcat"), text("texnam")) {
-        g.tex = TexChoice::File(n);
+    if let Some(v) = flag("blotinvf") {
+        g.form_flip_density = v;
+    }
+    if let Some(v) = flag("blotivtf") {
+        g.form_flip_alpha = v;
+    }
+    if let Some(v) = flag("blotsharpf") {
+        g.form_sharpen = v;
+    }
+    // `texcat=0` — «画布» (текстура бумаги слоя/холста) с силой `texval`; `=2` — `brushtex`.
+    if int("texcat") == Some(0) {
         if let Some(v) = pct("texval") {
+            g.tex = TexChoice::Canvas;
             g.tex_strength = v;
         }
         if let Some(v) = int("texscl") {
             g.tex_scale = v.clamp(1, 1000) as u16;
+        }
+    }
+    if let Some(n) = text("texnam") {
+        // `texcat=2` — текстура кисти (`brushtex`); отсутствие ключа не мешает
+        if int("texcat").is_none_or(|c| c == 2) {
+            g.tex = TexChoice::File(n);
+            if let Some(v) = pct("texval") {
+                g.tex_strength = v;
+            }
+            if let Some(v) = int("texscl") {
+                g.tex_scale = v.clamp(1, 1000) as u16;
+            }
+            if let Some(v) = int("texscr") {
+                g.tex_rotate = (v as f32).clamp(0.0, 360.0);
+            }
+            if let Some(v) = flag("texinvf") {
+                g.tex_flip_density = v;
+            }
+            if let Some(v) = flag("texivtf") {
+                g.tex_flip_alpha = v;
+            }
         }
     }
     if !t.name.is_empty() {
@@ -437,6 +503,92 @@ mod tests {
         assert_eq!((sc.scaling, sc.scattering, sc.ratio, sc.count, sc.all_directions, sc.hue_jitter), (0.5, 1.0, 2.0, 3, true, 1.0));
         assert_eq!(b.params.spacing, 0.5);
         assert!(scatter_brush("[Parameters]\nDensity = 50\n").is_none());
+    }
+
+    #[test]
+    fn artistic_tools_keep_form_texture_and_scatter() {
+        // 画具风铅笔：渗化和杂色 70 %、图画纸 50 %（倍率 50、旋转 50°）、大小 ×0.1
+        let pencil = parse(
+            "tidstr=S:pencil\nxidstr=S:artpencil\nname=U:Pencil\n.\ncurszscl=I:0\ncursize=I:70\nminsize=I:100\n\
+             curdens=I:100\nmindens=I:100\nhardness=I:50\nfomcat=I:1\nfomnam=U:渗化和杂色\nblotval=I:70\nblotscl=I:100\n\
+             texcat=I:2\ntexnam=U:图画纸\ntexval=I:50\ntexscl=I:50\ntexscr=I:50\n.\n--EOF--\n",
+        )
+        .unwrap();
+        let b = to_brush(&pencil).unwrap();
+        assert_eq!((b.params.size, b.params.min_size), (7.0, 1.0));
+        assert!((b.params.hardness - 0.5).abs() < 1e-6);
+        assert_eq!(b.grain.form.as_deref(), Some("渗化和杂色"));
+        assert!((b.grain.form_strength - 0.7).abs() < 1e-6);
+        assert!(matches!(&b.grain.tex, TexChoice::File(n) if n == "图画纸"));
+        assert!((b.grain.tex_strength - 0.5).abs() < 1e-6);
+        assert_eq!((b.grain.tex_scale, b.grain.tex_rotate), (50, 50.0));
+
+        // 画具风水彩：硬度 0（最软），混色/水分/色延伸，渗化 40
+        let water = parse(
+            "tidstr=S:water\nxidstr=S:artwater\ncurszscl=I:1\ncursize=I:500\nminsize=I:60\ncurdens=I:100\nmindens=I:0\n\
+             hardness=I:0\nblend=I:50\ndilution=I:50\npersist=I:80\nfomcat=I:1\nfomnam=U:渗化\nblotval=I:40\n--EOF--\n",
+        )
+        .unwrap();
+        let b = to_brush(&water).unwrap();
+        assert_eq!((b.params.size, b.params.hardness), (500.0, 0.0));
+        let m = b.params.mix.unwrap();
+        assert_eq!((m.blending, m.dilution, m.persistence), (0.5, 0.5, 0.8));
+        assert_eq!(b.grain.form.as_deref(), Some("渗化"));
+
+        // 画具风油画：平笔 + 非中性散布（密度 50 → 5 个形，扇形 15 %，间距 4 %）
+        let oil = parse(
+            "tidstr=S:brush\nxidstr=S:artoil\ncurszscl=I:1\ncursize=I:400\nminsize=I:50\ncurdens=I:100\nmindens=I:0\n\
+             blend=I:50\ndilution=I:25\npersist=I:50\nfomcat=I:2\nfomnam=U:平笔\nbrslrnd=I:20\n\
+             scatden=I:50\nscatspc=I:4\nscatsct=I:15\nscatscl=I:125\nscatszj=I:25\nscatanj=I:100\nscatanc=I:0\n--EOF--\n",
+        )
+        .unwrap();
+        let b = to_brush(&oil).unwrap();
+        assert_eq!(b.grain.bristle.as_deref(), Some("平笔"));
+        let sc = b.params.scatter.expect("scatter");
+        assert_eq!(sc.count, 5);
+        assert!((sc.scattering - 0.15).abs() < 1e-6);
+        assert!((sc.scaling - 1.25).abs() < 1e-6);
+        assert!((b.params.spacing - 0.04).abs() < 1e-6);
+
+        // нейтральные значения SAI (100/25/0) не включают разброс
+        let plain = parse("tidstr=S:brush\ncurszscl=I:1\ncursize=I:200\nscatden=I:100\nscatspc=I:25\nscatsct=I:0\nscatanj=I:0\n--EOF--\n").unwrap();
+        assert!(to_brush(&plain).unwrap().params.scatter.is_none());
+    }
+
+    /// Проверка на живых файлах SAI 2 (если установлен): 画具风 铅笔/油画.
+    #[test]
+    fn reads_installed_artistic_tools() {
+        let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+            return;
+        };
+        let dir = std::path::Path::new(&home)
+            .join("Documents")
+            .join("SYSTEMAX Software Development")
+            .join("SAIv2")
+            .join("settings")
+            .join("custool")
+            .join("nrm");
+        if !dir.is_dir() {
+            return;
+        }
+        let read = |id: &str| parse(&std::fs::read_to_string(dir.join(format!("{id}.saitdat"))).unwrap()).unwrap();
+        let pencil = to_brush(&read("35")).unwrap();
+        assert_eq!(pencil.params.size, 7.0);
+        assert_eq!(pencil.grain.form.as_deref(), Some("渗化和杂色"));
+        assert!(matches!(&pencil.grain.tex, TexChoice::File(n) if n == "图画纸"));
+        assert_eq!((pencil.grain.tex_scale, pencil.grain.tex_rotate), (50, 50.0));
+        assert!(pencil.grain.form_flip_alpha && !pencil.grain.form_flip_density);
+        assert!(pencil.grain.tex_flip_alpha && !pencil.grain.tex_flip_density);
+        assert!(pencil.params.flat_ripple);
+        assert_eq!(pencil.params.pressure_size, 1.0);
+        let oil = to_brush(&read("37")).unwrap();
+        assert_eq!(oil.grain.bristle.as_deref(), Some("平笔"));
+        assert!(oil.params.scatter.is_some(), "у кисти 画具风 油画 ненулевая «Разброс»");
+        // SAI 2 показывает у неё «笔压 硬⇔软 - 画笔浓度 160», а не 100
+        assert_eq!(oil.params.pressure_density, 1.6);
+        assert_eq!(oil.params.mix.map(|m| m.pressure_blending), Some(1.0));
+        let water = to_brush(&read("36")).unwrap();
+        assert_eq!(water.params.pressure_density, 1.0);
     }
 
     #[test]

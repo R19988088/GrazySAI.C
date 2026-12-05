@@ -404,9 +404,9 @@ impl FileViewer {
             if self.mode == Mode::Save {
                 ui.label(tr("Имя:"));
                 ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(220.0));
-                egui::ComboBox::from_id_salt("fv_fmt").selected_text(SAVE_FORMATS[self.save_fmt].1).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("fv_fmt").selected_text(tr(SAVE_FORMATS[self.save_fmt].1)).show_ui(ui, |ui| {
                     for (i, (_, l)) in SAVE_FORMATS.iter().enumerate() {
-                        ui.selectable_value(&mut self.save_fmt, i, *l);
+                        ui.selectable_value(&mut self.save_fmt, i, tr(l));
                     }
                 });
             }

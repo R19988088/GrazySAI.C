@@ -279,8 +279,14 @@ pub fn section(ui: &mut Ui, id: &str, title: &str) -> bool {
 /// Раздел, у которого главное поле видно и в свёрнутом виде (как «[ Простой круг ]» и
 /// «[ Нет текстуры ]» в SAI 2): треугольник слева раскрывает подробности, справа — `add`.
 pub fn section_row(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) -> bool {
+    section_row_open(ui, id, false, add)
+}
+
+/// То же, но с заданным состоянием при первом показе: разделы SAI 2 с параметрами
+/// (形状/纹理/散布) открыты сразу, чтобы их ползунки были видны без лишнего клика.
+pub fn section_row_open(ui: &mut Ui, id: &str, default_open: bool, add: impl FnOnce(&mut Ui)) -> bool {
     let id = ui.make_persistent_id(id);
-    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, false));
+    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, default_open));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         let (rect, response) = ui.allocate_exact_size(Vec2::new(12.0, 20.0), Sense::click());
@@ -324,8 +330,189 @@ pub fn icon_button(
     } else if enabled && response.hovered() {
         p.rect_filled(rect, 0.0, gray(225));
     }
-    draw(p, rect.shrink(3.0), if enabled { ink() } else { dim() });
+    draw(p, rect.shrink(2.0), if enabled { ink() } else { dim() });
     response.on_hover_text(tip)
+}
+
+/// Кнопка нижней строки: плоская, без объёма. Тёмный флаг оставлен для совместимости вызовов,
+/// но заливки-«спиннера» больше нет — все значки рисуются тонко, как в SAI 2.
+pub fn quick_button(
+    ui: &mut Ui,
+    size: Vec2,
+    selected: bool,
+    enabled: bool,
+    _dark: bool,
+    tip: &str,
+    draw: impl FnOnce(&Painter, Rect, Color32),
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(
+        size,
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 0.0, select_bg());
+        p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, select_edge()));
+    } else if enabled && response.hovered() {
+        p.rect_filled(rect, 0.0, gray(226));
+    }
+    draw(p, rect.shrink(2.0), if enabled { ink() } else { dim() });
+    response.on_hover_text(tip)
+}
+
+/// Значки нижней строки: толще и «плотнее», чем обычные линейные, как в SAI 1.x.
+pub fn quick_glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
+    let k = r.width().min(r.height()) / 2.0;
+    let ctr = r.center();
+    let s = Stroke::new(1.05_f32, c);
+    match name {
+        "undo" | "redo" => {
+            // круг с разрывом внизу; остриё справа (у redo — слева), как в SAI 2
+            let flip = name == "redo";
+            let rad = k * 0.62;
+            let start = PI * 0.667;
+            let sweep = PI * 1.5;
+            let pts: Vec<Pos2> = (0..=26)
+                .map(|i| {
+                    let t = start + i as f32 / 26.0 * sweep;
+                    let x = if flip { -t.cos() } else { t.cos() };
+                    Pos2::new(ctr.x + x * rad, ctr.y + t.sin() * rad)
+                })
+                .collect();
+            let end = *pts.last().unwrap();
+            p.add(Shape::line(pts, s));
+            let dir = if flip { -1.0 } else { 1.0 };
+            p.add(Shape::convex_polygon(
+                vec![
+                    end + Vec2::new(dir * k * 0.42, 0.0),
+                    end + Vec2::new(0.0, -k * 0.27),
+                    end + Vec2::new(0.0, k * 0.27),
+                ],
+                c,
+                Stroke::NONE,
+            ));
+        }
+        "deselect" => {
+            // как в SAI 2: просто пунктирный квадрат
+            dashed_rect(p, r.shrink(0.8), Stroke::new(1.0_f32, c));
+        }
+        "invert" => {
+            // пунктирная рамка и сплошной квадрат внутри
+            let q = r.shrink(0.8);
+            dashed_rect(p, q, Stroke::new(1.0_f32, c));
+            p.rect_filled(Rect::from_center_size(ctr, Vec2::splat(k * 0.62)), 0.0, c);
+        }
+        "eye" => {
+            // как в SAI 2: миндалевидный контур и сплошной зрачок, без брови и ресниц
+            let w = k * 1.0;
+            let h = k * 0.44;
+            let upper: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let x = -1.0 + 2.0 * i as f32 / 16.0;
+                    Pos2::new(ctr.x + x * w, ctr.y - h * (1.0 - x * x).max(0.0).sqrt())
+                })
+                .collect();
+            let lower: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let x = 1.0 - 2.0 * i as f32 / 16.0;
+                    Pos2::new(ctr.x + x * w, ctr.y + h * 0.78 * (1.0 - x * x).max(0.0).sqrt())
+                })
+                .collect();
+            p.add(Shape::line(upper, Stroke::new(1.35_f32, c)));
+            p.add(Shape::line(lower, Stroke::new(1.15_f32, c)));
+            p.circle_filled(ctr + Vec2::new(0.0, k * 0.04), k * 0.34, c);
+        }
+        "minus" => {
+            p.line_segment(
+                [ctr - Vec2::X * k * 0.72, ctr + Vec2::X * k * 0.72],
+                Stroke::new(1.15_f32, c),
+            );
+        }
+        "plus" => {
+            p.line_segment(
+                [ctr - Vec2::X * k * 0.72, ctr + Vec2::X * k * 0.72],
+                Stroke::new(1.15_f32, c),
+            );
+            p.line_segment(
+                [ctr - Vec2::Y * k * 0.72, ctr + Vec2::Y * k * 0.72],
+                Stroke::new(1.15_f32, c),
+            );
+        }
+        "reset" => {
+            p.rect_filled(Rect::from_center_size(ctr, Vec2::splat(k * 0.8)), 1.0, c);
+        }
+        "ccw" | "cw" => {
+            let flip = name == "cw";
+            let rad = k * 0.56;
+            let start = PI * 0.22;
+            let sweep = PI * 1.55;
+            let pts: Vec<Pos2> = (0..=20)
+                .map(|i| {
+                    let t = start + i as f32 / 20.0 * sweep;
+                    let x = if flip { -t.cos() } else { t.cos() };
+                    Pos2::new(ctr.x + x * rad, ctr.y - t.sin() * rad)
+                })
+                .collect();
+            let end = *pts.last().unwrap();
+            let prev = pts[pts.len() - 2];
+            let d = (end - prev).normalized();
+            let side = Vec2::new(-d.y, d.x) * k * 0.17;
+            p.add(Shape::line(pts, Stroke::new(1.05_f32, c)));
+            p.add(Shape::convex_polygon(
+                vec![end + d * k * 0.2, end - d * k * 0.24 + side, end - d * k * 0.24 - side],
+                c,
+                Stroke::NONE,
+            ));
+        }
+        "flip" => {
+            // ↔ как в SAI 2: одна линия и две стрелки
+            let y = 0.0;
+            p.line_segment(
+                [ctr + Vec2::new(-k * 0.7, y), ctr + Vec2::new(k * 0.7, y)],
+                Stroke::new(1.6_f32, c),
+            );
+            p.add(Shape::convex_polygon(
+                vec![
+                    ctr + Vec2::new(-k * 0.95, y),
+                    ctr + Vec2::new(-k * 0.68, y - k * 0.24),
+                    ctr + Vec2::new(-k * 0.68, y + k * 0.24),
+                ],
+                c,
+                Stroke::NONE,
+            ));
+            p.add(Shape::convex_polygon(
+                vec![
+                    ctr + Vec2::new(k * 0.95, y),
+                    ctr + Vec2::new(k * 0.68, y - k * 0.24),
+                    ctr + Vec2::new(k * 0.68, y + k * 0.24),
+                ],
+                c,
+                Stroke::NONE,
+            ));
+        }
+        "line" => {
+            p.line_segment(
+                [
+                    ctr + Vec2::new(-k * 0.75, k * 0.75),
+                    ctr + Vec2::new(k * 0.75, -k * 0.75),
+                ],
+                Stroke::new(1.5_f32, c),
+            );
+        }
+        "ruler" => {
+            // тонкая восьмилучевая звезда (линейка/перспективная сетка)
+            let n = 8;
+            let mut pts = Vec::with_capacity(n + 1);
+            for i in 0..n {
+                let a = -PI / 2.0 + i as f32 * TAU / n as f32;
+                let rad = if i % 2 == 0 { k * 0.95 } else { k * 0.55 };
+                pts.push(ctr + Vec2::new(a.cos() * rad, a.sin() * rad));
+            }
+            pts.push(pts[0]);
+            p.add(Shape::line(pts, Stroke::new(1.0_f32, c)));
+        }
+        other => glyph(p, r, c, other),
+    }
 }
 
 /// Пунктирная рамка (схваченный слой на старом месте).

@@ -9,8 +9,8 @@ use eframe::egui::{self, Color32, FontId, Pos2, Rect, Stroke};
 use crate::sai_ui;
 
 /// Высота строки слоя. Держим рядом с геометрией полосы, чтобы `layer_rows`
-/// не расходился с расчётом попадания курсора.
-pub const ROW_HEIGHT: f32 = 42.0;
+/// не расходился с расчётом попадания курсора. Значение — из кожи SAI2 (`44x42`).
+pub const ROW_HEIGHT: f32 = crate::sai2_metrics::layer::ITEM_H;
 /// Верх полосы относительно строки: ниже имени слоя, с зазором сверху.
 pub const PROP_TOP: f32 = 19.0;
 /// Отступ полосы от правого края строки.

@@ -135,6 +135,8 @@ pub struct Dab {
     amplify_gain: f32,
     amplify_mix: f32,
     ver1: bool,
+    /// «禁用浓度调节修正»: не подбирать непрозрачность под шаг, а брать целевую плотность.
+    pub fix_off: bool,
     /// Форма «пятно»: выпуклость края `a` в `((f³ - f)·a + f)`.
     blot: Option<f32>,
     /// Самая жёсткая ступень: край формулой `((f³ - f)·a + f)` от `inner` на ширину `edge`,
@@ -272,6 +274,7 @@ impl Dab {
             solve_width: solve_width as f32,
             target: target_p as f32,
             solve_target: if i.ver1 { target } else { target_p } as f32,
+            fix_off: false,
             amplify_gain: gain as f32,
             ver1: i.ver1,
             blot,
@@ -314,6 +317,10 @@ impl Dab {
     /// тонкой кисти.
     pub fn opacity(&self, step: f32) -> f32 {
         let target = self.solve_target as f64;
+        if self.fix_off {
+            // «禁用浓度调节修正»: без подбора под шаг — целевая плотность отпечатка как есть.
+            return self.target.clamp(0.0, 1.0);
+        }
         if (self.target as f64) < 3.0517578125e-05 || target < 3.0517578125e-05 {
             return 0.0;
         }

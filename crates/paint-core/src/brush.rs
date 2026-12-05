@@ -29,6 +29,14 @@ pub struct BrushParams {
     pub ver1_density: bool,
     /// «Amplify Density», 0..=1 (`DabInput::amplify`).
     pub amplify: f32,
+    /// «禁用浓度调节修正» (SAI 2 «Other»): не поправлять плотность при слабом нажиме.
+    pub density_fix_off: bool,
+    /// «减少扁平画笔的波纹» (SAI 2: `flattenf`).
+    pub flat_ripple: bool,
+    /// «笔压 硬⇔软 — 画笔大小», 0..=2 (SAI 2: `szsens`; 100 → 1 — линейно).
+    pub pressure_size: f32,
+    /// «笔压 硬⇔软 — 画笔浓度», 0..=2 (SAI 2: `dnsens`; 100 → 1, бывает 160).
+    pub pressure_density: f32,
     /// Смешивание с холстом (Кисть, Акварель, Маркер); `None` — краска не смешивается.
     pub mix: Option<crate::mix::MixParams>,
     /// Двоичное перо: отпечатки без сглаживания, плотность ровная (как Binary Pen в SAI;
@@ -58,6 +66,10 @@ impl Default for BrushParams {
             sharpness: 0.0,
             ver1_density: false,
             amplify: 0.0,
+            density_fix_off: false,
+            flat_ripple: true,
+            pressure_size: 1.0,
+            pressure_density: 1.0,
             mix: None,
             binary: false,
             scatter: None,
@@ -75,7 +87,7 @@ impl BrushParams {
         if !self.size_by_pressure {
             return size;
         }
-        let p = pressure.clamp(0.0, 1.0);
+        let p = self.pressure_curve(pressure, self.pressure_size);
         size * (self.min_size + (1.0 - self.min_size) * p)
     }
 
@@ -83,8 +95,26 @@ impl BrushParams {
         if !self.density_by_pressure {
             return self.density;
         }
-        let p = pressure.clamp(0.0, 1.0);
+        let p = self.pressure_curve(pressure, self.pressure_density);
         self.density * (self.min_density + (1.0 - self.min_density) * p)
+    }
+
+    /// «笔压 硬⇔软»: 100 — линейно, меньше — жёстче, больше — мягче (0..=200).
+    fn pressure_curve(&self, pressure: f32, amount: f32) -> f32 {
+        pressure_curve(pressure, amount)
+    }
+}
+
+/// Кривая «笔压 硬⇔软» SAI 2: `amount` 1 — линейно, <1 — жёстче, >1 — мягче (до 2).
+pub fn pressure_curve(pressure: f32, amount: f32) -> f32 {
+    let p = pressure.clamp(0.0, 1.0);
+    let n = amount.clamp(0.0, 2.0);
+    if (n - 1.0).abs() < 1e-6 {
+        p
+    } else if n < 1.0 {
+        p.powf(2.0 - n)
+    } else {
+        p.powf(1.0 / n)
     }
 }
 

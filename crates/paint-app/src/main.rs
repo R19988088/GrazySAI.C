@@ -11,6 +11,7 @@ mod icons;
 mod pen;
 mod ruler;
 mod sai_ui;
+mod sai2_metrics;
 mod keys;
 mod settings;
 mod update;
@@ -65,6 +66,21 @@ const DT: i32 = 256;
 
 /// Наибольшая сторона холста в окне программы.
 const MAX_SIDE: u32 = 30_000;
+
+/// Тень холста: мягкий край и сдвиг вниз, вдвое меньше эталона C3 (8 pt / 5 pt).
+const CANVAS_SHADOW_EXTENT: f32 = 4.0;
+const CANVAS_SHADOW_DROP: f32 = 2.5;
+/// Плотность тени та же, что у эталона: 0.14.
+const CANVAS_SHADOW_ALPHA: u8 = 36;
+
+/// Инерция панорамы: окно оценки скорости, постоянная трения и пределы.
+const PAN_WINDOW: f64 = 0.08;
+const PAN_TAU: f32 = 0.16;
+const PAN_MIN_START: f32 = 60.0;
+const PAN_MIN_SPEED: f32 = 15.0;
+const PAN_MAX_SPEED: f32 = 6000.0;
+const PAN_MAX_DISTANCE: f32 = 400.0;
+const PAN_MAX_DT: f32 = 0.1;
 
 /// Режимы в том же порядке, что в списке образца.
 const MODES: [(BlendMode, &str); 28] = [
@@ -213,6 +229,11 @@ fn plain_single_layer(doc: &paint_core::Document) -> bool {
 
 /// Формат сохранения по умолчанию: водяной край требует `.sai2`, иначе PSD — он хранит слои,
 /// прозрачность и совместим с другими программами; TIFF остаётся в списке «Сохранить как».
+/// Имя нового документа: с пробелом и на языке интерфейса («Новый холст 1», «新建文档 1»).
+fn untitled_name(ext: &str) -> String {
+    format!("{}.{ext}", trf("Новый холст {0}", &[&1]))
+}
+
 fn default_doc_ext(doc: &paint_core::Document) -> &'static str {
     if has_watercolor_edge(&doc.layers) {
         "sai2"
@@ -271,7 +292,8 @@ struct TextEditing {
 }
 
 /// Удержанный Esc — навигация вида, как в PhotoCraft/C3: вертикальная протяжка меняет
-/// масштаб вокруг точки нажатия, горизонтальная — поворот вокруг центра холста.
+/// масштаб вокруг точки нажатия, горизонтальная — поворот по углу указателя вокруг
+/// центра области просмотра (не вокруг центра документа).
 #[derive(Clone, Copy)]
 struct EscNav {
     /// Экранная точка нажатия: вокруг неё идёт масштаб.
@@ -284,18 +306,23 @@ struct EscNav {
     axis: Option<bool>,
 }
 
-/// Состояние Esc между кадрами: короткий тап, двойной тап и навигация с мышью.
+/// Состояние Esc между кадрами: короткий тап и навигация с мышью.
 #[derive(Clone, Copy, Default)]
 struct EscState {
     /// Когда нажали Esc — для отличия короткого тапа от долгого удержания.
     down_at: Option<f64>,
-    /// Время прошлого короткого тапа — для двойного.
-    last_tap: Option<f64>,
-    /// В этой удержанной сессии уже была навигация мышью: тап не сработает.
+    /// В этой сессии уже была навигация мышью: короткий тап не сбрасывает угол.
     used: bool,
+    /// Кнопка/перо были нажаты до Esc: это удержание не начинает Esc-навигацию.
+    blocked: bool,
     /// Текущая протяжка мышью; `None` — Esc нажат, но мышь ещё не нажата.
     nav: Option<EscNav>,
 }
+
+/// C3 `rotate_view::TAP_SECONDS`: короткий Esc — до 0.5 с.
+const ESC_TAP_SECONDS: f64 = 0.5;
+/// Порог первого движения Esc-навигации: джиттер пера/мыши не должен внезапно зумить холст.
+const ESC_NAV_START_PX: f32 = 5.0;
 
 /// Угол в (−180, 180], чтобы поворот вида не накапливал обороты.
 fn wrap_angle(a: f32) -> f32 {
@@ -309,6 +336,142 @@ fn wrap_angle(a: f32) -> f32 {
         x += 360.0;
     }
     x
+}
+
+/// Инерция панорамы: последние движения указателя/тачпада, скорость отпускания и затухание.
+/// Скорость берётся только из последних [`PAN_WINDOW`] секунд, поэтому остановка перед
+/// отпусканием не даёт «полёта».
+#[derive(Clone, Debug, Default)]
+struct PanFlick {
+    /// (время, длительность кадра, экранное смещение).
+    samples: Vec<(f64, f32, Vec2)>,
+    /// Прошлый кадр ещё тянули холст.
+    dragging: bool,
+    /// Скорость скольжения, экранные точки в секунду.
+    velocity: Option<Vec2>,
+    /// Время прошлого кадра.
+    last: Option<f64>,
+}
+
+impl PanFlick {
+    fn tick(&mut self, now: f64) -> f32 {
+        let dt = self.last.map_or(0.0, |last| (now - last) as f32);
+        self.last = Some(now);
+        if dt.is_finite() {
+            dt.clamp(0.0, PAN_MAX_DT)
+        } else {
+            0.0
+        }
+    }
+
+    fn track(&mut self, now: f64, dt: f32, delta: Vec2) {
+        self.velocity = None;
+        self.dragging = true;
+        if delta.is_finite() && dt.is_finite() {
+            self.samples.push((now, dt, delta));
+        }
+        self.samples.retain(|sample| now - sample.0 <= PAN_WINDOW);
+    }
+
+    fn release_velocity(&self, now: f64) -> Vec2 {
+        let (mut delta, mut time) = (Vec2::ZERO, 0.0_f32);
+        for &(at, dt, d) in &self.samples {
+            if now - at <= PAN_WINDOW {
+                delta += d;
+                time += dt;
+            }
+        }
+        if time <= 1e-4 {
+            return Vec2::ZERO;
+        }
+        let velocity = delta / time;
+        if !velocity.is_finite() {
+            return Vec2::ZERO;
+        }
+        let speed = velocity.length();
+        if speed > PAN_MAX_SPEED { velocity * (PAN_MAX_SPEED / speed) } else { velocity }
+    }
+
+    fn release(&mut self, now: f64) -> bool {
+        self.dragging = false;
+        let mut velocity = self.release_velocity(now);
+        self.samples.clear();
+        let fastest = PAN_MAX_DISTANCE / PAN_TAU;
+        let speed = velocity.length();
+        if speed > fastest {
+            velocity *= fastest / speed;
+        }
+        self.velocity = (velocity.length() >= PAN_MIN_START).then_some(velocity);
+        self.velocity.is_some()
+    }
+
+    fn step(&mut self, dt: f32) -> Option<Vec2> {
+        let velocity = self.velocity?;
+        let dt = if dt.is_finite() { dt.clamp(0.0, PAN_MAX_DT) } else { 0.0 };
+        let decay = (-dt / PAN_TAU).exp();
+        let moved = velocity * (PAN_TAU * (1.0 - decay));
+        let next = velocity * decay;
+        self.velocity = (next.is_finite() && next.length() >= PAN_MIN_SPEED).then_some(next);
+        moved.is_finite().then_some(moved)
+    }
+
+    fn stop(&mut self) {
+        self.velocity = None;
+        self.samples.clear();
+        self.dragging = false;
+    }
+
+    fn gliding(&self) -> bool {
+        self.velocity.is_some()
+    }
+}
+
+/// Мягкая тень под холстом: край расширен на [`CANVAS_SHADOW_EXTENT`] экранных точек и
+/// сдвинут вниз на [`CANVAS_SHADOW_DROP`]; у повёрнутого холста тень повторяет его форму,
+/// но свет всегда сверху, поэтому сдвиг — строго вниз по экрану.
+fn draw_canvas_shadow(painter: &egui::Painter, xf: ViewXf, w: f32, h: f32) {
+    if w <= 0.0 || h <= 0.0 || !xf.zoom.is_finite() || xf.zoom <= 0.0 {
+        return;
+    }
+    let pad = CANVAS_SHADOW_EXTENT / xf.zoom;
+    let shift = Vec2::new(0.0, CANVAS_SHADOW_DROP);
+    let screen = |x: f32, y: f32| xf.to_screen(Vec2::new(x, y));
+    // Рамка строится вокруг исходного холста и только потом сдвигается вниз: так тень
+    // остаётся прижатой к краю (и чуть выступает сверху), а не отрывается от него.
+    let inner = [
+        screen(0.0, 0.0) + shift,
+        screen(w, 0.0) + shift,
+        screen(w, h) + shift,
+        screen(0.0, h) + shift,
+    ];
+    let outer = [
+        screen(-pad, -pad) + shift,
+        screen(w + pad, -pad) + shift,
+        screen(w + pad, h + pad) + shift,
+        screen(-pad, h + pad) + shift,
+    ];
+    let inside = Color32::from_rgba_unmultiplied(0, 0, 0, CANVAS_SHADOW_ALPHA);
+    let outside = Color32::TRANSPARENT;
+    // Внутренняя часть сдвинутой тени: её край у страницы, поверх неё рисуется сам холст.
+    painter.add(egui::Shape::convex_polygon(inner.to_vec(), inside, egui::Stroke::NONE));
+    let mut mesh = egui::Mesh::default();
+    let mut vertex = |mesh: &mut egui::Mesh, pos: Pos2, color: Color32| {
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv: Pos2::ZERO, color });
+        (mesh.vertices.len() - 1) as u32
+    };
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        let a = vertex(&mut mesh, inner[i], inside);
+        let b = vertex(&mut mesh, inner[j], inside);
+        let c = vertex(&mut mesh, outer[j], outside);
+        let d = vertex(&mut mesh, outer[i], outside);
+        mesh.add_triangle(a, b, c);
+        mesh.add_triangle(a, c, d);
+        // Угловой клин между двумя сторонами рамки.
+        let e = vertex(&mut mesh, outer[(i + 3) % 4], outside);
+        mesh.add_triangle(a, e, d);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Перевод координат между экраном и холстом с учётом масштаба, поворота и зеркала вида.
@@ -823,7 +986,7 @@ struct Tab {
 
 impl Tab {
     fn title(&self) -> String {
-        self.file.as_ref().and_then(|f| f.file_name()).map_or_else(|| tr("НовыйХолст1.sai2").to_string(), |n| n.to_string_lossy().into_owned())
+        self.file.as_ref().and_then(|f| f.file_name()).map_or_else(|| untitled_name("psd"), |n| n.to_string_lossy().into_owned())
     }
 }
 
@@ -1377,6 +1540,59 @@ fn tool_groups() -> Vec<String> {
     vec![String::from(tr("Основные")), String::from(tr("Двоичные"))]
 }
 
+/// Вкладки инструментов из установленной SAI 2 (`custool/nrm`: «画具风», «Ver.1»…).
+/// Каждая группа добавляется один раз; пустые группы и уже существующие имена пропускаются.
+fn add_sai2_groups(brushes: &mut Vec<BrushTool>, groups: &mut Vec<String>) {
+    let Some(dir) = paint_formats::sai2_tools::default_dir() else {
+        return;
+    };
+    let Ok(lib) = paint_formats::sai2_tools::Library::load(&dir) else {
+        return;
+    };
+    let mut tabs = lib.tab_groups();
+    if tabs.is_empty() {
+        tabs = lib.groups.iter().map(|g| g.id).collect();
+    }
+    for gid in tabs {
+        let Some(group) = lib.groups.iter().find(|g| g.id == gid) else {
+            continue;
+        };
+        if group.slots.is_empty() || groups.iter().any(|n| n == &group.name) {
+            continue;
+        }
+        let read_tool = |id: u32| -> Option<String> {
+            if let Ok(text) = std::fs::read_to_string(dir.join(format!("{id}.saitdat"))) {
+                return Some(text);
+            }
+            // ячейка может ссылаться на другой инструмент через `.saitlnk` (`tarid`)
+            let link = std::fs::read_to_string(dir.join(format!("{id}.saitlnk"))).ok()?;
+            let values = paint_brush::sai2_tool::values(&link);
+            let target = values.get("tarid")?.parse::<u32>().ok()?;
+            std::fs::read_to_string(dir.join(format!("{target}.saitdat"))).ok()
+        };
+        let mut tools: Vec<(usize, paint_brush::Brush)> = group
+            .slots
+            .iter()
+            .filter_map(|(slot, id)| {
+                let text = read_tool(*id)?;
+                let t = paint_brush::sai2_tool::parse(&text)?;
+                let mut b = paint_brush::sai2_tool::to_brush(&t).ok()?;
+                b.extra = "SAI 2".to_string();
+                Some((*slot, b))
+            })
+            .collect();
+        if tools.is_empty() {
+            continue;
+        }
+        tools.sort_by_key(|(slot, _)| *slot);
+        let index = groups.len();
+        groups.push(group.name.clone());
+        for (_, brush) in tools {
+            brushes.push(BrushTool { brush, key: None, reserved: None, before_restore: None, group: index, lib_id: None });
+        }
+    }
+}
+
 /// Действие с ячейкой сетки инструментов (меню по правому щелчку).
 #[derive(Clone, Copy, PartialEq)]
 enum GridAction {
@@ -1678,6 +1894,10 @@ struct PaintApp {
     timing: Option<Instant>,
     /// Плитки холста, видимые в окне (лево, верх, право, низ включительно), — по прошлому кадру.
     view_tiles: Option<[i32; 4]>,
+    /// Инерция панорамы после отпускания пробела/средней кнопки/тачпада.
+    pan_flick: PanFlick,
+    /// До этого времени колесо не масштабирует: ещё идёт панорама тачпада.
+    wheel_pan_until: f64,
     /// Пересчёт всего холста идёт: на экране прежняя картинка, пока видимые плитки не готовы,
     /// и потом сразу вся новая — без «волн» (с какого времени держим).
     hold: Option<Instant>,
@@ -1877,6 +2097,9 @@ struct PaintApp {
 
 impl PaintApp {
     fn new(path: Option<PathBuf>, pen: pen::PenFeed) -> Self {
+        let mut brushes = brush_tools();
+        let mut groups = tool_groups();
+        add_sai2_groups(&mut brushes, &mut groups);
         let mut app = Self {
             doc: new_document(1200, 900),
             file: None,
@@ -1952,8 +2175,8 @@ impl PaintApp {
             offset: Vec2::ZERO,
             fit_pending: true,
             tool: Tool::Brush,
-            brushes: brush_tools(),
-            tool_groups: tool_groups(),
+            brushes,
+            tool_groups: groups,
             tool_group: 0,
             group_rename: None,
             tab_brush: usize::MAX,
@@ -2040,6 +2263,8 @@ impl PaintApp {
             started: Instant::now(),
             timing: None,
             view_tiles: None,
+            pan_flick: PanFlick::default(),
+            wheel_pan_until: 0.0,
             hold: None,
             sel_drag: None,
             sel_poly: None,
@@ -2320,6 +2545,8 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(n) = s.f32("tool_groups.count").map(|v| v as usize).filter(|&n| (1..=64).contains(&n)) {
             self.tool_groups = (0..n).map(|g| s.str(&format!("tool_groups.{g}")).unwrap_or("").to_string()).collect();
         }
+        // вкладки установленной SAI 2 («画具风» и др.) — если их ещё нет в профиле
+        add_sai2_groups(&mut self.brushes, &mut self.tool_groups);
         let ng = self.tool_groups.len();
         for b in self.brushes.iter_mut() {
             b.group = b.group.min(ng - 1);
@@ -5192,7 +5419,7 @@ app.open_canvas_dialog(d == "resolution")
 
     fn file_name(&self) -> String {
         self.file.as_ref().and_then(|f| f.file_name()).map_or_else(
-            || format!("НовыйХолст1.{}", default_doc_ext(&self.doc)),
+            || untitled_name(default_doc_ext(&self.doc)),
             |n| n.to_string_lossy().into_owned(),
         )
     }
@@ -5567,7 +5794,7 @@ app.open_canvas_dialog(d == "resolution")
 
     fn ask_save_as(&mut self) {
         let fallback = default_doc_ext(&self.doc);
-        let base = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(format!("НовыйХолст1.{fallback}")));
+        let base = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(untitled_name(fallback)));
         let suggested = if self.had_vectors {
             let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             base.with_file_name(format!("{stem}-paint-rs.sai2"))
@@ -5611,7 +5838,7 @@ app.open_canvas_dialog(d == "resolution")
                 .as_ref()
                 .and_then(|f| f.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("НовыйХолст1.{}", default_doc_ext(&self.doc)))
+                .unwrap_or_else(|| untitled_name(default_doc_ext(&self.doc)))
         } else {
             String::new()
         };
@@ -6628,7 +6855,7 @@ app.open_canvas_dialog(d == "resolution")
             let a = j.cov.0[i] as f32 / paint_core::pixel::ONE as f32;
             let (out_a, edge) = wet.coverage(a);
             report.push_str(&format!(
-                "плитка {:?}: макс. разница {worst} (пиксель {x},{y}, канал {})\n  краска {:?}\n  основа {:?}\n  покрытие {a:.4} -> {out_a:.4}, край {edge:.4}\n  процессор {:?}\n  видеокарта {:?}\n",
+                "плитка {:?}: макс. разница {worst} (пиксель {x},{y}, канал {})\n  краска {:?}\n  основа {:?}\n  покрытие {a:.4} -> {out_a:.4}, край {edge:.4}\n  процессор {:?}\n  видеокарта {:?}\n", // не перевод
                 j.key,
                 at % 4,
                 j.pigment.0[i],
@@ -8260,39 +8487,10 @@ app.open_canvas_dialog(d == "resolution")
         self.zoom = zoom;
     }
 
-    /// Масштаб, при котором холст целиком виден в области `rect` (как первый показ).
-    fn fit_zoom_for(&self, rect: Rect) -> f32 {
-        let (w, h) = (self.doc.width as f32, self.doc.height as f32);
-        (rect.width() / w).min(rect.height() / h).min(1.0) * 0.95
-    }
-
-    /// Сменить угол вида, оставив центр холста на том же месте экрана (как в C3).
-    fn set_view_angle_about_center(&mut self, rect: Rect, angle: f32) {
-        if !rect.is_positive() {
-            self.view_angle = angle;
-            return;
-        }
-        let doc_center = Vec2::new(self.doc.width as f32 / 2.0, self.doc.height as f32 / 2.0);
-        let before = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
-        let screen = before.to_screen(doc_center);
+    /// Сменить угол вида вокруг центра области просмотра (`rect.center()`), не двигая offset:
+    /// точка документа под центром экрана остаётся на месте, холст не «уезжает».
+    fn set_view_angle_about_center(&mut self, _rect: Rect, angle: f32) {
         self.view_angle = angle;
-        let after = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
-        self.offset += doc_center - after.to_canvas(screen);
-    }
-
-    /// Двойной короткий Esc: вписанный масштаб ↔ 100 % (как C3 `toggleFitAndActualSize`).
-    fn toggle_fit_actual(&mut self, rect: Rect) {
-        if !rect.is_positive() {
-            return;
-        }
-        let fit = self.fit_zoom_for(rect).clamp(0.02, 32.0);
-        if (self.zoom - fit).abs() <= (fit * 0.02).max(1e-4) {
-            self.set_zoom(1.0 / self.ppp);
-        } else {
-            self.zoom = fit;
-            let (w, h) = (self.doc.width as f32, self.doc.height as f32);
-            self.offset = Vec2::new((w - rect.width() / fit) / 2.0, (h - rect.height() / fit) / 2.0);
-        }
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -8947,25 +9145,27 @@ app.open_canvas_dialog(d == "resolution")
     /// состояния (панель «status»).
     fn quick_bar(&mut self, ui: &mut egui::Ui) {
         let b = Vec2::splat(20.0);
-        if sai_ui::icon_button(
+        if sai_ui::quick_button(
             ui,
             b,
             false,
             self.doc.can_undo(),
+            false,
             &keys::hint(tr("Отменить (Ctrl+Z)")),
-            |p, r, c| sai_ui::glyph(p, r, c, "undo"),
+            |p, r, c| sai_ui::quick_glyph(p, r, c, "undo"),
         )
         .clicked()
         {
             self.undo();
         }
-        if sai_ui::icon_button(
+        if sai_ui::quick_button(
             ui,
             b,
             false,
             self.doc.can_redo(),
+            false,
             &keys::hint(tr("Повторить (Ctrl+Y)")),
-            |p, r, c| sai_ui::glyph(p, r, c, "redo"),
+            |p, r, c| sai_ui::quick_glyph(p, r, c, "redo"),
         )
         .clicked()
         {
@@ -8973,13 +9173,13 @@ app.open_canvas_dialog(d == "resolution")
         }
         ui.separator();
         let has_sel = !self.doc.selection.is_empty();
-        if sai_ui::icon_button(ui, b, false, has_sel, &keys::hint(tr("Снять выделение (Ctrl+D)")), |p, r, c| sai_ui::glyph(p, r, c, "deselect")).clicked() {
+        if sai_ui::quick_button(ui, b, false, has_sel, false, &keys::hint(tr("Снять выделение (Ctrl+D)")), |p, r, c| sai_ui::quick_glyph(p, r, c, "deselect")).clicked() {
             self.deselect();
         }
-        if sai_ui::icon_button(ui, b, false, true, tr("Инвертировать выделение"), |p, r, c| sai_ui::glyph(p, r, c, "invert")).clicked() {
+        if sai_ui::quick_button(ui, b, false, true, false, tr("Инвертировать выделение"), |p, r, c| sai_ui::quick_glyph(p, r, c, "invert")).clicked() {
             self.invert_selection();
         }
-        if sai_ui::icon_button(ui, b, self.show_selection, true, &keys::hint(tr("Показать выделение (Ctrl+H)")), |p, r, c| sai_ui::glyph(p, r, c, "eye")).clicked() {
+        if sai_ui::quick_button(ui, b, self.show_selection, true, false, &keys::hint(tr("Показать выделение (Ctrl+H)")), |p, r, c| sai_ui::quick_glyph(p, r, c, "eye")).clicked() {
             self.show_selection = !self.show_selection;
         }
         ui.label(tr("Выделение"));
@@ -8999,22 +9199,22 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(z) = pick {
             self.set_zoom(z / self.ppp);
         }
-        if sai_ui::icon_button(ui, b, false, true, tr("Уменьшить"), |p, r, c| {
-            sai_ui::glyph(p, r, c, "minus")
+        if sai_ui::quick_button(ui, b, false, true, false, tr("Уменьшить"), |p, r, c| {
+            sai_ui::quick_glyph(p, r, c, "minus")
         })
         .clicked()
         {
             self.set_zoom(self.zoom / 1.25);
         }
-        if sai_ui::icon_button(ui, b, false, true, tr("Увеличить"), |p, r, c| {
-            sai_ui::glyph(p, r, c, "plus")
+        if sai_ui::quick_button(ui, b, false, true, false, tr("Увеличить"), |p, r, c| {
+            sai_ui::quick_glyph(p, r, c, "plus")
         })
         .clicked()
         {
             self.set_zoom(self.zoom * 1.25);
         }
-        if sai_ui::icon_button(ui, b, false, true, tr("Масштаб 100%"), |p, r, c| {
-            sai_ui::glyph(p, r, c, "reset")
+        if sai_ui::quick_button(ui, b, false, true, false, tr("Масштаб 100%"), |p, r, c| {
+            sai_ui::quick_glyph(p, r, c, "reset")
         })
         .clicked()
         {
@@ -9041,12 +9241,12 @@ app.open_canvas_dialog(d == "resolution")
             ("cw", &keys::hint(tr("Повернуть вид по часовой (Shift+PageDown)")), 15.0),
             ("reset", &keys::hint(tr("Сбросить поворот (Shift+Home)")), 0.0),
         ] {
-            if sai_ui::icon_button(ui, b, false, true, tip, |p, r, c| sai_ui::glyph(p, r, c, g)).clicked() {
+            if sai_ui::quick_button(ui, b, false, true, false, tip, |p, r, c| sai_ui::quick_glyph(p, r, c, g)).clicked() {
                 self.rotate_view(step);
             }
         }
-        if sai_ui::icon_button(ui, b, self.view_flip, true, &keys::hint(tr("Отразить вид (H)")), |p, r, c| {
-            sai_ui::glyph(p, r, c, "flip")
+        if sai_ui::quick_button(ui, b, self.view_flip, true, false, &keys::hint(tr("Отразить вид (H)")), |p, r, c| {
+            sai_ui::quick_glyph(p, r, c, "flip")
         })
         .clicked()
         {
@@ -9063,11 +9263,11 @@ app.open_canvas_dialog(d == "resolution")
                     ui.selectable_value(&mut self.stabilizer, v, v.label());
                 }
             });
-        if sai_ui::icon_button(ui, b, self.straight, true, tr("Прямая линия: каждый штрих — прямая (Shift + нажатие — прямая от конца прошлого штриха)"), |p, r, c| sai_ui::glyph(p, r, c, "line")).clicked() {
+        if sai_ui::quick_button(ui, b, self.straight, true, false, tr("Прямая линия: каждый штрих — прямая (Shift + нажатие — прямая от конца прошлого штриха)"), |p, r, c| sai_ui::quick_glyph(p, r, c, "line")).clicked() {
             self.straight = !self.straight;
         }
-        if sai_ui::icon_button(ui, b, self.ruler.ignore, self.ruler.visible, tr("Не замечать линейку"), |p, r, c| {
-            sai_ui::glyph(p, r, c, "ruler")
+        if sai_ui::quick_button(ui, b, self.ruler.ignore, self.ruler.visible, false, tr("Не замечать линейку"), |p, r, c| {
+            sai_ui::quick_glyph(p, r, c, "ruler")
         })
         .clicked()
         {
@@ -9840,8 +10040,21 @@ app.open_canvas_dialog(d == "resolution")
                 pct(ui, tr("Порог размыт."), &mut mix.blur_pressure);
             }
         }
-        if let Some(sc) = brush.scatter.as_mut() {
-            scatter_panel(ui, sc, lw, w);
+        // «散布» — раздел есть у любой кисти: флажок включает россыпь, ниже — её параметры
+        let scat_open = sai_ui::section_row_open(ui, "sec_scatter_sai2", true, |ui| {
+            let mut on = brush.scatter.is_some();
+            if ui
+                .checkbox(&mut on, tr("Россыпь"))
+                .on_hover_text(tr("Разброс отпечатков: число, шаг, разлёт, масштаб и дрожание"))
+                .changed()
+            {
+                brush.scatter = on.then(paint_core::scatter::ScatterParams::default);
+            }
+        });
+        if scat_open {
+            if let Some(sc) = brush.scatter.as_mut() {
+                scatter_panel(ui, sc, lw, w);
+            }
         }
         // «Влажный край» (湿边): вариант V1 из C3 (акварель) — ширина, сила, смягчение,
         // затемнение и насыщенность края.
@@ -9904,8 +10117,8 @@ app.open_canvas_dialog(d == "resolution")
                 }
             });
         };
-        let scale_bar = |ui: &mut egui::Ui, v: &mut u16, on: bool| {
-            sai_ui::row(ui, tr("   Масштаб"), lw, on, |ui| {
+        let scale_bar = |ui: &mut egui::Ui, label: &str, v: &mut u16, on: bool| {
+            sai_ui::row(ui, label, lw, on, |ui| {
                 let mut x = *v as f32;
                 let text = format!("{}%", *v);
                 if sai_ui::bar(ui, &mut x, 10.0, 500.0, text, w, on).changed() {
@@ -9926,9 +10139,10 @@ app.open_canvas_dialog(d == "resolution")
         // форма и текстура — главное поле видно всегда, подробности — под треугольником (SAI 2)
         let circle = tr("[ Простой круг ]");
         let combo_w = ((lw + w) * 0.64).max(90.0);
-        let form_open = sai_ui::section_row(ui, "sec_form", |ui| {
+        let form_open = sai_ui::section_row_open(ui, "sec_form_sai2", true, |ui| {
+                ui.label(egui::RichText::new(tr("渗化")).size(11.0).color(sai_ui::header()));
                 let shown = grain.bristle.clone().or_else(|| grain.form.clone()).unwrap_or_else(|| circle.to_string());
-                egui::ComboBox::from_id_salt("form").selected_text(shown).width(combo_w).height(400.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("form").selected_text(shown).width(combo_w - 46.0).height(400.0).show_ui(ui, |ui| {
                     if ui.selectable_label(grain.form.is_none() && grain.bristle.is_none(), circle).clicked() {
                         grain.form = None;
                         grain.bristle = None;
@@ -9951,13 +10165,24 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 });
                 // сила формы — поле рядом, как в SAI
-                let on = grain.form.is_some();
                 let mut v = (grain.form_strength * 100.0).round();
-                if ui.add_enabled(on, egui::DragValue::new(&mut v).range(0.0..=100.0).speed(1.0)).on_hover_text(tr("Сила формы")).changed() {
+                ui.label(egui::RichText::new(tr("强度")).size(11.0));
+                if ui.add(egui::DragValue::new(&mut v).range(0.0..=100.0).speed(1.0)).on_hover_text(tr("Сила формы")).changed() {
                     grain.form_strength = v / 100.0;
                 }
         });
         if form_open {
+            // САИ 2: «渗化» (blotval) и « масштаб» — всегда на виду, даже если форма не выбрана
+            if grain.bristle.is_none() {
+                pct_bar(ui, tr("   Сила формы"), &mut grain.form_strength, true);
+                scale_bar(ui, tr("   Масштаб формы"), &mut grain.form_scale, true);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.checkbox(&mut grain.form_flip_density, tr("翻转浓淡"));
+                    ui.checkbox(&mut grain.form_flip_alpha, tr("翻转透明色的浓淡"));
+                    ui.checkbox(&mut grain.form_sharpen, tr("锐化"));
+                });
+            }
             sai_ui::row(ui, tr("   Отпечаток"), lw, true, |ui| {
                 let round = tr("[ Круг ]");
                 egui::ComboBox::from_id_salt("tip").selected_text(grain.tip.clone().unwrap_or_else(|| round.to_string())).width(w - 8.0).height(400.0).show_ui(ui, |ui| {
@@ -10000,9 +10225,6 @@ app.open_canvas_dialog(d == "resolution")
                         }
                     });
                 });
-            } else {
-                let on = grain.form.is_some();
-                scale_bar(ui, &mut grain.form_scale, on);
             }
             if blot_names.is_empty() {
                 no_files(ui, &mut self.paper_dir, &mut set_dir);
@@ -10081,16 +10303,21 @@ app.open_canvas_dialog(d == "resolution")
                 });
             }
         }
-        let (none, paper) = (tr("[ Нет текстуры ]"), tr("[ Бумага слоя ]"));
-        let tex_open = sai_ui::section_row(ui, "sec_tex", |ui| {
+        let (none, canvas, paper) = (tr("[ Нет текстуры ]"), tr("画布"), tr("[ Бумага слоя ]"));
+        let tex_open = sai_ui::section_row_open(ui, "sec_tex_sai2", true, |ui| {
+                ui.label(egui::RichText::new(tr("画布")).size(11.0).color(sai_ui::header()));
                 let shown = match &grain.tex {
                     TexChoice::None => none.to_string(),
+                    TexChoice::Canvas => canvas.to_string(),
                     TexChoice::Paper => paper.to_string(),
                     TexChoice::File(n) => n.clone(),
                 };
-                egui::ComboBox::from_id_salt("btex").selected_text(shown).width(combo_w).height(400.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("btex").selected_text(shown).width(combo_w - 46.0).height(400.0).show_ui(ui, |ui| {
                     if ui.selectable_label(grain.tex == TexChoice::None, none).clicked() {
                         grain.tex = TexChoice::None;
+                    }
+                    if ui.selectable_label(grain.tex == TexChoice::Canvas, canvas).clicked() {
+                        grain.tex = TexChoice::Canvas;
                     }
                     if ui.selectable_label(grain.tex == TexChoice::Paper, paper).clicked() {
                         grain.tex = TexChoice::Paper;
@@ -10105,26 +10332,42 @@ app.open_canvas_dialog(d == "resolution")
                 });
                 let on = grain.tex != TexChoice::None;
                 let mut v = (grain.tex_strength * 100.0).round();
-                if ui.add_enabled(on, egui::DragValue::new(&mut v).range(0.0..=100.0).speed(1.0)).on_hover_text(tr("Сила текстуры")).changed() {
+                ui.label(egui::RichText::new(tr("强度")).size(11.0));
+                if ui.add(egui::DragValue::new(&mut v).range(0.0..=100.0).speed(1.0)).on_hover_text(tr("Сила текстуры")).changed() {
                     grain.tex_strength = v / 100.0;
                 }
         });
         if tex_open {
             let on = grain.tex != TexChoice::None;
+            // САИ 2: сила (texval), масштаб (texscl) и поворот (texscr) — отдельными строками
+            pct_bar(ui, tr("   Сила текстуры"), &mut grain.tex_strength, on);
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
                 ui.add_enabled(on, egui::Checkbox::new(&mut grain.by_min_density, tr("Зависит от мин. плотн.")))
                     .on_hover_text(tr("Как «Affect by MinDens» в SAI: у тонкой кисти и при слабом нажиме текстура слабее"));
             });
             // у бумаги слоя масштаб свой — из слоя
-            scale_bar(ui, &mut grain.tex_scale, matches!(grain.tex, TexChoice::File(_)));
+            let file = matches!(grain.tex, TexChoice::File(_) | TexChoice::Canvas);
+            scale_bar(ui, tr("   Масштаб текстуры"), &mut grain.tex_scale, file);
+            pct_bar(ui, tr("   Качество текстуры"), &mut grain.tex_quality, on);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.checkbox(&mut grain.tex_flip_density, tr("翻转浓淡"));
+                ui.checkbox(&mut grain.tex_flip_alpha, tr("翻转透明色的浓淡"));
+            });
+            sai_ui::row(ui, tr("   Поворот текстуры"), lw, file, |ui| {
+                let mut deg = grain.tex_rotate;
+                if ui.add_enabled(file, egui::DragValue::new(&mut deg).range(0.0..=360.0).speed(1.0).suffix("°")).changed() {
+                    grain.tex_rotate = deg;
+                }
+            });
             if tex_names.is_empty() {
                 no_files(ui, &mut self.paper_dir, &mut set_dir);
             }
         }
         // «Разное»: справа — вернуть запомненные и запомнить настройки (значки, как в SAI 2)
         let mut misc_act = None;
-        let misc_open = sai_ui::section_row(ui, "sec_misc", |ui| {
+        let misc_open = sai_ui::section_row_open(ui, "sec_misc_sai2", true, |ui| {
             ui.label(egui::RichText::new(tr("Разное")).size(12.0).color(sai_ui::header()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -10137,26 +10380,51 @@ app.open_canvas_dialog(d == "resolution")
             });
         });
         if misc_open {
-            sai_ui::row(ui, tr("   Усил. плотн."), lw, true, |ui| {
+            // Порядок как в SAI 2: «其他» — Sharpness, Amplify, две галочки, затем три полосы
+            // «笔压 硬⇔软» (100 — линейно, больше 100 — мягче; у SAI бывает 160).
+            sai_ui::row(ui, tr("   锐化"), lw, true, |ui| {
+                let mut v = brush.sharpness * 100.0;
+                let text = format!("{:.0}", v);
+                if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w, true).changed() {
+                    brush.sharpness = (v.round() / 100.0).clamp(0.0, 1.0);
+                }
+            });
+            sai_ui::row(ui, tr("   浓度增幅"), lw, true, |ui| {
                 let mut v = brush.amplify * 100.0;
                 let text = format!("{:.0}", v);
                 if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w, true).changed() {
                     brush.amplify = (v.round() / 100.0).clamp(0.0, 1.0);
                 }
             });
+            ui.checkbox(&mut brush.density_fix_off, tr("禁用浓度调节修正"));
+            let flat = grain.tip_ratio < 0.99 || grain.bristle.is_some();
+            ui.add_enabled(flat, egui::Checkbox::new(&mut brush.flat_ripple, tr("减少扁平画笔的波纹")));
+            ui.separator();
+            for (label, field) in [(tr("笔压 硬⇔软 - 画笔大小"), &mut brush.pressure_size), (tr("笔压 硬⇔软 - 画笔浓度"), &mut brush.pressure_density)] {
+                sai_ui::row(ui, label, sai_ui::label_w(ui, lw, &[label]), true, |ui| {
+                    let mut v = *field * 100.0;
+                    let text = format!("{:.0}", v);
+                    if sai_ui::bar(ui, &mut v, 0.0, 200.0, text, w, true).changed() {
+                        *field = (v.round() / 100.0).clamp(0.0, 2.0);
+                    }
+                });
+            }
+            if let Some(mix) = brush.mix.as_mut() {
+                let label = tr("笔压 硬⇔软 - 混色");
+                sai_ui::row(ui, label, sai_ui::label_w(ui, lw, &[label]), true, |ui| {
+                    let mut v = mix.pressure_blending * 100.0;
+                    let text = format!("{:.0}", v);
+                    if sai_ui::bar(ui, &mut v, 0.0, 200.0, text, w, true).changed() {
+                        mix.pressure_blending = (v.round() / 100.0).clamp(0.0, 2.0);
+                    }
+                });
+            }
             ui.checkbox(&mut brush.ver1_density, tr("Нажим на плотность как в версии 1"));
             sai_ui::row(ui, tr("   Срезать крючки"), lw, true, |ui| {
                 let mut v = *anti_hook;
                 let text = if v > 0.0 { format!("{v:.0} px") } else { tr("нет").to_string() };
                 if sai_ui::bar(ui, &mut v, 0.0, 30.0, text, w, true).on_hover_text(tr("Длина загибов на концах мазка, которые срезаются (точки экрана)")).changed() {
                     *anti_hook = v.round().clamp(0.0, 30.0);
-                }
-            });
-            sai_ui::row(ui, "   Sharpness", lw, true, |ui| {
-                let mut v = brush.sharpness * 100.0;
-                let text = format!("{:.0}", v);
-                if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w, true).changed() {
-                    brush.sharpness = (v.round() / 100.0).clamp(0.0, 1.0);
                 }
             });
         }
@@ -10321,8 +10589,8 @@ app.open_canvas_dialog(d == "resolution")
                     },
                 ),
             );
-            let x0 = rect.left() + 3.0 + depth as f32 * 10.0;
-            let eye = Rect::from_min_size(Pos2::new(x0, rect.top() + 3.0), Vec2::new(18.0, 17.0));
+            let x0 = rect.left() + 6.0 + depth as f32 * 10.0;
+            let eye = Rect::from_min_size(Pos2::new(x0, rect.top() + 4.0), Vec2::splat(sai2_metrics::layer::EYE));
             p.rect_stroke(eye, 0.0, egui::Stroke::new(1.0_f32, sai_ui::border()));
             if visible {
                 sai_ui::glyph(p, eye.shrink(2.0), sai_ui::ink(), "eye");
@@ -10332,13 +10600,13 @@ app.open_canvas_dialog(d == "resolution")
                 let c = eye.right_top();
                 p.add(egui::Shape::convex_polygon(vec![c, c + Vec2::new(0.0, 7.0), c + Vec2::new(-7.0, 0.0)], sai_ui::select_edge(), egui::Stroke::NONE));
             }
-            let mark = Rect::from_min_size(Pos2::new(x0, rect.top() + 22.0), Vec2::new(18.0, 17.0));
+            let mark = Rect::from_min_size(Pos2::new(x0, rect.top() + 24.0), Vec2::splat(sai2_metrics::layer::EYE));
             p.rect_stroke(mark, 0.0, egui::Stroke::new(1.0_f32, sai_ui::border()));
             if selected && !is_folder {
                 sai_ui::glyph(p, mark.shrink(3.0), sai_ui::ink(), "pen");
             }
             let thumb =
-                Rect::from_min_size(Pos2::new(x0 + 22.0, rect.top() + 3.0), Vec2::splat(36.0));
+                Rect::from_min_size(Pos2::new(x0 + 22.0 + if clipping { sai2_metrics::layer::CLIP_INDENT } else { 0.0 }, rect.top() + 6.0), Vec2::splat(sai2_metrics::layer::THUMB));
             if is_folder {
                 sai_ui::glyph(p, thumb.shrink(6.0), sai_ui::gray(90), "new_folder");
                 // Стрелка нарисована линиями: «▾»/«▸» из шрифта превращались в пустой квадрат.
@@ -10415,16 +10683,16 @@ app.open_canvas_dialog(d == "resolution")
             if clipping {
                 p.rect_filled(
                     Rect::from_min_size(
-                        Pos2::new(layer_thumb.left() - 3.0, rect.top() + 3.0),
-                        Vec2::new(2.0, 36.0),
+                        Pos2::new(layer_thumb.left() - 3.0, rect.top() + 6.0),
+                        Vec2::new(2.0, sai2_metrics::layer::THUMB),
                     ),
                     0.0,
                     Color32::from_rgb(200, 60, 60),
                 );
             }
-            let tx = thumb.right() + 4.0;
+            let tx = thumb.right() + 8.0;
             p.text(
-                Pos2::new(tx, rect.top() + 3.0),
+                Pos2::new(tx, rect.top() + 4.0),
                 egui::Align2::LEFT_TOP,
                 &name,
                 egui::FontId::proportional(12.0),
@@ -10700,7 +10968,7 @@ app.open_canvas_dialog(d == "resolution")
             lw + 10.0,
             &[tr("   Эффект"), tr("   Ширина"), tr("   Сила"), tr("   Порог"), tr("   Выбрать"), tr("   Масштаб")],
         ) - 10.0;
-        let b = Vec2::splat(18.0);
+        let b = Vec2::splat(sai2_metrics::layer::LOCK_BTN);
         if show_nav {
         // как навигатор SAI: подпись и значение над линией с треугольным бегунком
         let wn = ui.available_width() - 3.0 * 20.0 - 4.0;
@@ -11372,11 +11640,11 @@ app.open_canvas_dialog(d == "resolution")
             );
             self.fit_pending = false;
         }
-        let (vang, vflip) = (self.view_angle, self.view_flip);
-        let to_canvas = |p: Pos2, zoom: f32, offset: Vec2| -> Vec2 { ViewXf::new(rect, zoom, offset, vang, vflip).to_canvas(p) };
 
         // Масштаб колесом — вокруг указателя; перетаскивание средней кнопкой или «Рукой» — сдвиг.
-        let (mut scroll, mut zoom_delta, mut middle, space, pointer, mut moves, mut pressed, mut released, touches, touch_moves) = ui
+        // Строки колеса egui переводит в точки с этим множителем (40 по умолчанию).
+        let line_scroll = ui.ctx().options(|o| o.line_scroll_speed);
+        let (mut scroll, mut zoom_delta, mut wheel_pan, mut middle, space, pointer, mut moves, mut pressed, mut released, touches, touch_moves) = ui
             .input(|i| {
                 let moves: Vec<Pos2> = i
                     .events
@@ -11413,6 +11681,30 @@ app.open_canvas_dialog(d == "resolution")
                 (
                     i.smooth_scroll_delta.y,
                     i.zoom_delta(),
+                    {
+                        // Двухпальцевый тачпад приходит точками, колесо — строками. Мелкие
+                        // дробные точки — это тачпад; они двигают холст, а не масштаб.
+                        let mut pan = Vec2::ZERO;
+                        for event in &i.events {
+                            if let egui::Event::MouseWheel { unit, delta, modifiers } = event {
+                                // Точки — «гладкий» тачпад Unix/macOS; на Windows тачпад
+                                // приходит строками, но дробными (колесо — ровно 1.0).
+                                let (trackpad, points) = match unit {
+                                    egui::MouseWheelUnit::Point => {
+                                        (delta.length() < 8.0 || delta.x.fract() != 0.0 || delta.y.fract() != 0.0, *delta)
+                                    }
+                                    egui::MouseWheelUnit::Line => {
+                                        (delta.length() < 1.0 || delta.x.fract() != 0.0 || delta.y.fract() != 0.0, *delta * line_scroll)
+                                    }
+                                    egui::MouseWheelUnit::Page => (false, *delta),
+                                };
+                                if trackpad && !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd {
+                                    pan += if modifiers.shift { Vec2::new(points.x + points.y, 0.0) } else { points };
+                                }
+                            }
+                        }
+                        pan
+                    },
                     (i.pointer.middle_down() && self.opts.btn_middle == 1) || (i.pointer.secondary_down() && self.opts.btn_right == 1),
                     i.key_down(egui::Key::Space),
                     i.pointer.latest_pos(),
@@ -11436,6 +11728,7 @@ app.open_canvas_dialog(d == "resolution")
             if !response.hovered() {
                 scroll = 0.0;
                 zoom_delta = 1.0;
+                wheel_pan = Vec2::ZERO;
             }
         }
         // указатель над окном поверх холста (опорная картинка, «История», диалоги): колесо и
@@ -11444,6 +11737,7 @@ app.open_canvas_dialog(d == "resolution")
         if covered {
             scroll = 0.0;
             zoom_delta = 1.0;
+            wheel_pan = Vec2::ZERO;
             pressed = false;
         }
         for (phase, force) in touches {
@@ -11464,8 +11758,8 @@ app.open_canvas_dialog(d == "resolution")
         // масштаб и 100 %, удержание с нажатой мышью даёт только масштаб/поворот.
         // Клавиатурный автоповтор не считается новым нажатием; long press без мыши ничего не делает.
         let (esc_press, esc_release, esc_down, now) = ui.input(|i| {
-            let press = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
-            let release = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: false, .. }));
+            let press = i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+            let release = i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: false, .. }));
             (press, release, i.key_down(egui::Key::Escape), i.time)
         });
         let esc_idle = self.live.is_none()
@@ -11478,10 +11772,18 @@ app.open_canvas_dialog(d == "resolution")
             && !ui.ctx().wants_keyboard_input();
         let esc_enabled = self.opts.esc_nav && esc_idle;
         if esc_press {
-            self.esc_state = EscState { down_at: Some(now), last_tap: self.esc_state.last_tap, used: false, nav: None };
+            // Если кнопка/перо уже были нажаты до Esc, это не начало Esc-навигации:
+            // иначе долгое удержание Esc с лежащим пером даёт случайный зум/поворот.
+            let pointer_down_at_press = ui.input(|i| i.pointer.any_down());
+            self.esc_state = EscState {
+                down_at: Some(now),
+                used: false,
+                blocked: pointer_down_at_press,
+                nav: None,
+            };
         }
         if esc_enabled && esc_down {
-            if pressed && response.hovered() && !covered && self.esc_state.nav.is_none() {
+            if pressed && response.hovered() && !covered && !self.esc_state.blocked && self.esc_state.nav.is_none() {
                 if let Some(p) = pointer {
                     let xf = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
                     self.esc_state.nav = Some(EscNav { anchor: p, doc: xf.to_canvas(p), last: p, axis: None });
@@ -11492,7 +11794,8 @@ app.open_canvas_dialog(d == "resolution")
                 let mouse_down = ui.input(|i| i.pointer.primary_down());
                 if mouse_down {
                     let moved = p - nav.last;
-                    if moved.x.is_finite() && moved.y.is_finite() && moved.length() >= 2.0 {
+                    let threshold = if nav.axis.is_none() { ESC_NAV_START_PX } else { 2.0 };
+                    if moved.x.is_finite() && moved.y.is_finite() && moved.length() >= threshold {
                         let vertical = match nav.axis {
                             Some(prev) => {
                                 let (kept, other) = if prev { (moved.y.abs(), moved.x.abs()) } else { (moved.x.abs(), moved.y.abs()) };
@@ -11500,6 +11803,7 @@ app.open_canvas_dialog(d == "resolution")
                             }
                             None => moved.y.abs() >= moved.x.abs(),
                         };
+                        let prev_pos = nav.last;
                         nav.last = p;
                         nav.axis = Some(vertical);
                         if vertical {
@@ -11508,18 +11812,30 @@ app.open_canvas_dialog(d == "resolution")
                             let after = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
                             self.offset += nav.doc - after.to_canvas(nav.anchor);
                         } else {
-                            // Поворот — вокруг центра холста на экране (как просили после C3).
-                            let mut deg = self.view_angle.to_degrees() + moved.x * 0.5;
-                            if ui.input(|i| i.modifiers.shift) {
-                                deg = (deg / 15.0).round() * 15.0;
+                            // Поворот — строго вокруг центра области просмотра, как у
+                            // Rotate View: тянем по окружности, сверху и снизу направления
+                            // противоположные; в самом центре радиус ~0 и поворота нет.
+                            let pivot = rect.center();
+                            let from = prev_pos - pivot;
+                            let to = p - pivot;
+                            if from.length() > 4.0 && to.length() > 4.0 {
+                                let mut da = to.angle() - from.angle();
+                                if da > std::f32::consts::PI {
+                                    da -= std::f32::consts::TAU;
+                                } else if da < -std::f32::consts::PI {
+                                    da += std::f32::consts::TAU;
+                                }
+                                if self.view_flip {
+                                    da = -da;
+                                }
+                                let mut deg = self.view_angle.to_degrees() + da.to_degrees();
+                                if ui.input(|i| i.modifiers.shift) {
+                                    deg = (deg / 15.0).round() * 15.0;
+                                }
+                                // Меняем только угол: offset не трогаем, поэтому точка
+                                // документа под центром экрана остаётся на месте.
+                                self.view_angle = wrap_angle(deg).to_radians();
                             }
-                            let angle = wrap_angle(deg).to_radians();
-                            let doc_center = Vec2::new(self.doc.width as f32 / 2.0, self.doc.height as f32 / 2.0);
-                            let before = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
-                            let pivot = before.to_screen(doc_center);
-                            self.view_angle = angle;
-                            let after = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
-                            self.offset += doc_center - after.to_canvas(pivot);
                         }
                     }
                 }
@@ -11534,31 +11850,34 @@ app.open_canvas_dialog(d == "resolution")
             self.esc_state.nav = None;
         }
         if esc_release {
-            let held = self.esc_state.down_at.map_or(0.0, |t| now - t);
+            let first_down = self.esc_state.down_at;
+            let held = first_down.map_or(0.0, |t| now - t);
             let used = self.esc_state.used;
+            let blocked = self.esc_state.blocked;
             self.esc_state.down_at = None;
             self.esc_state.nav = None;
-            if esc_enabled && !used && held <= 0.35 {
-                let double = self.esc_state.last_tap.is_some_and(|t| now - t <= 0.35);
-                if double {
-                    self.esc_state.last_tap = None;
-                    self.toggle_fit_actual(rect);
-                } else {
-                    self.esc_state.last_tap = Some(now);
-                    self.set_view_angle_about_center(rect, 0.0);
-                }
-            } else {
-                self.esc_state.last_tap = None;
+            if esc_enabled && !used && !blocked && held <= ESC_TAP_SECONDS {
+                // Короткий Esc сразу возвращает угол; двойного переключения больше нет.
+                self.set_view_angle_about_center(rect, 0.0);
             }
         }
         if !esc_down && !esc_press && !esc_release {
             self.esc_state.down_at = None;
             self.esc_state.nav = None;
         }
+        // Esc мог изменить угол/масштаб выше; все дальнейшие экранные преобразования
+        // должны видеть уже новое состояние, а не кадр до сброса.
+        let (vang, vflip) = (self.view_angle, self.view_flip);
+        let to_canvas = |p: Pos2, zoom: f32, offset: Vec2| -> Vec2 { ViewXf::new(rect, zoom, offset, vang, vflip).to_canvas(p) };
+        let wheel_here = response.hovered() && wheel_pan != Vec2::ZERO;
+        if wheel_here {
+            // Хвост сглаженного колеса не должен превратиться в масштаб после панорамы.
+            self.wheel_pan_until = now + 0.18;
+        }
         if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
             let factor = if zoom_delta != 1.0 {
                 zoom_delta
-            } else if scroll != 0.0 {
+            } else if wheel_pan == Vec2::ZERO && now >= self.wheel_pan_until && scroll != 0.0 {
                 // «Настройки → колесо наоборот»
                 (if self.opts.swap_zoom { -scroll } else { scroll } / 240.0).exp()
             } else {
@@ -11570,7 +11889,43 @@ app.open_canvas_dialog(d == "resolution")
                 self.offset += anchor - to_canvas(pos, self.zoom, self.offset);
             }
         }
-        let panning = middle || space || self.tool == Tool::Hand || (esc_enabled && esc_down);
+        let esc_nav_active = esc_enabled && esc_down;
+        // Обычная «рука»/пробел/средняя кнопка не должны двигать холст, пока зажат Esc:
+        // иначе долгое удержание Esc с случайно зажатой кнопкой/пером даёт рывок панорамы.
+        let pan_mode = !esc_nav_active && (middle || space || self.tool == Tool::Hand);
+        let panning = pan_mode || esc_nav_active;
+        // Панорама с инерцией: скорость руки/тачпада за последние кадры, после отпускания
+        // холст скользит и плавно останавливается. Свежий щелчок или клавиша гасят скольжение.
+        let hand_drag = pan_mode && (response.dragged() || middle);
+        let hand_delta = if hand_drag { ui.input(|i| i.pointer.delta()) } else { Vec2::ZERO };
+        let pan_dt = self.pan_flick.tick(now);
+        let pan_interrupt = esc_press
+            || ui.input(|i| {
+                i.pointer.any_pressed()
+                    || i.raw
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Key { pressed: true, repeat: false, .. }))
+            });
+        if pan_interrupt {
+            self.pan_flick.stop();
+        }
+        if hand_drag || wheel_here {
+            self.pan_flick.track(now, pan_dt, hand_delta + if wheel_here { wheel_pan } else { Vec2::ZERO });
+        } else {
+            if self.pan_flick.dragging {
+                self.pan_flick.release(now);
+            }
+            if let Some(delta) = self.pan_flick.step(pan_dt) {
+                self.offset -= ViewXf::new(rect, self.zoom, self.offset, vang, vflip).vec_to_canvas(delta);
+            }
+        }
+        if wheel_here {
+            self.offset -= ViewXf::new(rect, self.zoom, self.offset, vang, vflip).vec_to_canvas(wheel_pan);
+        }
+        if self.pan_flick.gliding() {
+            ui.ctx().request_repaint();
+        }
         let ctrl = ui.input(|i| i.modifiers.command);
         if self.puppet_takes_mouse(pressed && response.hovered() && !panning) {
             // марионетка: булавки
@@ -11670,7 +12025,7 @@ app.open_canvas_dialog(d == "resolution")
             if released {
                 self.end_move();
             }
-        } else if panning && (response.dragged() || middle) {
+        } else if pan_mode && (response.dragged() || middle) {
             let delta = ui.input(|i| i.pointer.delta());
             self.offset -= ViewXf::new(rect, self.zoom, self.offset, vang, vflip).vec_to_canvas(delta);
         } else if self.tool == Tool::RotateView {
@@ -12039,6 +12394,9 @@ app.open_canvas_dialog(d == "resolution")
         } else {
             vec![(0.0, 0.0)]
         };
+        if !self.wrap_around {
+            draw_canvas_shadow(&painter, xf, w, h);
+        }
         for &(ox, oy) in &copies {
             painter.add(egui::Shape::convex_polygon(
                 [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| xf.to_screen(Vec2::new(x + ox, y + oy))).to_vec(),
@@ -13726,7 +14084,7 @@ impl PaintApp {
             head(ui, tr("Общие"));
             ui.checkbox(&mut o.dbl_props, tr("Двойной щелчок по слою открывает свойства"));
             ui.checkbox(&mut o.swap_zoom, tr("Колесо мыши масштабирует наоборот"));
-            ui.checkbox(&mut o.esc_nav, tr("Esc — навигация вида: масштаб и поворот")).on_hover_text(tr("Короткий Esc возвращает угол, двойной — вписанный масштаб / 100 %, удержание с мышью — только масштаб и поворот"));
+            ui.checkbox(&mut o.esc_nav, tr("Esc — навигация вида: масштаб и поворот")).on_hover_text(tr("Короткий Esc возвращает угол; удержание с мышью — только масштаб и поворот"));
             ui.checkbox(&mut o.size_relative, tr("Клавиши размера кисти меняют его на четверть, а не по списку"));
             head(ui, tr("Клавиши инструментов и функций"));
             ui.checkbox(&mut o.spring_tools, tr("Удержание клавиши инструмента — временный выбор до отпускания"));
@@ -15619,13 +15977,9 @@ fn size_grid(ui: &mut egui::Ui, current: f32, numbers: bool, top: bool) -> Optio
     pick
 }
 
-/// Раздел «Россыпь» в настройках кисти-россыпи (как в SAI 2 2018+: угол, размер, шаг, сдвиг,
-/// ширина : высота, число форм, цвет).
+/// Параметры «Россыпи» (видны, когда раздел раскрыт в настройках кисти).
 fn scatter_panel(ui: &mut egui::Ui, sc: &mut paint_core::scatter::ScatterParams, lw: f32, w: f32) {
     use paint_core::scatter::AngleControl;
-    if !sai_ui::section(ui, "sec_scatter", tr("Россыпь")) {
-        return;
-    }
     // подписи раздела длиннее общих — своя ширина колонки (в немецком и французском иначе режутся)
     let total = lw + w;
     let lw = sai_ui::label_w(

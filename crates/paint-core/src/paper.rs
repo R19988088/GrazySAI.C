@@ -189,6 +189,26 @@ pub fn sample(tex: &PaperTexture, scale: u16, x0: i32, y0: i32, w: usize, h: usi
     out
 }
 
+/// Значения текстуры с поворотом на `angle` градусов вокруг начала холста (SAI: «Поворот»).
+/// Координаты точки поворачиваются обратно, поэтому рисунок текстуры вращается вместе с холстом.
+pub fn sample_rot(tex: &PaperTexture, scale: u16, angle: f32, x0: i32, y0: i32, w: usize, h: usize) -> Vec<u8> {
+    let s = scale.clamp(10, 500) as f64 / 100.0;
+    let (sin, cos) = (angle as f64).to_radians().sin_cos();
+    let mut out = vec![0u8; w * h];
+    for row in 0..h {
+        let y = (y0 + row as i32) as f64;
+        for col in 0..w {
+            let x = (x0 + col as i32) as f64;
+            let rx = x * cos + y * sin;
+            let ry = -x * sin + y * cos;
+            let u = ((rx * s).rem_euclid(tex.width as f64) * 65536.0) as i64;
+            let v = ((ry * s).rem_euclid(tex.height as f64) * 65536.0) as i64;
+            out[row * w + col] = tex.bilinear(u, v) as u8;
+        }
+    }
+    out
+}
+
 /// Накладывает бумагу на пиксель: предумноженный RGBA в долях 1/16384 (`0x4000` — единица).
 /// `g` — значение текстуры, `strength` — сила 0–100.
 pub fn apply_q14(p: [i32; 4], g: u8, strength: u16) -> [i32; 4] {
@@ -631,6 +651,18 @@ mod tests {
         let t = PaperTexture { width: 2, height: 1, gray: vec![0, 200] };
         let v = sample(&t, 200, 0, 0, 4, 1);
         assert!(v.iter().any(|&g| g > 0 && g < 200), "{v:?}");
+    }
+
+    #[test]
+    fn rotated_texture_turns_the_axis() {
+        // полосы вдоль X: при повороте на 90° они идут вдоль Y — в строке значения равны
+        let t = PaperTexture { width: 4, height: 4, gray: (0..16).map(|i| (i % 4) as u8 * 40).collect() };
+        let flat = sample(&t, 100, 0, 0, 4, 4);
+        assert!(flat.chunks(4).all(|r| r.windows(2).any(|w| w[0] != w[1])));
+        let turned = sample_rot(&t, 100, 90.0, 0, 0, 4, 4);
+        for row in turned.chunks(4) {
+            assert!(row.iter().all(|&v| (v as i32 - row[0] as i32).abs() <= 1), "{row:?}");
+        }
     }
 
     #[test]

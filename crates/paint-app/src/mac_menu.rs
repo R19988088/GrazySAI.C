@@ -330,7 +330,7 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(Cmd::Library),
             Entry::Sub("Показать", (0..crate::SHOW_NAMES.len()).map(|i| Entry::Cmd(Cmd::TogglePanel(i))).collect()),
             Entry::Sub("Отдельные панели", (0..4).map(|i| Entry::Cmd(Cmd::SeparatePanel(i))).collect()),
-            Entry::Sub("Язык", i18n_langs()),
+            Entry::Sub("Язык", i18n_langs()), // не перевод
             Entry::Sep,
             Entry::Cmd(Cmd::History),
             Entry::Cmd(Cmd::Dark),
@@ -669,7 +669,7 @@ fn tr_sub(name: &str) -> String {
         "Резкость" => tr("Резкость").to_string(),
         "Показать" => tr("Показать").to_string(),
         "Отдельные панели" => tr("Отдельные панели").to_string(),
-        "Язык" => tr("Язык (Language)").to_string(),
+        "Язык" => tr("Язык (Language)").to_string(), // не перевод
         "Масштаб интерфейса" => tr("Масштаб интерфейса").to_string(),
         _ => name.to_string(),
     }

@@ -326,6 +326,9 @@ impl ToolKind {
 #[derive(Clone, PartialEq)]
 pub enum TexChoice {
     None,
+    /// «画布» из `papertex` (SAI: `texcat=0`, один и тот же лист)
+    Canvas,
+    /// бумага текущего слоя
     Paper,
     File(String),
 }
@@ -337,9 +340,23 @@ pub struct GrainSettings {
     pub form: Option<String>,
     pub form_strength: f32,
     pub form_scale: u16,
+    /// «翻转浓淡» формы (SAI: `blotinvf`).
+    pub form_flip_density: bool,
+    /// «翻转透明色的浓淡» формы (SAI: `blotivtf`).
+    pub form_flip_alpha: bool,
+    /// «锐化» формы (SAI: `blotsharpf`).
+    pub form_sharpen: bool,
     pub tex: TexChoice,
     pub tex_strength: f32,
+    /// «质感强度» текстуры (SAI 2 «图画纸»).
+    pub tex_quality: f32,
+    /// «翻转浓淡» текстуры (SAI: `texinvf`).
+    pub tex_flip_density: bool,
+    /// «翻转透明色的浓淡» текстуры (SAI: `texivtf`).
+    pub tex_flip_alpha: bool,
     pub tex_scale: u16,
+    /// Поворот текстуры в градусах (SAI: `texscr`, 0…360).
+    pub tex_rotate: f32,
     pub by_min_density: bool,
     /// Щетина из `bristle` (вместо «пятна»), её Hair Size, Hair Min, Randomize, Direction.
     pub bristle: Option<String>,
@@ -363,9 +380,16 @@ impl Default for GrainSettings {
             form: None,
             form_strength: 1.0,
             form_scale: 100,
+            form_flip_density: false,
+            form_flip_alpha: true,
+            form_sharpen: false,
             tex: TexChoice::None,
             tex_strength: 1.0,
+            tex_quality: 0.5,
+            tex_flip_density: false,
+            tex_flip_alpha: true,
             tex_scale: 100,
+            tex_rotate: 0.0,
             by_min_density: true,
             bristle: None,
             hair_size: 0.5,
@@ -407,6 +431,12 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
     s.read_f32(&k("spacing"), &mut p.spacing);
     s.read_f32(&k("sharpness"), &mut p.sharpness);
     s.read_f32(&k("amplify"), &mut p.amplify);
+    s.read_bool(&k("density_fix_off"), &mut p.density_fix_off);
+    s.read_bool(&k("flat_ripple"), &mut p.flat_ripple);
+    s.read_f32(&k("pressure_size"), &mut p.pressure_size);
+    s.read_f32(&k("pressure_density"), &mut p.pressure_density);
+    p.pressure_size = p.pressure_size.clamp(0.0, 2.0);
+    p.pressure_density = p.pressure_density.clamp(0.0, 2.0);
     s.read_bool(&k("size_by_pressure"), &mut p.size_by_pressure);
     s.read_bool(&k("density_by_pressure"), &mut p.density_by_pressure);
     s.read_bool(&k("ver1_density"), &mut p.ver1_density);
@@ -474,17 +504,27 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
     if let Some(v) = s.f32(&k("form_scale")) {
         g.form_scale = v.clamp(10.0, 500.0) as u16;
     }
+    s.read_bool(&k("form_flip_density"), &mut g.form_flip_density);
+    s.read_bool(&k("form_flip_alpha"), &mut g.form_flip_alpha);
+    s.read_bool(&k("form_sharpen"), &mut g.form_sharpen);
     if let Some(v) = s.str(&k("texture")) {
         g.tex = match v {
             "" => TexChoice::None,
+            "canvas" => TexChoice::Canvas,
             "paper" => TexChoice::Paper,
             v => TexChoice::File(v.trim_start_matches("file:").to_string()),
         };
     }
     s.read_f32(&k("tex_strength"), &mut g.tex_strength);
+    s.read_f32(&k("tex_quality"), &mut g.tex_quality);
+    g.tex_quality = g.tex_quality.clamp(0.0, 1.0);
+    s.read_bool(&k("tex_flip_density"), &mut g.tex_flip_density);
+    s.read_bool(&k("tex_flip_alpha"), &mut g.tex_flip_alpha);
     if let Some(v) = s.f32(&k("tex_scale")) {
         g.tex_scale = v.clamp(10.0, 500.0) as u16;
     }
+    s.read_f32(&k("tex_rotate"), &mut g.tex_rotate);
+    g.tex_rotate = g.tex_rotate.clamp(0.0, 360.0);
     s.read_bool(&k("tex_min_density"), &mut g.by_min_density);
 }
 
@@ -508,6 +548,10 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
     s.set(&k("spacing"), p.spacing);
     s.set(&k("sharpness"), p.sharpness);
     s.set(&k("amplify"), p.amplify);
+    s.set(&k("density_fix_off"), p.density_fix_off as u8);
+    s.set(&k("flat_ripple"), p.flat_ripple as u8);
+    s.set(&k("pressure_size"), p.pressure_size);
+    s.set(&k("pressure_density"), p.pressure_density);
     s.set(&k("size_by_pressure"), p.size_by_pressure as u8);
     s.set(&k("density_by_pressure"), p.density_by_pressure as u8);
     s.set(&k("ver1_density"), p.ver1_density as u8);
@@ -555,14 +599,22 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
     s.set(&k("tip_random"), g.tip_random as u8);
     s.set(&k("form_strength"), g.form_strength);
     s.set(&k("form_scale"), g.form_scale);
+    s.set(&k("form_flip_density"), g.form_flip_density as u8);
+    s.set(&k("form_flip_alpha"), g.form_flip_alpha as u8);
+    s.set(&k("form_sharpen"), g.form_sharpen as u8);
     let tex = match &g.tex {
         TexChoice::None => String::new(),
+        TexChoice::Canvas => "canvas".to_string(),
         TexChoice::Paper => "paper".to_string(),
         TexChoice::File(n) => format!("file:{n}"),
     };
     s.set(&k("texture"), tex);
     s.set(&k("tex_strength"), g.tex_strength);
+    s.set(&k("tex_quality"), g.tex_quality);
+    s.set(&k("tex_flip_density"), g.tex_flip_density as u8);
+    s.set(&k("tex_flip_alpha"), g.tex_flip_alpha as u8);
     s.set(&k("tex_scale"), g.tex_scale);
+    s.set(&k("tex_rotate"), g.tex_rotate);
     s.set(&k("tex_min_density"), g.by_min_density as u8);
 }
 
@@ -697,8 +749,10 @@ impl Brush {
         let blot = g.form.as_deref().and_then(|n| paint_core::paper::texture_of("blotmap", n)).map(|t| (t, g.form_strength, g.form_scale));
         let texture = match &g.tex {
             TexChoice::None => None,
-            TexChoice::Paper => paper.map(|(t, scale)| (t, g.tex_strength, scale)),
-            TexChoice::File(n) => paint_core::paper::texture_of("brushtex", n).map(|t| (t, g.tex_strength, g.tex_scale)),
+            TexChoice::Canvas => paint_core::paper::texture_of("papertex", "画布")
+                .map(|t| (t, g.tex_strength, g.tex_scale, g.tex_rotate)),
+            TexChoice::Paper => paper.map(|(t, scale)| (t, g.tex_strength, scale, 0.0)),
+            TexChoice::File(n) => paint_core::paper::texture_of("brushtex", n).map(|t| (t, g.tex_strength, g.tex_scale, g.tex_rotate)),
         };
         let bristle = g.bristle.as_deref().and_then(paint_core::paper::bristle_of).map(|hairs| paint_core::stroke::Bristle {
             hairs,
@@ -724,6 +778,8 @@ impl Brush {
             texture,
             paper: g.tex == TexChoice::Paper,
             by_min_density: g.by_min_density,
+            blot_flip: g.form_flip_density,
+            tex_flip: g.tex_flip_density,
             bristle,
             tip,
         })

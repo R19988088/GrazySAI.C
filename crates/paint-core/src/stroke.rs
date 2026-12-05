@@ -320,12 +320,16 @@ use std::collections::{HashMap, HashSet};
 pub struct Grain {
     /// Форма «пятно» (`blotmap`): текстура, сила 0..=1, масштаб %.
     pub blot: Option<(Arc<PaperTexture>, f32, u16)>,
-    /// Текстура кисти (`brushtex` или бумага слоя): текстура, сила 0..=1, масштаб %.
-    pub texture: Option<(Arc<PaperTexture>, f32, u16)>,
+    /// Текстура кисти (`brushtex` или бумага слоя): текстура, сила 0..=1, масштаб %, поворот в градусах.
+    pub texture: Option<(Arc<PaperTexture>, f32, u16, f32)>,
     /// Текстура — бумага слоя: значения берутся обратными (как в SAI).
     pub paper: bool,
     /// «Affect by MinDens»: сила текстуры зависит от размера и минимальной плотности.
     pub by_min_density: bool,
+    /// «翻转浓淡» формы: значения `blotmap` берутся обратными.
+    pub blot_flip: bool,
+    /// «翻转浓淡» текстуры: значения `brushtex` берутся обратными.
+    pub tex_flip: bool,
     /// Форма «щетина» (`bristle`); вместо «пятна».
     pub bristle: Option<Bristle>,
     /// Отпечаток-картинка; вместо круглого отпечатка.
@@ -406,6 +410,9 @@ struct DabGrain {
     blot: Option<(GrainTiles, [f32; 3])>,
     /// Текстура: значения и сила в 1/256 (как `dab_make_node`: `(int)(сила·256)`).
     tex: Option<(GrainTiles, u32)>,
+    /// Инвертировать значения формы/текстуры («翻转浓淡» в SAI 2).
+    blot_flip: bool,
+    tex_flip: bool,
 }
 
 impl DabGrain {
@@ -413,11 +420,13 @@ impl DabGrain {
     fn apply(&self, cov: f32, x: i32, y: i32) -> f32 {
         let mut cov = cov;
         if let Some((t, [a, b, c])) = &self.blot {
-            cov = (cov * b - t.at(x, y) as f32 * a - c).clamp(0.0, 1.0);
+            let g = if self.blot_flip { 255 - t.at(x, y) } else { t.at(x, y) };
+            cov = (cov * b - g as f32 * a - c).clamp(0.0, 1.0);
         }
         if let Some((t, s)) = &self.tex {
             // 0x4000 - ((t·257/2 + 1)/2), умножить на силу, вычесть с насыщением
             let g = t.at(x, y);
+            let g = if self.tex_flip { 255 - g } else { g };
             let v = 0x4000 - ((((g * 257) >> 1) + 1) >> 1);
             let sub = ((v * s) >> 8).min(0xffff);
             let q = ((cov * 16384.0) as u32).saturating_sub(sub);
@@ -726,16 +735,28 @@ impl Stroke {
     }
 
     /// Плитки текстуры `which` (0 — пятно, 1 — текстура) под прямоугольником отпечатка.
-    fn grain_tiles(&mut self, which: usize, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<GrainTiles> {
+    /// `angle` — поворот текстуры кисти в градусах (у пятна не бывает).
+    fn grain_tiles(&mut self, which: usize, angle: f32, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<GrainTiles> {
         let g = self.grain.as_ref()?;
-        let (tex, _, scale) = if which == 0 { g.blot.as_ref()? } else { g.texture.as_ref()? };
+        let (tex, scale) = if which == 0 {
+            let (t, _, s) = g.blot.as_ref()?;
+            (t, s)
+        } else {
+            let (t, _, s, _) = g.texture.as_ref()?;
+            (t, s)
+        };
+        let angle = if which == 0 { 0.0 } else { angle };
         let invert = which == 1 && g.paper;
         let (tx0, ty0, tx1, ty1) = (x0.div_euclid(TILE), y0.div_euclid(TILE), x1.div_euclid(TILE), y1.div_euclid(TILE));
         let mut tiles = Vec::new();
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 let t = self.grain_cache[which].entry((tx, ty)).or_insert_with(|| {
-                    let mut v = crate::paper::sample(tex, *scale, tx * TILE, ty * TILE, TILE as usize, TILE as usize);
+                    let mut v = if angle.abs() > 0.01 {
+                        crate::paper::sample_rot(tex, *scale, angle, tx * TILE, ty * TILE, TILE as usize, TILE as usize)
+                    } else {
+                        crate::paper::sample(tex, *scale, tx * TILE, ty * TILE, TILE as usize, TILE as usize)
+                    };
                     if invert {
                         // бумага слоя: каждые 4 байта как одно 32-битное число с обратным знаком
                         for c in v.as_chunks_mut::<4>().0 {
@@ -760,12 +781,12 @@ impl Stroke {
                 let h = hardness_index(self.params.hardness);
                 let (b, c) = (BLOT_B[h], BLOT_C[h]);
                 let a = b * BLOT_D[h] * *strength as f64 / 255.0;
-                Some((self.grain_tiles(0, x0, y0, x1, y1)?, [a as f32, b as f32, c as f32]))
+                Some((self.grain_tiles(0, 0.0, x0, y0, x1, y1)?, [a as f32, b as f32, c as f32]))
             }
             None => None,
         };
         let tex = match &g.texture {
-            Some((_, strength, _)) => {
+            Some((_, strength, _, angle)) => {
                 // как в SAI
                 let mut s = *strength as f64;
                 if g.by_min_density {
@@ -774,11 +795,11 @@ impl Stroke {
                     s *= (self.params.min_density as f64 * 32.0 * q * q + 1.0) * (diameter as f64).clamp(1.0, 5.0) * 0.2;
                 }
                 let s = ((s.min(255.0) * 256.0) as i64 as u32) & 0xffff;
-                Some((self.grain_tiles(1, x0, y0, x1, y1)?, s))
+                Some((self.grain_tiles(1, *angle, x0, y0, x1, y1)?, s))
             }
             None => None,
         };
-        Some(DabGrain { blot, tex })
+        Some(DabGrain { blot, tex, blot_flip: g.blot_flip, tex_flip: g.tex_flip })
     }
 
     /// Краска смешивается с холстом: штрих рисуется прямо в слой ([`Stroke::paint_mixed`]).
@@ -849,7 +870,7 @@ impl Stroke {
         let density = self.params.density;
         let factor = if density > 0.0 { self.params.density_at(pressure) / density } else { 0.0 };
         let softness = softness.unwrap_or(1.0 - self.params.hardness.clamp(0.0, 1.0));
-        Dab::new(DabInput {
+        let mut dab = Dab::new(DabInput {
             diameter,
             softness,
             density,
@@ -864,29 +885,37 @@ impl Stroke {
                 Some(m) if m.blur && m.blend_by_pressure && m.blur_pressure > 0.0 => (1.0 - pressure / m.blur_pressure).max(0.0),
                 _ => 0.0,
             },
-        })
+        });
+        dab.fix_off = self.params.density_fix_off;
+        dab
     }
 
     /// Шаг, по которому считается непрозрачность отпечатка.
     fn step_at(&self, pressure: f32) -> f32 {
         let d = self.params.diameter_at(pressure);
+        // «减少扁平画笔的波纹»: у плоского пера и щетины шаг мельче — гребни не так видны.
+        let flat = self.grain.as_ref().is_some_and(|g| {
+            g.bristle.is_some() || g.tip.as_ref().is_some_and(|t| t.ratio < 0.99)
+        });
+        let ripple = if self.params.flat_ripple && flat { 0.5 } else { 1.0 };
         if self.params.binary {
             // точки двоичного пера ставятся на пересечения с сеткой — путь проходится мелко
-            return 0.25;
+            return 0.25 * ripple;
         }
         if let Some(b) = self.grain.as_ref().and_then(|g| g.bristle.as_ref()) {
             // щетина: шаг по толщине волоска
-            return (hair_diameter(b, d, pressure) * 0.25).max(0.25);
+            return (hair_diameter(b, d, pressure) * 0.25).max(0.25) * ripple;
         }
-        if self.params.spacing > 0.0 {
-            return (self.params.spacing * d.max(1.0)).max(0.05);
-        }
-        if self.grain.as_ref().is_some_and(|g| g.tip.is_some()) {
+        let step = if self.params.spacing > 0.0 {
+            (self.params.spacing * d.max(1.0)).max(0.05)
+        } else if self.grain.as_ref().is_some_and(|g| g.tip.is_some()) {
             // отпечаток-картинка без своего шага — десятая доля диаметра
-            return (0.1 * d).max(0.5);
-        }
-        let dab = self.sai_dab(pressure);
-        (step_factor(dab.step_diameter, 1.0 - self.params.hardness.clamp(0.0, 1.0)) * dab.step_size).max(0.05)
+            (0.1 * d).max(0.5)
+        } else {
+            let dab = self.sai_dab(pressure);
+            (step_factor(dab.step_diameter, 1.0 - self.params.hardness.clamp(0.0, 1.0)) * dab.step_size).max(0.05)
+        };
+        step * ripple
     }
 
     pub fn add_point(&mut self, p: InputPoint) {

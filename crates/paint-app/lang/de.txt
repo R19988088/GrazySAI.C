@@ -5,7 +5,6 @@
 Правка(E) = Bearbeiten(E)
 Холст(C) = Leinwand(C)
 Слой(L) = Ebene(L)
-Выделение(S) = Auswahl(S)
 Линейка(R) = Lineal(R)
 Фильтр(T) = Filter(T)
 Вид(V) = Ansicht(V)
@@ -180,8 +179,6 @@ PSD (со слоями) = PSD (mit Ebenen)
 # Navigator und Ebenen
 Масштаб = Zoom
 Угол = Winkel
-Эффекты слоя = Ebeneneffekte
-Непроз. = Deckkr.
 Замок = Sperre
 Сохранять непрозрачность = Deckkraft erhalten
 Запрет рисования = Vor Malen schützen
@@ -243,7 +240,7 @@ PSD (со слоями) = PSD (mit Ebenen)
 Привязка рисунка: = Anker:
 Путь к файлу .sai2 (или перетащите файл в окно): = Pfad zur .sai2-Datei (oder die Datei ins Fenster ziehen):
 Новый холст = Neue Leinwand
-Путь к файлу .sai2: = Pfad zur .sai2-Datei:
+Новый холст {0} = Neue Leinwand {0}
 В открытом файле есть слои контура или фигур: их кривые пока сохраняются\nрастром. Поэтому предложен новый файл — исходный останется нетронутым. = Die geöffnete Datei enthält Linien- oder Formebenen: ihre Kurven werden vorerst\nals Pixel gespeichert. Deshalb wird eine neue Datei vorgeschlagen — das Original bleibt unverändert.
 Такой файл уже есть — он будет заменён. = Diese Datei existiert bereits — sie wird ersetzt.
 Заменить = Ersetzen
@@ -272,10 +269,6 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 Сбросить поворот вида = Ansichtsdrehung zurücksetzen
 
 # Statusleiste und Meldungen
-Новый холст 1200×900 = Neue Leinwand 1200×900
-Новый холст {0}×{1} = Neue Leinwand {0}×{1}
-НовыйХолст1.sai2 = NeueLeinwand1.sai2
-Открыт {0} — {1}×{2}, слоёв {3}, за {4} с = Geöffnet: {0} — {1}×{2}, {3} Ebenen, in {4} s
 Не удалось открыть {0}: {1} = {0} konnte nicht geöffnet werden: {1}
 Сохранено: {0} (за {1} с) = Gespeichert: {0} (in {1} s)
 Сохранено: {0} = Gespeichert: {0}
@@ -303,7 +296,6 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 Трансформация: углы и стороны — размер, Ctrl + угол — свободная деформация, внутри — сдвиг, снаружи — поворот; Enter — применить, Esc — отмена = Transformieren: Ecken und Seiten — Größe, Ctrl + Ecke — frei verzerren, innen — verschieben, außen — drehen; Enter — anwenden, Esc — abbrechen
 Трансформация применена = Transformation angewendet
 Трансформация отменена = Transformation abgebrochen
-Холст {0}×{1} = Leinwand {0}×{1}
 Фильтр применяется к обычному слою без запрета рисования = Filter wirken auf eine normale Ebene ohne Malschutz
 Заливать можно видимый обычный слой без запрета рисования = Füllen lässt sich eine sichtbare normale Ebene ohne Malschutz
 Контур{0} = Linien{0}
@@ -323,8 +315,6 @@ GrazySAI {0} — редактор по образцу PaintTool SAI 2, личн�
 # Rulers
 Прямая = Gerade
 Не замечать линейку = Lineal ignorieren
-Закрепить ось = Drehpunkt sperren
-Ctrl + перетаскивание полосы поворачивает линейку вокруг оси = Strg + Ziehen am Band dreht das Lineal um den Drehpunkt
 Сбросить линейку = Lineal zurücksetzen
 Показать/скрыть линейку = Lineal ein-/ausblenden
 
@@ -692,13 +682,9 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, mit Ebenen)
 # Команды SAI: виды, слои, клавиши (0.8.48)
 Выбрать слой выше = Ebene darüber wählen
 Выбрать слой ниже = Ebene darunter wählen
-Вычесть = Abziehen
-Добавить = Hinzufügen
-Задать = Setzen
 Закрыть все виды = Alle Ansichten schließen
 Область по непрозрачности слоя = Bereich aus Ebenendeckkraft
 Отдалить у курсора = Am Cursor verkleinern
-Пересечь = Schnittmenge
 Пипетка по сведённому = Farbe aus Gesamtbild aufnehmen
 Пипетка по текущему слою = Farbe aus aktueller Ebene aufnehmen
 Показать только этот слой = Nur diese Ebene zeigen
@@ -789,7 +775,6 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, mit Ebenen)
 Порядок = Reihenfolge
 Проводник = Explorer
 Путь: = Pfad:
-Рисунки (*.sai2, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Bilder (*.sai2, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
 Сохранить сюда = Hier speichern
 Сохранить через обозреватель… = Mit Dateibrowser speichern…
 Список = Liste
@@ -852,10 +837,6 @@ PSB (большой PSD, со слоями) = PSB (großes PSD, mit Ebenen)
 Кривая: = Kurve:
 Пиксельная сетка (от 800 %) = Pixelraster (ab 800 %)
 Симметрия = Symmetrie
-Выключена = Aus
-Лево ↔ право = Links ↔ rechts
-Верх ↔ низ = Oben ↔ unten
-Обе оси = Beide Achsen
 Закрыть щели = Lücken schließen
 Под линию = Unter die Linie
 Правый щелчок по холсту открывает палитру: цвета и кисти = Rechtsklick auf die Leinwand öffnet eine Palette: Farben und Pinsel
@@ -1122,11 +1103,6 @@ Zip с паролем = Zip mit Passwort
 Растушёвка = Wischfinger
 
 # симметрия по кругу
-С отражением = Gespiegelt
-С отражением — столько осей, сколько частей; без — копии поворотом вокруг центра = Gespiegelt — so viele Achsen wie Teile; ohne — Kopien gedreht um die Mitte
-Центр = Mitte
-Центр — середина холста = Mitte — Leinwandmitte
-Частей = Teile
 
 # Кисть-разброс и перо эффектов
 В целых точках = Ganzzahlige Pos.
@@ -1191,9 +1167,6 @@ Zip с паролем = Zip mit Passwort
 Поставить заготовке текущий размер = Der Vorlage die aktuelle Größe geben
 
 # Линейки 2017-11
-Концентрические эллипсы = Konzentrische Ellipsen
-Параллельные линии = Parallele Linien
-Точка схода (лучи) = Fluchtpunkt (Strahlen)
 
 # Менеджер ресурсов
 [ Без группы ] = [ Unsortiert ]
@@ -1365,7 +1338,6 @@ WinTab даёт нажим, наклон и поворот пера, если д
 В цвете (ARGB) = In Farbe (ARGB)
 Отпечаток кладёт свои цвета, а не основной цвет = Die Spitze malt ihre eigenen Farben statt der Hauptfarbe
 
-Действует на всё ниже в своей папке; с обтравкой — только на слой под собой. Непрозрачность, режим и маска — как у слоя. = Wirkt auf alles darunter im eigenen Ordner; mit Schnittmaske nur auf die Ebene darunter. Deckkraft, Modus und Maske wie bei einer Ebene.
 Для SAI и PSD: стиль становится рисунком слоя = Für SAI und PSD: Der Stil wird zu Ebenenpixeln
 Добавить узел = Farbpunkt hinzufügen
 Закат = Sonnenuntergang
@@ -1553,8 +1525,6 @@ PNG-кадры… = PNG-Einzelbilder…
 Текущий слой = Aktuelle Ebene
 Все слои = Alle Ebenen
 Слой не найден = Ebene nicht gefunden
-Пиксели слоёв уходят в видеопамять; запись в историю — при смене инструмента. = Pixel der Ebenen liegen im Videospeicher; der Historieneintrag entsteht beim Werkzeugwechsel.
-Пиксели слоя уходят в видеопамять; одна запись истории — при отпускании. = Pixel der Ebene liegen im Videospeicher; ein Historieneintrag entsteht beim Loslassen.
 Пластике нужна видеокарта (wgpu) = Verflüssigen benötigt eine GPU (wgpu)
 Листку нужна видеокарта (wgpu) = Blatt benötigt eine GPU (wgpu)
 Листок работает с обычным слоем без запрета рисования = Blatt arbeitet nur auf einer normalen Ebene ohne Zeichensperre
@@ -1578,7 +1548,7 @@ PNG-кадры… = PNG-Einzelbilder…
 
 # Esc view navigation
 Esc — навигация вида: масштаб и поворот = Esc — Ansichtsnavigation: Zoom und Drehen
-Короткий Esc возвращает угол, двойной — вписанный масштаб / 100 %, удержание с мышью — только масштаб и поворот = Kurzes Esc setzt den Winkel zurück; doppeltes Esc wechselt zwischen Einpassen / 100 %; Halten mit der Maus nur Zoom und Drehen
+Короткий Esc возвращает угол; удержание с мышью — только масштаб и поворот = Kurzes Esc setzt den Winkel zurück; Halten mit der Maus nur Zoom und Drehen
 
 # Влажный край (C3 V1)
 Влажный край = Nasser Rand
@@ -1586,13 +1556,23 @@ Esc — навигация вида: масштаб и поворот = Esc — 
 V1: акварель = V1: Aquarell
 
 # CMYK / Line Art / Halftone (C3)
-CMYK = CMYK
-Line Art = Line Art
-Halftone = Halftone
 Тени = Schatten
 Средние тона = Mitteltöne
 Светлые тона = Lichter
 Дрожание = Zittern
 Сохранять белый = Weiß erhalten
-Ромб = Raute
-Крест = Kreuz
+
+# --- Документы и фильтры ---
+; упрощено: {0} = ; vereinfacht: {0}
+CMYK: C+M — синий, C+Y — зелёный, M+Y — красный = CMYK: C+M — Blau, C+Y — Grün, M+Y — Rot
+TIFF, сведённый (.tif) = TIFF, reduziert (.tif)
+Завершить GrazySAI = GrazySAI beenden
+Зеркало вида (H) = Ansicht spiegeln (H)
+Коррекция C3 = C3-Korrektur
+Проект C3 (.sssp) = C3-Projekt (.sssp)
+Путь к файлу проекта: = Pfad zur Projektdatei:
+Рисунки (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Zeichnungen (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
+Сохранено: {0}; упрощено: {1} = Gespeichert: {0}; vereinfacht: {1}
+Фильтры = Filter
+Цветной (CMYK) = Farbe (CMYK)
+Этот вид коррекции C3 пока сохраняется в SSSP как есть и не меняет цвет. = Diese C3-Korrektur wird derzeit unverändert in SSSP gespeichert und ändert die Farbe nicht.
