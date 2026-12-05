@@ -199,8 +199,9 @@ pub fn sample_rot(tex: &PaperTexture, scale: u16, angle: f32, x0: i32, y0: i32, 
         let y = (y0 + row as i32) as f64;
         for col in 0..w {
             let x = (x0 + col as i32) as f64;
-            let rx = x * cos + y * sin;
-            let ry = -x * sin + y * cos;
+            // SAI 2: положительный угол поворачивает текстуру против часовой стрелки.
+            let rx = x * cos - y * sin;
+            let ry = x * sin + y * cos;
             let u = ((rx * s).rem_euclid(tex.width as f64) * 65536.0) as i64;
             let v = ((ry * s).rem_euclid(tex.height as f64) * 65536.0) as i64;
             out[row * w + col] = tex.bilinear(u, v) as u8;

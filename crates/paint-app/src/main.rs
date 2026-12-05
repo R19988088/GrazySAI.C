@@ -9898,7 +9898,18 @@ app.open_canvas_dialog(d == "resolution")
                 });
             });
         }
+        let kind = tool.kind;
         let (brush, grain, dyns, dyn_plugin, anti_hook) = (&mut tool.params, &mut tool.grain, &mut tool.dynamics, &mut tool.dyn_plugin, &mut tool.anti_hook);
+        // Набор разделов как у выбранного инструмента SAI 2: у карандаша нет «Россыпи»,
+        // у мягкой кисти и акварели есть «Влажный край», у бинарных перьев нет формы/текстуры.
+        let simple_tip = matches!(kind, ToolKind::Binary | ToolKind::PixelPen | ToolKind::BinEraser | ToolKind::BinSelPen | ToolKind::BinSelErs);
+        let selection_tip = matches!(kind, ToolKind::SelPen | ToolKind::SelErs | ToolKind::BinSelPen | ToolKind::BinSelErs);
+        let show_form_tex = !simple_tip && !selection_tip;
+        let show_scatter = matches!(kind, ToolKind::AirBrush | ToolKind::Brush | ToolKind::EffectPen | ToolKind::Scatter);
+        // «Влажный край» — собственный раздел только у Кисти и Акварели (не у карандаша,
+        // маркера, ластика и бинарных перьев).
+        let show_wet = matches!(kind, ToolKind::Brush | ToolKind::Water);
+        let show_misc = !simple_tip && !selection_tip;
         // режим наложения мазка — у пера эффектов и разброса (у остальных в SAI он неактивен)
         let has_mode = brush.effect.is_some();
         sai_ui::row(ui, tr("Режим"), lw, has_mode, |ui| {
@@ -10040,7 +10051,8 @@ app.open_canvas_dialog(d == "resolution")
                 pct(ui, tr("Порог размыт."), &mut mix.blur_pressure);
             }
         }
-        // «散布» — раздел есть у любой кисти: флажок включает россыпь, ниже — её параметры
+        // «散布» — только у инструментов с россыпью (кисть, аэрограф, ластик, эффект,散布)
+        if show_scatter {
         let scat_open = sai_ui::section_row_open(ui, "sec_scatter_sai2", true, |ui| {
             let mut on = brush.scatter.is_some();
             if ui
@@ -10056,8 +10068,9 @@ app.open_canvas_dialog(d == "resolution")
                 scatter_panel(ui, sc, lw, w);
             }
         }
-        // «Влажный край» (湿边): вариант V1 из C3 (акварель) — ширина, сила, смягчение,
-        // затемнение и насыщенность края.
+        }
+        // «Влажный край» (湿边): свой раздел только у Кисти и Акварели.
+        if show_wet {
         let wet_open = sai_ui::section_row(ui, "sec_wet", |ui| {
             let mut on = brush.wet.is_some();
             if ui.checkbox(&mut on, tr("Влажный край")).changed() {
@@ -10107,6 +10120,7 @@ app.open_canvas_dialog(d == "resolution")
                 });
             }
         }
+        }
         // проценты и масштаб 10–500 % — полоской, как в SAI
         let pct_bar = |ui: &mut egui::Ui, label: &str, v: &mut f32, on: bool| {
             sai_ui::row(ui, label, lw, on, |ui| {
@@ -10137,8 +10151,9 @@ app.open_canvas_dialog(d == "resolution")
             });
         };
         // форма и текстура — главное поле видно всегда, подробности — под треугольником (SAI 2)
-        let circle = tr("[ Простой круг ]");
         let combo_w = ((lw + w) * 0.64).max(90.0);
+        if show_form_tex {
+        let circle = tr("[ Простой круг ]");
         let form_open = sai_ui::section_row_open(ui, "sec_form_sai2", true, |ui| {
                 ui.label(egui::RichText::new(tr("渗化")).size(11.0).color(sai_ui::header()));
                 let shown = grain.bristle.clone().or_else(|| grain.form.clone()).unwrap_or_else(|| circle.to_string());
@@ -10303,6 +10318,8 @@ app.open_canvas_dialog(d == "resolution")
                 });
             }
         }
+        }
+        if show_form_tex {
         let (none, canvas, paper) = (tr("[ Нет текстуры ]"), tr("画布"), tr("[ Бумага слоя ]"));
         let tex_open = sai_ui::section_row_open(ui, "sec_tex_sai2", true, |ui| {
                 ui.label(egui::RichText::new(tr("画布")).size(11.0).color(sai_ui::header()));
@@ -10365,8 +10382,10 @@ app.open_canvas_dialog(d == "resolution")
                 no_files(ui, &mut self.paper_dir, &mut set_dir);
             }
         }
+        }
         // «Разное»: справа — вернуть запомненные и запомнить настройки (значки, как в SAI 2)
         let mut misc_act = None;
+        if show_misc {
         let misc_open = sai_ui::section_row_open(ui, "sec_misc_sai2", true, |ui| {
             ui.label(egui::RichText::new(tr("Разное")).size(12.0).color(sai_ui::header()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -10427,6 +10446,7 @@ app.open_canvas_dialog(d == "resolution")
                     *anti_hook = v.round().clamp(0.0, 30.0);
                 }
             });
+        }
         }
         if let Some(mix) = brush.mix.as_mut() {
             ui.checkbox(&mut mix.blend_by_pressure, tr("Нажим на смешивание"));
