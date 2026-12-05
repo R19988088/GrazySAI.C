@@ -446,6 +446,8 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
         s.read_f32(&k("persistence"), &mut m.persistence);
         s.read_f32(&k("blur_pressure"), &mut m.blur_pressure);
         s.read_bool(&k("blend_by_pressure"), &mut m.blend_by_pressure);
+        s.read_f32(&k("pressure_blending"), &mut m.pressure_blending);
+        m.pressure_blending = m.pressure_blending.clamp(0.0, 2.0);
         s.read_f32(&k("blur_width"), &mut m.blur_width);
         s.read_f32(&k("smudge_color"), &mut m.smudge_color);
         s.read_f32(&k("smudge_uncolor"), &mut m.smudge_uncolor);
@@ -561,6 +563,7 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
         s.set(&k("persistence"), m.persistence);
         s.set(&k("blur_pressure"), m.blur_pressure);
         s.set(&k("blend_by_pressure"), m.blend_by_pressure as u8);
+        s.set(&k("pressure_blending"), m.pressure_blending);
         if m.blur_only {
             s.set(&k("blur_width"), m.blur_width);
         }
