@@ -9596,8 +9596,9 @@ app.open_canvas_dialog(d == "resolution")
             .fill(sai_ui::gray(255))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                // пустые ячейки — до конца ряда, а если ряд полон — ещё ряд
-                let cells = (shown.len() / 4 + 1) * 4;
+                // пустые ячейки — только до конца текущего ряда; лишний пустой ряд
+                // при `size_top` вылезал из-под рамки и попадал под сетку размеров
+                let cells = shown.len().max(1).div_ceil(4) * 4;
                 egui::ScrollArea::vertical().id_salt("tool_grid").max_height(36.0 * 3.0).auto_shrink([false, true]).show(ui, |ui| {
                     // ширина — внутри прокрутки: при больше чем трёх рядах полоса прокрутки занимает
                     // своё место, и ячейки, посчитанные по всей ширине, выталкивали панель за край
@@ -9882,7 +9883,9 @@ app.open_canvas_dialog(d == "resolution")
         let current_size = self.brushes[self.brush].params.size;
         let mut pick = None;
         if size_top {
+            ui.add_space(4.0);
             pick = size_grid(ui, current_size, size_numbers, true);
+            ui.add_space(4.0);
         }
         self.brush_preview_ui(ui, lw + w);
         let mut size_range = self.size_range as usize;
@@ -15946,7 +15949,9 @@ fn size_grid(ui: &mut egui::Ui, current: f32, numbers: bool, top: bool) -> Optio
             v.widgets.hovered.bg_fill = sai_ui::gray(160);
             v.widgets.active.bg_fill = sai_ui::gray(140);
             egui::ScrollArea::vertical()
-                .id_salt("size_grid")
+                // у верхней и нижней сетки свой сдвиг: иначе при переносе наверх
+                // сохранялся старый scroll offset и первый ряд прятался под рамкой
+                .id_salt(if top { "size_grid_top" } else { "size_grid" })
                 .auto_shrink([false, top])
                 .min_scrolled_height(if top && numbers { 24.0 * 4.0 } else { 40.0 * 3.0 })
                 .max_height(if top { if numbers { 24.0 * 4.0 } else { 40.0 * 3.0 } } else { f32::INFINITY })
