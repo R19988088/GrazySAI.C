@@ -10135,10 +10135,12 @@ app.open_canvas_dialog(d == "resolution")
             });
         };
         let scale_bar = |ui: &mut egui::Ui, label: &str, v: &mut u16, on: bool| {
-            sai_ui::row(ui, label, lw, on, |ui| {
+            // как «缩放比例» в SAI 2: подпись слева, значение справа, под ними тонкая
+            // линия с треугольным бегунком — без рамки и вертикальных засечек полосы
+            ui.add_enabled_ui(on, |ui| {
                 let mut x = *v as f32;
                 let text = format!("{}%", *v);
-                if sai_ui::bar(ui, &mut x, 10.0, 500.0, text, w, on).changed() {
+                if sai_ui::nav_slider(ui, label, &mut x, 10.0, 500.0, text, ui.available_width()).changed() {
                     *v = x.round().clamp(10.0, 500.0) as u16;
                 }
             });
@@ -10160,7 +10162,7 @@ app.open_canvas_dialog(d == "resolution")
         let form_open = sai_ui::section_row_open(ui, "sec_form_sai2", true, |ui| {
                 ui.label(egui::RichText::new(tr("渗化")).size(11.0).color(sai_ui::header()));
                 let shown = grain.bristle.clone().or_else(|| grain.form.clone()).unwrap_or_else(|| circle.to_string());
-                egui::ComboBox::from_id_salt("form").selected_text(shown).width(combo_w - 46.0).height(400.0).show_ui(ui, |ui| {
+                let form_combo = egui::ComboBox::from_id_salt("form").selected_text(shown).width(combo_w - 46.0).height(400.0).show_ui(ui, |ui| {
                     if ui.selectable_label(grain.form.is_none() && grain.bristle.is_none(), circle).clicked() {
                         grain.form = None;
                         grain.bristle = None;
@@ -10182,6 +10184,7 @@ app.open_canvas_dialog(d == "resolution")
                         }
                     }
                 });
+                sai_ui::combo_arrow_plate(ui, form_combo.response.rect);
                 // сила формы — поле рядом, как в SAI
                 let mut v = (grain.form_strength * 100.0).round();
                 ui.label(egui::RichText::new(tr("强度")).size(11.0));
@@ -10190,20 +10193,27 @@ app.open_canvas_dialog(d == "resolution")
                 }
         });
         if form_open {
-            // САИ 2: «渗化» (blotval) и « масштаб» — всегда на виду, даже если форма не выбрана
+            // САИ 2: сила уже в шапке «渗化», отдельной строки силы нет;
+            // ниже — только «缩放比例», затем вертикально флажки.
             if grain.bristle.is_none() {
-                pct_bar(ui, tr("   Сила формы"), &mut grain.form_strength, true);
-                scale_bar(ui, tr("   Масштаб формы"), &mut grain.form_scale, true);
+                scale_bar(ui, tr("   缩放比例"), &mut grain.form_scale, true);
+                // вертикально, без направляющей вертикальной линии от indent
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.checkbox(&mut grain.form_flip_density, tr("翻转浓淡"));
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
                     ui.checkbox(&mut grain.form_flip_alpha, tr("翻转透明色的浓淡"));
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
                     ui.checkbox(&mut grain.form_sharpen, tr("锐化"));
                 });
             }
             sai_ui::row(ui, tr("   Отпечаток"), lw, true, |ui| {
                 let round = tr("[ Круг ]");
-                egui::ComboBox::from_id_salt("tip").selected_text(grain.tip.clone().unwrap_or_else(|| round.to_string())).width(w - 8.0).height(400.0).show_ui(ui, |ui| {
+                let tip_combo = egui::ComboBox::from_id_salt("tip").selected_text(grain.tip.clone().unwrap_or_else(|| round.to_string())).width(w - 8.0).height(400.0).show_ui(ui, |ui| {
                     if ui.selectable_label(grain.tip.is_none(), round).clicked() {
                         grain.tip = None;
                     }
@@ -10217,6 +10227,7 @@ app.open_canvas_dialog(d == "resolution")
                         add_tip = true;
                     }
                 });
+                sai_ui::combo_arrow_plate(ui, tip_combo.response.rect);
             });
             pct_bar(ui, tr("   Толщина"), &mut grain.tip_ratio, true);
             grain.tip_ratio = grain.tip_ratio.max(0.01);
@@ -10332,7 +10343,7 @@ app.open_canvas_dialog(d == "resolution")
                     TexChoice::Paper => paper.to_string(),
                     TexChoice::File(n) => n.clone(),
                 };
-                egui::ComboBox::from_id_salt("btex").selected_text(shown).width(combo_w - 46.0).height(400.0).show_ui(ui, |ui| {
+                let tex_combo = egui::ComboBox::from_id_salt("btex").selected_text(shown).width(combo_w - 46.0).height(400.0).show_ui(ui, |ui| {
                     if ui.selectable_label(grain.tex == TexChoice::None, none).clicked() {
                         grain.tex = TexChoice::None;
                     }
@@ -10350,17 +10361,17 @@ app.open_canvas_dialog(d == "resolution")
                         }
                     }
                 });
+                sai_ui::combo_arrow_plate(ui, tex_combo.response.rect);
                 let on = grain.tex != TexChoice::None;
                 let mut v = (grain.tex_strength * 100.0).round();
                 ui.label(egui::RichText::new(tr("强度")).size(11.0));
-                if ui.add(egui::DragValue::new(&mut v).range(0.0..=100.0).speed(1.0)).on_hover_text(tr("Сила текстуры")).changed() {
+                if ui.add_enabled(on, egui::DragValue::new(&mut v).range(0.0..=100.0).speed(1.0)).on_hover_text(tr("Сила текстуры")).changed() {
                     grain.tex_strength = v / 100.0;
                 }
         });
         if tex_open {
             let on = grain.tex != TexChoice::None;
-            // САИ 2: сила (texval), масштаб (texscl) и поворот (texscr) — отдельными строками
-            pct_bar(ui, tr("   Сила текстуры"), &mut grain.tex_strength, on);
+            // сила уже в шапке «画布»; отдельной строки силы нет
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
                 ui.add_enabled(on, egui::Checkbox::new(&mut grain.by_min_density, tr("Зависит от мин. плотн.")))
@@ -10423,23 +10434,19 @@ app.open_canvas_dialog(d == "resolution")
             ui.add_enabled(flat, egui::Checkbox::new(&mut brush.flat_ripple, tr("减少扁平画笔的波纹")));
             ui.separator();
             for (label, field) in [(tr("笔压 硬⇔软 - 画笔大小"), &mut brush.pressure_size), (tr("笔压 硬⇔软 - 画笔浓度"), &mut brush.pressure_density)] {
-                sai_ui::row(ui, label, sai_ui::label_w(ui, lw, &[label]), true, |ui| {
-                    let mut v = *field * 100.0;
-                    let text = format!("{:.0}", v);
-                    if sai_ui::bar(ui, &mut v, 0.0, 200.0, text, w, true).changed() {
-                        *field = (v.round() / 100.0).clamp(0.0, 2.0);
-                    }
-                });
+                let mut v = *field * 100.0;
+                let text = format!("{:.0}", v);
+                if sai_ui::nav_slider(ui, label, &mut v, 0.0, 200.0, text, ui.available_width()).changed() {
+                    *field = (v.round() / 100.0).clamp(0.0, 2.0);
+                }
             }
             if let Some(mix) = brush.mix.as_mut() {
                 let label = tr("笔压 硬⇔软 - 混色");
-                sai_ui::row(ui, label, sai_ui::label_w(ui, lw, &[label]), true, |ui| {
-                    let mut v = mix.pressure_blending * 100.0;
-                    let text = format!("{:.0}", v);
-                    if sai_ui::bar(ui, &mut v, 0.0, 200.0, text, w, true).changed() {
-                        mix.pressure_blending = (v.round() / 100.0).clamp(0.0, 2.0);
-                    }
-                });
+                let mut v = mix.pressure_blending * 100.0;
+                let text = format!("{:.0}", v);
+                if sai_ui::nav_slider(ui, label, &mut v, 0.0, 200.0, text, ui.available_width()).changed() {
+                    mix.pressure_blending = (v.round() / 100.0).clamp(0.0, 2.0);
+                }
             }
             ui.checkbox(&mut brush.ver1_density, tr("Нажим на плотность как в версии 1"));
             sai_ui::row(ui, tr("   Срезать крючки"), lw, true, |ui| {

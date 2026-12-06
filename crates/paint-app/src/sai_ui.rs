@@ -247,7 +247,17 @@ pub fn section(ui: &mut Ui, id: &str, title: &str) -> bool {
         ui.data_mut(|d| d.insert_persisted(id, open));
     }
     let p = ui.painter();
-    let c = rect.left_center() + Vec2::new(6.0, 0.0);
+    let arrow_bg = if is_dark() {
+        Color32::from_gray(if response.hovered() { 124 } else { 104 })
+    } else {
+        gray(if response.hovered() { 200 } else { 214 })
+    };
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(rect.left() + 1.0, rect.center().y - 8.0), Vec2::new(16.0, 16.0)),
+        2.0,
+        arrow_bg,
+    );
+    let c = rect.left_center() + Vec2::new(9.0, 0.0);
     let tri = if open {
         vec![
             c + Vec2::new(-4.0, -2.5),
@@ -263,7 +273,7 @@ pub fn section(ui: &mut Ui, id: &str, title: &str) -> bool {
     };
     p.add(Shape::convex_polygon(tri, header(), Stroke::NONE));
     p.text(
-        rect.left_center() + Vec2::new(14.0, 0.0),
+        rect.left_center() + Vec2::new(22.0, 0.0),
         egui::Align2::LEFT_CENTER,
         title,
         egui::FontId::proportional(12.0),
@@ -289,7 +299,15 @@ pub fn section_row_open(ui: &mut Ui, id: &str, default_open: bool, add: impl FnO
     let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, default_open));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(12.0, 20.0), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(16.0, 20.0), Sense::click());
+        // кликабельная стрелка раздела — с собственной серой подложкой;
+        // в тёмной теме подложка светлее панели, чтобы стрелку было видно
+        let arrow_bg = if is_dark() {
+            Color32::from_gray(if response.hovered() { 124 } else { 104 })
+        } else {
+            gray(if response.hovered() { 200 } else { 214 })
+        };
+        ui.painter().rect_filled(rect.shrink2(Vec2::new(1.0, 2.0)), 2.0, arrow_bg);
         if response.clicked() {
             open = !open;
             ui.data_mut(|d| d.insert_persisted(id, open));
@@ -304,6 +322,29 @@ pub fn section_row_open(ui: &mut Ui, id: &str, default_open: bool, add: impl FnO
         add(ui);
     });
     open
+}
+
+/// Серая подложка под стрелкой выпадающего списка (как в SAI 2), без разделительной
+/// вертикальной линии. В тёмной теме подложка светлее панели.
+pub fn combo_arrow_plate(ui: &mut Ui, rect: Rect) {
+    let plate = Rect::from_min_size(
+        Pos2::new(rect.right() - 26.0, rect.top() + 1.0),
+        Vec2::new(24.0, rect.height() - 2.0),
+    );
+    let bg = if is_dark() {
+        Color32::from_gray(if ui.rect_contains_pointer(rect) { 124 } else { 104 })
+    } else {
+        gray(if ui.rect_contains_pointer(rect) { 200 } else { 214 })
+    };
+    let p = ui.painter();
+    p.rect_filled(plate, 2.0, bg);
+    let c = plate.center();
+    let tri = vec![
+        c + Vec2::new(-4.0, -2.5),
+        c + Vec2::new(4.0, -2.5),
+        c + Vec2::new(0.0, 3.0),
+    ];
+    p.add(Shape::convex_polygon(tri, ink(), Stroke::NONE));
 }
 
 /// Кнопка-значок: рамка, сиреневый фон у выбранной, рисунок — замыканием.
