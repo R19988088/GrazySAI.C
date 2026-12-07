@@ -10323,7 +10323,7 @@ app.open_canvas_dialog(d == "resolution")
                 brush.wet = on.then(paint_core::wetedge::WetEdge::default);
             }
             if on {
-                ui.label(egui::RichText::new(tr("V1: акварель")).small().weak());
+                ui.label(egui::RichText::new("湿边 1.2").small().weak());
             }
         });
         if wet_open {
