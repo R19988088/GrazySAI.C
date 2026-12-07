@@ -7,7 +7,8 @@
 //! * пул плотности применяется в каждом кадре (ProCraft рисует с `preview: false`), поэтому
 //!   в момент подъёма пера картинка не меняется; отдельная ветка `preview` в шейдере ProCraft
 //!   у обычной кисти не включается;
-//! * цвет не трогается: альфа умножается на плотность, тон краски сохраняется.
+//! * цвет кромки — как C3 `weFilterColor`: темнее и насыщеннее, тон берётся у слоя под
+//!   мазком (на прозрачной базе — у самой краски); внутри мазка цвет не меняется.
 //!
 //! Соседей для предпросмотра берём на фиксированных `d = 3` пикселях — как в ProCraft
 //! (`let d = 3;`), без параметра ширины.
@@ -35,9 +36,9 @@ pub struct WetEdge {
     pub strength: f32,
     /// Смягчение (0…1) — ProCraft V1 его не использует.
     pub softness: f32,
-    /// «Затемнение» (0…1) — ProCraft V1 цвет не трогает.
+    /// «Затемнение» (0…1): кромка уходит в тёмный тон (×2 к светлоте, как C3).
     pub darken: f32,
-    /// «Насыщенность +» (0…1) — ProCraft V1 цвет не трогает.
+    /// «Насыщенность +» (0…1): кромка уходит в насыщенный тон (×2, как C3).
     pub saturation: f32,
     /// «Мягкое покрытие» — ProCraft V1 не зажимает альфу.
     pub solid: bool,
@@ -45,7 +46,7 @@ pub struct WetEdge {
 
 impl Default for WetEdge {
     fn default() -> Self {
-        Self { width: 1.0, strength: 1.0, softness: 0.0, darken: 0.0, saturation: 0.0, solid: false }
+        Self { width: 1.0, strength: 1.0, softness: 0.0, darken: 0.4, saturation: 0.35, solid: false }
     }
 }
 
@@ -92,15 +93,96 @@ impl WetEdge {
         let e = edge.clamp(0.0, 1.0);
         let wet = self.wet01();
         let base = a * ((1.0 - wet) + wet * pooled_over(a));
-        let rim = (a * (1.0 + 0.6 * wet)).min(1.0);
+        // подъём кромки в 5 раз сильнее прежнего: даже разреженные пиксели полосы
+        // выходят на полную плотность, а не на +60 %
+        let rim = (a * (1.0 + 3.0 * wet)).min(1.0);
         (base + e * (rim - base)).clamp(0.0, 1.0)
     }
 
-    /// ProCraft V1 цвет краски не меняет: пул работает только по плотности.
-    /// Параметры затемнения/насыщенности оставлены ради совместимости панели и пресетов.
-    pub fn color(&self, paint: [f32; 3], _base: [f32; 4], _edge: f32) -> [f32; 3] {
-        paint
+    /// C3 `weFilterColor`: на кромке цвет уходит в тон слоя под мазком — темнее и насыщеннее.
+    /// Прозрачная база (alpha = 0) — тон берётся от самой краски, иначе на пустом слое
+    /// затемнение/насыщенность не работали бы вовсе.
+    pub fn color(&self, paint: [f32; 3], base: [f32; 4], edge: f32) -> [f32; 3] {
+        let e = edge.clamp(0.0, 1.0);
+        let wet = self.wet01();
+        if e <= 0.002 || wet <= 0.0001 || (self.darken <= 1e-4 && self.saturation <= 1e-4) {
+            return paint;
+        }
+        let c = if base[3] > 0.002 {
+            [
+                (base[0] / base[3]).clamp(0.0, 1.0),
+                (base[1] / base[3]).clamp(0.0, 1.0),
+                (base[2] / base[3]).clamp(0.0, 1.0),
+            ]
+        } else {
+            paint
+        };
+        let hsl = rgb_to_hsl(c);
+        let sat = (hsl[1] + self.saturation * 2.0).clamp(0.0, 1.0);
+        let light = (hsl[2] - self.darken * 2.0).clamp(0.0, 1.0);
+        let tone = hsl_to_rgb([hsl[0], sat, light]);
+        // сила краски ×2: уже 50 % панели даёт полный тон (прежняя была слишком слабой)
+        let effect = (e * (wet * 2.0).min(1.0)).clamp(0.0, 1.0);
+        [
+            (paint[0] + (tone[0] - paint[0]) * effect).min(paint[0]),
+            (paint[1] + (tone[1] - paint[1]) * effect).min(paint[1]),
+            (paint[2] + (tone[2] - paint[2]) * effect).min(paint[2]),
+        ]
     }
+}
+
+/// RGB → HSL (как в шейдере C3 `weFilterColor`): тон в 0…1, насыщенность, светлота.
+fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
+    let maxc = rgb[0].max(rgb[1]).max(rgb[2]);
+    let minc = rgb[0].min(rgb[1]).min(rgb[2]);
+    let l = (maxc + minc) * 0.5;
+    let d = maxc - minc;
+    if d.abs() < 1e-6 {
+        return [0.0, 0.0, l.clamp(0.0, 1.0)];
+    }
+    let s = if l > 0.5 { d / (2.0 - maxc - minc) } else { d / (maxc + minc) };
+    let h = if maxc == rgb[0] {
+        let mut h = (rgb[1] - rgb[2]) / d;
+        if rgb[1] < rgb[2] {
+            h += 6.0;
+        }
+        h
+    } else if maxc == rgb[1] {
+        (rgb[2] - rgb[0]) / d + 2.0
+    } else {
+        (rgb[0] - rgb[1]) / d + 4.0
+    };
+    [(h / 6.0).clamp(0.0, 1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0)]
+}
+
+fn hue_channel(p: f32, q: f32, t0: f32) -> f32 {
+    let t = t0 - t0.floor();
+    if t < 1.0 / 6.0 {
+        p + (q - p) * 6.0 * t
+    } else if t < 0.5 {
+        q
+    } else if t < 2.0 / 3.0 {
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    } else {
+        p
+    }
+}
+
+/// HSL → RGB.
+fn hsl_to_rgb(hsl: [f32; 3]) -> [f32; 3] {
+    let h = hsl[0] - hsl[0].floor();
+    let s = hsl[1].clamp(0.0, 1.0);
+    let l = hsl[2].clamp(0.0, 1.0);
+    if s <= 1e-6 {
+        return [l, l, l];
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    [
+        hue_channel(p, q, h + 1.0 / 3.0).clamp(0.0, 1.0),
+        hue_channel(p, q, h).clamp(0.0, 1.0),
+        hue_channel(p, q, h - 1.0 / 3.0).clamp(0.0, 1.0),
+    ]
 }
 
 /// Плитки плюс их соседи (8 направлений), у которых есть покрытие: кромка распознаётся на

@@ -90,11 +90,11 @@ fn neighbours_across_tile_seam() {
     assert!((a - 0.783).abs() < 0.01, "у шва не должно быть ложного края: {a}");
 }
 
-/// Цвет ProCraft V1 не меняет: кромка той же краски, без подмеса цвета слоя под мазком.
+/// Цвет без «Затемнения»/«Насыщенности» не меняется: кромка той же краски.
 #[test]
 fn colour_stays_the_paint() {
     let cov = disc();
-    let wet = WetEdge { strength: 1.0, ..WetEdge::default() };
+    let wet = WetEdge { strength: 1.0, darken: 0.0, saturation: 0.0, ..WetEdge::default() };
     let tile = paint_one((0, 0), &cov, wet, Phase::Commit);
     let px = tile.0[(32 * TILE + 14) as usize];
     let a = px[3] as f32;
@@ -102,6 +102,23 @@ fn colour_stays_the_paint() {
     let g = px[1] as f32 / a;
     assert!((r - 200.0 / 255.0).abs() < 0.01, "край должен остаться краской: {r}");
     assert!((r / g - 5.0).abs() < 0.15, "тон не сдвигается: r/g = {}", r / g);
+}
+
+/// «Затемнение»/«Насыщенность» красят только кромку: пиксель полосы темнее, середина та же.
+#[test]
+fn darken_and_saturation_tint_the_rim_only() {
+    let plain = WetEdge { strength: 1.0, darken: 0.0, saturation: 0.0, ..WetEdge::default() };
+    let tinted = WetEdge { strength: 1.0, darken: 1.0, saturation: 1.0, ..WetEdge::default() };
+    let a = paint_one((0, 0), &disc(), plain, Phase::Commit);
+    let b = paint_one((0, 0), &disc(), tinted, Phase::Commit);
+    let rim = |t: &Tile<Px>| t.0[(32 * TILE + 14) as usize];
+    let (ra, rb) = (rim(&a), rim(&b));
+    assert_eq!(ra[3], rb[3], "полоса той же плотности");
+    assert!(rb[0] < ra[0] - 20, "кромка должна стать темнее: {} → {}", ra[0], rb[0]);
+    // середина мазка не красится
+    let mid = (32 * TILE + 32) as usize;
+    assert_eq!(a.0[mid][0], b.0[mid][0], "внутри мазка цвет не меняется");
+    assert_eq!(a.0[mid][3], b.0[mid][3]);
 }
 
 /// Ширина панели задаёт толщину полосы кромки: 0 → d = 3, 5 → d = 10; пиксели у края

@@ -57,6 +57,44 @@ fn pooled_over(c: f32) -> f32 {
     return (1.0 - abs(sin(x) / x)) / max(cc, 1e-6);
 }
 
+// RGB → HSL (как weFilterColor в C3)
+fn rgb_to_hsl(c: vec3<f32>) -> vec3<f32> {
+    let mx = max(max(c.r, c.g), c.b);
+    let mn = min(min(c.r, c.g), c.b);
+    let l = 0.5 * (mx + mn);
+    let d = mx - mn;
+    if (abs(d) < 1e-6) { return vec3<f32>(0.0, 0.0, clamp(l, 0.0, 1.0)); }
+    var s: f32;
+    if (l > 0.5) { s = d / (2.0 - mx - mn); } else { s = d / (mx + mn); }
+    var h: f32;
+    if (mx == c.r) { h = (c.g - c.b) / d; if (c.g < c.b) { h = h + 6.0; } }
+    else if (mx == c.g) { h = (c.b - c.r) / d + 2.0; }
+    else { h = (c.r - c.g) / d + 4.0; }
+    return vec3<f32>(clamp(h / 6.0, 0.0, 1.0), clamp(s, 0.0, 1.0), clamp(l, 0.0, 1.0));
+}
+
+fn hue_channel(p: f32, q: f32, t0: f32) -> f32 {
+    let t = t0 - floor(t0);
+    if (t < 1.0 / 6.0) { return p + (q - p) * 6.0 * t; }
+    if (t < 0.5) { return q; }
+    if (t < 2.0 / 3.0) { return p + (q - p) * (2.0 / 3.0 - t) * 6.0; }
+    return p;
+}
+
+fn hsl_to_rgb(hsl: vec3<f32>) -> vec3<f32> {
+    let h = hsl.x - floor(hsl.x);
+    let s = clamp(hsl.y, 0.0, 1.0);
+    let l = clamp(hsl.z, 0.0, 1.0);
+    if (s <= 1e-6) { return vec3<f32>(l, l, l); }
+    var q: f32;
+    if (l < 0.5) { q = l * (1.0 + s); } else { q = l + s - l * s; }
+    let p = 2.0 * l - q;
+    return vec3<f32>(
+        clamp(hue_channel(p, q, h + 1.0 / 3.0), 0.0, 1.0),
+        clamp(hue_channel(p, q, h), 0.0, 1.0),
+        clamp(hue_channel(p, q, h - 1.0 / 3.0), 0.0, 1.0));
+}
+
 
 
 @compute @workgroup_size(256, 1, 1)
@@ -97,13 +135,24 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // ProCraft-пул внутри + возврат плотности на распознанной кромке (полоса шириной d)
     let wet01 = clamp(p.a.y, 0.0, 1.0);
     let pool_base = a * ((1.0 - wet01) + wet01 * pooled_over(a));
-    let rim = min(a * (1.0 + 0.6 * wet01), 1.0);
+    let rim = min(a * (1.0 + 3.0 * wet01), 1.0);
     let out_a = min(pool_base + edge * (rim - pool_base), 1.0);
     // как процессорный проход: без изменения альфы и без края пиксель остаётся прежним
     if (abs(out_a - a) < 0.002 && edge < 0.002) { return; }
-    // ProCraft V1 цвет не трогает: тон краски сохраняется
+    // цвет кромки — C3 weFilterColor: темнее/насыщеннее, тон слоя под мазком
+    var out_paint = paint;
+    let dark = clamp(p.b.x, 0.0, 1.0);
+    let sat = clamp(p.b.y, 0.0, 1.0);
+    if (edge > 0.002 && wet01 > 0.0001 && (dark > 0.0 || sat > 0.0)) {
+        var c = paint;
+        if (base.a > 0.002) { c = clamp(base.rgb / base.a, vec3<f32>(0.0), vec3<f32>(1.0)); }
+        let hsl = rgb_to_hsl(c);
+        let tone = hsl_to_rgb(vec3<f32>(hsl.x, clamp(hsl.y + sat * 2.0, 0.0, 1.0), clamp(hsl.z - dark * 2.0, 0.0, 1.0)));
+        let eff = clamp(edge * min(wet01 * 2.0, 1.0), 0.0, 1.0);
+        out_paint = min(paint + (tone - paint) * eff, paint);
+    }
     let out_alpha = clamp(out_a + base.a * (1.0 - out_a), 0.0, 1.0);
-    let rgb = paint * out_a + base.rgb * (1.0 - out_a);
+    let rgb = out_paint * out_a + base.rgb * (1.0 - out_a);
     let aq = floor(clamp(out_alpha, 0.0, 1.0) * ONE + 0.5);
     let r8 = min(floor(clamp(rgb.r, 0.0, 1.0) * ONE + 0.5), aq);
     let g8 = min(floor(clamp(rgb.g, 0.0, 1.0) * ONE + 0.5), aq);

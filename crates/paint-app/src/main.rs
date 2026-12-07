@@ -10344,6 +10344,22 @@ app.open_canvas_dialog(d == "resolution")
                         wet.strength = (x.round() / 100.0).clamp(0.0, 2.0);
                     }
                 });
+                // «Затемнение»: кромка темнее тона краски (C3 weFilterColor)
+                sai_ui::row(ui, tr("Затемнение"), lw, true, |ui| {
+                    let mut x = wet.darken * 100.0;
+                    let text = format!("{:.0}%", x);
+                    if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
+                        wet.darken = (x.round() / 100.0).clamp(0.0, 1.0);
+                    }
+                });
+                // «Насыщенность +»: кромка насыщеннее тона краски
+                sai_ui::row(ui, tr("Насыщенность:"), lw, true, |ui| {
+                    let mut x = wet.saturation * 100.0;
+                    let text = format!("{:.0}%", x);
+                    if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
+                        wet.saturation = (x.round() / 100.0).clamp(0.0, 1.0);
+                    }
+                });
             }
         }
         }
