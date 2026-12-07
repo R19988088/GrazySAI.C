@@ -19,6 +19,7 @@ pub mod io;
 pub mod layer;
 pub mod mix;
 pub mod history_disk;
+pub mod history_pack;
 pub mod paper;
 pub mod pixel;
 pub mod puppet;

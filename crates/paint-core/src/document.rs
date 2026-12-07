@@ -6,12 +6,15 @@ use crate::pixel::{from_f32, to_f32, to_rgba8, Px, ONE};
 use crate::selection::{Combine, Selection};
 use crate::stroke::Stroke;
 use crate::tile::{ColorMap, Key, MaskMap, Tile, TILE, TILE_LEN};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// Шаг истории. Обратный шаг получается при выполнении (`Document::apply_op`).
 enum Op {
     /// Вернуть плитки слоя к сохранённому виду.
     Tiles { path: Vec<usize>, tiles: TileBackup },
+    /// То же, но плитки уже сжаты для истории (LZ4, без потерь).
+    TilesPacked { path: Vec<usize>, packed: crate::history_pack::PackedTiles },
     /// То же, плитки выгружены на диск (`history_disk`).
     TilesOnDisk { path: Vec<usize>, spill: crate::history_disk::Spill },
     /// Вставить слой на место `path` (последний номер — место в стопке).
@@ -61,11 +64,23 @@ struct HistoryEntry(Vec<Op>);
 
 /// Шагов отмены не больше этого — как в SAI (100).
 pub const HISTORY_STEPS: usize = 100;
-/// И не больше этой памяти на шаги, которые нельзя выгрузить на диск (слои целиком, холст);
-/// плитки сверх `history_disk::ram_budget` уходят на диск.
+/// Общий предел памяти истории (2 ГБ): плитки сжимаются LZ4, а при переполнении
+/// отпускаются самые старые шаги. На диск история не пишется.
 pub const HISTORY_BYTES: usize = 2 << 30;
 
 impl HistoryEntry {
+    /// Новый шаг: плитки сразу упаковываются, пока они ещё есть целиком.
+    fn new(ops: Vec<Op>) -> Self {
+        Self(
+            ops.into_iter()
+                .map(|op| match op {
+                    Op::Tiles { path, tiles } => Op::TilesPacked { path, packed: crate::history_pack::PackedTiles::pack(&tiles) },
+                    other => other,
+                })
+                .collect(),
+        )
+    }
+
     /// Сколько памяти занимает шаг (плитки и слои — по их пикселям).
     fn bytes(&self) -> usize {
         fn layer_bytes(l: &Layer) -> usize {
@@ -75,6 +90,7 @@ impl HistoryEntry {
             .iter()
             .map(|op| match op {
                 Op::Tiles { tiles, .. } => tiles.iter().filter(|(_, t)| t.is_some()).count() * TILE_LEN * 8,
+                Op::TilesPacked { packed, .. } => packed.bytes(),
                 Op::Insert { layer, .. } => layer_bytes(layer),
                 Op::Canvas { layers, selection, .. } => layers.iter().map(layer_bytes).sum::<usize>() + selection.tiles.len() * TILE_LEN * 2,
                 Op::Selection { mask } => mask.tiles.len() * TILE_LEN * 2,
@@ -432,6 +448,11 @@ impl Document {
                         out.push(Change::Tiles { uid: l.uid, keys: tiles.iter().map(|(k, _)| *k).collect() });
                     }
                 }
+                Op::TilesPacked { path, packed } => {
+                    if let Some(l) = self.layer(path) {
+                        out.push(Change::Tiles { uid: l.uid, keys: packed.keys.iter().map(|(k, _)| *k).collect() });
+                    }
+                }
                 Op::TilesOnDisk { path, .. } | Op::Vector { path, .. } | Op::Scene { path, .. } | Op::Anim { path, .. } | Op::Puppet { path, .. } | Op::Mask { path, .. } => {
                     if let Some(l) = self.layer(path) {
                         out.push(Change::Layer(l.uid));
@@ -463,30 +484,20 @@ impl Document {
 
     fn push_raw(&mut self, ops: Vec<Op>) {
         self.pushes += 1;
-        self.undo.push(HistoryEntry(ops));
+        self.undo.push(HistoryEntry::new(ops));
         self.redo.clear();
         // как в SAI: не больше 100 шагов
         while self.undo.len() > HISTORY_STEPS {
             self.undo.remove(0);
         }
-        // сверх бюджета памяти — старые плитки на диск, начиная с самых старых шагов
-        let budget = crate::history_disk::ram_budget();
+        // История живёт только в памяти. Синхронная выгрузка старых плиток на диск
+        // (`history_disk::spill`) на большом холсте и толстой кисти писáла сотни мегабайт
+        // прямо в момент поднятия пера: отсюда рычание диска и подвисание на 1–2 секунды.
+        // Вместо этого при переполнении бюджета отпускаем самые старые шаги; отмена
+        // последних шагов (то, чем реально пользуются во время рисования) не страдает.
+        let budget = crate::history_disk::ram_budget().min(HISTORY_BYTES);
         let mut total: usize = self.undo.iter().map(HistoryEntry::bytes).sum();
-        let mut i = 0;
-        while total > budget && i + 1 < self.undo.len() {
-            let before = self.undo[i].bytes();
-            for op in self.undo[i].0.iter_mut() {
-                if let Op::Tiles { path, tiles } = op {
-                    if let Some(spill) = crate::history_disk::spill(tiles) {
-                        *op = Op::TilesOnDisk { path: std::mem::take(path), spill };
-                    }
-                }
-            }
-            total = total - before + self.undo[i].bytes();
-            i += 1;
-        }
-        // и общий предел памяти для того, что на диск не ушло
-        while total > HISTORY_BYTES && self.undo.len() > 1 {
+        while total > budget && self.undo.len() > 1 {
             total -= self.undo.remove(0).bytes();
         }
     }
@@ -510,6 +521,10 @@ impl Document {
                 let keys = tiles.iter().map(|(k, _)| *k).collect();
                 let back = self.layer_mut(&path)?.restore(tiles);
                 Some((Op::Tiles { path, tiles: back }, keys))
+            }
+            Op::TilesPacked { path, packed } => {
+                let tiles = packed.unpack()?;
+                self.apply_op(Op::Tiles { path, tiles })
             }
             Op::TilesOnDisk { path, spill } => {
                 let tiles = crate::history_disk::load(&spill)?;
@@ -629,21 +644,21 @@ impl Document {
         let tail = self.undo.split_off(self.undo.len() - k);
         // обратные шаги — от последнего к первому
         let ops: Vec<Op> = tail.into_iter().rev().flat_map(|e| e.0).collect();
-        self.undo.push(HistoryEntry(ops));
+        self.undo.push(HistoryEntry::new(ops));
     }
 
     /// Отменяет последнее действие; возвращает плитки, которые изменились.
     pub fn undo(&mut self) -> Option<Vec<Key>> {
         let HistoryEntry(ops) = self.undo.pop()?;
         let (back, keys) = self.apply_entry(ops);
-        self.redo.push(HistoryEntry(back));
+        self.redo.push(HistoryEntry::new(back));
         Some(keys)
     }
 
     pub fn redo(&mut self) -> Option<Vec<Key>> {
         let HistoryEntry(ops) = self.redo.pop()?;
         let (back, keys) = self.apply_entry(ops);
-        self.undo.push(HistoryEntry(back));
+        self.undo.push(HistoryEntry::new(back));
         Some(keys)
     }
 
@@ -1753,7 +1768,7 @@ impl Document {
         let mut layer = None;
         for op in &e.0 {
             let (k, path): (StepKind, Option<&[usize]>) = match op {
-                Op::Tiles { path, .. } | Op::TilesOnDisk { path, .. } => (StepKind::Paint, Some(path)),
+                Op::Tiles { path, .. } | Op::TilesPacked { path, .. } | Op::TilesOnDisk { path, .. } => (StepKind::Paint, Some(path)),
                 Op::Insert { layer: l, .. } => {
                     layer = layer.or(Some(l.name.clone()));
                     (if forward { StepKind::NewLayer } else { StepKind::DeleteLayer }, None)
@@ -1943,41 +1958,108 @@ impl Document {
         Some((self.background_f32(), out))
     }
 
+    /// Предрасчёт для показа: флаги стопки одинаковы для всех плиток кадра. Считать их на
+    /// каждую плитку (обход всех слоёв) дорого на больших холстах — берём один раз на пачку.
+    pub fn display_render(&self) -> DisplayRender {
+        DisplayRender {
+            cx: self.rcx_display(),
+            isolate_adjust: self.has_adjust(),
+            paper: self.paper_backdrop(),
+            line_art: has_line_art(&self.layers),
+        }
+    }
+
     /// Сведённая плитка для показа: RGBA по 8 бит, 64×64.
     pub fn render_tile(&self, key: Key) -> Vec<u8> {
-        let cx = self.rcx_display();
-        let isolate_adjust = self.has_adjust();
-        let paper = self.paper_backdrop();
-        let mut buf = if isolate_adjust {
-            vec![paper.unwrap_or([0.0; 4]); TILE_LEN]
-        } else {
-            let mut buf = vec![self.background_f32(); TILE_LEN];
-            if self.background.is_none() {
-                // прозрачный холст на экране — шашкой или цветом, как выбрано в «Фоне холста»
-                for (i, b) in buf.iter_mut().enumerate() {
-                    *b = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+        self.render_tile_with(key, &self.display_render())
+    }
+
+    /// То же, с предрасчётом пачки (`display_render`).
+    pub fn render_tile_with(&self, key: Key, r: &DisplayRender) -> Vec<u8> {
+        // Пустая плитка: ни один видимый слой её не касается. Фон известен заранее, сведение
+        // не нужно — на больших холстах это подавляющая часть плиток.
+        if r.blank(self, key) {
+            let mut out = vec![0u8; TILE_LEN * 4];
+            match self.background {
+                Some(_) => {
+                    let c = to_rgba8(from_f32(self.background_f32()));
+                    for px in out.chunks_exact_mut(4) {
+                        px.copy_from_slice(&c);
+                    }
                 }
+                None => self.fill_display_bg(key, &mut out),
             }
-            buf
-        };
-        render_group_over(&self.layers, key, &mut buf, &cx, self.live_over.as_ref());
-        if isolate_adjust {
-            // Коррекция уже применена к рисунку; бумага ложится под него и не печатается.
-            match paper {
-                Some(paper) => composite_background(&mut buf, paper),
-                None => {
+            return out;
+        }
+        TILE_BUF.with(|slot| {
+            let mut buf = std::mem::take(&mut *slot.borrow_mut());
+            buf.clear();
+            buf.resize(TILE_LEN, [0.0; 4]);
+            if r.isolate_adjust {
+                buf.fill(r.paper.unwrap_or([0.0; 4]));
+            } else {
+                buf.fill(self.background_f32());
+                if self.background.is_none() {
+                    // прозрачный холст на экране — шашкой или цветом, как выбрано в «Фоне холста»
                     for (i, b) in buf.iter_mut().enumerate() {
-                        let bg = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
-                        composite_background(std::slice::from_mut(b), bg);
+                        *b = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
                     }
                 }
             }
+            let base = r.line_art.then(|| buf.to_vec());
+            render_group_over_base(&self.layers, key, &mut buf, &r.cx, self.live_over.as_ref(), base.as_deref());
+            if r.isolate_adjust {
+                // Коррекция уже применена к рисунку; бумага ложится под него и не печатается.
+                match r.paper {
+                    Some(paper) => composite_background(&mut buf, paper),
+                    None => {
+                        for (i, b) in buf.iter_mut().enumerate() {
+                            let bg = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+                            composite_background(std::slice::from_mut(b), bg);
+                        }
+                    }
+                }
+            }
+            let mut out = vec![0u8; TILE_LEN * 4];
+            for (px, o) in buf.iter().zip(out.as_chunks_mut::<4>().0) {
+                *o = to_rgba8(from_f32(*px));
+            }
+            *slot.borrow_mut() = buf;
+            out
+        })
+    }
+
+    /// Точка фона прозрачного холста — RGBA по 8 бит, как её выводит `render_tile`.
+    fn display_bg_rgba(&self, x: i32, y: i32) -> [u8; 4] {
+        to_rgba8(from_f32(self.display_bg(x, y)))
+    }
+
+    /// Плитка пустого прозрачного холста: шашка клетками 16 px без пересчёта на пиксель.
+    fn fill_display_bg(&self, key: Key, out: &mut [u8]) {
+        let (x0, y0) = (key.0 * TILE, key.1 * TILE);
+        let mut row = [[0u8; 4]; 4];
+        let mut o = 0;
+        for y in 0..TILE {
+            if y & 15 == 0 {
+                for (bx, c) in row.iter_mut().enumerate() {
+                    *c = self.display_bg_rgba(x0 + bx as i32 * 16, y0 + y);
+                }
+            }
+            for c in &row {
+                for _ in 0..16 {
+                    out[o..o + 4].copy_from_slice(c);
+                    o += 4;
+                }
+            }
         }
-        let mut out = vec![0u8; TILE_LEN * 4];
-        for (px, o) in buf.iter().zip(out.as_chunks_mut::<4>().0) {
-            *o = to_rgba8(from_f32(*px));
+    }
+
+    /// Ни один видимый слой не задевает плитку (включая стили и коррекцию).
+    fn layers_touch(&self, key: Key) -> bool {
+        fn walk(layers: &[Layer], key: Key) -> bool {
+            layers.iter().any(|l| l.visible && l.opacity > 0.0 && touches(l, key))
         }
-        out
+        walk(&self.layers, key)
     }
 
     /// Помещается ли сведение всего холста в память одним буфером (до 30000×30000, 3,6 ГБ RGBA).
@@ -2095,6 +2177,37 @@ pub struct Rcx {
     pub fx: u8,
     pub frame: Option<u32>,
     pub onion: Option<crate::anim::Onion>,
+}
+
+/// Предрасчёт показа одной пачки плиток: одинаковые для всех плиток флаги стопки.
+pub struct DisplayRender {
+    cx: Rcx,
+    isolate_adjust: bool,
+    paper: Option<[f32; 4]>,
+    /// В стопке есть контур: ему нужна копия фона до стопки (иначе её неоткуда взять).
+    line_art: bool,
+}
+
+impl DisplayRender {
+    /// Плитка пуста: ни один видимый слой её не задевает. Такие плитки можно класть
+    /// фоном без сведения — и считать их одной нитью, не плодя потоки.
+    pub fn blank(&self, doc: &Document, key: Key) -> bool {
+        doc.live_over.is_none() && self.cx.onion.is_none() && !self.isolate_adjust && !doc.layers_touch(key)
+    }
+}
+
+/// Есть ли в стопке контурный слой: для него `render_group_over_base` копирует фон.
+fn has_line_art(layers: &[Layer]) -> bool {
+    layers.iter().any(|l| {
+        matches!(&l.adjust, Some(crate::adjust::Adjust::LineArt(_))) && l.children.is_none()
+            || l.children.as_deref().is_some_and(has_line_art)
+    })
+}
+
+thread_local! {
+    /// Буфер сведения плитки: 64 КБ на вызов на поток. Без него большие холсты тратят
+    /// заметную часть времени на выделение и освобождение памяти под каждую плитку.
+    static TILE_BUF: RefCell<Vec<[f32; 4]>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Есть ли в этом месте холста хоть что-то от слоя (для папки — от любого вложенного).
@@ -2223,7 +2336,7 @@ fn line_art_into(
             }
             let nk = (key.0 + dx, key.1 + dy);
             let mut nb = base.to_vec();
-            render_group_over_base(&layers[..index], nk, &mut nb, cx, over, base);
+            render_group_over_base(&layers[..index], nk, &mut nb, cx, over, Some(base));
             let ox = (dx * TILE as i32) as isize;
             let oy = (dy * TILE as i32) as isize;
             for py in 0..PW {
@@ -2402,8 +2515,8 @@ fn composite_background(buf: &mut [[f32; 4]], bg: [f32; 4]) {
 }
 
 fn render_group_over(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: &Rcx, over: Option<&LiveOver>) {
-    let base = backdrop.to_vec();
-    render_group_over_base(layers, key, backdrop, cx, over, &base)
+    let base = has_line_art(layers).then(|| backdrop.to_vec());
+    render_group_over_base(layers, key, backdrop, cx, over, base.as_deref())
 }
 
 fn render_group_over_base(
@@ -2412,7 +2525,7 @@ fn render_group_over_base(
     backdrop: &mut [[f32; 4]],
     cx: &Rcx,
     over: Option<&LiveOver>,
-    base: &[[f32; 4]],
+    base: Option<&[[f32; 4]]>,
 ) {
     let mut i = 0;
     while i < layers.len() {
@@ -2446,7 +2559,10 @@ fn render_group_over_base(
         }
         if let (Some(a), None) = (&base_layer.adjust, &base_layer.children) {
             if let crate::adjust::Adjust::LineArt(la) = a {
-                line_art_into(base_layer, la, layers, base_index, key, backdrop, cx, over, base);
+                // «База» нужна только слою контура — здесь, до его наложения. Копию 64 КБ
+                // на каждую плитку ради редкого случая больше не делаем.
+                let base_before = base.expect("LineArt needs the backdrop before the stack").to_vec();
+                line_art_into(base_layer, la, layers, base_index, key, backdrop, cx, over, &base_before);
             } else {
                 adjust_into(base_layer, a, key, backdrop);
             }
@@ -2549,6 +2665,32 @@ pub(crate) fn blend_paint(px: Px, rgb: [u8; 3], m: u32, preserve: bool) -> Px {
 #[cfg(test)]
 mod smoke_tests {
     use super::*;
+
+    #[test]
+    fn history_tile_compression_roundtrips_pixels() {
+        let mut doc = Document::new(128, 128);
+        let path = vec![0usize];
+        let mut px = vec![[0u16; 4]; 128 * 128];
+        for y in 0..128 {
+            for x in 0..128 {
+                let a = if (x + y) % 17 == 0 { 0 } else { ONE as u16 };
+                px[y * 128 + x] = [(x as u16 * 257) & 0x7fff, (y as u16 * 257) & 0x7fff, ((x + y) as u16 * 129) & 0x7fff, a];
+            }
+        }
+        doc.layers[0].pixels.write_rect(0, 0, 128, 128, &px);
+        let before = doc.layers[0].pixels.clone();
+        let backup: TileBackup = before.tiles.iter().map(|(k, t)| (*k, Some(t.clone()))).collect();
+        let raw: usize = backup.len() * TILE_LEN * 8;
+        // Пишем другой цвет, как будто штрих уже лёг на слой.
+        doc.layers[0].pixels.write_rect(0, 0, 128, 128, &vec![[0x1234, 0x2345, 0x3456, ONE as u16]; 128 * 128]);
+        doc.commit_tiles_many(vec![(path, backup)]);
+        let packed = doc.undo.last().map_or(0, |e| e.bytes());
+        eprintln!("history tile pack: {packed} bytes vs {raw} raw");
+        assert!(packed > 0);
+        assert_eq!(doc.undo_steps(), 1);
+        doc.undo().expect("undo must restore the backup");
+        assert_eq!(doc.layers[0].pixels, before);
+    }
 
     #[test]
     fn line_art_flatten_does_not_hang() {

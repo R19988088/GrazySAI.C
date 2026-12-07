@@ -294,7 +294,10 @@ impl Binding {
 
     pub fn pressed(&self, i: &InputState) -> bool {
         let m = i.modifiers;
-        i.key_pressed(self.key) && m.command == self.ctrl && m.shift == self.shift && m.alt == self.alt
+        // Ctrl+Plus на большинстве раскладок приходит как Shift+Equals. Для «Приблизить»
+        // принимаем и такой вариант, чтобы Ctrl+= и Ctrl++ работали одинаково.
+        let plus_alt = self.key == Key::Equals && i.key_pressed(Key::Plus) && m.command && !self.shift && !self.alt;
+        (i.key_pressed(self.key) || plus_alt) && m.command == self.ctrl && (m.shift == self.shift || plus_alt) && m.alt == self.alt
     }
 }
 

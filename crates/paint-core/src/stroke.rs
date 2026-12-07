@@ -683,6 +683,9 @@ pub struct Stroke {
     travel: f32,
     at: f32,
     speed: f32,
+    /// В мазке есть отпечаток с маской формы: такие кладутся по одной (маска формы
+    /// зависит от уже накопленного покрытия).
+    masked_dabs: bool,
     /// Зерно случайностей мазка (кисть-разброс): у каждого мазка своё.
     pub seed: u64,
     /// Кисть-разброс с цветом у каждой формы: основной и фоновый цвета.
@@ -717,6 +720,7 @@ impl Stroke {
             travel: 0.0,
             at: 0.0,
             speed: 0.0,
+            masked_dabs: false,
             mirror: Mirror::default(),
             seed: 0,
             shape_colors: None,
@@ -919,9 +923,26 @@ impl Stroke {
     }
 
     pub fn add_point(&mut self, p: InputPoint) {
+        self.add_point_one(p);
+        self.flush_dabs();
+    }
+
+    /// Несколько точек за один раз: отпечатки копятся и кладутся в маску одной пачкой.
+    /// Для обычных кистей это то же, что `add_point` по очереди (порядок отпечатков в плитке
+    /// сохраняется), но без потока на каждую точку; кисти с маской формы кладутся по одной.
+    pub fn add_points(&mut self, points: &[InputPoint]) {
+        for p in points {
+            self.add_point_one(*p);
+            if self.masked_dabs {
+                self.flush_dabs();
+            }
+        }
+        self.flush_dabs();
+    }
+
+    fn add_point_one(&mut self, p: InputPoint) {
         let Some(prev) = self.last else {
             self.dab(p);
-            self.flush_dabs();
             self.last = Some(p);
             return;
         };
@@ -962,7 +983,6 @@ impl Stroke {
             self.dab(InputPoint { x: prev.x + dx * t, y: prev.y + dy * t, pressure });
             self.carry = 0.0;
         }
-        self.flush_dabs();
         self.last = Some(if end < len {
             let t = end / len;
             InputPoint { x: prev.x + dx * t, y: prev.y + dy * t, pressure: prev.pressure + (p.pressure - prev.pressure) * t }
@@ -1078,6 +1098,13 @@ impl Stroke {
     /// Отпечаток — в маску штриха и в очередь; при симметрии — и его отражения (как один штрих,
     /// пересекающий сам себя: у оси покрытие не удваивается).
     fn emit(&mut self, p: InputPoint, shape: Shape, density: f32, diameter: f32, with_grain: bool, color: Option<[f64; 4]>) {
+        let masked = shape.mask().is_some();
+        if masked {
+            self.masked_dabs = true;
+        }
+        // Жёсткая маска нужна только «мокрой» кисти и кисти с маской формы; обычной кисти
+        // она не читается, а растрировать её на каждый отпечаток — половина работы впустую.
+        let need_hard = masked || self.wet_active();
         // цветной отпечаток: плотность — в краске (у не цветных картинок набора — цвет мазка)
         let color = match color {
             None if self.colored_tip() => {
@@ -1088,7 +1115,9 @@ impl Stroke {
             c => c,
         };
         for q in self.mirror.images(p, shape.outer() + 1.0) {
-            add_to_hard_mask(&mut self.hard_mask, q.x, q.y, &shape);
+            if need_hard {
+                add_to_hard_mask(&mut self.hard_mask, q.x, q.y, &shape);
+            }
             self.dab_count += 1;
             let grain = if with_grain { self.dab_grain(q, diameter, shape.outer() + 1.0) } else { None };
             if self.wet_active() {

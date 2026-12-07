@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 image-webp = "0.2"
 jpeg-encoder = "0.6"
+lz4_flex = "0.14"
 png = "0.17"
 tiff = "0.9"
 zune-core = "0.4"

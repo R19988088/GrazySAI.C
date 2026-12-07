@@ -1650,6 +1650,9 @@ struct DisplayTile {
     dirty: u64,
     /// Фильтр, с которым текстура загружена: сменился масштаб — загрузить заново.
     options: Option<egui::TextureOptions>,
+    /// Плитки холста, уже лежащие в этой экранной плитке. По ним видно, какие места вида
+    /// ещё не сведены и их надо поставить в очередь (при панораме, смене уровня, правках).
+    shown: HashSet<Key>,
 }
 
 /// Экранные плитки одного уровня детализации.
@@ -1902,6 +1905,9 @@ struct PaintApp {
     timing: Option<Instant>,
     /// Плитки холста, видимые в окне (лево, верх, право, низ включительно), — по прошлому кадру.
     view_tiles: Option<[i32; 4]>,
+    /// Для какой пары (вид, уровень) очередь видимого уже пополняли, и надо ли ещё раз.
+    filled_view: Option<([i32; 4], u32)>,
+    refill_view: bool,
     /// Инерция панорамы после отпускания пробела/средней кнопки/тачпада.
     pan_flick: PanFlick,
     /// До этого времени колесо не масштабирует: ещё идёт панорама тачпада.
@@ -2270,6 +2276,8 @@ impl PaintApp {
             started: Instant::now(),
             timing: None,
             view_tiles: None,
+            filled_view: None,
+            refill_view: false,
             pan_flick: PanFlick::default(),
             wheel_pan_until: 0.0,
             hold: None,
@@ -6061,27 +6069,68 @@ app.open_canvas_dialog(d == "resolution")
         self.disp_evicted.clear();
         self.queue.clear();
         self.queued.clear();
-        let (tw, th) = (
-            (self.doc.width as i32 + TILE - 1) / TILE,
-            (self.doc.height as i32 + TILE - 1) / TILE,
-        );
-        for ty in 0..th {
-            for tx in 0..tw {
-                self.queue.push_back((tx, ty));
-                self.queued.insert((tx, ty));
-            }
-        }
+        // Считать весь холст сразу незачем: на 8K это десятки тысяч плиток и гигабайты
+        // загрузок на видеокарту, а видно из них сотни. Видимые — сразу, остальные — когда
+        // попадут в окно (fill_view_queue).
+        self.refill_view = true;
+        self.fill_view_queue();
     }
 
     /// Пересчитать весь холст после смены свойств слоя (непрозрачность, режим, видимость…):
     /// прежняя картинка остаётся на экране, пока плитки не пересчитаны, — без мигания.
     fn refresh_all(&mut self) {
-        let (tw, th) = (
-            (self.doc.width as i32 + TILE - 1) / TILE,
-            (self.doc.height as i32 + TILE - 1) / TILE,
-        );
-        let keys: Vec<Key> = (0..th).flat_map(|ty| (0..tw).map(move |tx| (tx, ty))).collect();
-        self.invalidate(keys);
+        self.thumbs.clear();
+        // Старые точки на экране остаются до пересчёта (без мигания), но помечены как
+        // неготовые: видимые плитки уйдут в очередь, дальние — когда станут видны.
+        for t in self.display.values_mut() {
+            t.shown.clear();
+        }
+        if !self.display.is_empty() {
+            self.hold = Some(self.hold.unwrap_or_else(Instant::now));
+        }
+        self.refill_view = true;
+        self.fill_view_queue();
+    }
+
+    /// Доставить в очередь видимые плитки холста, которых ещё нет в экранных плитках.
+    /// Так панорама и смена уровня считают только то, что действительно видно.
+    fn fill_view_queue(&mut self) {
+        let (tw, th) = ((self.doc.width as i32 + TILE - 1) / TILE, (self.doc.height as i32 + TILE - 1) / TILE);
+        // бесшовный режим показывает холст и восемь копий — вид «бесконечный», нужны все плитки
+        let bounds = if self.wrap_around {
+            [0, 0, tw - 1, th - 1]
+        } else {
+            let Some([x0, y0, x1, y1]) = self.view_tiles else { return };
+            // запас в одну экранную плитку: панорама не показывает пустой край, пока
+            // подъезжающие плитки ещё считаются
+            let m = SUB << self.disp_level;
+            [(x0 - m).max(0), (y0 - m).max(0), (x1 + m).min(tw - 1), (y1 + m).min(th - 1)]
+        };
+        let [xa, ya, xb, yb] = bounds;
+        if xa > xb || ya > yb {
+            return;
+        }
+        if !self.refill_view && self.filled_view == Some((bounds, self.disp_level)) {
+            return;
+        }
+        let mut need = Vec::new();
+        for ty in ya..=yb {
+            for tx in xa..=xb {
+                let key = (tx, ty);
+                let dk = self.disp_key(key);
+                let have = self.display.get(&dk).is_some_and(|t| t.shown.contains(&key));
+                if !have && !self.queued.contains(&key) {
+                    need.push(key);
+                }
+            }
+        }
+        for k in need {
+            if self.queued.insert(k) {
+                self.queue.push_back(k);
+            }
+        }
+        self.filled_view = Some((bounds, self.disp_level));
+        self.refill_view = false;
     }
 
     /// Пересчитать плитки одного слоя (видимость, свойства): прежняя картинка — до готовности.
@@ -6095,6 +6144,9 @@ app.open_canvas_dialog(d == "resolution")
 
     /// В очереди есть плитки, видимые в окне.
     pub(crate) fn visible_pending(&self) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
         match self.view_tiles {
             Some([x0, y0, x1, y1]) => (y0..=y1).any(|y| (x0..=x1).any(|x| self.queued.contains(&(x, y)))),
             None => !self.queue.is_empty(),
@@ -6120,6 +6172,14 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// Отметить плитку холста как неготовую в экранной плите (покажется по приходу вида).
+    fn clear_shown(&mut self, key: Key) {
+        let dk = self.disp_key(key);
+        if let Some(t) = self.display.get_mut(&dk) {
+            t.shown.remove(&key);
+        }
+    }
+
     fn invalidate(&mut self, keys: impl IntoIterator<Item = Key>) {
         // стиль слоя (тень, обводка) выходит за изменённые плитки — пересчитать и соседние
         let n = paint_core::document::style_ring(&self.doc.layers);
@@ -6128,7 +6188,11 @@ app.open_canvas_dialog(d == "resolution")
             for dy in -n..=n {
                 for dx in -n..=n {
                     let k = (key.0 + dx, key.1 + dy);
-                    if self.queued.insert(k) {
+                    self.clear_shown(k);
+                    // Правка вне окна: точки экрана пометим неготовыми, а счёт — когда
+                    // панорама приведёт это место в вид. Иначе большая правка (заливка
+                    // всего холста, фильтр) ставит в очередь десятки тысяч плиток.
+                    if self.near_view(k) && self.queued.insert(k) {
                         fresh.push(k);
                     }
                 }
@@ -6182,29 +6246,44 @@ app.open_canvas_dialog(d == "resolution")
                 break;
             }
             let doc = &self.doc;
+            let dr = doc.display_render();
             let chunk = batch.len().div_ceil(threads);
             let from_gpu = if use_gpu { self.gpu_race.render(doc, &batch) } else { None };
             let t_batch = Instant::now();
-            let rendered: Vec<(Key, Vec<Color32>)> = if let Some(tiles) = from_gpu {
+            // Плитки процессора — всегда непрозрачные RGBA (фон холста уже внутри), поэтому
+            // в Color32 их можно класть без пересчёта premultiplied. Видеокарта может вернуть
+            // с альфой — для неё прежний путь через Color32.
+            enum Rendered {
+                Opaque(Vec<u8>),
+                Colors(Vec<Color32>),
+            }
+            let rendered: Vec<(Key, Rendered)> = if let Some(tiles) = from_gpu {
                 let to_color = |p: &[u8]| p.as_chunks::<4>().0.iter().map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect::<Vec<_>>();
                 std::thread::scope(|scope| {
-                    let handles: Vec<_> = tiles.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(|(k, p)| (*k, to_color(p))).collect::<Vec<_>>())).collect();
+                    let handles: Vec<_> = tiles.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(|(k, p)| (*k, Rendered::Colors(to_color(p)))).collect::<Vec<_>>())).collect();
                     handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
                 })
             } else {
-                std::thread::scope(|scope| {
-                let handles: Vec<_> = batch
-                    .chunks(chunk)
-                    .map(|keys| {
-                        scope.spawn(move || {
-                            keys.iter()
-                                .map(|k| (*k, doc.render_tile(*k).as_chunks::<4>().0.iter().map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect::<Vec<_>>()))
-                                .collect::<Vec<_>>()
-                        })
+                // Пустые плитки считаются мгновенно — их дешевле сделать одной нитью, чем
+                // 12 раз заводить потоки на пачку. Заводим потоки только под настоящую работу
+                // и по делу: по куску на каждые 16 плиток, не больше числа ядер. Большая
+                // кисть задевает сотни плиток за кадр — порог 64 оставлял её на одной нити.
+                let blank = batch.iter().all(|k| dr.blank(doc, *k));
+                let parts = if blank { 1 } else { batch.len().div_ceil(16).clamp(1, threads) };
+                if parts <= 1 {
+                    batch.iter().map(|k| (*k, Rendered::Opaque(doc.render_tile_with(*k, &dr)))).collect()
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = batch
+                            .chunks(batch.len().div_ceil(parts))
+                            .map(|keys| {
+                                let dr = &dr;
+                                scope.spawn(move || keys.iter().map(|k| (*k, Rendered::Opaque(doc.render_tile_with(*k, dr)))).collect::<Vec<_>>())
+                            })
+                            .collect();
+                        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
                     })
-                    .collect();
-                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-                })
+                }
             };
             if batch.len() >= 256 && !use_gpu && doc.gpu_stack().is_some_and(|(_, st)| st.len() >= 6) && gpu_filter::current().is_some() {
                 self.gpu_race.note_cpu(t_batch.elapsed().as_secs_f64() / batch.len() as f64);
@@ -6218,36 +6297,73 @@ app.open_canvas_dialog(d == "resolution")
                     texture: None,
                     dirty: 0,
                     options: None,
+                    shown: HashSet::new(),
                 });
                 // плитка холста ложится в экранную уменьшенной в 2^level раз (средним квадрата)
                 let span = DT << level;
                 let (ox, oy) = ((key.0 * TILE - dkey.0 * span) >> level, (key.1 * TILE - dkey.1 * span) >> level);
-                if level == 0 {
-                    for y in 0..TILE {
-                        let dst = ((oy + y) * DT + ox) as usize;
-                        let src = (y * TILE) as usize;
-                        tile.pixels[dst..dst + TILE as usize].copy_from_slice(&rgba[src..src + TILE as usize]);
-                    }
-                } else {
-                    let (k, cs) = (1i32 << level, TILE >> level);
-                    let n = (k * k) as u32;
-                    for y in 0..cs {
-                        for x in 0..cs {
-                            let mut acc = [0u32; 4];
-                            for yy in 0..k {
-                                for xx in 0..k {
-                                    let c = rgba[((y * k + yy) * TILE + x * k + xx) as usize];
-                                    acc[0] += c.r() as u32;
-                                    acc[1] += c.g() as u32;
-                                    acc[2] += c.b() as u32;
-                                    acc[3] += c.a() as u32;
+                match rgba {
+                    Rendered::Opaque(bytes) => {
+                        let c = |i: usize| Color32::from_rgb(bytes[i], bytes[i + 1], bytes[i + 2]);
+                        if level == 0 {
+                            for y in 0..TILE {
+                                let dst = ((oy + y) * DT + ox) as usize;
+                                let src = (y * TILE) as usize * 4;
+                                for x in 0..TILE as usize {
+                                    tile.pixels[dst + x] = c(src + x * 4);
                                 }
                             }
-                            tile.pixels[((oy + y) * DT + ox + x) as usize] = Color32::from_rgba_premultiplied((acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8, (acc[3] / n) as u8);
+                        } else {
+                            let (k, cs) = (1usize << level, TILE as usize >> level);
+                            let n = (k * k) as u32;
+                            for y in 0..cs {
+                                for x in 0..cs {
+                                    let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+                                    for yy in 0..k {
+                                        for xx in 0..k {
+                                            let i = ((y * k + yy) * TILE as usize + x * k + xx) * 4;
+                                            r += bytes[i] as u32;
+                                            g += bytes[i + 1] as u32;
+                                            b += bytes[i + 2] as u32;
+                                        }
+                                    }
+                                    // у плиток процессора альфа ровно 255 — среднее по каналам
+                                    // совпадает с прежним средним Color32
+                                    tile.pixels[((oy + y as i32) * DT + ox + x as i32) as usize] = Color32::from_rgb((r / n) as u8, (g / n) as u8, (b / n) as u8);
+                                }
+                            }
+                        }
+                    }
+                    Rendered::Colors(colors) => {
+                        if level == 0 {
+                            for y in 0..TILE {
+                                let dst = ((oy + y) * DT + ox) as usize;
+                                let src = (y * TILE) as usize;
+                                tile.pixels[dst..dst + TILE as usize].copy_from_slice(&colors[src..src + TILE as usize]);
+                            }
+                        } else {
+                            let (k, cs) = (1i32 << level, TILE >> level);
+                            let n = (k * k) as u32;
+                            for y in 0..cs {
+                                for x in 0..cs {
+                                    let mut acc = [0u32; 4];
+                                    for yy in 0..k {
+                                        for xx in 0..k {
+                                            let c = colors[((y * k + yy) * TILE + x * k + xx) as usize];
+                                            acc[0] += c.r() as u32;
+                                            acc[1] += c.g() as u32;
+                                            acc[2] += c.b() as u32;
+                                            acc[3] += c.a() as u32;
+                                        }
+                                    }
+                                    tile.pixels[((oy + y) * DT + ox + x) as usize] = Color32::from_rgba_premultiplied((acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8, (acc[3] / n) as u8);
+                                }
+                            }
                         }
                     }
                 }
                 tile.dirty |= 1 << ((oy / TILE) * SUB + ox / TILE);
+                tile.shown.insert(key);
                 self.nav_dirty.insert(key);
             }
             if started.elapsed() > budget {
@@ -6725,10 +6841,14 @@ app.open_canvas_dialog(d == "resolution")
         while !self.pending_points.is_empty() {
             let t0 = Instant::now();
             let mut n = 0;
+            let mut batch = Vec::with_capacity(per);
             while n < per {
                 let Some(p) = self.pending_points.pop_front() else { break };
-                live.stroke.add_point(p);
+                batch.push(p);
                 n += 1;
+            }
+            if !batch.is_empty() {
+                live.stroke.add_points(&batch);
             }
             let t = Instant::now();
             keys.extend(self.doc.live_update(&mut live));
@@ -12534,6 +12654,8 @@ app.open_canvas_dialog(d == "resolution")
         if self.drawing_view == 0 {
             self.pick_level(shown);
         }
+        // всё, что видно и ещё не сведено, — в очередь (панорама, смена уровня, правки)
+        self.fill_view_queue();
         // прежний уровень больше не нужен, когда видимое нового готово
         if self.disp_fallback.is_some() && !self.visible_pending() {
             self.disp_fallback = None;
@@ -14955,6 +15077,12 @@ impl eframe::App for PaintApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Ctrl+Plus/Minus/0 в egui по умолчанию масштабируют весь интерфейс. В редакторе
+        // эти же клавиши — команды масштаба холста, поэтому глобальный зум выключаем:
+        // иначе окно прыгает целиком, а холст меняется только на один кадр.
+        if ctx.options(|o| o.zoom_with_keyboard) {
+            ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        }
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
             gpu_wet::set_current(&rs.device, &rs.queue);
