@@ -47,14 +47,14 @@ enum Thumb {
 const THUMB: u32 = 112;
 const CELL: Vec2 = Vec2::new(132.0, 150.0);
 
-/// Форматы сохранения: расширение и подпись.
+/// Форматы сохранения: расширение и подпись. TIFF держит слои в тегах Photoshop.
 const SAVE_FORMATS: [(&str, &str); 6] = [
     ("sai2", "SAI 2 (.sai2)"),
     ("sssp", "Проект C3 (.sssp)"),
     ("psd", "Photoshop (.psd)"),
     ("psb", "Photoshop (.psb)"),
     ("ora", "OpenRaster (.ora)"),
-    ("tif", "TIFF, сведённый (.tif)"),
+    ("tif", "TIFF со слоями (.tif)"),
 ];
 
 pub struct FileViewer {

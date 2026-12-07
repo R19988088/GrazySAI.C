@@ -391,7 +391,13 @@ fn dirs(kind: &str) -> Vec<PathBuf> {
     if let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         out.push(exe.join(kind));
     }
-    out.extend(user_dir(kind));
+    // Текстуры берутся только из корневой папки программы (рядом с .exe); AppData не примешиваем.
+    // Исключение — отпечатки кисти (`tips`): они сохраняются пользователем в его папке настроек.
+    if kind == "tips" {
+        if let Some(d) = user_dir(kind) {
+            out.push(d);
+        }
+    }
     out
 }
 
@@ -400,7 +406,7 @@ pub fn names() -> Vec<String> {
     names_of("papertex")
 }
 
-/// Имена текстур вида `kind`: из первой найденной папки SAI и из своей папки программы, по алфавиту.
+/// Имена текстур вида `kind`: из первой найденной папки (корень программы рядом с .exe).
 pub fn names_of(kind: &str) -> Vec<String> {
     let list = |d: &Path| -> Vec<String> {
         let Ok(rd) = std::fs::read_dir(d) else { return Vec::new() };
@@ -412,13 +418,7 @@ pub fn names_of(kind: &str) -> Vec<String> {
             })
             .collect()
     };
-    let own = user_dir(kind);
-    let mut out = dirs(kind).iter().filter(|d| Some(*d) != own.as_ref()).map(|d| list(d)).find(|v| !v.is_empty()).unwrap_or_default();
-    for n in own.as_deref().map(list).unwrap_or_default() {
-        if !out.contains(&n) {
-            out.push(n);
-        }
-    }
+    let mut out = dirs(kind).iter().map(|d| list(d)).find(|v| !v.is_empty()).unwrap_or_default();
     out.sort_by_key(|n| n.to_lowercase());
     out
 }

@@ -2,8 +2,8 @@
 //!
 //! Пишутся: слои с именами (`luni` — юникод), непрозрачность, видимость, прикрепление, режимы
 //! наложения, папки (`lsct`), сведённая картинка. Каналы сжаты PackBits построчно.
-//! Читаются те же сведения, а ещё 16 бит, оттенки серого, сжатие ZIP и маски слоя; если слоёв
-//! нет — сведённая картинка становится одним слоем.
+//! Читаются те же сведения, а ещё 16 и 32 бита (32 приводятся к 16), оттенки серого, сжатие ZIP
+//! и маски слоя; если слоёв нет — сведённая картинка становится одним слоем.
 
 use paint_core::blend::BlendMode;
 use paint_core::pixel::to_rgba8;
@@ -370,14 +370,85 @@ pub fn save(doc: &Document, path: &Path) -> Res<()> {
 
 /// Сохранить в PSD или PSB с настройками.
 pub fn save_with(doc: &Document, path: &Path, o: SaveOptions) -> Res<()> {
-    let baked;
-    let layers = if o.exact {
-        baked = baked_layers(doc);
-        &baked
+    let layers = layers_for_save(doc, o);
+    save_as(doc, layers.as_ref(), path, o.big, o.deep)
+}
+
+/// Слои, которые попадут в файл: при `exact` — со «Сохранить вид точно»
+/// (см. [`baked_layers`]), иначе как есть. Так же собирает слои запись TIFF.
+pub fn layers_for_save<'a>(doc: &'a Document, o: SaveOptions) -> std::borrow::Cow<'a, [Layer]> {
+    if o.exact {
+        std::borrow::Cow::Owned(baked_layers(doc))
     } else {
-        &doc.layers
-    };
-    save_as(doc, layers, path, o.big, o.deep)
+        std::borrow::Cow::Borrowed(&doc.layers)
+    }
+}
+
+/// Раздел слоёв PSD без длины раздела: число записей, записи и данные каналов.
+/// `big` — PSB (длины строк по 4 байта, длины каналов по 8), `deep` — 16 бит.
+/// `tiff` — для тега TIFF: Photoshop там помечает каждый слой битом 3 признаков.
+pub(crate) fn layer_info(layers: &[Layer], big: bool, deep: bool, canvas: (usize, usize), tiff: bool) -> Vec<u8> {
+    let mut recs = Vec::new();
+    records(layers, &mut recs, big, deep, canvas);
+    let mut info = Vec::new();
+    info.extend((recs.len() as i16).to_be_bytes());
+    for r in &recs {
+        for v in r.rect {
+            info.extend(v.to_be_bytes());
+        }
+        info.extend((r.channels.len() as u16).to_be_bytes());
+        for (id, data) in &r.channels {
+            info.extend(id.to_be_bytes());
+            put_len(&mut info, data.len(), big);
+        }
+        info.extend(b"8BIM");
+        info.extend(r.key);
+        info.push(r.opacity);
+        info.push(r.clipping as u8);
+        // видимость — бит 1; в TIFF Photoshop ещё ставит бит 3 у каждой записи
+        info.push((if r.visible { 0 } else { 2 }) | if tiff { 0x08 } else { 0 });
+        info.push(0);
+        let mut extra = Vec::new();
+        match r.mask {
+            // прямоугольник, цвет за ним (видно), признаки, два байта выравнивания
+            Some(rect) => {
+                extra.extend(20u32.to_be_bytes());
+                for v in rect {
+                    extra.extend(v.to_be_bytes());
+                }
+                extra.extend([255, 0, 0, 0]);
+            }
+            None => extra.extend(0u32.to_be_bytes()),
+        }
+        extra.extend(0u32.to_be_bytes()); // диапазоны наложения
+        extra.extend(pascal(&r.name));
+        let units: Vec<u16> = r.name.encode_utf16().collect();
+        let mut luni = (units.len() as u32).to_be_bytes().to_vec();
+        for u in units {
+            luni.extend(u.to_be_bytes());
+        }
+        // Photoshop выравнивает `luni` до 4 байт, а не до 2, как прочие блоки.
+        while luni.len() % 4 != 0 {
+            luni.push(0);
+        }
+        extra.extend(block(b"luni", &luni));
+        if r.section != 0 {
+            let mut lsct = r.section.to_be_bytes().to_vec();
+            if r.section != 3 {
+                lsct.extend(b"8BIM");
+                lsct.extend(r.key);
+            }
+            extra.extend(block(b"lsct", &lsct));
+        }
+        info.extend((extra.len() as u32).to_be_bytes());
+        info.extend(extra);
+    }
+    for r in &recs {
+        for (_, data) in &r.channels {
+            info.extend(data);
+        }
+    }
+    info
 }
 
 /// Режимы SAI без пары в PSD: при обычном сохранении они подменяются ближайшими («Сияние» —
@@ -472,62 +543,8 @@ fn put_len(out: &mut Vec<u8>, n: usize, big: bool) {
 
 fn save_as(doc: &Document, layers: &[Layer], path: &Path, big: bool, deep: bool) -> Res<()> {
     let (w, h) = (doc.width as usize, doc.height as usize);
-    let mut recs = Vec::new();
-    records(layers, &mut recs, big, deep, (w, h));
-    // запись слоёв
-    let mut info = Vec::new();
-    info.extend((recs.len() as i16).to_be_bytes());
-    for r in &recs {
-        for v in r.rect {
-            info.extend(v.to_be_bytes());
-        }
-        info.extend((r.channels.len() as u16).to_be_bytes());
-        for (id, data) in &r.channels {
-            info.extend(id.to_be_bytes());
-            put_len(&mut info, data.len(), big);
-        }
-        info.extend(b"8BIM");
-        info.extend(r.key);
-        info.push(r.opacity);
-        info.push(r.clipping as u8);
-        info.push(if r.visible { 0 } else { 2 });
-        info.push(0);
-        let mut extra = Vec::new();
-        match r.mask {
-            // прямоугольник, цвет за ним (видно), признаки, два байта выравнивания
-            Some(rect) => {
-                extra.extend(20u32.to_be_bytes());
-                for v in rect {
-                    extra.extend(v.to_be_bytes());
-                }
-                extra.extend([255, 0, 0, 0]);
-            }
-            None => extra.extend(0u32.to_be_bytes()),
-        }
-        extra.extend(0u32.to_be_bytes()); // диапазоны наложения
-        extra.extend(pascal(&r.name));
-        let units: Vec<u16> = r.name.encode_utf16().collect();
-        let mut luni = (units.len() as u32).to_be_bytes().to_vec();
-        for u in units {
-            luni.extend(u.to_be_bytes());
-        }
-        extra.extend(block(b"luni", &luni));
-        if r.section != 0 {
-            let mut lsct = r.section.to_be_bytes().to_vec();
-            if r.section != 3 {
-                lsct.extend(b"8BIM");
-                lsct.extend(r.key);
-            }
-            extra.extend(block(b"lsct", &lsct));
-        }
-        info.extend((extra.len() as u32).to_be_bytes());
-        info.extend(extra);
-    }
-    for r in &recs {
-        for (_, data) in &r.channels {
-            info.extend(data);
-        }
-    }
+    // запись слоёв: раздел в PSD дополняется до чётной длины
+    let mut info = layer_info(layers, big, deep, (w, h), false);
     if info.len() % 2 != 0 {
         info.push(0);
     }
@@ -653,7 +670,9 @@ fn unpack(comp: u16, body: &[u8], counts: &[usize], rows: usize, row_bytes: usiz
     out.resize(need, 0);
     if comp == 3 {
         for row in out.chunks_mut(row_bytes.max(1)) {
-            if depth == 16 {
+            if depth == 32 {
+                unpredict32(row);
+            } else if depth == 16 {
                 let mut prev = 0u16;
                 for c in row.as_chunks_mut::<2>().0 {
                     prev = prev.wrapping_add(u16::from_be_bytes(*c));
@@ -671,10 +690,50 @@ fn unpack(comp: u16, body: &[u8], counts: &[usize], rows: usize, row_bytes: usiz
 
 /// Отсчёты канала, приведённые к 16 битам (0..=65535).
 fn samples(raw: &[u8], depth: u16) -> Vec<u16> {
-    if depth == 16 {
-        raw.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect()
-    } else {
-        raw.iter().map(|&v| v as u16 * 257).collect()
+    match depth {
+        16 => raw.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect(),
+        32 => raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = f32::from_be_bytes(*c);
+                if v.is_nan() || v <= 0.0 {
+                    0
+                } else if v >= 1.0 {
+                    65535
+                } else {
+                    (v * 65535.0).round() as u16
+                }
+            })
+            .collect(),
+        _ => raw.iter().map(|&v| v as u16 * 257).collect(),
+    }
+}
+
+/// Обратное предсказание 32-битного канала: строка хранится четырьмя байтовыми
+/// плоскостями (старший байт отсчёта первый), разность считается по всей строке.
+fn unpredict32(row: &mut [u8]) {
+    let w = row.len() / 4;
+    if w == 0 {
+        return;
+    }
+    let src = row.to_vec();
+    let p0 = &src[..w];
+    let p1 = &src[w..2 * w];
+    let p2 = &src[2 * w..3 * w];
+    let p3 = &src[3 * w..];
+    let sum = |p: &[u8]| p.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    let b1 = sum(p0);
+    let b2 = b1.wrapping_add(sum(p1));
+    let b3 = b2.wrapping_add(sum(p2));
+    let mut acc = [0u8, b1, b2, b3];
+    for i in 0..w {
+        acc[0] = acc[0].wrapping_add(p0[i]);
+        acc[1] = acc[1].wrapping_add(p1[i]);
+        acc[2] = acc[2].wrapping_add(p2[i]);
+        acc[3] = acc[3].wrapping_add(p3[i]);
+        row[i * 4..i * 4 + 4].copy_from_slice(&acc);
     }
 }
 
@@ -762,10 +821,17 @@ const MAX_SIDE_PSB: usize = 300_000;
 /// Во сколько раз данные канала могут развернуться при распаковке (Deflate — до ~1032:1).
 const EXPAND_MAX: usize = 1100;
 
-/// Открыть PSD или PSB: RGB или оттенки серого, 8 или 16 бит; слои, папки, маски слоя.
+/// Открыть PSD или PSB: RGB или оттенки серого, 8/16/32 бита; слои, папки, маски слоя.
+/// 32-битные отсчёты приводятся к 16 битам (GrazySAI хранит документы 8 и 16 бит).
 pub fn load(path: &Path) -> Res<Document> {
     let d = std::fs::read(path)?;
-    let mut r = Reader { d: &d, p: 0 };
+    load_bytes(&d)
+}
+
+/// Разобрать PSD или PSB из байтов. Так же читаются слои из TIFF: из его тега
+/// `ImageSourceData` собирается PSD без сведённой картинки (см. `tiff_layers`).
+pub fn load_bytes(d: &[u8]) -> Res<Document> {
+    let mut r = Reader { d, p: 0 };
     if r.take(4)? != b"8BPS" {
         return Err("не PSD".into());
     }
@@ -785,8 +851,8 @@ pub fn load(path: &Path) -> Res<Document> {
     if !(1..=max_side).contains(&w) || !(1..=max_side).contains(&h) {
         return Err(format!("PSD: неверный размер {w}×{h}").into());
     }
-    if !matches!(depth, 8 | 16) || !matches!(mode, 1 | 3) {
-        return Err(format!("PSD: поддерживаются RGB и оттенки серого по 8 и 16 бит (глубина {depth}, режим {mode})").into());
+    if !matches!(depth, 8 | 16 | 32) || !matches!(mode, 1 | 3) {
+        return Err(format!("PSD: поддерживаются RGB и оттенки серого по 8, 16 и 32 бита (глубина {depth}, режим {mode})").into());
     }
     let gray = mode == 1;
     // номера каналов цвета: у серого один канал на все три
@@ -794,7 +860,9 @@ pub fn load(path: &Path) -> Res<Document> {
     let n = r.u32()? as usize;
     r.take(n)?;
     let n = r.u32()? as usize;
-    let linear = linear_profile(r.take(n)?);
+    // 32 бита Photoshop хранит в линейном sRGB: приводим к sRGB для 16-битных слоёв.
+    let resources = r.take(n)?;
+    let linear = depth == 32 || linear_profile(resources);
     let lm_len = r.len(big)?;
     let lm_end = r.p + lm_len;
     let mut doc = Document::new(w as u32, h as u32);
@@ -1031,6 +1099,37 @@ mod tests {
         let z = miniz_oxide::deflate::compress_to_vec_zlib(&packed, 6);
         let got = samples(&unpack(3, &z, &[], 3, 10, 16).unwrap(), 16);
         assert_eq!(got, rows.concat());
+    }
+
+    #[test]
+    fn zip_with_prediction_32_bit() {
+        // 32 бита: строка — четыре байтовые плоскости (старший байт первым), разность по всей строке.
+        fn predict32(original: &[u8]) -> Vec<u8> {
+            let n = original.len() / 4;
+            let mut out = vec![0u8; original.len()];
+            let mut prev = [0u8; 4];
+            if let Some(l) = original.as_chunks::<4>().0.last() {
+                prev = [0, l[0], l[1], l[2]];
+            }
+            for i in 0..n {
+                let s = [original[i * 4], original[i * 4 + 1], original[i * 4 + 2], original[i * 4 + 3]];
+                out[i] = s[0].wrapping_sub(prev[0]);
+                out[n + i] = s[1].wrapping_sub(prev[1]);
+                out[2 * n + i] = s[2].wrapping_sub(prev[2]);
+                out[3 * n + i] = s[3].wrapping_sub(prev[3]);
+                prev = s;
+            }
+            out
+        }
+        let rows = [[0.1f32, 0.5, 0.9], [0.25, 0.75, 1.0]];
+        let original: Vec<u8> = rows.iter().flat_map(|row| row.iter().flat_map(|v| v.to_be_bytes())).collect();
+        let packed: Vec<u8> = rows.iter().flat_map(|row| {
+            let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_be_bytes()).collect();
+            predict32(&bytes)
+        }).collect();
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&packed, 6);
+        let got = samples(&unpack(3, &z, &[], 2, 12, 32).unwrap(), 32);
+        assert_eq!(got, samples(&original, 32));
     }
 
     #[test]

@@ -30,11 +30,17 @@ fn pick(light: Color32, dark: Color32) -> Color32 {
     if is_dark() { dark } else { light }
 }
 
-pub fn panel() -> Color32 { gray(240) }
+pub fn panel() -> Color32 { gray(248) }
 pub fn field() -> Color32 { gray(176) }
 pub fn border() -> Color32 { gray(160) }
-pub fn select_bg() -> Color32 { pick(Color32::from_rgb(220, 220, 250), Color32::from_rgb(58, 62, 108)) }
-pub fn select_edge() -> Color32 { pick(Color32::from_rgb(140, 140, 220), Color32::from_rgb(120, 128, 220)) }
+/// Обводка кнопок: 80 % чёрного (20 % белого).
+pub fn outline() -> Color32 { gray(51) }
+/// Единая высота всех контролов кисти (чуть ниже прежних 20 px).
+pub const CTRL_H: f32 = 16.0;
+/// Малый радиус скругления полей и выпадающих списков, как в SAI 2.
+pub const RADIUS: f32 = 2.0;
+pub fn select_bg() -> Color32 { pick(Color32::from_rgb(219, 219, 255), Color32::from_rgb(58, 62, 108)) }
+pub fn select_edge() -> Color32 { pick(Color32::from_rgb(128, 128, 255), Color32::from_rgb(120, 128, 220)) }
 pub fn header() -> Color32 { pick(Color32::from_rgb(160, 70, 30), Color32::from_rgb(232, 150, 100)) }
 pub fn ink() -> Color32 { gray(20) }
 pub fn dim() -> Color32 { pick(Color32::from_gray(160), Color32::from_gray(128)) }
@@ -49,18 +55,20 @@ pub fn apply_style(ctx: &egui::Context) {
     v.extreme_bg_color = gray(255);
     v.faint_bg_color = gray(232);
     v.selection.bg_fill = select_bg();
-    v.selection.stroke = Stroke::new(1.0_f32, select_edge());
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, gray(200));
+    v.selection.stroke = Stroke::new(1.0_f32, outline());
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, outline());
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, ink());
     v.widgets.inactive.bg_fill = gray(232);
-    v.widgets.inactive.weak_bg_fill = gray(232);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border());
+    v.widgets.inactive.weak_bg_fill = gray(255);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, outline());
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, ink());
     v.widgets.hovered.bg_fill = gray(222);
-    v.widgets.hovered.weak_bg_fill = gray(222);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, select_edge());
-    v.widgets.active.bg_fill = select_bg();
-    v.widgets.active.weak_bg_fill = select_bg();
+    v.widgets.hovered.weak_bg_fill = gray(255);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, outline());
+    v.widgets.active.bg_fill = gray(218);
+    v.widgets.active.weak_bg_fill = gray(218);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, outline());
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, outline());
     for w in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -68,26 +76,45 @@ pub fn apply_style(ctx: &egui::Context) {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.rounding = egui::Rounding::ZERO;
+        w.rounding = egui::Rounding::same(RADIUS);
     }
     v.window_rounding = egui::Rounding::ZERO;
     v.menu_rounding = egui::Rounding::ZERO;
     // без теней: стандартная тень egui (сдвиг 10×20, размытие 15) налезает на соседние панели
     v.window_shadow = egui::epaint::Shadow::NONE;
-    v.popup_shadow = egui::epaint::Shadow::NONE;
+    v.popup_shadow = egui::epaint::Shadow {
+        offset: Vec2::new(1.0, 1.0),
+        blur: 0.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(70),
+    };
+    // Меню в SAI 2 — тонкая рамка плюс мягкая тень, а не отдельная рамка внутри контента.
+    v.window_stroke = Stroke::new(1.0_f32, gray(130));
     // без плавных анимаций: панели и окна появляются сразу
     style.animation_time = 0.0;
     style.spacing.item_spacing = Vec2::new(4.0, 3.0);
-    style.spacing.button_padding = Vec2::new(4.0, 1.0);
-    style.spacing.interact_size = Vec2::new(18.0, 18.0);
+    // В выпадающих меню SAI 2 у кнопок остаётся 1,5 px воздуха по краям и между строками.
+    style.spacing.menu_margin = egui::Margin::same(1.5);
+    style.spacing.menu_spacing = 1.5;
+    style.spacing.button_padding = Vec2::new(4.0, 0.0);
+    style.spacing.interact_size = Vec2::new(CTRL_H, CTRL_H);
+    style.spacing.icon_width = CTRL_H;
+    style.spacing.icon_width_inner = 11.0;
     style.spacing.combo_height = 300.0;
-    // полоса прокрутки видна всегда, когда есть что прокручивать, а не только под мышью
-    style.spacing.scroll = egui::style::ScrollStyle::solid();
+    // Полосы прокрутки — тонкие всплывающие: в стыкуемых панелях спокойное состояние
+    // не должно рисовать широкую чёрную полосу поверх панели.
+    style.spacing.scroll = {
+        let mut s = egui::style::ScrollStyle::floating();
+        s.bar_width = 8.0;
+        s.floating_width = 3.0;
+        s.floating_allocated_width = 0.0;
+        s
+    };
     use egui::{FontId, TextStyle};
     style.text_styles = [
         (TextStyle::Heading, FontId::proportional(14.0)),
         (TextStyle::Body, FontId::proportional(12.0)),
-        (TextStyle::Button, FontId::proportional(12.0)),
+        (TextStyle::Button, FontId::proportional(11.0)),
         (TextStyle::Monospace, FontId::monospace(11.0)),
         (TextStyle::Small, FontId::proportional(10.0)),
     ]
@@ -113,7 +140,7 @@ pub fn bar(
     enabled: bool,
 ) -> Response {
     let (rect, mut response) = ui.allocate_exact_size(
-        Vec2::new(width, 16.0),
+        Vec2::new(width, CTRL_H),
         if enabled {
             Sense::click_and_drag()
         } else {
@@ -138,21 +165,24 @@ pub fn bar(
         }
     }
     let p = ui.painter();
-    p.rect_filled(rect, 0.0, gray(255));
+    p.rect_filled(rect, RADIUS, gray(255));
+    let inner = rect.shrink(2.0);
+    p.rect_filled(inner, 1.0, gray(248));
     let t = ((*value - min) / (max - min)).clamp(0.0, 1.0);
-    let fill = Rect::from_min_size(rect.min, Vec2::new(rect.width() * t, rect.height()));
+    let fill = Rect::from_min_size(inner.min, Vec2::new(inner.width() * t, inner.height()));
     p.rect_filled(
         fill,
-        0.0,
+        1.0,
         if enabled {
-            gray(205)
+            gray(192)
         } else {
             gray(235)
         },
     );
-    p.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, border()));
+    // SAI 2: плоское поле, без светлых/тёмных фасок; заливка отступает 2 px от рамки.
+    p.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, outline()));
     p.text(
-        rect.right_center() - Vec2::new(4.0, 0.0),
+        inner.right_center() - Vec2::new(4.0, 0.0),
         egui::Align2::RIGHT_CENTER,
         text,
         egui::FontId::proportional(12.0),
@@ -161,10 +191,203 @@ pub fn bar(
     response
 }
 
+/// Полоса размера кисти как в SAI 2: слева множитель (`×1.0`), справа значение,
+/// целиком серая, без отдельного ComboBox. Тянуть мышью/колесом.
+pub fn size_bar(
+    ui: &mut Ui,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    scale: &str,
+    text: String,
+    width: f32,
+) -> Response {
+    let (rect, mut response) = ui.allocate_exact_size(
+        Vec2::new(width, CTRL_H),
+        Sense::click_and_drag(),
+    );
+    if let Some(pos) = response.interact_pointer_pos() {
+        let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let new = min + t * (max - min);
+        if (new - *value).abs() > f32::EPSILON {
+            *value = new;
+            response.mark_changed();
+        }
+    }
+    if response.hovered() {
+        let scroll = ui.input(|i| i.raw_scroll_delta.y);
+        if scroll != 0.0 {
+            *value = (*value + scroll.signum() * (max - min) / 100.0).clamp(min, max);
+            response.mark_changed();
+        }
+    }
+    let p = ui.painter();
+    p.rect_filled(rect, RADIUS, gray(255));
+    let inner = rect.shrink(2.0);
+    p.rect_filled(inner, 1.0, if response.hovered() { gray(200) } else { gray(192) });
+    p.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, outline()));
+    p.text(
+        inner.left_center() + Vec2::new(6.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        scale,
+        egui::FontId::proportional(12.0),
+        ink(),
+    );
+    p.text(
+        inner.right_center() - Vec2::new(6.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        text,
+        egui::FontId::proportional(12.0),
+        ink(),
+    );
+    response
+}
+
+/// Флажок SAI 2: белая клетка с тонкой серой рамкой, а не серая кнопка темы.
+pub fn check(ui: &mut Ui, checked: &mut bool, text: &str) -> Response {
+    check_enabled(ui, true, checked, text)
+}
+
+pub fn check_enabled(ui: &mut Ui, enabled: bool, checked: &mut bool, text: &str) -> Response {
+    let box_sz = CTRL_H;
+    let gap = 4.0;
+    let text_w = text_w(ui.painter(), text, 12.0);
+    let (rect, mut response) = ui.allocate_exact_size(
+        Vec2::new(box_sz + gap + text_w, box_sz),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let box_rect = Rect::from_min_size(rect.min, Vec2::splat(box_sz));
+    let p = ui.painter();
+    p.rect_filled(box_rect, 0.0, gray(255));
+    p.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, outline()));
+    if *checked {
+        let s = Stroke::new(1.6_f32, if enabled { ink() } else { dim() });
+        p.line_segment(
+            [
+                box_rect.left_top() + Vec2::new(4.5, 10.0),
+                box_rect.left_top() + Vec2::new(8.5, 15.0),
+            ],
+            s,
+        );
+        p.line_segment(
+            [
+                box_rect.left_top() + Vec2::new(8.5, 15.0),
+                box_rect.right_top() + Vec2::new(-4.0, 4.5),
+            ],
+            s,
+        );
+    }
+    fit_text(
+        p,
+        egui::pos2(box_rect.right() + gap, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        text_w + 2.0,
+        12.0,
+        if enabled { ink() } else { dim() },
+    );
+    if enabled && response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    response
+}
+
+/// Числовое поле SAI 2: серый фон без фаски.
+pub fn num(ui: &mut Ui, enabled: bool, add: impl FnOnce(&mut Ui) -> Response) -> Response {
+    ui.scope(|ui| {
+        let visuals = &mut ui.style_mut().visuals.widgets;
+        visuals.inactive.bg_fill = gray(192);
+        visuals.inactive.weak_bg_fill = gray(192);
+        visuals.inactive.bg_stroke = Stroke::new(1.0_f32, outline());
+        visuals.hovered.bg_fill = gray(200);
+        visuals.hovered.weak_bg_fill = gray(200);
+        visuals.hovered.bg_stroke = Stroke::new(1.0_f32, outline());
+        visuals.active.bg_fill = gray(205);
+        visuals.active.weak_bg_fill = gray(205);
+        visuals.active.bg_stroke = Stroke::new(1.0_f32, outline());
+        ui.add_enabled_ui(enabled, add).inner
+    })
+    .inner
+}
+
+/// Поле с серой подписью-ячейкой слева и белым значением справа, как «强度» в SAI 2.
+pub fn labeled_num(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    width: f32,
+    enabled: bool,
+) -> Response {
+    let h = CTRL_H;
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+    let pad = 2.0;
+    let inner = outer.shrink(pad);
+    let label_w = ((width * 0.5).max(30.0) - pad * 2.0).max(24.0);
+    let label_rect = Rect::from_min_size(inner.min, Vec2::new(label_w, inner.height()));
+    let value_rect = Rect::from_min_max(
+        Pos2::new(label_rect.right(), inner.top()),
+        inner.max,
+    );
+
+    // Серая ячейка и поле значения отделены от внешней рамки на 2 px со всех сторон.
+    ui.painter().rect_filled(outer, RADIUS, gray(255));
+    ui.painter().rect_filled(label_rect, RADIUS, gray(192));
+
+    let response = ui
+        .scope(|ui| {
+            let visuals = &mut ui.style_mut().visuals.widgets;
+            visuals.inactive.weak_bg_fill = gray(255);
+            visuals.inactive.bg_fill = gray(255);
+            visuals.inactive.bg_stroke = Stroke::NONE;
+            visuals.hovered.weak_bg_fill = gray(255);
+            visuals.hovered.bg_fill = gray(255);
+            visuals.hovered.bg_stroke = Stroke::NONE;
+            visuals.active.weak_bg_fill = gray(255);
+            visuals.active.bg_fill = gray(255);
+            visuals.active.bg_stroke = Stroke::NONE;
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.put(
+                    value_rect,
+                    egui::DragValue::new(value).range(min..=max).speed(1.0),
+                )
+            })
+            .inner
+        })
+        .inner;
+
+    let p = ui.painter();
+    p.text(
+        label_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(12.0),
+        if enabled { ink() } else { dim() },
+    );
+    p.rect_stroke(outer, RADIUS, Stroke::new(1.0_f32, outline()));
+    p.line_segment(
+        [label_rect.right_top(), label_rect.right_bottom()],
+        Stroke::new(1.0_f32, outline()),
+    );
+    response
+}
+
 /// Ползунок навигатора как у SAI: сверху подпись слева и значение справа, под ними тонкая линия
 /// с треугольным бегунком. Щелчок и перетаскивание ставят значение, колесо — шаг в 1 %.
 pub fn nav_slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, text: String, width: f32) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click_and_drag());
+    nav_slider_height(ui, label, value, min, max, text, width, CTRL_H)
+}
+
+/// Высокий вариант для двухстрочной строки «подпись / линия» (масштаб бумаги):
+/// подпись и значение сверху, линия с треугольником ниже, без наложения на соседнюю строку.
+pub fn nav_slider_tall(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, text: String, width: f32) -> Response {
+    nav_slider_height(ui, label, value, min, max, text, width, 22.0)
+}
+
+fn nav_slider_height(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, text: String, width: f32, height: f32) -> Response {
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let track = egui::Rangef::new(rect.left() + 5.0, rect.right() - 5.0);
     if let Some(pos) = response.interact_pointer_pos() {
         let t = ((pos.x - track.min) / track.span()).clamp(0.0, 1.0);
@@ -183,28 +406,218 @@ pub fn nav_slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32,
     }
     let p = ui.painter();
     let ink = if ui.is_enabled() { ink() } else { dim() };
-    let top = rect.top() + 7.0;
+    let tall = height >= 20.0;
+    let top = rect.top() + if tall { 6.0 } else { 1.0 };
     let value_w = text_w(p, &text, 12.0) + 4.0;
     p.text(Pos2::new(rect.right() - 2.0, top), egui::Align2::RIGHT_CENTER, &text, egui::FontId::proportional(12.0), ink);
     fit_text(p, Pos2::new(rect.left() + 2.0, top), egui::Align2::LEFT_CENTER, label, rect.width() - value_w - 6.0, 12.0, ink);
-    let y = rect.top() + 18.0;
+    let y = rect.top() + if tall { 17.0 } else { 11.0 };
     p.line_segment([Pos2::new(track.min, y), Pos2::new(track.max, y)], Stroke::new(1.0_f32, gray(150)));
     p.line_segment([Pos2::new(track.min, y + 1.0), Pos2::new(track.max, y + 1.0)], Stroke::new(1.0_f32, gray(255)));
     let t = ((*value - min) / (max - min)).clamp(0.0, 1.0);
     let x = (track.min + t * track.span()).round() + 0.5;
-    let tri = vec![Pos2::new(x, y - 1.0), Pos2::new(x + 4.5, y + 6.0), Pos2::new(x - 4.5, y + 6.0)];
+    let tri = vec![Pos2::new(x, y - 1.0), Pos2::new(x + 4.5, y + 4.5), Pos2::new(x - 4.5, y + 4.5)];
     let fill = if response.dragged() || response.hovered() { gray(225) } else { gray(255) };
     p.add(egui::Shape::convex_polygon(tri, fill, Stroke::new(1.0_f32, ink)));
     response
+}
+
+/// Подпись слева, дорожка `nav_slider` — в правой колонке фиксированной ширины.
+pub fn row_nav(
+    ui: &mut Ui,
+    label: &str,
+    label_w: f32,
+    right_w: f32,
+    enabled: bool,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    text: String,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let right_edge = ui.max_rect().right() - 8.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(label_w, CTRL_H), Sense::hover());
+        fit_text(
+            ui.painter(),
+            egui::pos2(r.left() + 2.0, r.top() + 2.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            label_w - 6.0,
+            12.0,
+            if enabled { ink() } else { dim() },
+        );
+        let cr = Rect::from_min_size(
+            egui::pos2(right_edge - right_w, r.top()),
+            Vec2::new(right_w, CTRL_H),
+        );
+        let gap = (cr.left() - ui.cursor().left()).max(0.0);
+        if gap > 0.0 {
+            ui.add_space(gap);
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(cr), |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                if nav_slider(ui, "", value, min, max, text, right_w).changed() {
+                    changed = true;
+                }
+            });
+        });
+    });
+    changed
+}
+
+/// Высокая строка с подписью и `nav_slider_tall`: подпись не залезает на предыдущее поле.
+pub fn row_nav_tall(
+    ui: &mut Ui,
+    label: &str,
+    label_w: f32,
+    right_w: f32,
+    enabled: bool,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    text: String,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let right_edge = ui.max_rect().right() - 8.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(label_w, 22.0), Sense::hover());
+        fit_text(
+            ui.painter(),
+            egui::pos2(r.left() + 2.0, r.top() + 6.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            label_w - 6.0,
+            12.0,
+            if enabled { ink() } else { dim() },
+        );
+        let cr = Rect::from_min_size(
+            egui::pos2(right_edge - right_w, r.top()),
+            Vec2::new(right_w, 22.0),
+        );
+        let gap = (cr.left() - ui.cursor().left()).max(0.0);
+        if gap > 0.0 {
+            ui.add_space(gap);
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(cr), |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                if nav_slider_tall(ui, "", value, min, max, text, right_w).changed() {
+                    changed = true;
+                }
+            });
+        });
+    });
+    changed
 }
 
 /// Подпись слева и элемент справа в одну строку фиксированной ширины. Слишком длинная подпись
 /// (перевод) ужимается, а не наезжает на элемент.
 pub fn row(ui: &mut Ui, label: &str, label_w: f32, enabled: bool, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(Vec2::new(label_w, 16.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(Vec2::new(label_w, CTRL_H), Sense::hover());
         fit_text(ui.painter(), r.left_center(), egui::Align2::LEFT_CENTER, label, label_w - 3.0, 12.0, if enabled { ink() } else { dim() });
         ui.add_enabled_ui(enabled, add);
+    });
+}
+
+/// Строка с фиксированной сеткой: подпись и переключатель слева, значение справа.
+/// Правый контрол всегда одной ширины `right_w` и прижат к правому краю панели
+/// (с общим отступом 8 px), поэтому ширина полос/полей не зависит от содержимого строки.
+pub fn row_two(
+    ui: &mut Ui,
+    label: &str,
+    label_w: f32,
+    side_w: f32,
+    right_w: f32,
+    enabled: bool,
+    side: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let right_edge = ui.max_rect().right() - 8.0;
+        let label_advance = (text_w(ui.painter(), label, 12.0) + 8.0)
+            .min(label_w)
+            .max(0.0);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(label_advance, CTRL_H), Sense::hover());
+        let color = if enabled { ink() } else { dim() };
+        fit_text(ui.painter(), r.left_center(), egui::Align2::LEFT_CENTER, label, label_w - 3.0, 12.0, color);
+        let control_rect = Rect::from_min_size(
+            egui::pos2(right_edge - right_w, r.top()),
+            Vec2::new(right_w, CTRL_H),
+        );
+        // Боковой переключатель/поле стоит вплотную слева от правого контрола,
+        // а не сразу после подписи. Так «p», «×1» и «随笔画» не отрываются от
+        // полосы/поля и занимают одно и то же место во всех строках.
+        let side_right = control_rect.left() - 2.0;
+        let side_rect = Rect::from_min_max(
+            egui::pos2(side_right - side_w.max(0.0), r.top()),
+            egui::pos2(side_right, r.bottom()),
+        );
+        if side_w > 0.0 {
+            let gap = (side_rect.left() - ui.cursor().left()).max(0.0);
+            if gap > 0.0 {
+                ui.add_space(gap);
+            }
+            ui.scope_builder(egui::UiBuilder::new().max_rect(side_rect), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                // Без лишней вложенной scope при включённом контроле: иначе `p`
+                // съезжает вниз на величину межстрочного зазора.
+                if enabled {
+                    side(ui);
+                } else {
+                    ui.add_enabled_ui(false, side);
+                }
+            });
+        }
+        // `scope_builder` starts at the current cursor, not at `max_rect.min`, so move
+        // the cursor to the common right-column edge explicitly.
+        let gap = (control_rect.left() - ui.cursor().left()).max(0.0);
+        if gap > 0.0 {
+            ui.add_space(gap);
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(control_rect), |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+            if enabled {
+                right(ui);
+            } else {
+                ui.add_enabled_ui(false, right);
+            }
+        });
+    });
+}
+
+/// Строка с фиксированной сеткой, где слева находится произвольный контрол
+/// (например, выбор формы), а справа — значение. Оба края заданы одной сеткой.
+pub fn row_split(
+    ui: &mut Ui,
+    left_w: f32,
+    right_w: f32,
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let right_edge = ui.max_rect().right() - 8.0;
+        let (lr, _) = ui.allocate_exact_size(Vec2::new(left_w, CTRL_H), Sense::hover());
+        let rr = Rect::from_min_size(
+            egui::pos2(right_edge - right_w, lr.top()),
+            Vec2::new(right_w, CTRL_H),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(lr), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            left(ui);
+        });
+        let gap = (rr.left() - ui.cursor().left()).max(0.0);
+        if gap > 0.0 {
+            ui.add_space(gap);
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rr), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            right(ui);
+        });
     });
 }
 
@@ -238,8 +651,17 @@ pub fn fit_text(p: &Painter, pos: egui::Pos2, align: egui::Align2, text: &str, m
 
 /// Сворачиваемый раздел «▸ Текстура»: возвращает, открыт ли он.
 pub fn section(ui: &mut Ui, id: &str, title: &str) -> bool {
+    section_with_default(ui, id, title, false)
+}
+
+/// Раздел, открытый при первом показе (как «特殊效果» в SAI 2).
+pub fn section_open(ui: &mut Ui, id: &str, title: &str) -> bool {
+    section_with_default(ui, id, title, true)
+}
+
+fn section_with_default(ui: &mut Ui, id: &str, title: &str, default_open: bool) -> bool {
     let id = ui.make_persistent_id(id);
-    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, false));
+    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, default_open));
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::click());
     if response.clicked() {
@@ -299,15 +721,8 @@ pub fn section_row_open(ui: &mut Ui, id: &str, default_open: bool, add: impl FnO
     let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, default_open));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(16.0, 20.0), Sense::click());
-        // кликабельная стрелка раздела — с собственной серой подложкой;
-        // в тёмной теме подложка светлее панели, чтобы стрелку было видно
-        let arrow_bg = if is_dark() {
-            Color32::from_gray(if response.hovered() { 124 } else { 104 })
-        } else {
-            gray(if response.hovered() { 200 } else { 214 })
-        };
-        ui.painter().rect_filled(rect.shrink2(Vec2::new(1.0, 2.0)), 2.0, arrow_bg);
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(CTRL_H, CTRL_H), Sense::click());
+        // в SAI 2 у стрелки раздела нет плашки: треугольник лежит прямо на панели
         if response.clicked() {
             open = !open;
             ui.data_mut(|d| d.insert_persisted(id, open));
@@ -324,27 +739,50 @@ pub fn section_row_open(ui: &mut Ui, id: &str, default_open: bool, add: impl FnO
     open
 }
 
-/// Серая подложка под стрелкой выпадающего списка (как в SAI 2), без разделительной
-/// вертикальной линии. В тёмной теме подложка светлее панели.
+/// Серая подложка под стрелкой выпадающего списка (как в SAI 2): плоская кнопка
+/// с тонкой рамкой и разделительной линией слева. В тёмной теме подложка светлее панели.
+/// Пустой значок у ComboBox: стрелку рисует `combo_arrow_plate`, иначе
+/// штатный тёмный треугольник остаётся слева под нашей кнопкой и «обрезает» её.
+pub fn no_combo_icon(
+    _ui: &Ui,
+    _rect: Rect,
+    _visuals: &egui::style::WidgetVisuals,
+    _is_open: bool,
+    _above_or_below: egui::AboveOrBelow,
+) {
+}
+
 pub fn combo_arrow_plate(ui: &mut Ui, rect: Rect) {
+    // Кнопка-стрелка sits inside the field with 2 px air on every visible side.
+    let pad = 2.0;
+    let side = (rect.height() - pad * 2.0).max(10.0);
     let plate = Rect::from_min_size(
-        Pos2::new(rect.right() - 26.0, rect.top() + 1.0),
-        Vec2::new(24.0, rect.height() - 2.0),
+        Pos2::new(rect.right() - pad - side, rect.top() + pad),
+        Vec2::splat(side),
     );
     let bg = if is_dark() {
         Color32::from_gray(if ui.rect_contains_pointer(rect) { 124 } else { 104 })
     } else {
-        gray(if ui.rect_contains_pointer(rect) { 200 } else { 214 })
+        gray(if ui.rect_contains_pointer(rect) { 142 } else { 150 })
     };
     let p = ui.painter();
-    p.rect_filled(plate, 2.0, bg);
+    p.rect_filled(plate, RADIUS, bg);
+    p.rect_stroke(plate, RADIUS, Stroke::new(1.0_f32, outline()));
+    p.line_segment(
+        [plate.left_top(), plate.left_bottom()],
+        Stroke::new(1.0_f32, outline()),
+    );
     let c = plate.center();
     let tri = vec![
         c + Vec2::new(-4.0, -2.5),
         c + Vec2::new(4.0, -2.5),
         c + Vec2::new(0.0, 3.0),
     ];
-    p.add(Shape::convex_polygon(tri, ink(), Stroke::NONE));
+    p.add(Shape::convex_polygon(
+        tri,
+        if is_dark() { ink() } else { gray(248) },
+        Stroke::NONE,
+    ));
 }
 
 /// Кнопка-значок: рамка, сиреневый фон у выбранной, рисунок — замыканием.
@@ -356,6 +794,59 @@ pub fn icon_button(
     tip: &str,
     draw: impl FnOnce(&Painter, Rect, Color32),
 ) -> Response {
+    icon_button_impl(ui, size, selected, enabled, tip, false, draw)
+}
+
+/// Кнопка навигатора: стандартная тёмная плашка SAI 2 и белый значок.
+pub fn icon_button_dark(
+    ui: &mut Ui,
+    size: Vec2,
+    selected: bool,
+    enabled: bool,
+    tip: &str,
+    draw: impl FnOnce(&Painter, Rect, Color32),
+) -> Response {
+    icon_button_impl(ui, size, selected, enabled, tip, true, draw)
+}
+
+/// Кнопка-иконка без постоянной рамки/квадрата: как панель инструментов слоёв в SAI 2.
+/// Подсветка появляется только под курсором, фон и рамка не рисуются.
+pub fn icon_button_flat(
+    ui: &mut Ui,
+    size: Vec2,
+    selected: bool,
+    enabled: bool,
+    tip: &str,
+    draw: impl FnOnce(&Painter, Rect, Color32),
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(
+        size,
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let p = ui.painter();
+    if enabled && response.hovered() {
+        p.rect_filled(rect, RADIUS, gray(235));
+    }
+    let color = if !enabled {
+        dim()
+    } else if selected {
+        select_edge()
+    } else {
+        ink()
+    };
+    draw(p, rect.shrink(2.0), color);
+    response.on_hover_text(tip)
+}
+
+fn icon_button_impl(
+    ui: &mut Ui,
+    size: Vec2,
+    selected: bool,
+    enabled: bool,
+    tip: &str,
+    dark: bool,
+    draw: impl FnOnce(&Painter, Rect, Color32),
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(
         size,
         if enabled {
@@ -365,12 +856,74 @@ pub fn icon_button(
         },
     );
     let p = ui.painter();
-    if selected {
-        p.rect_filled(rect, 0.0, select_bg());
-        p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, select_edge()));
+    let (bg, edge) = if selected {
+        (select_bg(), select_edge())
+    } else if dark {
+        if enabled && response.hovered() {
+            (gray(138), gray(90))
+        } else {
+            (gray(150), gray(100))
+        }
     } else if enabled && response.hovered() {
-        p.rect_filled(rect, 0.0, gray(225));
-    }
+        (gray(232), gray(170))
+    } else {
+        (gray(240), gray(185))
+    };
+    p.rect_filled(rect, 0.0, bg);
+    p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, edge));
+    let color = if dark && !selected {
+        gray(255)
+    } else if enabled {
+        ink()
+    } else {
+        dim()
+    };
+    draw(p, rect.shrink(2.0), color);
+    response.on_hover_text(tip)
+}
+
+/// Вкладка группы инструментов: прямоугольная плашка во всю ширину сетки,
+/// выбранная — как в SAI 2 (лавандовая заливка и сиреневая рамка).
+pub fn tab_button(ui: &mut Ui, text: &str, selected: bool, width: f32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width.max(1.0), CTRL_H),
+        Sense::click(),
+    );
+    let p = ui.painter();
+    let (bg, edge) = if selected {
+        (select_bg(), select_edge())
+    } else if response.hovered() {
+        (gray(236), gray(170))
+    } else {
+        (panel(), gray(185))
+    };
+    p.rect_filled(rect, 0.0, bg);
+    p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, edge));
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(12.0),
+        ink(),
+    );
+    response
+}
+
+/// Маленький квадратный переключатель (`p`) с постоянной рамкой 80 % чёрного.
+pub fn toggle_box(
+    ui: &mut Ui,
+    selected: bool,
+    enabled: bool,
+    tip: &str,
+    draw: impl FnOnce(&Painter, Rect, Color32),
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(CTRL_H, CTRL_H),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let p = ui.painter();
+    p.rect_filled(rect, RADIUS, if selected { gray(218) } else { gray(255) });
+    p.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, outline()));
     draw(p, rect.shrink(2.0), if enabled { ink() } else { dim() });
     response.on_hover_text(tip)
 }
@@ -391,12 +944,15 @@ pub fn quick_button(
         if enabled { Sense::click() } else { Sense::hover() },
     );
     let p = ui.painter();
-    if selected {
-        p.rect_filled(rect, 0.0, select_bg());
-        p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, select_edge()));
+    let (bg, edge) = if selected {
+        (select_bg(), select_edge())
     } else if enabled && response.hovered() {
-        p.rect_filled(rect, 0.0, gray(226));
-    }
+        (gray(232), gray(170))
+    } else {
+        (gray(240), gray(185))
+    };
+    p.rect_filled(rect, 0.0, bg);
+    p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, edge));
     draw(p, rect.shrink(2.0), if enabled { ink() } else { dim() });
     response.on_hover_text(tip)
 }
@@ -1000,8 +1556,10 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
             );
         }
         "p" => {
+            // Descender у строчной `p` визуально уводит букву вниз: поднимаем её
+            // на полпикселя, чтобы центр значка совпал с центром квадрата.
             p.text(
-                ctr,
+                ctr + Vec2::new(0.0, -0.8),
                 egui::Align2::CENTER_CENTER,
                 "p",
                 egui::FontId::proportional(r.height() * 0.9),
@@ -1767,3 +2325,4 @@ mod slider_tests {
         assert_eq!((sliders_from_hsv(1, s, v).1 * 100.0).round() as i32, 49);
     }
 }
+

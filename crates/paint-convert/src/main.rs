@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
-/// Во что переводятся рисунки (со слоями — первые четыре) и модели.
+/// Во что переводятся рисунки (со слоями — sai2, sssp, psd, psb, ora и tiff) и модели.
 const PICTURE_OUT: [&str; 12] = ["sai2", "sssp", "psd", "psb", "ora", "png", "jpg", "webp", "tiff", "bmp", "tga", "qoi"];
 const MODEL_OUT: [&str; 2] = ["glb", "obj"];
 
@@ -330,7 +330,7 @@ impl eframe::App for App {
                 if ui.add_enabled(!busy && !self.items.is_empty(), go).clicked() {
                     self.start();
                 }
-                ui.weak(tr("Со слоями: SAI 2, PSD, PSB, OpenRaster; остальные картинки — сведённым рисунком."));
+                ui.weak(tr("Со слоями: SAI 2, C3, PSD, PSB, OpenRaster, TIFF; остальные картинки — сведённым рисунком."));
             });
             ui.add_space(4.0);
         });

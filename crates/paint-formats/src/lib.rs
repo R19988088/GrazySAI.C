@@ -25,3 +25,4 @@ pub mod sai2_vector;
 pub mod watermark;
 pub mod sai2_write;
 pub mod sssp;
+pub mod tiff_layers;

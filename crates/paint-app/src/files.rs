@@ -122,7 +122,7 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
                 ("Photoshop (.psd)".to_string(), vec!["psd"]),
                 ("Photoshop PSB (.psb)".to_string(), vec!["psb"]),
                 ("OpenRaster (.ora)".to_string(), vec!["ora"]),
-                (tr("TIFF, сведённый (.tif)").to_string(), vec!["tif", "tiff"]),
+                (tr("TIFF со слоями (.tif)").to_string(), vec!["tif", "tiff"]),
             ],
         ),
         Ask::Export(ext) => (

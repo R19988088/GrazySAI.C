@@ -2420,6 +2420,7 @@ dependencies = [
  "resvg",
  "rusqlite",
  "serde_json",
+ "tiff 0.9.1",
  "ttf-parser",
  "zip",
 ]

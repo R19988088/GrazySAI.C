@@ -424,6 +424,14 @@ fn formats(d: &Path) -> Res {
         return Err("psd 16 бит: прочитано не то".into());
     }
     done.push("psd16");
+    // многослойный TIFF: слои Photoshop в тегах, как в .psd
+    let p = d.join("рисунок-слои.tif");
+    paint_formats::convert::save(&doc, &p, paint_formats::psd::SaveOptions::default())?;
+    let back = paint_formats::convert::load(&p)?.0;
+    if back.layers.len() != 2 || !close(&back.flatten(), &want, 2) {
+        return Err("tiff со слоями: прочитано не то, что записано".into());
+    }
+    done.push("tiff");
     // сведённая картинка; JPEG — с потерями
     for ext in ["png", "bmp", "tga", "tiff", "webp", "qoi", "jpg"] {
         let p = d.join(format!("картинка.{ext}"));
