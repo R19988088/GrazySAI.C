@@ -2412,6 +2412,7 @@ dependencies = [
  "lz4_flex",
  "png 0.17.16",
  "tiff 0.9.1",
+ "windows-sys 0.61.2",
  "zune-core 0.4.12",
  "zune-jpeg 0.4.21",
 ]

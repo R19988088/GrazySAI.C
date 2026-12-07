@@ -13,5 +13,8 @@ tiff = "0.9"
 zune-core = "0.4"
 zune-jpeg = "0.4"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+
 [lints]
 workspace = true

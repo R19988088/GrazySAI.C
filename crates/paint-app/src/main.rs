@@ -14412,7 +14412,7 @@ impl PaintApp {
             });
             head(ui, tr("Память и восстановление"));
             ui.horizontal(|ui| {
-                ui.label(tr("Память истории до переноса на диск, МБ:"));
+                ui.label(tr("Память истории, МБ (верхний предел; при нехватке свободной RAM снижается):"));
                 ui.add(egui::DragValue::new(&mut o.history_mb).range(64..=65536).speed(16));
             });
             ui.horizontal(|ui| {

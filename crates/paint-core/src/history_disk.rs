@@ -1,10 +1,6 @@
-//! История отмены на диске: старые шаги с плитками уходят во временные файлы, чтобы на очень
-//! больших холстах держать все 100 шагов (как в SAI, который пишет историю на диск).
-//!
-//! Файл на шаг — подряд плитки 64×64 по 8 байт на точку (u16 LE ×4). Папка —
-//! `<временная>/GrazySAI-history/<номер процесса>`; файл удаляется вместе с шагом, папки прошлых
-//! запусков старше суток убираются при первой выгрузке. `PAINT_HISTORY_RAM` — сколько байт
-//! истории держать в памяти (по умолчанию 1 ГБ).
+//! История отмены на диске: старый путь для очень больших холстов (формат временных файлов).
+//! Текущий интерактивный путь — [`crate::history_pack`]: история живёт в памяти, сжимается
+//! LZ4 и при переполнении отпускает самые старые шаги; на диск она больше не пишется.
 
 use crate::pixel::Px;
 use crate::tile::{Key, Tile, TILE_LEN};
@@ -12,14 +8,57 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Сколько памяти держит история, прежде чем выгружать на диск.
+/// Сколько памяти держит история. Верхний предел задаёт настройка, но при нехватке
+/// свободной физической памяти бюджет автоматически снижается: иначе Windows начнёт
+/// выгружать историю в pagefile, и мы вернёмся к тем же дисковым рывкам.
 pub fn ram_budget() -> usize {
-    std::env::var("PAINT_HISTORY_RAM").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| RAM_BUDGET.load(Ordering::Relaxed))
+    if let Some(v) = std::env::var("PAINT_HISTORY_RAM").ok().and_then(|v| v.parse().ok()) {
+        return v;
+    }
+    let configured = RAM_BUDGET.load(Ordering::Relaxed);
+    #[cfg(windows)]
+    if let Some((total, avail_phys, avail_commit)) = system_memory() {
+        return adaptive_from(configured, total, avail_phys, avail_commit);
+    }
+    configured
 }
 
 static RAM_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 30);
 
-/// Сколько памяти держит история до переноса шагов на диск (окно «Настройки»).
+/// Разумный бюджет истории: не больше заданного пользователем, не больше половины
+/// свободной памяти после резерва на приложение. `avail_commit` (физическая + pagefile)
+/// только ограничивает сверху: расширять историю за счёт pagefile нельзя — это снова диск.
+fn adaptive_from(configured: usize, total_phys: usize, avail_phys: usize, avail_commit: usize) -> usize {
+    if configured == 0 {
+        return 0;
+    }
+    if total_phys == 0 {
+        return configured;
+    }
+    // Восьмую часть физической памяти (не меньше 1 ГБ) оставляем приложению, кэшам и системе.
+    let reserve = (total_phys / 8).max(1 << 30);
+    let commit = if avail_commit == 0 { avail_phys } else { avail_commit.min(avail_phys) };
+    let room = commit.saturating_sub(reserve);
+    configured.min((room / 2).max(64 << 20))
+}
+
+/// Свободная физическая память и доступный commit-лимит Windows.
+#[cfg(windows)]
+fn system_memory() -> Option<(usize, usize, usize)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    Some((
+        usize::try_from(status.ullTotalPhys).ok()?,
+        usize::try_from(status.ullAvailPhys).ok()?,
+        usize::try_from(status.ullAvailPageFile).ok()?,
+    ))
+}
+
+/// Верхний предел памяти истории из окна «Настройки» (может быть снижен по свободной RAM).
 pub fn set_ram_budget(bytes: usize) {
     RAM_BUDGET.store(bytes.max(64 << 20), Ordering::Relaxed);
 }
@@ -120,4 +159,22 @@ pub fn load(s: &Spill) -> Option<Vec<(Key, Option<Tile<Px>>)>> {
 /// Убрать папку истории этого запуска (при выходе из программы).
 pub fn cleanup() {
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("GrazySAI-history").join(std::process::id().to_string()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adaptive_from;
+
+    #[test]
+    fn adaptive_history_budget_leaves_room_for_the_app() {
+        let total = 32usize << 30;
+        let configured = 4usize << 30;
+        // 12 ГБ свободно, 4 ГБ резерва: истории достаётся половина остатка.
+        assert_eq!(adaptive_from(configured, total, 12 << 30, 40 << 30), 4 << 30);
+        // Мало свободной памяти: бюджет падает до минимума, а не лезет в pagefile.
+        assert_eq!(adaptive_from(configured, total, 1 << 30, 40 << 30), 64 << 20);
+        // Пользовательский предел всегда сверху.
+        assert_eq!(adaptive_from(1 << 30, total, 12 << 30, 40 << 30), 1 << 30);
+        assert_eq!(adaptive_from(0, total, 12 << 30, 40 << 30), 0);
+    }
 }
