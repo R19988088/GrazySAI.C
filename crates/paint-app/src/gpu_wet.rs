@@ -1,7 +1,7 @@
 //! «Влажный край» (湿边) на видеокарте: композитный проход C3 V1 (watercolor) по плиткам
 //! незавершённого штриха смешивающей кисти — для показа в реальном времени, пока перо ещё
 //! не поднято. Формулы — тот же `wetedge.rs`/`layer::wet_preview_tile`, перенесённые в WGSL
-//! один в один.
+//! один в один: край распознаётся по четырём соседям на `d = 3 + 2 × (ширина × 0,7)`.
 //!
 //! Работа идёт без ожидания: кадр отправляет плитки в вычислительный проход, а готовый
 //! результат забирается следующим кадром (`take`). Так чтение с видеокарты не держит кадр;
@@ -9,16 +9,19 @@
 
 use eframe::wgpu;
 use paint_core::pixel::Px;
-use paint_core::tile::{Key, Tile, TILE_LEN};
+use paint_core::tile::{Key, Tile, TILE, TILE_LEN};
 use paint_core::wetedge::WetEdge;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
-/// Вход одной плитки: краска мазка (как в слое), слой до мазка, покрытие силуэта, выделение.
+/// Вход одной плитки: краска мазка (как в слое), слой до мазка, покрытие с запасом
+/// `TILE + 2r` (четыре соседа C3 V1), выделение.
 pub struct Job {
     pub key: Key,
     pub pigment: Tile<Px>,
     pub base: Option<Tile<Px>>,
-    pub cov: Tile<u16>,
+    /// Окно покрытия `(TILE + 2r)²`: соседние плитки входят в него, поэтому шов не даёт
+    /// ложного края. Середина — центр плитки.
+    pub cov: Vec<u16>,
     pub sel: Option<Tile<u16>>,
 }
 
@@ -36,80 +39,25 @@ struct P { a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<u32> };
 @group(0) @binding(0) var<storage, read> inp: array<u32>;
 @group(0) @binding(1) var<storage, read_write> out: array<u32>;
 @group(0) @binding(2) var<uniform> p: P;
+// Окно покрытия каждой плитки: side² значений, подряд по плиткам.
+@group(0) @binding(3) var<storage, read> halo: array<u32>;
 
 const ONE: f32 = 32768.0;
+const TILE: i32 = 64;
+const TILE_LEN: i32 = 4096;
 
-fn smoothstep01(e0: f32, e1: f32, x: f32) -> f32 {
-    if (abs(e1 - e0) < 1e-9) { if (x < e0) { return 0.0; } return 1.0; }
-    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-fn continuous01(v: f32) -> f32 {
-    if (v <= 0.75) { return v; }
-    return 1.0 - 0.25 / (1.0 + 4.0 * (v - 0.75));
-}
-fn strength01(s0: f32) -> f32 {
-    let s = clamp(s0, 0.0, 2.8);
-    let gate = smoothstep01(0.3, 0.7, s);
-    return continuous01(s * (0.6 + 0.4 * gate));
-}
-fn width01(w: f32) -> f32 { return continuous01(clamp(w, 0.0, 5.0)); }
-fn lift_max(w: f32) -> f32 { let t = width01(w); return 0.40 + (0.70 - 0.40) * t; }
-fn color_mask(a0: f32, w: f32) -> f32 {
-    let a = clamp(a0, 0.0, 1.0);
-    let t = width01(w);
-    let hi = 0.04 + (0.12 - 0.04) * t;
-    let lo = 0.45 + (0.72 - 0.45) * t;
-    let hi2 = 0.78 + (0.96 - 0.78) * t;
-    return clamp(smoothstep01(0.008, hi, a) * (1.0 - smoothstep01(lo, hi2, a)), 0.0, 1.0);
-}
-fn softness_mask(a0: f32, w: f32) -> f32 {
-    let a = clamp(a0, 0.0, 1.0);
-    let t = width01(w);
-    let hi = 0.03 + (0.10 - 0.03) * t;
-    let lo = 0.24 + (0.42 - 0.24) * t;
-    let hi2 = 0.42 + (0.68 - 0.42) * t;
-    return clamp(smoothstep01(0.008, hi, a) * (1.0 - smoothstep01(lo, hi2, a)), 0.0, 1.0);
-}
-fn rgb_to_hsl(rgb: vec3<f32>) -> vec3<f32> {
-    let maxc = max(rgb.r, max(rgb.g, rgb.b));
-    let minc = min(rgb.r, min(rgb.g, rgb.b));
-    let l = (maxc + minc) * 0.5;
-    let d = maxc - minc;
-    if (abs(d) < 1e-6) { return vec3<f32>(0.0, 0.0, l); }
-    var s = d / (maxc + minc);
-    if (l > 0.5) { s = d / (2.0 - maxc - minc); }
-    var h = 0.0;
-    if (maxc == rgb.r) {
-        h = (rgb.g - rgb.b) / d;
-        if (rgb.g < rgb.b) { h = h + 6.0; }
-    } else if (maxc == rgb.g) {
-        h = (rgb.b - rgb.r) / d + 2.0;
-    } else {
-        h = (rgb.r - rgb.g) / d + 4.0;
+// ProCraft `pooled_over` (blend.wgsl): 1 - |sin(4,5c)/(4,5c)| поверх c.
+fn pooled_over(c: f32) -> f32 {
+    let cc = max(c, 0.0);
+    let x = 4.5 * cc;
+    if (x < 0.5) {
+        let x2 = x * x;
+        return 4.5 * x * (1.0 / 6.0 - x2 / 120.0 + x2 * x2 / 5040.0);
     }
-    return vec3<f32>(clamp(h / 6.0, 0.0, 1.0), clamp(s, 0.0, 1.0), clamp(l, 0.0, 1.0));
+    return (1.0 - abs(sin(x) / x)) / max(cc, 1e-6);
 }
-fn hue_channel(p0: f32, q: f32, t0: f32) -> f32 {
-    var t = t0 - floor(t0);
-    if (t < 1.0 / 6.0) { return p0 + (q - p0) * 6.0 * t; }
-    if (t < 0.5) { return q; }
-    if (t < 2.0 / 3.0) { return p0 + (q - p0) * (2.0 / 3.0 - t) * 6.0; }
-    return p0;
-}
-fn hsl_to_rgb(hsl: vec3<f32>) -> vec3<f32> {
-    let h = hsl.x - floor(hsl.x);
-    let s = clamp(hsl.y, 0.0, 1.0);
-    let l = clamp(hsl.z, 0.0, 1.0);
-    if (s <= 1e-6) { return vec3<f32>(l, l, l); }
-    var q = l + s - l * s;
-    if (l < 0.5) { q = l * (1.0 + s); }
-    let p2 = 2.0 * l - q;
-    return vec3<f32>(
-        clamp(hue_channel(p2, q, h + 1.0 / 3.0), 0.0, 1.0),
-        clamp(hue_channel(p2, q, h), 0.0, 1.0),
-        clamp(hue_channel(p2, q, h - 1.0 / 3.0), 0.0, 1.0));
-}
+
+
 
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -125,47 +73,37 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         f32(inp[o + 3u] & 65535u), f32(inp[o + 3u] >> 16u)) / ONE;
     let cov = f32(inp[o + 4u]) / ONE;
     let sel = inp[o + 5u];
-    let flags = inp[o + 6u];
     // по умолчанию — краска как есть
     out[i * 2u] = inp[o];
     out[i * 2u + 1u] = inp[o + 1u];
     if (sel == 0u) { return; }
     let a = cov;
-    if (a <= 0.0005 || a >= 0.999) { return; }
+    if (a <= 0.0001) { return; }
     if (pig.a <= 0.0) { return; }
+    // ProCraft `stroke_pixel`: четыре соседа на фиксированных d = 3
+    let r = i32(p.d.w);
+    let side = i32(p.d.z);
+    let j = i32(i / u32(TILE_LEN));
+    let lx = i32(i % u32(TILE));
+    let ly = i32((i / u32(TILE)) % u32(TILE));
+    let px = lx + r;
+    let py = ly + r;
+    let off = j * side * side;
+    let around = 0.25 * (
+        f32(halo[off + py * side + px + r]) + f32(halo[off + py * side + px - r]) +
+        f32(halo[off + (py + r) * side + px]) + f32(halo[off + (py - r) * side + px])) / ONE;
+    let edge = clamp((a - around) * 2.0, 0.0, 1.0);
     let paint = pig.rgb / pig.a;
-    var base_rgb = vec3<f32>(0.0);
-    var base_a = 0.0;
-    if ((flags & 1u) != 0u && base.a > 1e-5) {
-        base_rgb = base.rgb / base.a;
-        base_a = base.a;
-    }
-    let strength = strength01(p.a.y * 1.4);
-    let width = p.a.x * 0.7;
-    let edge = color_mask(a, width);
-    let soft = softness_mask(a, width);
-    let lift = strength * lift_max(width) * edge;
-    let wet = 1.0 - pow(1.0 - a, 1.0 + 3.0 * lift);
-    let transparency = clamp(p.a.z * soft * 0.75, 0.0, 1.0);
-    let filtered = clamp(wet * (1.0 - transparency), 0.0, 1.0);
-    var out_a = max(a, filtered);
-    if (p.d.x != 0u) { out_a = filtered; }
+    // ProCraft-пул внутри + возврат плотности на распознанной кромке (полоса шириной d)
+    let wet01 = clamp(p.a.y, 0.0, 1.0);
+    let pool_base = a * ((1.0 - wet01) + wet01 * pooled_over(a));
+    let rim = min(a * (1.0 + 0.6 * wet01), 1.0);
+    let out_a = min(pool_base + edge * (rim - pool_base), 1.0);
+    // как процессорный проход: без изменения альфы и без края пиксель остаётся прежним
     if (abs(out_a - a) < 0.002 && edge < 0.002) { return; }
-    var tinted = paint;
-    // цвет края считается по цвету слоя под мазком (C3), а не по фону холста
-    let effect = strength * clamp(edge, 0.0, 1.0) * base_a;
-    if (effect > 0.0001 && base_a > 0.0001) {
-        let c = clamp(base_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-        let hsl = rgb_to_hsl(c);
-        let max_sat = 0.27 + clamp(p.b.x * 2.0, 0.0, 2.0);
-        let max_drop = 0.45 + clamp(p.a.w * 2.0, 0.0, 2.0);
-        let tone = hsl_to_rgb(vec3<f32>(hsl.x, clamp(hsl.y + max_sat, 0.0, 1.0), clamp(hsl.z - max_drop, 0.0, 1.0)));
-        let e = clamp(effect, 0.0, 1.0);
-        tinted = vec3<f32>(paint.x + (tone.x - paint.x) * e, paint.y + (tone.y - paint.y) * e, paint.z + (tone.z - paint.z) * e);
-        tinted = min(tinted, paint);
-    }
+    // ProCraft V1 цвет не трогает: тон краски сохраняется
     let out_alpha = clamp(out_a + base.a * (1.0 - out_a), 0.0, 1.0);
-    let rgb = tinted * out_a + base.rgb * (1.0 - out_a);
+    let rgb = paint * out_a + base.rgb * (1.0 - out_a);
     let aq = floor(clamp(out_alpha, 0.0, 1.0) * ONE + 0.5);
     let r8 = min(floor(clamp(rgb.r, 0.0, 1.0) * ONE + 0.5), aq);
     let g8 = min(floor(clamp(rgb.g, 0.0, 1.0) * ONE + 0.5), aq);
@@ -208,6 +146,11 @@ pub fn current() -> Option<Gpu> {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Окно покрытия вокруг плитки `key` для GPU: `TILE + 2r` с соседними плитками.
+pub fn coverage_window(cov: &paint_core::tile::MaskMap, key: Key, r: i32) -> Vec<u16> {
+    paint_core::layer::coverage_pad(cov, key, r)
+}
+
 impl Gpu {
     fn pipeline(&self) -> &wgpu::ComputePipeline {
         self.pipeline.get_or_init(|| {
@@ -218,6 +161,7 @@ impl Gpu {
                     wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
                     wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
                     wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                    wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
                 ],
             });
             let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gpu_wet"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
@@ -233,7 +177,7 @@ impl Gpu {
     }
 
     /// Отправить плитки на видеокарту, не дожидаясь результата. Результат забирает [`Gpu::take`].
-    pub fn submit(&self, jobs: &[Job], wet: &WetEdge, bg: Option<[u8; 3]>) -> Submit {
+    pub fn submit(&self, jobs: &[Job], wet: &WetEdge) -> Submit {
         use wgpu::util::DeviceExt;
         if jobs.is_empty() {
             return Submit::Failed;
@@ -242,39 +186,55 @@ impl Gpu {
         if st.pending.is_some() {
             return Submit::Busy;
         }
+        let r = wet.edge_distance();
+        let side = (TILE + 2 * r) as usize;
+        let win = side * side;
+        if jobs.iter().any(|j| j.cov.len() != win) {
+            return Submit::Failed;
+        }
         let n = jobs.len();
         let pixels = n * TILE_LEN;
         let in_bytes = pixels * 7 * 4;
         let out_bytes = pixels * 2 * 4;
+        let halo_bytes = n * win * 4;
         let limits = self.device.limits();
-        if in_bytes as u64 > limits.max_storage_buffer_binding_size as u64 || out_bytes as u64 > limits.max_storage_buffer_binding_size as u64 {
+        if in_bytes as u64 > limits.max_storage_buffer_binding_size as u64
+            || out_bytes as u64 > limits.max_storage_buffer_binding_size as u64
+            || halo_bytes as u64 > limits.max_storage_buffer_binding_size as u64
+        {
             return Submit::Failed;
         }
         let mut inp = Vec::<u32>::with_capacity(pixels * 7);
+        let mut halo = Vec::<u32>::with_capacity(n * win);
         for job in jobs {
             for i in 0..TILE_LEN {
                 let p = job.pigment.0[i];
                 let b = job.base.as_ref().map_or([0u16; 4], |t| t.0[i]);
                 let sel = job.sel.as_ref().map_or(0xFFFF_FFFF, |t| t.0[i] as u32);
+                let lx = i % TILE as usize;
+                let ly = i / TILE as usize;
+                let center = job.cov[(ly + r as usize) * side + lx + r as usize];
                 inp.push(u32::from(p[0]) | (u32::from(p[1]) << 16));
                 inp.push(u32::from(p[2]) | (u32::from(p[3]) << 16));
                 inp.push(u32::from(b[0]) | (u32::from(b[1]) << 16));
                 inp.push(u32::from(b[2]) | (u32::from(b[3]) << 16));
-                inp.push(u32::from(job.cov.0[i]));
+                inp.push(u32::from(center));
                 inp.push(sel);
                 inp.push(if job.base.is_some() { 1 } else { 0 });
             }
+            halo.extend(job.cov.iter().map(|v| u32::from(*v)));
         }
         let mut bytes_p = Vec::with_capacity(64);
-        let bgc = bg.map_or([0.0f32; 3], |c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]);
-        for v in [wet.width, wet.strength, wet.softness, wet.darken, wet.saturation, if bg.is_some() { 1.0 } else { 0.0 }, bgc[0], bgc[1], bgc[2], 0.0, 0.0, 0.0] {
+        for v in [wet.width, wet.strength, wet.softness, 0.0, wet.darken, wet.saturation, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
             bytes_p.extend_from_slice(&v.to_le_bytes());
         }
-        for v in [if wet.solid { 1u32 } else { 0 }, pixels as u32, 0, 0] {
+        for v in [if wet.solid { 1u32 } else { 0 }, pixels as u32, side as u32, r as u32] {
             bytes_p.extend_from_slice(&v.to_le_bytes());
         }
         let inp_bytes: Vec<u8> = inp.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let halo_vec: Vec<u8> = halo.iter().flat_map(|v| v.to_le_bytes()).collect();
         let inbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_wet"), contents: &inp_bytes, usage: wgpu::BufferUsages::STORAGE });
+        let hbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_wet"), contents: &halo_vec, usage: wgpu::BufferUsages::STORAGE });
         let outbuf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu_wet"), size: out_bytes as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
         let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_wet"), contents: &bytes_p, usage: wgpu::BufferUsages::UNIFORM });
         let pipeline = self.pipeline();
@@ -285,6 +245,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 0, resource: inbuf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: outbuf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: hbuf.as_entire_binding() },
             ],
         });
         let read = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu_wet"), size: out_bytes as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });

@@ -3,7 +3,7 @@
 use crate::blend::BlendMode;
 use crate::pixel::{Px, ONE};
 use crate::stroke::Stroke;
-use crate::tile::{ColorMap, Key, Tile};
+use crate::tile::{ColorMap, Key, MaskMap, Tile, TILE};
 
 /// Прежнее содержимое плиток, затронутых операцией, — этого достаточно для отмены.
 pub type TileBackup = Vec<(Key, Option<Tile<Px>>)>;
@@ -184,9 +184,10 @@ impl Layer {
         self.apply_stroke_bg(stroke, rgb, sel, None)
     }
 
-    /// То же, но «влажный край» (если включён) видит фон документа `bg` как бумагу под
-    /// прозрачными точками слоя — так край темнеет и на пустом слое, как в C3 на белой бумаге.
-    pub fn apply_stroke_bg(&mut self, stroke: &Stroke, rgb: [u8; 3], sel: &crate::selection::Selection, bg: Option<[u8; 3]>) -> TileBackup {
+    /// То же, но «влажный край» (если включён) считает кромку по покрытию всего мазка
+    /// (`stroke.mask`, аналог `stroke.a` C3) — запись в слой идёт ветвью `Phase::Commit`.
+    /// `bg` больше не участвует: C3 берёт цвет у слоя под мазком, а не у бумаги холста.
+    pub fn apply_stroke_bg(&mut self, stroke: &Stroke, rgb: [u8; 3], sel: &crate::selection::Selection, _bg: Option<[u8; 3]>) -> TileBackup {
         let mut backup = Vec::new();
         let wet = stroke.params.wet.filter(|w| w.active() && !stroke.params.erase && stroke.params.effect.is_none());
         for (key, mask) in &stroke.mask.tiles {
@@ -198,7 +199,7 @@ impl Layer {
             let sel_tile = sel.tile(*key);
             let tile = self.pixels.tile_mut(*key);
             match wet {
-                Some(w) => mask_into_tile_wet(tile, mask, rgb, preserve, sel_tile.as_ref(), &w, bg),
+                Some(w) => mask_into_tile_wet(tile, *key, &stroke.mask, rgb, preserve, sel_tile.as_ref(), &w, crate::wetedge::Phase::Commit),
                 None => mask_into_tile(tile, mask, stroke.params.erase, rgb, preserve, sel_tile.as_ref(), stroke.params.effect),
             }
         }
@@ -283,116 +284,143 @@ pub fn mask_into_tile(tile: &mut Tile<Px>, mask: &Tile<u16>, erase: bool, rgb: [
     }
 }
 
-/// То же, но с «влажным краем» C3 (V1, watercolor): покрытие края приподнимается
-/// (`weRemappedAlpha`), а цвет края темнеет и насыщается по HSL (`weFilterColor`).
-/// Краска ложится поверх основы как обычно; ластик и перо эффектов сюда не ходят.
-pub fn mask_into_tile_wet(tile: &mut Tile<Px>, mask: &Tile<u16>, rgb: [u8; 3], preserve: bool, sel: Option<&Tile<u16>>, wet: &crate::wetedge::WetEdge, bg: Option<[u8; 3]>) {
+/// Покрытие мазка вокруг плитки `key` с запасом `r`: окно `TILE + 2r` нужно, чтобы читать
+/// четырёх соседей C3 V1 (`d = 3…10` пикселей) без поиска плитки на каждую точку.
+pub fn coverage_pad(cov: &MaskMap, key: Key, r: i32) -> Vec<u16> {
+    let side = (TILE + 2 * r) as usize;
+    cov.read_rect(key.0 * TILE - r, key.1 * TILE - r, side, side)
+}
+
+/// Значение окна в локальных координатах плитки (`lx`, `ly` — от её левого верхнего угла).
+#[inline]
+fn pad_at(pad: &[u16], side: usize, r: i32, lx: i32, ly: i32) -> u16 {
+    let x = lx + r;
+    let y = ly + r;
+    if x < 0 || y < 0 || x >= side as i32 || y >= side as i32 {
+        return 0;
+    }
+    pad[y as usize * side + x as usize]
+}
+
+/// Край C3 V1 в точке локальной плитки: покрытие против среднего четырёх соседей на `r`.
+#[inline]
+fn pad_edge(pad: &[u16], side: usize, r: i32, lx: i32, ly: i32, a: f32, wet: &crate::wetedge::WetEdge, k: f32) -> f32 {
+    let around = 0.25
+        * (pad_at(pad, side, r, lx + r, ly) as f32
+            + pad_at(pad, side, r, lx - r, ly) as f32
+            + pad_at(pad, side, r, lx, ly + r) as f32
+            + pad_at(pad, side, r, lx, ly - r) as f32)
+        / k;
+    wet.edge(a, around)
+}
+
+/// То же, но с «влажным краем» C3 (V1, watercolor): кромка **распознаётся** по покрытию
+/// четырёх соседей (`weRecognizedEdge`), альфа идёт по `pooled_over` (`weReferenceAlpha`),
+/// цвет края — `weFilterColor` с нейтральной базой. Краска ложится поверх основы как обычно;
+/// ластик и перо эффектов сюда не ходят. `cov` — покрытие всего мазка (`stroke.a` в C3).
+pub fn mask_into_tile_wet(
+    tile: &mut Tile<Px>,
+    key: Key,
+    cov: &MaskMap,
+    rgb: [u8; 3],
+    preserve: bool,
+    sel: Option<&Tile<u16>>,
+    wet: &crate::wetedge::WetEdge,
+    phase: crate::wetedge::Phase,
+) {
     let k = ONE as f32;
+    let r = wet.edge_distance();
+    let side = (TILE + 2 * r) as usize;
+    let pad = coverage_pad(cov, key, r);
     let paint = [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0];
-    let bg = bg.map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]);
     let quant = |v: f32| ((v.clamp(0.0, 1.0) * k) + 0.5) as u16;
-    for (i, (px, &m)) in tile.0.iter_mut().zip(mask.0.iter()).enumerate() {
-        let m = match sel {
-            Some(s) => crate::selection::limit(m as u32, s.0[i]),
-            None => m as u32,
-        };
-        if m == 0 {
+    for (i, px) in tile.0.iter_mut().enumerate() {
+        let lx = (i % TILE as usize) as i32;
+        let ly = (i / TILE as usize) as i32;
+        let a = pad_at(&pad, side, r, lx, ly) as f32 / k;
+        if a <= 0.0001 {
             continue;
         }
-        let a = m as f32 / k;
+        let s = sel.map_or(1.0, |t| t.0[i] as f32 / k);
+        if s <= 0.0 {
+            continue;
+        }
+        let edge = pad_edge(&pad, side, r, lx, ly, a, wet, k);
         let dst = px.map(|c| c as f32 / k);
-        // основа для цвета края — холст под краской; прозрачная точка слоя показывает фон
-        // документа (как бумага в C3, иначе на пустом слое цвет края не виден вовсе)
-        let (base_rgb, base_a) = if dst[3] > 1e-5 {
-            let a = dst[3];
-            ([dst[0] / a, dst[1] / a, dst[2] / a], a)
-        } else if let Some(c) = bg {
-            (c, 1.0)
-        } else {
-            ([0.0; 3], 0.0)
-        };
-        let (out_a, edge) = wet.coverage(a);
-        let color = wet.color(paint, base_rgb, base_a, edge);
+        // C3: цвет края берётся у слоя под мазком (`base`), не у фона холста
+        let out_a = wet.alpha(a, edge, phase) * s;
+        let color = wet.color(paint, dst, edge);
         if preserve {
             // непрозрачность прежняя: краска с альфой пикселя, как у обычного прохода
-            let p = base_a;
+            let p = dst[3];
             for c in 0..3 {
                 let src = color[c] * p;
                 px[c] = quant(src * out_a + dst[c] * (1.0 - out_a)).min(quant(p));
             }
         } else {
-            let out_rgb = [color[0] * out_a, color[1] * out_a, color[2] * out_a];
-            // бумага — только цвет основы края; прозрачность берётся у самого слоя, иначе
-            // влажный край рисует непрозрачный ореол вокруг мазка
             let out_alpha = (out_a + dst[3] * (1.0 - out_a)).min(1.0);
             let alpha = quant(out_alpha);
             for c in 0..3 {
-                px[c] = quant(out_rgb[c] + dst[c] * (1.0 - out_a)).min(alpha);
+                px[c] = quant(color[c] * out_a + dst[c] * (1.0 - out_a)).min(alpha);
             }
             px[3] = alpha;
         }
     }
 }
 
-/// Один пиксель композитного прохода «влажного края» C3 V1: `pigment` — краска мазка (как она
-/// лежит в слое), `base` — слой до мазка, `a` — покрытие силуэта мазка (0…1).
-/// `None` — пиксель не меняется (внутри краски или вне её).
-pub fn wet_pixel(pigment: Px, base: Option<Px>, a: f32, wet: &crate::wetedge::WetEdge, _bg: Option<[u8; 3]>) -> Option<Px> {
-    if a <= 0.0005 || a >= 0.999 {
-        return None;
-    }
-    if pigment[3] == 0 {
-        return None;
-    }
-    let k = ONE as f32;
-    let alpha = pigment[3] as f32 / k;
-    let paint = [pigment[0] as f32 / k / alpha, pigment[1] as f32 / k / alpha, pigment[2] as f32 / k / alpha];
-    let b = base.map(|p| p.map(|c| c as f32 / k)).unwrap_or([0.0; 4]);
-    // C3 `weFilterColor` смешивает цвет краски с цветом **слоя под мазком**, а не с фоном холста:
-    // на прозрачном слое base.a = 0, поэтому край не получает чужой цвет (иначе вокруг мазка
-    // появляется тёмный ореол от белой подложки).
-    let (base_rgb, base_a) = if b[3] > 1e-5 {
-        ([b[0] / b[3], b[1] / b[3], b[2] / b[3]], b[3])
-    } else {
-        ([0.0; 3], 0.0)
-    };
-    let (out_a, edge) = wet.coverage(a);
-    if (out_a - a).abs() < 0.002 && edge < 0.002 {
-        return None;
-    }
-    let tinted = wet.color(paint, base_rgb, base_a, edge);
-    let out_alpha = (out_a + b[3] * (1.0 - out_a)).clamp(0.0, 1.0);
-    let mut out = [0u16; 4];
-    for c in 0..3 {
-        let v = tinted[c] * out_a + b[c] * (1.0 - out_a);
-        out[c] = ((v.clamp(0.0, 1.0) * k) + 0.5) as u16;
-    }
-    out[3] = ((out_alpha * k) + 0.5) as u16;
-    for c in 0..3 {
-        out[c] = out[c].min(out[3]);
-    }
-    Some(out)
-}
-
 /// Плитка с «влажным краем» для показа во время штриха: краска — `pigment`, основа — слой до
-/// мазка, покрытие силуэта — `cov`. Плитка целиком, пиксели без края остаются как в `pigment`.
+/// мазка, покрытие силуэта — `cov` всего мазка (`stroke.a` C3; в окно входят соседние плитки).
+/// Плитка целиком, пиксели без края остаются как в `pigment`.
 pub fn wet_preview_tile(
     pigment: &Tile<Px>,
     base: Option<&Tile<Px>>,
-    cov: &Tile<u16>,
+    key: Key,
+    cov: &MaskMap,
     wet: &crate::wetedge::WetEdge,
-    bg: Option<[u8; 3]>,
+    phase: crate::wetedge::Phase,
     sel: Option<&Tile<u16>>,
 ) -> Tile<Px> {
     let mut out = pigment.clone();
+    let k = ONE as f32;
+    let r = wet.edge_distance();
+    let side = (TILE + 2 * r) as usize;
+    let pad = coverage_pad(cov, key, r);
     for i in 0..out.0.len() {
         if sel.is_some_and(|s| s.0[i] == 0) {
             continue;
         }
+        let lx = (i % TILE as usize) as i32;
+        let ly = (i / TILE as usize) as i32;
         // C3 `stroke.a` — отдельная карта штриха: потолок плотности, нажим и поток уже в ней.
-        let a = cov.0[i] as f32 / ONE as f32;
-        if let Some(px) = wet_pixel(pigment.0[i], base.map(|t| t.0[i]), a, wet, bg) {
-            out.0[i] = px;
+        let a = pad_at(&pad, side, r, lx, ly) as f32 / k;
+        if a <= 0.0001 || pigment.0[i][3] == 0 {
+            continue;
+        }
+        let alpha = pigment.0[i][3] as f32 / k;
+        let paint = [
+            pigment.0[i][0] as f32 / k / alpha,
+            pigment.0[i][1] as f32 / k / alpha,
+            pigment.0[i][2] as f32 / k / alpha,
+        ];
+        let b = base.map_or([0.0; 4], |t| t.0[i].map(|c| c as f32 / k));
+        let edge = pad_edge(&pad, side, r, lx, ly, a, wet, k);
+        let out_a = wet.alpha(a, edge, phase);
+        if (out_a - a).abs() < 0.002 && edge < 0.002 {
+            continue;
+        }
+        // C3 `weFilterColor` берёт цвет **слоя под мазком**, а не фона холста: на прозрачном
+        // слое base.a = 0, поэтому край не получает чужой цвет (иначе — тёмный ореол).
+        let tinted = wet.color(paint, b, edge);
+        let out_alpha = (out_a + b[3] * (1.0 - out_a)).clamp(0.0, 1.0);
+        let alpha_q = ((out_alpha * k) + 0.5) as u16;
+        out.0[i] = [
+            ((tinted[0] * out_a + b[0] * (1.0 - out_a)).clamp(0.0, 1.0) * k + 0.5) as u16,
+            ((tinted[1] * out_a + b[1] * (1.0 - out_a)).clamp(0.0, 1.0) * k + 0.5) as u16,
+            ((tinted[2] * out_a + b[2] * (1.0 - out_a)).clamp(0.0, 1.0) * k + 0.5) as u16,
+            alpha_q,
+        ];
+        for c in 0..3 {
+            out.0[i][c] = out.0[i][c].min(alpha_q);
         }
     }
     out

@@ -7,7 +7,7 @@ use crate::selection::{Combine, Selection};
 use crate::stroke::Stroke;
 use crate::tile::{ColorMap, Key, MaskMap, Tile, TILE, TILE_LEN};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Шаг истории. Обратный шаг получается при выполнении (`Document::apply_op`).
 enum Op {
@@ -358,9 +358,23 @@ impl Document {
             live.stroke.take_touched();
             return keys;
         }
-        let touched: Vec<Key> = live.stroke.take_touched().into_iter().collect();
+        // C3 на отпускании пера прогоняет фильтр по **всему** мазку: ветвь `pooled_over`
+        // должна пройти по всем плиткам, даже если новых точек не было (иначе штрих
+        // останется в предпросмотре и не потемнеет у края).
+        let wet_on = live.stroke.params.wet.is_some_and(|w| w.active()) && !live.stroke.params.erase && live.stroke.params.effect.is_none();
+        let touched: Vec<Key> = if finish && wet_on {
+            let mut all: HashSet<Key> = live.stroke.mask.tiles.keys().copied().collect();
+            all.extend(live.stroke.take_touched());
+            all.into_iter().collect()
+        } else {
+            let keys: Vec<Key> = live.stroke.take_touched().into_iter().collect();
+            if wet_on {
+                crate::wetedge::with_neighbours(keys, &live.stroke.mask)
+            } else {
+                keys
+            }
+        };
         let sel: HashMap<Key, Option<Tile<u16>>> = touched.iter().map(|k| (*k, self.selection.tile(*k))).collect();
-        let bg = self.background;
         let Some(layer) = self.layer_mut(&live.path) else { return Vec::new() };
         // Плитку возвращаем к исходному виду и накладываем покрытие штриха заново целиком;
         // плитки независимы — у огромных кистей их тысячи, считаются параллельно.
@@ -373,12 +387,16 @@ impl Document {
         // отдельным отпечаткам (ластик и перо эффектов его не получают, как в C3).
         let wet = live.stroke.params.wet.filter(|w| w.active() && !erase && effect.is_none());
         let run = |job: &mut (Key, Option<Tile<Px>>)| {
-            if let Some(m) = mask.tiles.get(&job.0) {
-                let t = job.1.get_or_insert_with(|| Tile::filled(Px::default()));
-                match wet {
-                    Some(w) => crate::layer::mask_into_tile_wet(t, m, rgb, preserve, sel[&job.0].as_ref(), &w, bg),
-                    None => crate::layer::mask_into_tile(t, m, erase, rgb, preserve, sel[&job.0].as_ref(), effect),
+            let Some(m) = mask.tiles.get(&job.0) else { return };
+            let t = job.1.get_or_insert_with(|| Tile::filled(Px::default()));
+            match wet {
+                // C3 различает ветви: пока перо не поднято — только приподнятая кромка,
+                // при отпускании — `pooled_over` (поэтому картинка меняется один раз)
+                Some(w) => {
+                    let phase = if finish { crate::wetedge::Phase::Commit } else { crate::wetedge::Phase::Preview };
+                    crate::layer::mask_into_tile_wet(t, job.0, mask, rgb, preserve, sel[&job.0].as_ref(), &w, phase)
                 }
+                None => crate::layer::mask_into_tile(t, m, erase, rgb, preserve, sel[&job.0].as_ref(), effect),
             }
         };
         let threads = crate::threads();

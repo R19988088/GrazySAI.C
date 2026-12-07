@@ -6879,16 +6879,23 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         let Some(wet) = live.stroke.params.wet else { return };
-        let bg = self.doc.background;
+        let r = wet.edge_distance();
+        let cov_map = live.stroke.wet_cov();
+        // кромка видит соседей на d пикселей: пересчитываем и соседние плитки, иначе на шве
+        // 64 px остаётся устаревшая полоска от прошлого кадра
+        let keys = paint_core::wetedge::with_neighbours(keys.to_vec(), cov_map);
         let sel_all = self.doc.selection.mask.tiles.is_empty();
         let mut jobs: Vec<gpu_wet::Job> = Vec::new();
-        for &key in keys {
-            let (Some(pigment), Some(cov)) = (self.doc.layer_tile(&live.path, key), live.stroke.wet_cov_tile(key)) else { continue };
+        for &key in &keys {
+            let Some(pigment) = self.doc.layer_tile(&live.path, key) else { continue };
+            if live.stroke.wet_cov_tile(key).is_none() {
+                continue;
+            }
             jobs.push(gpu_wet::Job {
                 key,
                 pigment: pigment.clone(),
                 base: live.original(key).cloned(),
-                cov: cov.clone(),
+                cov: gpu_wet::coverage_window(cov_map, key, r),
                 sel: if sel_all { None } else { self.doc.selection.tile(key) },
             });
         }
@@ -6897,11 +6904,13 @@ app.open_canvas_dialog(d == "resolution")
         }
         let t0 = Instant::now();
         let from_cpu = |jobs: &[gpu_wet::Job]| -> Vec<paint_core::tile::Tile<paint_core::pixel::Px>> {
-            jobs.iter().map(|j| paint_core::layer::wet_preview_tile(&j.pigment, j.base.as_ref(), &j.cov, &wet, bg, j.sel.as_ref())).collect()
+            jobs.iter()
+                .map(|j| paint_core::layer::wet_preview_tile(&j.pigment, j.base.as_ref(), j.key, cov_map, &wet, paint_core::wetedge::Phase::Preview, j.sel.as_ref()))
+                .collect()
         };
         // видеокарта считает без ожидания: результат заберётся следующим кадром
         if let Some(g) = gpu_wet::current() {
-            match g.submit(&jobs, &wet, bg) {
+            match g.submit(&jobs, &wet) {
                 gpu_wet::Submit::Submitted => {
                     self.wet_job = Some((live.path.clone(), live.id));
                     if let Ok(path) = std::env::var("PAINT_WET_LOG") {
@@ -6932,7 +6941,7 @@ app.open_canvas_dialog(d == "resolution")
         use paint_core::pixel::from_rgba8;
         let Some(g) = gpu_wet::current() else { return };
         let wet = paint_core::wetedge::WetEdge { width: 1.2, strength: 1.0, softness: 0.3, darken: 0.4, saturation: 0.2, solid: false };
-        let bg = Some([255u8, 255, 255]);
+        let r = wet.edge_distance();
         let make = |seed: i32| {
             let mut pig = paint_core::tile::Tile::filled([0u16; 4]);
             let mut base = paint_core::tile::Tile::filled([0u16; 4]);
@@ -6946,8 +6955,8 @@ app.open_canvas_dialog(d == "resolution")
                 base.0[i] = from_rgba8([(y * 2) as u8, (x * 5) as u8, (x * y) as u8, ba]);
                 let dx = (x - 32) as f32;
                 let dy = (y - 32) as f32;
-                let r = (dx * dx + dy * dy).sqrt() / 32.0;
-                let a01 = (1.0 - r).clamp(0.0, 1.0);
+                let rd = (dx * dx + dy * dy).sqrt() / 32.0;
+                let a01 = (1.0 - rd).clamp(0.0, 1.0);
                 cov.0[i] = (a01 * paint_core::pixel::ONE as f32 + 0.5) as u16;
             }
             (pig, base, cov)
@@ -6955,12 +6964,15 @@ app.open_canvas_dialog(d == "resolution")
         let (p0, b0, c0) = make(1);
         let (p1, _b1, c1) = make(2);
         let (p2, b2, c2) = make(3);
-        let jobs = vec![
-            gpu_wet::Job { key: (0, 0), pigment: p0, base: Some(b0), cov: c0, sel: None },
-            gpu_wet::Job { key: (1, 0), pigment: p1, base: None, cov: c1, sel: None },
-            gpu_wet::Job { key: (2, 0), pigment: p2, base: Some(b2), cov: c2, sel: None },
-        ];
-        if g.submit(&jobs, &wet, bg) != gpu_wet::Submit::Submitted {
+        let mut jobs = Vec::new();
+        let mut maps = Vec::new();
+        for (key, pig, base, cov) in [((0, 0), p0, Some(b0), c0), ((1, 0), p1, None, c1), ((2, 0), p2, Some(b2), c2)] {
+            let mut map = paint_core::tile::MaskMap::new();
+            map.tiles.insert(key, cov);
+            jobs.push(gpu_wet::Job { key, pigment: pig, base, cov: gpu_wet::coverage_window(&map, key, r), sel: None });
+            maps.push(map);
+        }
+        if g.submit(&jobs, &wet) != gpu_wet::Submit::Submitted {
             return;
         }
         let mut got = None;
@@ -6974,8 +6986,8 @@ app.open_canvas_dialog(d == "resolution")
         let Some(gpu_tiles) = got else { return };
         let mut report = String::new();
         let mut worst_all = 0i32;
-        for (j, (_key, gt)) in jobs.iter().zip(gpu_tiles.iter()) {
-            let cpu = paint_core::layer::wet_preview_tile(&j.pigment, j.base.as_ref(), &j.cov, &wet, bg, j.sel.as_ref());
+        for ((j, map), (_key, gt)) in jobs.iter().zip(maps.iter()).zip(gpu_tiles.iter()) {
+            let cpu = paint_core::layer::wet_preview_tile(&j.pigment, j.base.as_ref(), j.key, map, &wet, paint_core::wetedge::Phase::Preview, j.sel.as_ref());
             let mut worst = 0i32;
             let mut at = 0usize;
             for i in 0..paint_core::tile::TILE_LEN {
@@ -6990,10 +7002,13 @@ app.open_canvas_dialog(d == "resolution")
             let i = at / 4;
             let x = (i % 64) as i32;
             let y = (i / 64) as i32;
-            let a = j.cov.0[i] as f32 / paint_core::pixel::ONE as f32;
-            let (out_a, edge) = wet.coverage(a);
+            let gx = j.key.0 * paint_core::tile::TILE + x;
+            let gy = j.key.1 * paint_core::tile::TILE + y;
+            let a = map.get(gx, gy) as f32 / paint_core::pixel::ONE as f32;
+            let edge = paint_core::wetedge::edge_at(map, gx, gy, r, a);
+            let out_a = wet.alpha(a, edge, paint_core::wetedge::Phase::Preview);
             report.push_str(&format!(
-                "плитка {:?}: макс. разница {worst} (пиксель {x},{y}, канал {})\n  краска {:?}\n  основа {:?}\n  покрытие {a:.4} -> {out_a:.4}, край {edge:.4}\n  процессор {:?}\n  видеокарта {:?}\n", // не перевод
+                "плитка {:?}: макс. разница {worst} (пиксель {x},{y}, канал {})\n  краска {:?}\n  основа {:?}\n  покрытие {a:.4} -> {out_a:.4}, край {edge:.4}, d={r}\n  процессор {:?}\n  видеокарта {:?}\n",
                 j.key,
                 at % 4,
                 j.pigment.0[i],
@@ -10313,7 +10328,7 @@ app.open_canvas_dialog(d == "resolution")
         });
         if wet_open {
             if let Some(wet) = brush.wet.as_mut() {
-                // шкалы панели C3: ширина и смягчение 0…5, сила 0…2 — показ в процентах
+                // ProCraft-пул + полоса кромки: ширина задаёт её толщину (0 → 3 px, 500 % → 10 px)
                 sai_ui::row(ui, tr("Ширина"), lw, true, |ui| {
                     let mut x = wet.width * 100.0;
                     let text = format!("{:.0}%", x);
@@ -10321,32 +10336,12 @@ app.open_canvas_dialog(d == "resolution")
                         wet.width = (x.round() / 100.0).clamp(0.0, 5.0);
                     }
                 });
+                // сила пула (0…200 %, 100 % = полный пул ProCraft)
                 sai_ui::row(ui, tr("Сила"), lw, true, |ui| {
                     let mut x = wet.strength * 100.0;
                     let text = format!("{:.0}%", x);
                     if sai_ui::bar(ui, &mut x, 0.0, 200.0, text, w, true).changed() {
                         wet.strength = (x.round() / 100.0).clamp(0.0, 2.0);
-                    }
-                });
-                sai_ui::row(ui, tr("Смягчение"), lw, true, |ui| {
-                    let mut x = wet.softness * 100.0;
-                    let text = format!("{:.0}%", x);
-                    if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
-                        wet.softness = (x.round() / 100.0).clamp(0.0, 1.0);
-                    }
-                });
-                sai_ui::row(ui, tr("Затемнение"), lw, true, |ui| {
-                    let mut x = wet.darken * 100.0;
-                    let text = format!("{:.0}%", x);
-                    if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
-                        wet.darken = (x.round() / 100.0).clamp(0.0, 1.0);
-                    }
-                });
-                sai_ui::row(ui, tr("Насыщенность:"), lw, true, |ui| {
-                    let mut x = wet.saturation * 100.0;
-                    let text = format!("{:.0}%", x);
-                    if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
-                        wet.saturation = (x.round() / 100.0).clamp(0.0, 1.0);
                     }
                 });
             }

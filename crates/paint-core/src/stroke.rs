@@ -828,6 +828,11 @@ impl Stroke {
         self.wet_map().tiles.get(&key)
     }
 
+    /// Вся карта покрытия мазка — окно соседей C3 V1 берётся по ней (`read_rect`).
+    pub fn wet_cov(&self) -> &MaskMap {
+        self.wet_map()
+    }
+
     /// Плитки, у которых уже есть покрытие силуэта мазка.
     pub fn wet_cov_keys(&self) -> impl Iterator<Item = &Key> {
         self.wet_map().tiles.keys()
@@ -1295,7 +1300,7 @@ impl Stroke {
         sel: &crate::selection::Selection,
         originals: &mut HashMap<Key, Option<Tile<Px>>>,
         finish: bool,
-        bg: Option<[u8; 3]>,
+        _bg: Option<[u8; 3]>,
     ) -> Vec<Key> {
         let Some(mix) = self.params.mix else {
             // кисть-разброс с цветом у каждой формы: формы кладутся по очереди своей краской
@@ -1303,7 +1308,7 @@ impl Stroke {
             let mut changed = HashSet::new();
             lay_batch(pixels, &batch, &self.hard_mask, [0.0; 4], None, preserve_opacity, sel, originals, &mut changed);
             if finish {
-                self.wet_finish(pixels, originals, &mut changed, bg, sel);
+                self.wet_finish(pixels, originals, &mut changed, sel);
             }
             let keys: Vec<Key> = changed.into_iter().collect();
             self.touched.extend(keys.iter().copied());
@@ -1392,7 +1397,7 @@ impl Stroke {
             }
         }
         if finish {
-            self.wet_finish(pixels, originals, &mut changed, bg, sel);
+            self.wet_finish(pixels, originals, &mut changed, sel);
         }
         let keys: Vec<Key> = changed.into_iter().collect();
         self.touched.extend(keys.iter().copied());
@@ -1400,14 +1405,13 @@ impl Stroke {
     }
 
     /// «Влажный край» смешивающих кистей: готовый мазок один раз пересобирается с фильтром
-    /// C3 — край берётся у силуэта всего мазка, краска внутри не трогается (иначе тёмные
-    /// полосы от краёв отдельных отпечатков проступают внутри мазка).
+    /// C3 V1 — кромка распознаётся по покрытию всего мазка (`stroke.a`), краска внутри
+    /// пересчитывается по `pooled_over` (ветвь `Phase::Commit`).
     fn wet_finish(
         &mut self,
         pixels: &mut ColorMap,
         originals: &HashMap<Key, Option<Tile<Px>>>,
         changed: &mut HashSet<Key>,
-        bg: Option<[u8; 3]>,
         sel: &crate::selection::Selection,
     ) {
         if self.wet_done {
@@ -1422,14 +1426,13 @@ impl Stroke {
         // плитки мазка — по карте `stroke.a`: `touched` к отпусканию пера уже забрали наружу
         let tiles: HashSet<Key> = self.wet_cov.tiles.keys().chain(changed.iter()).copied().collect();
         for key in tiles {
-            let Some(sc) = self.wet_cov_tile(key) else { continue };
             let Some(orig) = originals.get(&key) else { continue };
             let orig = orig.as_ref();
             let sel_tile = if sel_all { None } else { sel.mask.tiles.get(&key) };
             let Some(tile) = pixels.tiles.get_mut(&key) else { continue };
-            // тот же пиксельный проход, что и предпросмотр во время штриха (`wet_preview_tile`),
-            // чтобы край не менялся в момент отпускания пера
-            let out = crate::layer::wet_preview_tile(tile, orig, sc, &w, bg, sel_tile);
+            // отпускание пера — ветвь C3 `Phase::Commit`: край тот же, но альфа идёт по
+            // `pooled_over`; поэтому в момент записи картинка меняется (как в эталоне)
+            let out = crate::layer::wet_preview_tile(tile, orig, key, &self.wet_cov, &w, crate::wetedge::Phase::Commit, sel_tile);
             let mut hit = false;
             for i in 0..tile.0.len() {
                 if out.0[i] != tile.0[i] {
