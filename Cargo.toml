@@ -11,6 +11,15 @@ license = "MIT"
 [profile.dev]
 opt-level = 1
 
+# Релизная сборка: без таблицы символов — иначе exe раздувается до ~58 МиБ.
+# LTO и один кодоген-юнит схлопывают дубли шаблонов; panic = abort срезает таблицы
+# раскрутки стека (важно для 30 с небольшим МиБ).
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
 # Правила сверх обычного clippy (выбраны из BeautifulRust): ship.sh гоняет clippy с -D warnings.
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"      # у каждого unsafe — комментарий SAFETY: почему это безопасно
