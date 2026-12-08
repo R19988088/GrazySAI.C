@@ -145,6 +145,13 @@ fn u16_at(d: &[u8], o: usize) -> io::Result<u16> {
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
+/// Первый байт маркера строки блоков. Старые файлы SAI2 (2016–2017) пишут `0x8D`,
+/// новые и файлы, сохранённые GrazySAI, — `0xFF`. Остальные поля маркера совпадают:
+/// младшие четыре бита — номер блока по горизонтали, старшие — вид записи.
+fn marker_prefix(b: u8) -> bool {
+    b == 0xFF || b == 0x8D
+}
+
 /// Разбирает блок `lpix` целиком (уже прочитанный в память).
 pub fn decode_lpix(data: &[u8], layer: &LayerInfo) -> io::Result<ColorMap> {
     let mut map = ColorMap::new();
@@ -165,7 +172,7 @@ pub fn decode_lpix(data: &[u8], layer: &LayerInfo) -> io::Result<ColorMap> {
         let mut bx = left;
         loop {
             let marker = data.get(o..o + 2).ok_or_else(|| bad("данные слоя оборваны"))?;
-            if marker[0] != 0xFF || (marker[1] & 0x0F) as i32 != bx & 0x0F {
+            if !marker_prefix(marker[0]) || (marker[1] & 0x0F) as i32 != bx & 0x0F {
                 return Err(bad(format!("сбой разметки в строке блоков {by}, блок {bx}")));
             }
             o += 2;
@@ -266,7 +273,7 @@ fn decode_intg_with(data: &[u8], start: usize, w: usize, h: usize, planes: usize
     let mut o = start;
     let marker = |o: usize, n: usize| -> io::Result<()> {
         match data.get(o..o + 2) {
-            Some(m) if m[0] == 0xFF && m[1] as usize == n & 0xFF => Ok(()),
+            Some(m) if marker_prefix(m[0]) && m[1] as usize == n & 0xFF => Ok(()),
             _ => Err(bad("сбой разметки сведённого изображения")),
         }
     };
@@ -344,7 +351,7 @@ pub fn decode_mpix(data: &[u8], rect: [i32; 4]) -> io::Result<Vec<MaskBlock>> {
         let mut bx = left;
         loop {
             let marker = data.get(o..o + 2).ok_or_else(|| bad("данные маски оборваны"))?;
-            if marker[0] != 0xFF || (marker[1] & 0x0F) as i32 != bx & 0x0F {
+            if !marker_prefix(marker[0]) || (marker[1] & 0x0F) as i32 != bx & 0x0F {
                 return Err(bad(format!("сбой разметки маски в строке блоков {by}, блок {bx}")));
             }
             o += 2;
@@ -375,4 +382,17 @@ pub fn decode_mpix(data: &[u8], rect: [i32; 4]) -> io::Result<Vec<MaskBlock>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::marker_prefix;
+
+    #[test]
+    fn old_sai2_marker_prefix_is_accepted() {
+        assert!(marker_prefix(0xFF));
+        assert!(marker_prefix(0x8D));
+        assert!(!marker_prefix(0x00));
+        assert!(!marker_prefix(0x80));
+    }
 }
