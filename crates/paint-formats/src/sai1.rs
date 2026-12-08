@@ -502,6 +502,11 @@ fn put_block(map: &mut ColorMap, x0: i32, y0: i32, pixels: &[Px]) {
     }
 }
 
+/// SAI 1 stores an 8-pixel working margin above and left of the visible layer rectangle:
+/// `Bounds.X/Y` point into the bitmap, not at its first pixel. Verified against SAI's own
+/// TIFF exports (three documents, all aligned at `Bounds - (8, 8)`).
+const LAYER_MARGIN: i32 = 8;
+
 /// Пиксели растрового слоя SAI 1.
 pub fn read_layer(volume: &Volume, layer: &Sai1Layer) -> io::Result<ColorMap> {
     let mut map = ColorMap::new();
@@ -566,7 +571,12 @@ pub fn read_layer(volume: &Volume, layer: &Sai1Layer) -> io::Result<ColorMap> {
             for i in 0..1024 {
                 pixels[i] = px8(b[i], g[i], r[i], a[i]);
             }
-            put_block(&mut map, x + bx as i32 * 32, y + by as i32 * 32, &pixels);
+            put_block(
+                &mut map,
+                x - LAYER_MARGIN + bx as i32 * 32,
+                y - LAYER_MARGIN + by as i32 * 32,
+                &pixels,
+            );
         }
     }
     Ok(map)

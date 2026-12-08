@@ -2,7 +2,7 @@
 
 ## 工程位置
 - 源码：`source/GrazySAI-src`（Rust workspace：paint-core / paint-app / paint-brush / paint-formats / paint-3d）
-- 发布包：`dist/`，当前 `GrazySAI-1.4.6-win64-v120-portable.zip`
+- 发布包：`dist/`，当前 `GrazySAI-1.4.6-win64-v121-portable.zip`
 
 ## 湿边（湿边 1.2）
 - 实现：ProCraft `pooled_over` 密度池化 + 空间识别边带（`d = round(3 + 2 × 宽度)`）
@@ -53,6 +53,11 @@ GrazySAI.exe
 - 液化 Alt 吸色：`liquify_tick(ctx)` 检测到 Alt 时先 `liquify_commit()`（当前液化立即进历史、不重建 GPU 会话），画布里的液化分支排除 Alt，落到后面的吸管分支取样。实测 Picker 与液化 Alt 悬停均显示吸管图标。
 - 液化历史：`gpu_liquify::LayerCache` 的 `baseline` 随每次提交前移；`liquify_end` 每次抬笔调用 `commit_tiles_many`，每笔液化在历史里单独一步，撤销/重做按笔生效。
 - 验证：`cargo test -p paint-app --bin GrazySAI gpu_liquify`（2 项分步历史测试）；虚拟笔 `PAINT_TEST_KIND=liquify PAINT_VIRTUAL_PEN=...` 可跑多笔液化并导出。
+
+## 本次修复（2026-12-08，v121：SAI1 图层 8 像素偏移）
+- 用 SAI 自己导出的 TIFF 做对照（`2014061801.tif`、`20140618012.tif` 与 `2014062601.png`）：图层位图与导出图相差 **`Bounds - (8, 8)`**，三份都一致。SAI1 的层位图上方和左侧自带 8px 工作边，`Bounds.X/Y` 指向位图内部而不是第一个像素。
+- `read_layer` 拼块坐标改为 `x - 8, y - 8`（`LAYER_MARGIN = 8`）。修复后 `2014062102.sai` 和 `2014061801.sai` 的画布首行/首列 alpha 都铺满，白边消失。
+- 验证：`2014061801` 与 TIFF 的对齐误差：平均 17.6→16.3，最大 255→55（两张是不同绘画阶段，颜色本身有差异）；`2014062102` 特征对齐从原来的 `-24,-1` 变为 `-32,-9`，与 8px 规则吻合。
 
 ## 本次修复（2026-12-08，v120：SAI Ver.1 `.sai`）
 - 容器：`.sai` 不是 SAI2 的明文 chunk 容器，而是 4096 字节一页的加密 VFS。每 512 页一张表（512 条记录：校验和 + 下一页），其余为数据页；`Table`/`Data` 分别用 `XOR` 链和减法链解密。根 FAT 在页 2，64 字节一条，文件夹 `0x10`、文件 `0x80`。`canvas` 前 12 字节为对齐、宽、高；`laytbl` 为层表；`/layers/{id:08x}` 为层文件。
