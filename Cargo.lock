@@ -2434,6 +2434,7 @@ dependencies = [
  "serde_json",
  "tiff 0.9.1",
  "ttf-parser",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

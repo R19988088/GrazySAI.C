@@ -2,7 +2,7 @@
 
 ## 工程位置
 - 源码：`source/GrazySAI-src`（Rust workspace：paint-core / paint-app / paint-brush / paint-formats / paint-3d）
-- 发布包：`dist/`，当前 `GrazySAI-1.4.6-win64-v119-portable.zip`
+- 发布包：`dist/`，当前 `GrazySAI-1.4.6-win64-v120-portable.zip`
 
 ## 湿边（湿边 1.2）
 - 实现：ProCraft `pooled_over` 密度池化 + 空间识别边带（`d = round(3 + 2 × 宽度)`）
@@ -53,6 +53,15 @@ GrazySAI.exe
 - 液化 Alt 吸色：`liquify_tick(ctx)` 检测到 Alt 时先 `liquify_commit()`（当前液化立即进历史、不重建 GPU 会话），画布里的液化分支排除 Alt，落到后面的吸管分支取样。实测 Picker 与液化 Alt 悬停均显示吸管图标。
 - 液化历史：`gpu_liquify::LayerCache` 的 `baseline` 随每次提交前移；`liquify_end` 每次抬笔调用 `commit_tiles_many`，每笔液化在历史里单独一步，撤销/重做按笔生效。
 - 验证：`cargo test -p paint-app --bin GrazySAI gpu_liquify`（2 项分步历史测试）；虚拟笔 `PAINT_TEST_KIND=liquify PAINT_VIRTUAL_PEN=...` 可跑多笔液化并导出。
+
+## 本次修复（2026-12-08，v120：SAI Ver.1 `.sai`）
+- 容器：`.sai` 不是 SAI2 的明文 chunk 容器，而是 4096 字节一页的加密 VFS。每 512 页一张表（512 条记录：校验和 + 下一页），其余为数据页；`Table`/`Data` 分别用 `XOR` 链和减法链解密。根 FAT 在页 2，64 字节一条，文件夹 `0x10`、文件 `0x80`。`canvas` 前 12 字节为对齐、宽、高；`laytbl` 为层表；`/layers/{id:08x}` 为层文件。
+- 层文件：37 字节头（Type/ID/Bounds/Unknown/Opacity/Visible/Preserve/Clipping/Unknown1C/Blending），随后是反字节序标签串（`grol`=`lorg`、`eman`=`name`、`nxet`=`texn`、`pxet`=`texp`、`ffep`=`peff`、`krmv`=`vmrk`），再后是 32×32 的 BlockMap。每个活跃瓦片固定 8 条 RLE 流：前 4 条为 B/G/R/A（预乘 alpha），后 4 条跳过。RLE 为 PackBits，解出 1024 字节/通道。
+- 层边界可以不按 32 对齐（附件为 `-24,-1,5920×3584`，画布 4960×3507），写入 64×64 核心瓦片时按行切块，不能假设整块落在同一瓦片。
+- 新增 `paint-formats/src/sai1.rs`（解密、VFS、`canvas`/`laytbl`、层头、RLE）、`sai1_doc.rs`（文档/层树）。`paint-app` 的 `.sai` 打开、文件筛选和预览缩略图（`thumbnail` 为 12 字节头 + BMP）已接入；`paint-cli sai1 <file.sai> <out.png>` 可直接验证。
+- 名称：SAI1 的 `name` 是本地 ANSI 字节；Windows 下通过 `MultiByteToWideChar`（936/932/1252）解码，附件层名读出“图层 1”。
+- 验证：附件 `E:\作品\2014\2014062102.sai`（67,805,184 字节，2014-06-20）用 Rust 解码为 4960×3507、1 层；与 Python 逐像素参考图对比 `bbox=None`（完全一致）。release 打开标题为 `2014062102.sai 4960×3507`，左侧显示“图层 1”，画布显示原图。
+- 限制：SAI1 的线稿层（type 5）与蒙版（type 6）尚未转成像素；目前按空层/提示处理，主要是早期单层或普通图层文件。
 
 ## 本次修复（2026-12-08，v119）
 - SAI2 旧文件兼容：2016–2017 年 SAI2 的 `lpix`/`intg`/`mpix` 块用 `0x8D` 作行块标记（新文件和 GrazySAI 写的是 `0xFF`）。`sai2_pixels.rs` 的 `marker_prefix` 同时接受两者，标记低四位仍是块号、高四位仍是记录类型。用附件 `2017052602.sai2` 实测：2480×3508、5 个可见图层、每层 1884–2145 个 64×64 瓦片，`sai2_doc::load` 无警告。
