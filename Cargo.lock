@@ -2424,6 +2424,7 @@ dependencies = [
  "resvg",
  "rusqlite",
  "ttf-parser",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

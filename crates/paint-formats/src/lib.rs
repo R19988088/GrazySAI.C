@@ -19,6 +19,8 @@ pub mod palette;
 pub mod preview;
 pub mod psd;
 pub mod record;
+pub mod sai1;
+pub mod sai1_doc;
 pub mod sai2;
 pub mod sai2_3d;
 pub mod sai2_doc;

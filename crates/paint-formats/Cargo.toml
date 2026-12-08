@@ -18,5 +18,8 @@ png = "0.17"
 gif = "0.14"
 resvg = { version = "0.45.1", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+
 [lints]
 workspace = true
