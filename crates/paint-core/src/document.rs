@@ -2394,8 +2394,8 @@ fn line_art_into(
 }
 
 /// Содержимое слоя или папки в одной плитке, без учёта его режима и непрозрачности.
-fn layer_source(layer: &Layer, key: Key, cx: &Rcx) -> Option<Buf> {
-    let mut buf = layer_content(layer, key, cx)?;
+fn layer_source(layer: &Layer, key: Key, cx: &Rcx, over: Option<&LiveOver>) -> Option<Buf> {
+    let mut buf = layer_content(layer, key, cx, over)?;
     if let Some(tile) = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key)) {
         for (px, &m) in buf.iter_mut().zip(tile.0.iter()) {
             let k = 1.0 - m.min(0x4000) as f32 / 16384.0;
@@ -2405,25 +2405,32 @@ fn layer_source(layer: &Layer, key: Key, cx: &Rcx) -> Option<Buf> {
     Some(buf)
 }
 
-/// Содержимое слоя или папки без маски.
-fn layer_content(layer: &Layer, key: Key, cx: &Rcx) -> Option<Buf> {
+/// Содержимое слоя или папки без маски. `over` — плитки-заместители незавершённого штриха:
+/// влажный край показывает их, а не сырые пиксели слоя.
+fn layer_content(layer: &Layer, key: Key, cx: &Rcx, over: Option<&LiveOver>) -> Option<Buf> {
     match &layer.children {
-        Some(children) if layer.anim.is_some() && cx.frame.is_some() => anim_content(layer, children, key, cx),
+        Some(children) if layer.anim.is_some() && cx.frame.is_some() => anim_content(layer, children, key, cx, over),
         Some(children) => {
             if !children.iter().any(|c| c.visible && touches(c, key)) {
                 return None;
             }
             let mut buf = vec![[0.0f32; 4]; TILE_LEN];
-            render_group(children, key, &mut buf, cx);
+            render_group_over(children, key, &mut buf, cx, over);
             Some(buf)
         }
-        None => layer.pixels.tiles.get(&key).map(|t| t.0.iter().map(|p| to_f32(*p)).collect()),
+        None => {
+            let tile = over
+                .filter(|o| o.uid == layer.uid)
+                .and_then(|o| o.tiles.get(&key))
+                .or_else(|| layer.pixels.tiles.get(&key))?;
+            Some(tile.0.iter().map(|p| to_f32(*p)).collect())
+        }
     }
 }
 
 /// Папка анимации при включённом таймлайне: cel текущего кадра, на экране — с Onion skin
 /// (соседние cel окрашены и полупрозрачны, под текущим).
-fn anim_content(layer: &Layer, children: &[Layer], key: Key, cx: &Rcx) -> Option<Buf> {
+fn anim_content(layer: &Layer, children: &[Layer], key: Key, cx: &Rcx, over: Option<&LiveOver>) -> Option<Buf> {
     let track = layer.anim.as_deref()?;
     let f = cx.frame?;
     let one = |name: &str| -> Option<Buf> {
@@ -2433,7 +2440,7 @@ fn anim_content(layer: &Layer, children: &[Layer], key: Key, cx: &Rcx) -> Option
             return None;
         }
         let mut buf = vec![[0.0f32; 4]; TILE_LEN];
-        render_group(&children[i..=i], key, &mut buf, cx);
+        render_group_over(&children[i..=i], key, &mut buf, cx, over);
         Some(buf)
     };
     let mut out: Option<Buf> = None;
@@ -2616,7 +2623,7 @@ fn render_group_over_base(
             }
             continue;
         }
-        let src = layer_source(base_layer, key, cx).or_else(|| styled_near(base_layer, key).then(|| vec![[0.0f32; 4]; TILE_LEN]));
+        let src = layer_source(base_layer, key, cx, over).or_else(|| styled_near(base_layer, key).then(|| vec![[0.0f32; 4]; TILE_LEN]));
         let Some(mut src) = src else { continue };
         // эффект и бумага — до прикреплённых слоёв (бумага сверена со сведённой картинкой образца)
         crate::effects::apply(base_layer, key, &mut src, cx.size, cx.fx);
@@ -2628,7 +2635,7 @@ fn render_group_over_base(
                 adjust_into(clip, a, key, &mut src);
                 continue;
             }
-            let Some(mut top) = layer_source(clip, key, cx) else { continue };
+            let Some(mut top) = layer_source(clip, key, cx, over) else { continue };
             crate::effects::apply(clip, key, &mut top, cx.size, cx.fx);
             apply_paper(clip, key, &mut top, cx.fx);
             for (b, t) in src.iter_mut().zip(top.iter()) {

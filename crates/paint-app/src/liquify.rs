@@ -109,7 +109,7 @@ impl PaintApp {
 
     /// Одна запись истории; вызывается при смене инструмента или вкладки.
     pub(crate) fn liquify_commit(&mut self) {
-        let Some(session) = self.liquify_session.take() else { return };
+        let Some(mut session) = self.liquify_session.take() else { return };
         self.liquify_last = None;
         if session.tab != self.active_tab {
             return;
@@ -117,7 +117,7 @@ impl PaintApp {
         if session.mark != self.doc.history_mark() {
             return;
         }
-        let changes = session.commit_changes(&self.doc);
+        let changes = session.take_changes(&self.doc);
         if !changes.is_empty() {
             self.doc.commit_tiles_many(changes);
             self.dirty = true;
@@ -125,7 +125,30 @@ impl PaintApp {
         }
     }
 
-    /// Отмена: исходные пиксели возвращаются на место.
+    /// Закрыть текущий мазок отдельной записью истории. Сессия остаётся живой: поле
+    /// смещения на видеокарте не сбрасывается, поэтому следующий мазок продолжает
+    /// деформацию, но в истории каждый мазок — свой шаг.
+    fn liquify_commit_step(&mut self) {
+        let Some(session) = self.liquify_session.as_mut() else { return };
+        if !session.changed || session.tab != self.active_tab || session.mark != self.doc.history_mark() {
+            return;
+        }
+        let changes = session.take_changes(&self.doc);
+        session.changed = false;
+        if changes.is_empty() {
+            return;
+        }
+        self.doc.commit_tiles_many(changes);
+        self.dirty = true;
+        self.thumbs.clear();
+        let mark = self.doc.history_mark();
+        if let Some(session) = self.liquify_session.as_mut() {
+            session.mark = mark;
+        }
+    }
+
+    /// Отмена: пиксели последней записи истории возвращаются на место (текущий мазок
+    /// пропадает, уже записанные остаются).
     pub(crate) fn liquify_cancel(&mut self) {
         let Some(session) = self.liquify_session.take() else { return };
         self.liquify_last = None;
@@ -139,9 +162,15 @@ impl PaintApp {
     }
 
     /// Сменить/закрыть инструмент, слой, вкладку, отменить — здесь же ставится запись истории.
-    pub(crate) fn liquify_tick(&mut self) {
+    pub(crate) fn liquify_tick(&mut self, ctx: &egui::Context) {
         let active = self.tool == Tool::Brush && self.kind() == ToolKind::Liquify;
         if !active {
+            self.liquify_commit();
+            return;
+        }
+        // Alt — пипетка: пластика сразу становится отдельной записью истории, а сессию
+        // не пересоздаём, пока Alt зажат (иначе каждый кадр заново заливали бы слои в GPU).
+        if ctx.input(|i| i.modifiers.alt) {
             self.liquify_commit();
             return;
         }
@@ -168,6 +197,8 @@ impl PaintApp {
 
     /// Нажатие: начинаем мазок (сессия могла ещё не быть создана).
     pub(crate) fn liquify_press(&mut self, p: Vec2) {
+        // если прошлый мазок не закрылся (потеряли отпускание), он всё равно станет шагом
+        self.liquify_commit_step();
         if self.liquify_begin() {
             self.liquify_last = Some(p);
         }
@@ -212,6 +243,8 @@ impl PaintApp {
 
     pub(crate) fn liquify_end(&mut self) {
         self.liquify_last = None;
+        // каждый мазок (нажал–протянул–отпустил) — отдельный шаг истории
+        self.liquify_commit_step();
     }
 
     /// Панель настроек: только размер, жёсткость и область действия.

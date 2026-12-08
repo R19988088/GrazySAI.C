@@ -1769,6 +1769,13 @@ struct PaintApp {
     recent_colors: Vec<Color32>,
     swatch_sel: usize,
     layer_rects: Vec<(Vec<usize>, Rect, bool)>,
+    /// Выбранные строки списка слоёв (текущий слой — `selected`, остальные — для групповых
+    /// операций и подсветки). Shift задаёт диапазон, Ctrl/⌘ переключает одну строку.
+    layer_sel: Vec<Vec<usize>>,
+    /// Начало диапазона для Shift; ставится обычным или Ctrl-щелчком.
+    layer_anchor: Option<Vec<usize>>,
+    /// Порядок строк прошлого кадра (с учётом раскрытых папок) — для Shift-диапазона.
+    layer_order_last: Vec<Vec<usize>>,
     status: String,
     notes: Vec<String>,
     zoom: f32,
@@ -1818,6 +1825,14 @@ struct PaintApp {
     queued: HashSet<Key>,
     gpu_race: gpu_composite::Race,
     pen: pen::PenFeed,
+    /// Ручка окна (Windows): по ней берётся свежее положение системного курсора для кружка кисти.
+    hwnd: isize,
+    /// Прошлое показанное положение кружка: по нему видно, убежал ли системный курсор вперёд
+    /// событий окна или это просто мышь, стоящая в стороне.
+    cursor_shown: Option<Pos2>,
+    /// id последнего пера/касания из Windows Ink; по нему `GetPointerInfo` даёт свежую
+    /// нативную позицию без мышиной совместимости.
+    last_touch_id: Option<u64>,
     /// Сила последнего касания пера (Windows Ink); `None` — в этом сеансе пера ещё не было.
     touch_force: Option<f32>,
     touch_down: bool,
@@ -2206,6 +2221,9 @@ impl PaintApp {
             back: Color32::WHITE,
             stabilizer: paint_core::stabilizer::Level::Plain(3),
             selected: vec![0],
+            layer_sel: vec![vec![0]],
+            layer_anchor: Some(vec![0]),
+            layer_order_last: Vec::new(),
             live: None,
             smoother: Stabilizer::new(3),
             display: HashMap::new(),
@@ -2217,6 +2235,9 @@ impl PaintApp {
             queued: HashSet::new(),
             gpu_race: Default::default(),
             pen,
+            hwnd: 0,
+            cursor_shown: None,
+            last_touch_id: None,
             touch_force: None,
             touch_down: false,
             stroke_by_touch: false,
@@ -6140,6 +6161,58 @@ app.open_canvas_dialog(d == "resolution")
             None => self.refresh_all(),
         }
         self.thumbs.clear();
+    }
+
+    /// Выбор строки слоя: обычный щелчок — один слой, Shift — диапазон от прошлого якоря,
+    /// Ctrl/⌘ — переключение одной строки (снять или добавить). Текущий слой (`selected`)
+    /// всегда остаётся одним из выбранных: в него рисуем.
+    fn select_layer_row(&mut self, path: &[usize], mods: egui::Modifiers) {
+        let path = path.to_vec();
+        if mods.shift {
+            let order = if self.layer_order_last.is_empty() {
+                vec![path.clone()]
+            } else {
+                self.layer_order_last.clone()
+            };
+            let anchor = self
+                .layer_anchor
+                .as_ref()
+                .filter(|a| order.iter().any(|p| p == *a))
+                .cloned()
+                .unwrap_or_else(|| self.selected.clone());
+            let (Some(a), Some(b)) = (
+                order.iter().position(|p| *p == anchor),
+                order.iter().position(|p| *p == path),
+            ) else {
+                self.selected = path.clone();
+                self.layer_sel = vec![path.clone()];
+                self.layer_anchor = Some(path);
+                return;
+            };
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            self.layer_sel = order[lo..=hi].to_vec();
+            self.selected = path;
+            // якорь не двигаем: следующий Shift тянет диапазон от того же слоя, как в SAI
+            return;
+        }
+        if mods.command {
+            if self.layer_sel.len() > 1 && self.layer_sel.iter().any(|p| *p == path) {
+                self.layer_sel.retain(|p| *p != path);
+                if self.selected == path {
+                    if let Some(last) = self.layer_sel.last() {
+                        self.selected = last.clone();
+                    }
+                }
+            } else if !self.layer_sel.iter().any(|p| *p == path) {
+                self.layer_sel.push(path.clone());
+                self.selected = path.clone();
+            }
+            self.layer_anchor = Some(path);
+            return;
+        }
+        self.selected = path.clone();
+        self.layer_sel = vec![path.clone()];
+        self.layer_anchor = Some(path);
     }
 
     /// В очереди есть плитки, видимые в окне.
@@ -10807,7 +10880,11 @@ app.open_canvas_dialog(d == "resolution")
             } else {
                 mode
             };
-            let selected = self.selected == *path;
+            let active = self.selected == *path;
+            // набор из нескольких строк показываем только пока текущий слой в нём: после
+            // программной смены `selected` (новая папка, отмена) подсветка снова одна
+            let multi = self.layer_sel.len() > 1 && self.layer_sel.iter().any(|p| *p == self.selected);
+            let selected = active || (multi && self.layer_sel.iter().any(|p| *p == *path));
             let fid = ui.make_persistent_id(("folder", path.clone()));
             self.layers_ui = Some(ui.id());
             let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(fid, false));
@@ -10851,7 +10928,7 @@ app.open_canvas_dialog(d == "resolution")
             }
             let mark = Rect::from_min_size(Pos2::new(x0, rect.top() + 24.0), Vec2::splat(sai2_metrics::layer::EYE));
             p.rect_stroke(mark, 0.0, egui::Stroke::new(1.0_f32, sai_ui::border()));
-            if selected && !is_folder {
+            if active && !is_folder {
                 sai_ui::glyph(p, mark.shrink(3.0), sai_ui::ink(), "pen");
             }
             let thumb =
@@ -10965,12 +11042,12 @@ app.open_canvas_dialog(d == "resolution")
                 .as_ref()
                 .filter(|d| d.matches(path))
                 .map_or(layer.opacity, |d| d.preview());
-            layer_row_ui::draw(p, prop_rect, selected, &mode, op);
+            layer_row_ui::draw(p, prop_rect, active, &mode, op);
             if has_style {
                 // у слоя есть стиль: «fx» справа внизу
                 p.text(rect.right_bottom() - Vec2::new(4.0, 3.0), egui::Align2::RIGHT_BOTTOM, "fx", egui::FontId::proportional(11.0), sai_ui::gray(80));
             }
-            if selected {
+            if active {
                 let prop_resp = ui.interact(
                     prop_rect,
                     ui.id().with(("layer_prop", path.clone())),
@@ -11053,18 +11130,19 @@ app.open_canvas_dialog(d == "resolution")
                     if self.filter.is_some() {
                         self.finish_filter(true);
                     }
-                    self.selected = path.clone();
+                    let mods = ui.input(|i| i.modifiers);
+                    self.select_layer_row(path, mods);
                     // щелчок по миниатюре маски — рисовать в маске, по остальному — в слое
                     self.mask_edit = has_mask && thumb.contains(at);
                 }
             }
-            if selected && has_mask {
-                let active = if self.mask_edit { thumb } else { layer_thumb };
-                ui.painter().rect_stroke(active.expand(1.0), 0.0, egui::Stroke::new(2.0_f32, sai_ui::select_edge()));
+            if active && has_mask {
+                let active_thumb = if self.mask_edit { thumb } else { layer_thumb };
+                ui.painter().rect_stroke(active_thumb.expand(1.0), 0.0, egui::Stroke::new(2.0_f32, sai_ui::select_edge()));
             }
             if response.drag_started() {
                 let at = response.interact_pointer_pos().unwrap_or_default();
-                if !eye.contains(at) && !(selected && prop_rect.contains(at)) {
+                if !eye.contains(at) && !(active && prop_rect.contains(at)) {
                     self.layer_drag = Some(LayerDrag { path: path.clone(), width: rect.width() });
                 }
             }
@@ -11407,7 +11485,16 @@ app.open_canvas_dialog(d == "resolution")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
+                        // текущий слой сменили программно (новый слой, вставка, отмена) —
+                        // старый набор больше не показываем
+                        if !self.layer_sel.iter().any(|p| *p == self.selected) {
+                            self.layer_sel = vec![self.selected.clone()];
+                            self.layer_anchor = Some(self.selected.clone());
+                        }
                         let mut path = Vec::new();
+                        // прошлый кадр знает все видимые строки (с раскрытыми папками) —
+                        // по нему Shift считает диапазон, пока текущий кадр ещё не дошёл до низа
+                        self.layer_order_last = self.layer_rects.iter().map(|(p, _, _)| p.clone()).collect();
                         self.layer_rects.clear();
                         self.layer_rows(ui, &mut path, 0, &mut changed);
                         changed |= self.layer_drop(ui);
@@ -11900,6 +11987,133 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// Свежее положение указателя для показа кружка кисти и пипетки. Для пера берём нативную
+    /// позицию WM_POINTER (`GetPointerInfo`) или Touch/WinTab-пакет, а не системный курсор:
+    /// системный курсор — это мышиная совместимость, он сглажен и отстаёт от кончика пера.
+    /// Если пера в этом кадре нет, остаётся прежний выбор для мыши.
+    fn fresh_cursor(&mut self, ctx: &egui::Context, rect: Rect, pointer: Option<Pos2>, touch: Option<Pos2>) -> Option<Pos2> {
+        let focused = ctx.input(|i| i.focused);
+        // Нативная позиция пера из WM_POINTER: не системный курсор и не мышиная совместимость.
+        let native = if focused {
+            self.last_touch_id
+                .and_then(|id| crate::mouse_track::pointer_in_client(self.hwnd, self.ppp, id))
+                .map(|(x, y)| Pos2::new(x, y))
+                .filter(|p| rect.expand(2.0).contains(*p))
+        } else {
+            None
+        };
+        let touch = touch.filter(|p| rect.expand(2.0).contains(*p));
+        // WinTab-пакеты дают x/y в физических пикселях экрана; переводим в точки окна.
+        let wintab = self
+            .pen
+            .lock()
+            .ok()
+            .and_then(|s| s.pos_screen)
+            .and_then(|(sx, sy)| {
+                let (ox, oy) = crate::mouse_track::client_origin(self.hwnd)?;
+                Some(Pos2::new((sx - ox as f32) / self.ppp, (sy - oy as f32) / self.ppp))
+            })
+            .filter(|p| rect.expand(2.0).contains(*p));
+        let raw = if focused {
+            crate::mouse_track::cursor_in_client(self.hwnd, self.ppp)
+                .map(|(x, y)| Pos2::new(x, y))
+                .filter(|p| rect.expand(2.0).contains(*p))
+        } else {
+            None
+        };
+        // Порядок при равном расстоянии: нативное перо, Touch, WinTab. Дальше от прошлого
+        // показанного = свежее; так круг не отстаёт ни на кадр.
+        let pen_candidates = [(native, 0u8), (touch, 1), (wintab, 2)];
+        let have_pen = pen_candidates.iter().any(|(p, _)| p.is_some());
+        let out = if have_pen {
+            match self.cursor_shown {
+                None => pen_candidates.iter().find_map(|(p, _)| *p),
+                Some(last) => {
+                    let mut best: Option<(Pos2, f32, u8)> = None;
+                    for (p, prio) in pen_candidates {
+                        let Some(q) = p else { continue };
+                        let d = (q - last).length();
+                        let better = match best {
+                            None => true,
+                            Some((_, bd, bp)) => d > bd + 0.5 || ((d - bd).abs() <= 0.5 && prio < bp),
+                        };
+                        if better {
+                            best = Some((q, d, prio));
+                        }
+                    }
+                    best.map(|(q, _, _)| q)
+                }
+            }
+        } else {
+            // Мышь/неизвестный источник: прежний выбор между событием окна и системным
+            // курсором, который успевает уйти вперёд при быстром движении.
+            let down = ctx.input(|i| i.pointer.primary_down());
+            match (pointer, raw) {
+                (Some(p), Some(r)) => {
+                    let ahead = self.cursor_shown.map_or(true, |last| {
+                        let (rd, pd) = ((r - last).length(), (p - last).length());
+                        rd > pd + 1.0 && (down || (r - p).length() <= 320.0)
+                    });
+                    if ahead { Some(r) } else { Some(p) }
+                }
+                (None, Some(r)) => Some(r),
+                (p, None) => p,
+            }
+        };
+        self.cursor_shown = out;
+        out
+    }
+
+    /// Кружок кисти или кончик пипетки. Рисуется в конце кадра, когда курсор уже
+    /// перечитан после всей тяжёлой работы, поэтому не отстаёт от пера на кадр.
+    fn paint_brush_cursor(&self, ctx: &egui::Context, painter: &egui::Painter, pos: Pos2, rect: Rect, picking: bool) {
+        if picking {
+            // Пипетка: кончик трубки — ровно в точке, из которой берётся цвет.
+            draw_eyedropper(painter, pos, rect);
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+            return;
+        }
+        if self.tool != Tool::Brush || self.tol_drag.is_some() {
+            return;
+        }
+        let size = self.brushes[self.brush].params.size;
+        let g = &self.brushes[self.brush].grain;
+        let tip = g.tip.as_deref().and_then(paint_core::paper::stamp_of).or_else(|| (g.tip_ratio < 0.999).then(|| std::sync::Arc::new(paint_core::Stamp { color: None, width: 1, height: 1, alpha: vec![255] })));
+        if self.win.brush_circle {
+            match tip {
+                // отпечаток-картинка — её рамка с поворотом (большая сторона — размер кисти)
+                Some(st) => {
+                    let vx = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+                    let c = vx.to_canvas(pos);
+                    let k = size / st.width.max(st.height).max(1) as f32;
+                    let (hw, hh) = (st.width as f32 * k / 2.0, st.height as f32 * k * g.tip_ratio / 2.0);
+                    let (sin, cos) = g.tip_angle.to_radians().sin_cos();
+                    // у картинки — её рамка, у сплюснутого круга — эллипс
+                    let outline: Vec<(f32, f32)> = if g.tip.is_some() {
+                        vec![(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh), (-hw, -hh)]
+                    } else {
+                        (0..=48).map(|i| (i as f32 / 48.0 * std::f32::consts::TAU).sin_cos()).map(|(sn, cs)| (cs * hw, sn * hh)).collect()
+                    };
+                    let pts: Vec<Pos2> = outline.iter().map(|&(x, y)| vx.to_screen(c + Vec2::new(x * cos - y * sin, x * sin + y * cos))).collect();
+                    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0_f32, Color32::from_gray(90))));
+                }
+                None => {
+                    painter.circle_stroke(pos, (size * self.zoom / 2.0).max(1.0), egui::Stroke::new(1.0_f32, Color32::from_gray(90)));
+                    // при «минимальном нажиме» — ещё и кружок наименьшего размера (SAI 2024+)
+                    let bp = &self.brushes[self.brush].params;
+                    if self.opts.min_pressure > 0.0 && bp.size_by_pressure && bp.min_size < 0.999 {
+                        let r = (bp.diameter_at(0.0) * self.zoom / 2.0).max(1.0);
+                        painter.circle_stroke(pos, r, egui::Stroke::new(1.0_f32, Color32::from_gray(150)));
+                    }
+                }
+            }
+        }
+        if self.win.dot_cursor {
+            painter.circle_filled(pos, 1.5, Color32::from_gray(40));
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+    }
+
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
@@ -11947,7 +12161,7 @@ app.open_canvas_dialog(d == "resolution")
         // Масштаб колесом — вокруг указателя; перетаскивание средней кнопкой или «Рукой» — сдвиг.
         // Строки колеса egui переводит в точки с этим множителем (40 по умолчанию).
         let line_scroll = ui.ctx().options(|o| o.line_scroll_speed);
-        let (mut scroll, mut zoom_delta, mut wheel_pan, mut middle, space, pointer, mut moves, mut pressed, mut released, touches, touch_moves) = ui
+        let (mut scroll, mut zoom_delta, mut wheel_pan, mut middle, space, pointer, mut moves, mut pressed, mut released, touches, touch_moves, touch_id) = ui
             .input(|i| {
                 let moves: Vec<Pos2> = i
                     .events
@@ -11981,6 +12195,10 @@ app.open_canvas_dialog(d == "resolution")
                         _ => None,
                     })
                     .collect();
+                let touch_id: Option<u64> = i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::Touch { phase: egui::TouchPhase::Start | egui::TouchPhase::Move, id, .. } => Some(id.0),
+                    _ => None,
+                });
                 (
                     i.smooth_scroll_delta.y,
                     i.zoom_delta(),
@@ -12016,10 +12234,20 @@ app.open_canvas_dialog(d == "resolution")
                     i.pointer.primary_released(),
                     touches,
                     touch_moves,
+                    touch_id,
                 )
             });
         // Перо через Windows Ink приходит касанием с силой нажима.
-        // несколько видов: ввод принимает тот, в котором нажали; другой в это время только показывает
+        if let Some(id) = touch_id {
+            self.last_touch_id = Some(id);
+        } else if touch_moves.is_empty() && !moves.is_empty() {
+            // Движение мыши без касания — прошлый id пера уже не актуален.
+            self.last_touch_id = None;
+        }
+        // Кружок кисти и пипетка показываются по самому свежему положению: системный курсор
+        // обгоняет события окна, когда перо быстро ведут сразу после касания.
+        let cursor = self.fresh_cursor(ui.ctx(), rect, pointer, touch_moves.last().copied());
+        // Несколько видов ввода: принимает тот, в котором нажали; другой только показывает.
         if pressed && response.hovered() {
             self.input_view = self.drawing_view;
         }
@@ -12230,6 +12458,7 @@ app.open_canvas_dialog(d == "resolution")
             ui.ctx().request_repaint();
         }
         let ctrl = ui.input(|i| i.modifiers.command);
+        let alt = ui.input(|i| i.modifiers.alt);
         if self.puppet_takes_mouse(pressed && response.hovered() && !panning) {
             // марионетка: булавки
             let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
@@ -12445,17 +12674,21 @@ app.open_canvas_dialog(d == "resolution")
                     self.begin_text(c.x as f64, c.y as f64);
                 }
             }
-        } else if self.tool == Tool::Brush && self.kind() == ToolKind::Liquify {
-            if pressed && response.hovered() {
+        } else if self.tool == Tool::Brush && self.kind() == ToolKind::Liquify
+            && !(alt && self.live.is_none())
+        {
+            if pressed && response.hovered() && !alt {
                 if let Some(pos) = pointer {
                     let c = to_canvas(pos, self.zoom, self.offset);
                     self.liquify_press(c);
                 }
             }
-            if self.liquify_last.is_some() {
-                for pos in &moves {
-                    let c = to_canvas(*pos, self.zoom, self.offset);
-                    self.liquify_move(c);
+            if !alt {
+                if self.liquify_last.is_some() {
+                    for pos in &moves {
+                        let c = to_canvas(*pos, self.zoom, self.offset);
+                        self.liquify_move(c);
+                    }
                 }
             }
             if released {
@@ -12578,11 +12811,15 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
         } else if self.tool == Tool::Picker
-            || (ui.input(|i| i.modifiers.alt) && self.live.is_none())
+            || (alt && self.live.is_none())
         {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let c = to_canvas(pos, self.zoom, self.offset);
-                self.pick_color(c.x, c.y);
+            // Щелчок и протяжка: берём свежее положение курсора, чтобы пипетка попадала
+            // ровно в пиксель под кончиком, а не в последнее событие окна.
+            if response.is_pointer_button_down_on() && !covered {
+                if let Some(pos) = cursor.filter(|p| rect.contains(*p)) {
+                    let c = to_canvas(pos, self.zoom, self.offset);
+                    self.pick_color(c.x, c.y);
+                }
             }
         } else if !panning {
             let (pressure, eraser_end) = self.pressure();
@@ -12965,45 +13202,13 @@ app.open_canvas_dialog(d == "resolution")
                 painter.rect_stroke(hr, 0.0, egui::Stroke::new(1.0_f32, Color32::BLACK));
             }
         }
-        // Кружок размера кисти.
-        if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
-            if self.tool == Tool::Brush && self.tol_drag.is_none() {
-                let size = self.brushes[self.brush].params.size;
-                let g = &self.brushes[self.brush].grain;
-                let tip = g.tip.as_deref().and_then(paint_core::paper::stamp_of).or_else(|| (g.tip_ratio < 0.999).then(|| std::sync::Arc::new(paint_core::Stamp { color: None, width: 1, height: 1, alpha: vec![255] })));
-                if self.win.brush_circle {
-                    match tip {
-                        // отпечаток-картинка — её рамка с поворотом (большая сторона — размер кисти)
-                        Some(st) => {
-                            let vx = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
-                            let c = vx.to_canvas(pos);
-                            let k = size / st.width.max(st.height).max(1) as f32;
-                            let (hw, hh) = (st.width as f32 * k / 2.0, st.height as f32 * k * g.tip_ratio / 2.0);
-                            let (sin, cos) = g.tip_angle.to_radians().sin_cos();
-                            // у картинки — её рамка, у сплюснутого круга — эллипс
-                            let outline: Vec<(f32, f32)> = if g.tip.is_some() {
-                                vec![(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh), (-hw, -hh)]
-                            } else {
-                                (0..=48).map(|i| (i as f32 / 48.0 * std::f32::consts::TAU).sin_cos()).map(|(sn, cs)| (cs * hw, sn * hh)).collect()
-                            };
-                            let pts: Vec<Pos2> = outline.iter().map(|&(x, y)| vx.to_screen(c + Vec2::new(x * cos - y * sin, x * sin + y * cos))).collect();
-                            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0_f32, Color32::from_gray(90))));
-                        }
-                        None => {
-                            painter.circle_stroke(pos, (size * self.zoom / 2.0).max(1.0), egui::Stroke::new(1.0_f32, Color32::from_gray(90)));
-                            // при «минимальном нажиме» — ещё и кружок наименьшего размера (SAI 2024+)
-                            let bp = &self.brushes[self.brush].params;
-                            if self.opts.min_pressure > 0.0 && bp.size_by_pressure && bp.min_size < 0.999 {
-                                let r = (bp.diameter_at(0.0) * self.zoom / 2.0).max(1.0);
-                                painter.circle_stroke(pos, r, egui::Stroke::new(1.0_f32, Color32::from_gray(150)));
-                            }
-                        }
-                    }
-                }
-                if self.win.dot_cursor {
-                    painter.circle_filled(pos, 1.5, Color32::from_gray(40));
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                }
+        // Перед отрисовкой кружка перечитываем курсор: пока считали мазок и плитки,
+        // перо успело уйти вперёд, и круг должен стоять на его кончике.
+        let cursor = self.fresh_cursor(ui.ctx(), rect, pointer, touch_moves.last().copied());
+        let picking = !panning && (self.tool == Tool::Picker || (alt && self.live.is_none()));
+        if !covered {
+            if let Some(pos) = cursor.filter(|p| rect.contains(*p)) {
+                self.paint_brush_cursor(ui.ctx(), &painter, pos, rect, picking);
             }
         }
         // Допуск при протяжке палочки или заливки — число рядом с курсором.
@@ -13019,6 +13224,51 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
     }
+}
+
+/// Курсор-пипетка: трубка под 45°, острый кончик ровно в `tip` — в точке, где берётся цвет.
+/// Рисуется белой подложкой и тёмной трубкой, чтобы читался и на светлом, и на тёмном.
+fn draw_eyedropper(painter: &egui::Painter, tip: Pos2, bounds: Rect) {
+    const K: f32 = 0.707_106_77;
+    let (mut dx, mut dy) = (K, -K);
+    // у правого/верхнего края разворачиваем трубку внутрь окна, кончик остаётся на месте
+    if tip.x + 34.0 > bounds.right() {
+        dx = -dx;
+    }
+    if tip.y - 34.0 < bounds.top() {
+        dy = -dy;
+    }
+    let d = Vec2::new(dx, dy);
+    let n = Vec2::new(-dy, dx);
+    let dark = Color32::from_gray(40);
+    let mid = Color32::from_gray(78);
+    // остриё: белая обводка и тёмная внутренность, вершина — точно в точке взятия цвета
+    let base = tip + d * 6.6;
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, base + n * 3.9, base - n * 3.9],
+        Color32::WHITE,
+        egui::Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, base + n * 2.6, base - n * 2.6],
+        dark,
+        egui::Stroke::NONE,
+    ));
+    // трубка
+    let (s0, s1) = (tip + d * 5.7, tip + d * 19.0);
+    painter.line_segment([s0, s1], egui::Stroke::new(7.6_f32, Color32::WHITE));
+    painter.line_segment([s0, s1], egui::Stroke::new(4.2_f32, dark));
+    // обойма
+    let c = tip + d * 18.3;
+    painter.line_segment([c + n * 4.7, c - n * 4.7], egui::Stroke::new(5.8_f32, Color32::WHITE));
+    painter.line_segment([c + n * 3.4, c - n * 3.4], egui::Stroke::new(2.6_f32, mid));
+    // груша
+    let b = tip + d * 24.6;
+    painter.circle_filled(b, 5.9, Color32::WHITE);
+    painter.circle_filled(b, 4.3, mid);
+    painter.circle_stroke(b, 4.3, egui::Stroke::new(1.0_f32, dark));
+    // блик на груше
+    painter.circle_filled(b + n * -1.4 + d * -1.0, 1.25, Color32::from_rgba_unmultiplied(255, 255, 255, 200));
 }
 
 impl PaintApp {
@@ -15122,7 +15372,7 @@ impl eframe::App for PaintApp {
                 self.wet_check(&path);
             }
         }
-        self.liquify_tick();
+        self.liquify_tick(ctx);
         self.willow_tick();
         if !self.test_tool_done {
             self.test_tool_done = true;
@@ -15142,6 +15392,7 @@ impl eframe::App for PaintApp {
                     self.tool = match name.as_str() {
                         "wand" => Tool::Wand,
                         "fill" => Tool::Fill,
+                        "picker" => Tool::Picker,
                         _ => self.tool,
                     };
                 }
@@ -16103,7 +16354,7 @@ fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result
         Box::new(move |cc| {
             i18n::install_fonts(&cc.egui_ctx);
             let feed = pen::new_feed();
-            let app = PaintApp::new(path, feed.clone());
+            let mut app = PaintApp::new(path, feed.clone());
             #[cfg(windows)]
             {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -16111,6 +16362,8 @@ fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result
                     Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
                     _ => 0,
                 };
+                // кружок кисти берёт положение курсора напрямую из системы, не из событий окна
+                app.hwnd = hwnd;
                 pen::spawn(feed, cc.egui_ctx.clone(), hwnd, app.opts.wintab);
                 mouse_track::start();
             }

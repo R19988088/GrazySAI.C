@@ -2,7 +2,7 @@
 
 ## 工程位置
 - 源码：`source/GrazySAI-src`（Rust workspace：paint-core / paint-app / paint-brush / paint-formats / paint-3d）
-- 发布包：`dist/`，当前 `GrazySAI-1.4.6-win64-v113-portable.zip`
+- 发布包：`dist/`，当前 `GrazySAI-1.4.6-win64-v119-portable.zip`
 
 ## 湿边（湿边 1.2）
 - 实现：ProCraft `pooled_over` 密度池化 + 空间识别边带（`d = round(3 + 2 × 宽度)`）
@@ -44,6 +44,21 @@ $env:PAINT_WET_CHECK="wet-check.txt"
 $env:PAINT_EXIT_AFTER="6"
 GrazySAI.exe
 ```
+
+## 本次修复（2026-12-08，v117）
+- 光标延迟根因：圆形光标此前优先跟 `GetCursorPos`（系统光标）。Windows 上系统光标是**鼠标兼容层**，笔的原始位置在 `WM_POINTER` 里；`GetCursorPos` 被平滑/滞后，不能代表笔尖。不再把系统光标当作笔的位置。
+- 原生笔位置：`fresh_cursor` 优先用 `GetPointerInfo(last_touch_id)`（`WM_POINTER` 的 pointer id，动态 `GetProcAddress`，Win7 不会因缺少导出而启动失败），其次 egui `Touch` 的原始位置，再其次 WinTab 包的 `PK_X/PK_Y`（X 按 `lcInOrg/lcInExt → lcSysOrg/lcSysExt` 缩放，Y 因为 WinTab 原点在左下、屏幕向下，显式取 `1 - (pkY - inOrgY)/inExtY` 后再映射）。只有这些都没有时才走鼠标的 `pointer`/`GetCursorPos` 旧逻辑。
+- 笔画算法保持原样：`drain_points` 恢复 25ms、`render_pending` 恢复 12ms，去掉上一版每 4ms 强制重绘和 4ms 预算；v116 的“棱角变多”来自这两个预算，不是输入路径。
+- Alt 吸色：`draw_eyedropper` 在 Picker/Alt 时画吸管，尖端就是取样点；取样坐标也改用同一个 `cursor`。
+- 液化 Alt 吸色：`liquify_tick(ctx)` 检测到 Alt 时先 `liquify_commit()`（当前液化立即进历史、不重建 GPU 会话），画布里的液化分支排除 Alt，落到后面的吸管分支取样。实测 Picker 与液化 Alt 悬停均显示吸管图标。
+- 液化历史：`gpu_liquify::LayerCache` 的 `baseline` 随每次提交前移；`liquify_end` 每次抬笔调用 `commit_tiles_many`，每笔液化在历史里单独一步，撤销/重做按笔生效。
+- 验证：`cargo test -p paint-app --bin GrazySAI gpu_liquify`（2 项分步历史测试）；虚拟笔 `PAINT_TEST_KIND=liquify PAINT_VIRTUAL_PEN=...` 可跑多笔液化并导出。
+
+## 本次修复（2026-12-08，v119）
+- SAI2 旧文件兼容：2016–2017 年 SAI2 的 `lpix`/`intg`/`mpix` 块用 `0x8D` 作行块标记（新文件和 GrazySAI 写的是 `0xFF`）。`sai2_pixels.rs` 的 `marker_prefix` 同时接受两者，标记低四位仍是块号、高四位仍是记录类型。用附件 `2017052602.sai2` 实测：2480×3508、5 个可见图层、每层 1884–2145 个 64×64 瓦片，`sai2_doc::load` 无警告。
+- 图层多选：`PaintApp` 增加 `layer_sel` / `layer_anchor` / `layer_order_last`。普通点击只选一层；Shift 按上一帧可见行顺序选连续范围；Ctrl（macOS Command）切换单行，当前画笔层始终保留在选中集合。多选行只高亮背景，不抢当前层的属性条。
+- 描边实时显示：湿润/混合笔的未完成笔画用 `LiveOver` 替换瓦片显示，`layer_source`/`layer_content` 现在把 `over` 传进图层合成；带图层样式或效果的层在抬笔前也走这套预览，不再只显示原始颜料。
+- 验证：`cargo check -p paint-app` 通过；`sai2_doc::load` 附件通过。
 
 ## 打包
 复制上一版 `dist/_packNNN/...` 的资源目录 + 新 `GrazySAI.exe`，再 `Compress-Archive` 成 zip。

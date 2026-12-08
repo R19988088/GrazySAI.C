@@ -231,8 +231,37 @@ impl Uni {
 
 struct LayerCache {
     path: Vec<usize>,
-    original: ColorMap,
+    /// Пиксели на момент последней записи истории. По ним считается очередной шаг, чтобы
+    /// каждый мазок пластики ложился отдельной записью, а не всей сессией сразу.
+    baseline: ColorMap,
     slots: HashMap<Key, u32>,
+}
+
+/// Изменения плиток от `baseline` к `current`; после вызова `baseline` становится равен
+/// `current`, поэтому следующий вызов даст только следующий шаг.
+fn take_tile_changes(baseline: &mut ColorMap, current: &ColorMap) -> Vec<(Key, Option<Tile<Px>>)> {
+    let mut keys: Vec<Key> = current.tiles.keys().copied().collect();
+    keys.extend(baseline.tiles.keys().copied());
+    keys.sort_unstable();
+    keys.dedup();
+    let mut tiles = Vec::new();
+    for key in keys {
+        let now = current.tiles.get(&key);
+        let before = baseline.tiles.get(&key).cloned();
+        if now != before.as_ref() {
+            // граница истории — новые пиксели этой плитки
+            match now {
+                Some(tile) => {
+                    baseline.tiles.insert(key, tile.clone());
+                }
+                None => {
+                    baseline.tiles.remove(&key);
+                }
+            }
+            tiles.push((key, before));
+        }
+    }
+    tiles
 }
 
 pub struct Session {
@@ -346,7 +375,7 @@ impl Session {
                     wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
                 );
             }
-            layers.push(LayerCache { path, original: pixels, slots });
+            layers.push(LayerCache { path, baseline: pixels, slots });
         }
         let lookup = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("liquify_lookup"), contents: &lookup.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), usage: wgpu::BufferUsages::STORAGE });
 
@@ -424,10 +453,6 @@ impl Session {
             pass.dispatch_workgroups(self.span.div_ceil(8), self.span.div_ceil(8), 1);
         }
         self.queue.submit(Some(enc.finish()));
-    }
-
-    pub fn original(&self, path: &[usize]) -> Option<&ColorMap> {
-        self.layers.iter().find(|l| l.path == path).map(|l| &l.original)
     }
 
     fn ensure_disp(&mut self, keys: &[Key]) -> Result<(), String> {
@@ -602,23 +627,14 @@ impl Session {
         Ok(changed)
     }
 
-    /// Изменения с начала сессии — для одной записи истории.
-    pub fn commit_changes(&self, doc: &Document) -> Vec<(Vec<usize>, Vec<(Key, Option<Tile<Px>>)>)> {
+    /// Изменения с прошлой записи истории и сдвиг этой границы на текущие пиксели. Так каждый
+    /// мазок пластики становится отдельным шагом, а поле смещения на видеокарте остаётся
+    /// непрерывным и не сбрасывается между мазками.
+    pub fn take_changes(&mut self, doc: &Document) -> Vec<(Vec<usize>, Vec<(Key, Option<Tile<Px>>)>)> {
         let mut out = Vec::new();
-        for layer in &self.layers {
+        for layer in &mut self.layers {
             let Some(current) = doc.layer(&layer.path) else { continue };
-            let mut keys: Vec<Key> = current.pixels.tiles.keys().copied().collect();
-            keys.extend(layer.original.tiles.keys().copied());
-            keys.sort_unstable();
-            keys.dedup();
-            let mut tiles = Vec::new();
-            for key in keys {
-                let now = current.pixels.tiles.get(&key);
-                let before = layer.original.tiles.get(&key);
-                if now != before {
-                    tiles.push((key, before.cloned()));
-                }
-            }
+            let tiles = take_tile_changes(&mut layer.baseline, &current.pixels);
             if !tiles.is_empty() {
                 out.push((layer.path.clone(), tiles));
             }
@@ -626,21 +642,77 @@ impl Session {
         out
     }
 
-    /// Отмена: вернуть исходные пиксели (например, при выходе без применения).
+    /// Отмена текущего (ещё не записанного) мазка: вернуть пиксели последней записи истории,
+    /// уже записанные мазки остаются. Сессия после этого сбрасывается вызывающим кодом.
     pub fn restore(&self, doc: &mut Document) -> Vec<Key> {
         let mut keys = Vec::new();
         for layer in &self.layers {
             if let Some(target) = doc.layer_mut(&layer.path) {
                 let mut all: Vec<Key> = target.pixels.tiles.keys().copied().collect();
-                all.extend(layer.original.tiles.keys().copied());
+                all.extend(layer.baseline.tiles.keys().copied());
                 all.sort_unstable();
                 all.dedup();
                 keys.extend(all.iter().copied());
-                target.pixels = layer.original.clone();
+                target.pixels = layer.baseline.clone();
             }
         }
         keys.sort_unstable();
         keys.dedup();
         keys
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tile(value: u16) -> Tile<Px> {
+        Tile(vec![[value, value, value, value]; TILE_LEN].into_boxed_slice())
+    }
+
+    #[test]
+    fn each_liquify_stroke_is_a_separate_history_step() {
+        let key = (0, 0);
+        let mut baseline = ColorMap::new();
+        baseline.tiles.insert(key, tile(1));
+
+        let mut first = ColorMap::new();
+        first.tiles.insert(key, tile(2));
+        let changes = take_tile_changes(&mut baseline, &first);
+        assert_eq!(changes, vec![(key, Some(tile(1)))]);
+        assert_eq!(baseline.tiles.get(&key), Some(&tile(2)));
+
+        // второй мазок: в истории должен быть именно снимок после первого, а не исходный
+        let mut second = ColorMap::new();
+        second.tiles.insert(key, tile(3));
+        let changes = take_tile_changes(&mut baseline, &second);
+        assert_eq!(changes, vec![(key, Some(tile(2)))]);
+        assert_eq!(baseline.tiles.get(&key), Some(&tile(3)));
+
+        // без изменений — пустой шаг
+        assert!(take_tile_changes(&mut baseline, &second).is_empty());
+    }
+
+    #[test]
+    fn liquify_history_sees_new_and_removed_tiles() {
+        let mut baseline = ColorMap::new();
+        baseline.tiles.insert((0, 0), tile(1));
+
+        // плитка появилась
+        let mut with_new = ColorMap::new();
+        with_new.tiles.insert((0, 0), tile(1));
+        with_new.tiles.insert((1, 0), tile(7));
+        let changes = take_tile_changes(&mut baseline, &with_new);
+        assert_eq!(changes, vec![((1, 0), None)]);
+        assert!(baseline.tiles.contains_key(&(1, 0)));
+
+        // плитка исчезла
+        let empty = ColorMap::new();
+        let changes = take_tile_changes(&mut baseline, &empty);
+        let mut keys: Vec<Key> = changes.iter().map(|(key, _)| *key).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![(0, 0), (1, 0)]);
+        assert_eq!(changes.iter().find(|(key, _)| *key == (1, 0)).unwrap().1, Some(tile(7)));
+        assert!(baseline.tiles.is_empty());
     }
 }

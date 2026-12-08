@@ -30,6 +30,9 @@ pub struct PenState {
     pub rotation: f32,
     /// Откуда нажим: «XInput 2», «WinTab».
     pub api: &'static str,
+    /// Свежее положение пера в физических пикселях экрана (WinTab `PK_X/PK_Y`).
+    /// `None` — драйвер/источник координату не даёт, остаётся системный курсор.
+    pub pos_screen: Option<(f32, f32)>,
     /// Когда пришло последнее событие пера.
     pub at: Option<Instant>,
     pub device: String,
@@ -47,6 +50,7 @@ pub fn new_feed() -> PenFeed {
         tilt_heading: 0.0,
         rotation: 0.0,
         api: "",
+        pos_screen: None,
         at: None,
         device: String::new(),
         info: String::from(tr("перо: источник не подключён")),
@@ -290,6 +294,31 @@ mod wintab {
             lc.pkt_data = PACKET_DATA;
             lc.pkt_mode = 0;
             lc.move_mask = PACKET_DATA;
+            // WinTab: X растёт вправо, Y — вверх (начало координат планшета внизу), а экран
+            // рисует Y вниз. Поэтому Y явно отражаем: 0 внизу планшета → низ экрана.
+            let in_w = (lc.in_ext[0].unsigned_abs()).max(1) as f64;
+            let in_h = (lc.in_ext[1].unsigned_abs()).max(1) as f64;
+            // WTI_DEFSYSCTX — системный контекст: его выход задают sys_org/sys_ext в пикселях
+            // экрана (out_org/out_ext у digitizing-контекста остаются в координатах планшета).
+            let (out_org, out_ext) = if lc.sys_ext[0].unsigned_abs() > 1 && lc.sys_ext[1].unsigned_abs() > 1 {
+                ([lc.sys_org[0], lc.sys_org[1], 0], [lc.sys_ext[0], lc.sys_ext[1], 0])
+            } else if lc.out_ext[0].unsigned_abs() > 1 && lc.out_ext[1].unsigned_abs() > 1 {
+                (lc.out_org, lc.out_ext)
+            } else {
+                ([0, 0, 0], [0, 0, 0])
+            };
+            let out_w = out_ext[0] as f64;
+            let out_h = out_ext[1] as f64;
+            let have_map = out_w.abs() > 1.0 && out_h.abs() > 1.0;
+            let map = move |x: i32, y: i32| -> Option<(f32, f32)> {
+                if !have_map {
+                    return None;
+                }
+                Some((
+                    (out_org[0] as f64 + (x - lc.in_org[0]) as f64 * out_w / in_w) as f32,
+                    (out_org[1] as f64 + out_h * (1.0 - (y - lc.in_org[1]) as f64 / in_h)) as f32,
+                ))
+            };
             let wt = open(hwnd, &mut lc, 1);
             if wt.is_null() {
                 note(String::from(tr("перо: WinTab не открылся, Windows Ink")));
@@ -315,6 +344,7 @@ mod wintab {
                         s.tilt = tilt;
                         s.tilt_heading = heading;
                         s.rotation = rotation;
+                        s.pos_screen = map(p.x, p.y);
                         s.api = "WinTab";
                         s.at = Some(Instant::now());
                         if s.device != dev {
