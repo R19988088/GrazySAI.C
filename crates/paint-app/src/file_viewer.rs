@@ -385,7 +385,7 @@ impl FileViewer {
         // низ: тип файлов, имя и формат (сохранение), состояние, OK / Отмена
         ui.horizontal(|ui| {
             ui.label(tr("Тип:"));
-            let label = |all: bool| if all { tr("Все файлы").to_string() } else { tr("Рисунки (*.sai2, *.clip, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)").to_string() };
+            let label = |all: bool| if all { tr("Все файлы").to_string() } else { tr("Рисунки (*.sai, *.sai2, *.clip, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)").to_string() };
             let before = self.all_files;
             egui::ComboBox::from_id_salt("fv_type").selected_text(label(self.all_files)).width(420.0).show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.all_files, false, label(false));

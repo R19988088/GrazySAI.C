@@ -4877,6 +4877,34 @@ app.open_canvas_dialog(d == "resolution")
             }
             return;
         }
+        if ext == "sai" {
+            let started = Instant::now();
+            match read_guarded(|| paint_formats::sai1_doc::load(&path).map_err(Into::into)) {
+                Ok(loaded) if !self.shows(loaded.document.width, loaded.document.height) => {}
+                Ok(loaded) => {
+                    self.prepare_tab();
+                    self.had_vectors = false;
+                    self.stop_recording();
+                    self.doc = loaded.document;
+                    self.notes = loaded.warnings;
+                    self.status = trf(
+                        "Открыт {0} — {1}×{2}, слоёв {3}, за {4} с",
+                        &[&path.display(), &self.doc.width, &self.doc.height, &loaded.info.layers.len(), &format!("{:.1}", started.elapsed().as_secs_f32())],
+                    );
+                    self.remember_recent(&path);
+                    self.file = Some(path);
+                    self.selected = first_raster(&self.doc.layers).unwrap_or_default();
+                    self.live = None;
+                    self.fit_pending = true;
+                    self.ruler.placed = false;
+                    self.dirty = false;
+                    self.invalidate_all();
+                    self.resume_recording();
+                }
+                Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&path.display(), &e]),
+            }
+            return;
+        }
         let started = Instant::now();
         match read_guarded(|| paint_formats::sai2_doc::load(&path).map_err(Into::into)) {
             Ok(loaded) if !self.shows(loaded.document.width, loaded.document.height) => {}

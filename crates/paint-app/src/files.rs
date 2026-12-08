@@ -74,7 +74,7 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
         Ask::Open => (
             tr("Открыть"),
             vec![
-                (tr("Рисунки").to_string(), vec!["sai2", "clip", "psd", "psb", "ora", "png", "jpg", "jpeg", "bmp", "tga", "tif", "tiff", "webp", "qoi"]),
+                (tr("Рисунки").to_string(), vec!["sai", "sai2", "clip", "psd", "psb", "ora", "png", "jpg", "jpeg", "bmp", "tga", "tif", "tiff", "webp", "qoi"]),
                 (tr("Модели 3D (glTF, VRM, OBJ, FBX, PMX, DAE)").to_string(), vec!["glb", "gltf", "vrm", "obj", "fbx", "pmx", "dae"] /* = paint_3d::MODEL_EXTS (Studio без paint-3d) */),
                 (tr("Палитры (GIMP, Krita)").to_string(), vec!["gpl", "kpl"]),
                 (tr("Кисти GrazySAI").to_string(), vec!["gsbrush", "gsbrushes"]),

@@ -51,6 +51,21 @@ fn shrink_rgba(rgba: &[u8], w: usize, h: usize, k: usize) -> (Vec<u8>, usize, us
     (out, ow, oh)
 }
 
+/// `paint-cli sai1 <файл> <out.png> [уменьшение]` — сводит файл `.sai` своим кодом.
+fn render_sai1(path: &str, out: &str, shrink: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let loaded = paint_formats::sai1_doc::load(Path::new(path))?;
+    let doc = &loaded.document;
+    let (w, h) = (doc.width as usize, doc.height as usize);
+    for note in &loaded.warnings {
+        println!("замечание: {note}");
+    }
+    let mine = doc.flatten();
+    let (img, ow, oh) = shrink_rgba(&mine, w, h, shrink);
+    io::save_png(Path::new(out), ow as u32, oh as u32, &img)?;
+    println!("saved {out}: {ow}x{oh}, слоёв {}", loaded.info.layers.len());
+    Ok(())
+}
+
 /// `paint-cli sai2 <файл> <out.png> [уменьшение]` — сводит файл `.sai2` своим кодом и сравнивает
 /// результат со сведённой картинкой, которую сохранил в файле сам образец.
 fn render_sai2(path: &str, out: &str, shrink: usize) -> Result<(), Box<dyn std::error::Error>> {
@@ -338,6 +353,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.get(1).map(String::as_str) == Some("brushes") {
         return brush_sheet(args.get(2).map(String::as_str).unwrap_or("brushes.png"));
     }
+    if args.get(1).map(String::as_str) == Some("sai1") {
+        let (Some(src), Some(dst)) = (args.get(2), args.get(3)) else {
+            return Err("использование: paint-cli sai1 <файл.sai> <out.png> [уменьшение]".into());
+        };
+        let shrink = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1usize).max(1);
+        return render_sai1(src, dst, shrink);
+    }
     if args.get(1).map(String::as_str) == Some("sai2") {
         let (Some(src), Some(dst)) = (args.get(2), args.get(3)) else {
             return Err("использование: paint-cli sai2 <файл.sai2> <out.png> [уменьшение]".into());
@@ -348,7 +370,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Демонстрационная картинка — только по явной команде и только в новый файл .png: чужой
     // файл (например, .sai2 пользователя) так не перезаписать.
     if args.get(1).map(String::as_str) != Some("demo") {
-        eprintln!("команды: demo <новый.png>, sai2, alpha, resize, resave, strokes, vectors, hardlines, refsheet, brushes");
+        eprintln!("команды: demo <новый.png>, sai1, sai2, alpha, resize, resave, strokes, vectors, hardlines, refsheet, brushes");
         std::process::exit(2);
     }
     let out = args.get(2).cloned().unwrap_or_else(|| "demo.png".to_string());
