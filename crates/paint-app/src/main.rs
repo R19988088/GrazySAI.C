@@ -27,7 +27,6 @@ mod gpu_3d;
 mod gpu_composite;
 mod gpu_device;
 mod gpu_filter;
-mod gpu_lineart;
 mod gpu_wet;
 mod gpu_liquify;
 mod gpu_willow;
@@ -1779,6 +1778,13 @@ struct PaintApp {
     layer_order_last: Vec<Vec<usize>>,
     status: String,
     notes: Vec<String>,
+    /// Когда размер кисти или «Пластики» последний раз правили из панели: пока указатель
+    /// на полосе размера, в центре холста показывается кружок настоящего размера.
+    size_preview: Option<Instant>,
+    /// Размер прошлого кадра — ловим любое изменение размера (полоса, клавиши, меню),
+    /// чтобы кружок в центре холста не зависел от того, какой именно Response его вернул.
+    size_seen: f32,
+    size_seen_brush: usize,
     zoom: f32,
     /// Точка холста, которая показана в левом верхнем углу области просмотра.
     offset: Vec2,
@@ -2200,6 +2206,9 @@ impl PaintApp {
             layer_rects: Vec::new(),
             status: String::new(),
             notes: Vec::new(),
+            size_preview: None,
+            size_seen: 0.0,
+            size_seen_brush: usize::MAX,
             zoom: 1.0,
             offset: Vec2::ZERO,
             fit_pending: true,
@@ -3089,6 +3098,7 @@ app.open_canvas_dialog(d == "resolution")
             s.set(&format!("asset_group.{k}"), g);
         }
         s.save();
+        crate::layer_style::save_last_adjusts();
     }
 
     /// Форма и текстура инструмента `tool` для нового штриха (файлы ищутся в папке SAI).
@@ -10212,6 +10222,8 @@ app.open_canvas_dialog(d == "resolution")
         let (size_top, size_numbers) = (self.win.size_list_top, self.win.size_numbers);
         let current_size = self.brushes[self.brush].params.size;
         let mut pick = None;
+        // размер правят полосой или сеткой размеров — кружок показывается в центре холста
+        let mut size_drag = false;
         if size_top {
             ui.add_space(4.0);
             pick = size_grid(ui, current_size, size_numbers, true);
@@ -10358,14 +10370,19 @@ app.open_canvas_dialog(d == "resolution")
             let scale = if name == "×1" { "×1.0" } else { name };
             let text = format!("{:.1}", brush.size);
             let mut v = brush.size;
-            if sai_ui::size_bar(ui, &mut v, lo, hi, scale, text, w).changed() {
+            let r = sai_ui::size_bar(ui, &mut v, lo, hi, scale, text, w);
+            if r.changed() {
                 let step = if hi <= 10.0 { 0.1 } else if hi <= 100.0 { 0.5 } else { 1.0 };
                 brush.size = ((v / step).round() * step).clamp(lo, hi);
+            }
+            if r.changed() || r.is_pointer_button_down_on() {
+                size_drag = true;
             }
         });
         if let Some((r, lo, hi)) = new_range {
             size_range = r;
             brush.size = brush.size.clamp(lo, hi);
+            size_drag = true;
         }
         self.size_range = size_range as u8;
         // нажим на размер и на плотность — значок пера у строки, как в SAI 2
@@ -10845,6 +10862,10 @@ app.open_canvas_dialog(d == "resolution")
         }
         if let Some(size) = pick {
             self.brushes[self.brush].params.size = size;
+            size_drag = true;
+        }
+        if size_drag {
+            self.size_preview_touch(ui.ctx());
         }
         if let Some(a) = misc_act {
             self.grid_action(self.brush, a);
@@ -12197,6 +12218,35 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// Размер кисти или «Пластики» правили из панели: указатель в этот момент стоит на
+    /// полосе размера, а не на холсте, и обычный кружок кисти не виден. Показываем кружок
+    /// настоящего размера в центре области холста, чтобы размер был виден сразу.
+    pub(crate) fn size_preview_touch(&mut self, ctx: &egui::Context) {
+        self.size_preview = Some(Instant::now());
+        ctx.request_repaint();
+    }
+
+    /// Кружок размера в центре холста (пока правят размер; гаснет через 0,6 с после правки).
+    fn paint_size_preview(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect) {
+        let Some(at) = self.size_preview else { return };
+        let hold = Duration::from_millis(600);
+        let left = hold.saturating_sub(at.elapsed());
+        if left.is_zero() {
+            self.size_preview = None;
+            return;
+        }
+        let size = self.brushes[self.brush].params.size;
+        // «Пластика» смещает пиксели в радиусе `(size * 0.5).max(4.0)` — кружок повторяет
+        // её настоящую область, у кистей радиус — половина размера.
+        let radius = if self.tool == Tool::Brush && self.kind() == ToolKind::Liquify {
+            (size * 0.5).max(4.0)
+        } else {
+            (size * 0.5).max(1.0)
+        };
+        painter.circle_stroke(rect.center(), (radius * self.zoom).max(1.0), egui::Stroke::new(1.0_f32, Color32::from_gray(90)));
+        ctx.request_repaint_after(left);
+    }
+
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
@@ -13289,10 +13339,29 @@ app.open_canvas_dialog(d == "resolution")
         // перо успело уйти вперёд, и круг должен стоять на его кончике.
         let cursor = self.fresh_cursor(ui.ctx(), rect, pointer, touch_moves.last().copied());
         let picking = !panning && (self.tool == Tool::Picker || (alt && self.live.is_none()));
+        let on_canvas = cursor.filter(|p| rect.contains(*p));
         if !covered {
-            if let Some(pos) = cursor.filter(|p| rect.contains(*p)) {
+            if let Some(pos) = on_canvas {
                 self.paint_brush_cursor(ui.ctx(), &painter, pos, rect, picking);
             }
+        }
+        // Любое изменение размера (полоса в панели, [ ], меню диапазона) включает кружок
+        // в центре холста: во время правки указатель стоит на полосе, а не на холсте.
+        let brush = self.brush;
+        let size = self.brushes[brush].params.size;
+        if brush == self.size_seen_brush {
+            if (size - self.size_seen).abs() > 0.01 {
+                self.size_seen = size;
+                self.size_preview = Some(Instant::now());
+            }
+        } else {
+            self.size_seen_brush = brush;
+            self.size_seen = size;
+        }
+        // Размер правят полосой в панели — указатель не на холсте, кружок кисти не рисуется;
+        // тогда настоящий размер показывается кружком в центре области холста.
+        if on_canvas.is_none() {
+            self.paint_size_preview(ui.ctx(), &painter, rect);
         }
         // Допуск при протяжке палочки или заливки — число рядом с курсором.
         if self.tol_drag.is_some() {
@@ -15430,13 +15499,13 @@ impl eframe::App for PaintApp {
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
             gpu_wet::set_current(&rs.device, &rs.queue);
-            gpu_lineart::set_current(&rs.device, &rs.queue);
-        } else if gpu_filter::current().is_none() || gpu_wet::current().is_none() || gpu_lineart::current().is_none() {
+            paint_gpu_lineart::set_current(&rs.device, &rs.queue);
+        } else if gpu_filter::current().is_none() || gpu_wet::current().is_none() || paint_gpu_lineart::current().is_none() {
             // окно рисуется через glow: вычисления всё равно должны получить wgpu-устройство
             if let Some((device, queue)) = gpu_device::device() {
                 gpu_filter::set_current(&device, &queue);
                 gpu_wet::set_current(&device, &queue);
-                gpu_lineart::set_current(&device, &queue);
+                paint_gpu_lineart::set_current(&device, &queue);
             }
         }
         // готовый предпросмотр влажного края с видеокарты (считался в прошлом кадре)
@@ -16003,6 +16072,9 @@ impl eframe::App for PaintApp {
             }
             if smaller {
                 *size = if relative { (*size / 1.25 * 10.0).round() / 10.0 } else { SIZES.iter().rev().copied().find(|s| *s < *size - 0.01).unwrap_or(*size) }.max(0.1);
+            }
+            if bigger || smaller {
+                self.size_preview_touch(ctx);
             }
             if hit(A::ZoomIn) || zoom_alt {
                 self.set_zoom(self.zoom * 1.25);

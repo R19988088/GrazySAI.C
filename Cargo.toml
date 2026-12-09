@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/paint-core", "crates/paint-cli", "crates/paint-formats", "crates/paint-brush", "crates/paint-studio", "crates/paint-plugin", "crates/paint-3d", "crates/pen-test", "crates/paint-app", "crates/virtual-tablet", "crates/paint-convert"]
+members = ["crates/paint-core", "crates/paint-cli", "crates/paint-formats", "crates/paint-brush", "crates/paint-studio", "crates/paint-plugin", "crates/paint-3d", "crates/pen-test", "crates/paint-app", "crates/virtual-tablet", "crates/paint-convert", "crates/paint-gpu-lineart"]
 exclude = ["vendor/egui-wgpu", "vendor/photocraft-tablet"]
 
 [workspace.package]
@@ -19,6 +19,15 @@ strip = "symbols"
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+# Fast iteration for kernels/benchmarks: no LTO, parallel codegen.
+# Not for shipping binaries (release is still the delivery profile).
+[profile.bench-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = 0
+incremental = true
 
 # Правила сверх обычного clippy (выбраны из BeautifulRust): ship.sh гоняет clippy с -D warnings.
 [workspace.lints.clippy]

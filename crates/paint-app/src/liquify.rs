@@ -251,11 +251,17 @@ impl PaintApp {
     pub(crate) fn liquify_panel(&mut self, ui: &mut egui::Ui, lw: f32, w: f32) {
         ui.label(tr("Пластика"));
         let params = &mut self.brushes[self.brush].params;
+        // размер правят полосой — кружок настоящего размера показывается в центре холста
+        let mut size_drag = false;
         crate::sai_ui::row(ui, tr("Размер"), lw, true, |ui| {
             let mut v = params.size;
             let text = format!("{v:.0}");
-            if crate::sai_ui::bar(ui, &mut v, 1.0, 1000.0, text, w, true).changed() {
+            let r = crate::sai_ui::bar(ui, &mut v, 1.0, 1000.0, text, w, true);
+            if r.changed() {
                 params.size = v.round().clamp(1.0, 1000.0);
+            }
+            if r.changed() || r.is_pointer_button_down_on() {
+                size_drag = true;
             }
         });
         crate::sai_ui::row(ui, tr("Плотность"), lw, true, |ui| {
@@ -291,5 +297,8 @@ impl PaintApp {
         ui.radio_value(&mut self.liquify_mode, 0, tr("Перемещение"));
         ui.radio_value(&mut self.liquify_mode, 1, tr("Расширение"));
         ui.radio_value(&mut self.liquify_mode, 2, tr("Сжатие"));
+        if size_drag {
+            self.size_preview_touch(ui.ctx());
+        }
     }
 }

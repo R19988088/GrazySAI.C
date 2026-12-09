@@ -2362,6 +2362,7 @@ dependencies = [
  "paint-brush",
  "paint-core",
  "paint-formats",
+ "paint-gpu-lineart",
  "paint-plugin",
  "photocraft-tablet",
  "pollster 0.3.0",
@@ -2436,6 +2437,15 @@ dependencies = [
  "ttf-parser",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "paint-gpu-lineart"
+version = "1.4.6"
+dependencies = [
+ "paint-core",
+ "pollster 0.3.0",
+ "wgpu",
 ]
 
 [[package]]

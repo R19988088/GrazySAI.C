@@ -12,6 +12,7 @@ path = "src/main.rs"
 paint-core = { path = "../paint-core" }
 paint-formats = { path = "../paint-formats" }
 paint-3d = { path = "../paint-3d" }
+paint-gpu-lineart = { path = "../paint-gpu-lineart" }
 glam = "0.34"
 eframe = { version = "0.29", default-features = false, features = ["glow", "wgpu", "default_fonts", "x11", "wayland", "persistence"] }
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }

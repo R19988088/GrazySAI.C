@@ -89,30 +89,80 @@ fn adjust_u8_bar(ui: &mut egui::Ui, label: &str, value: &mut u8, min: u8, max: u
 }
 
 fn adjust_angle_bar(ui: &mut egui::Ui, label: &str, value: &mut f32) -> bool {
-    let lw = 64.0;
+    let lw = 48.0;
     let mut changed = false;
     crate::sai_ui::row(ui, label, lw, true, |ui| {
-        let button_w = 26.0;
-        let button_gap = 4.0;
-        let buttons_w = button_w * 3.0 + button_gap * 3.0;
-        let w = (ui.available_width() - buttons_w - 2.0).max(48.0);
-        let text = format!("{:.0}", *value);
-        if crate::sai_ui::bar(ui, value, -180.0, 180.0, text, w, true).changed() {
-            *value = value.round();
-            changed = true;
-        }
+        let button_w = 22.0;
+        let step_w = 20.0;
+        let button_gap = ui.spacing().item_spacing.x;
+        let fixed_w = button_w * 3.0 + step_w * 2.0 + button_gap * 6.0;
+        let w = (ui.available_width() - fixed_w - 2.0).max(30.0);
+        let mut v = value.round().clamp(0.0, 180.0);
+        // как в C3: сначала готовые углы, потом полоса
         for preset in [0.0f32, 45.0, 90.0] {
             let resp = ui.add_sized(
-                [button_w, 16.0],
-                egui::Button::new(egui::RichText::new(format!("{preset:.0}")).size(11.0)),
+                [button_w, crate::sai_ui::CTRL_H],
+                egui::Button::new(egui::RichText::new(format!("{preset:.0}")).size(10.0)),
             );
             if resp.clicked() {
-                *value = preset;
-                changed = true;
+                v = preset;
             }
+        }
+        let dec = step_button(ui, "−", step_w);
+        let text = format!("{v:.0}");
+        if crate::sai_ui::bar(ui, &mut v, 0.0, 180.0, text, w, true).changed() {
+            v = v.round();
+        }
+        let inc = step_button(ui, "+", step_w);
+        if dec {
+            v = (v - 1.0).clamp(0.0, 180.0);
+        }
+        if inc {
+            v = (v + 1.0).clamp(0.0, 180.0);
+        }
+        if v != *value {
+            *value = v;
+            changed = true;
         }
     });
     changed
+}
+
+/// Целая полоса с кнопками «−» и «+» по краям (шаг 1, без дробной части).
+fn adjust_int_bar(ui: &mut egui::Ui, label: &str, value: &mut f32, min: f32, max: f32) -> bool {
+    let mut changed = false;
+    crate::sai_ui::row(ui, label, 48.0, true, |ui| {
+        let button_w = 20.0;
+        let gap = ui.spacing().item_spacing.x;
+        let w = (ui.available_width() - 2.0 * (button_w + gap) - 2.0).max(30.0);
+        let mut v = value.round().clamp(min, max);
+        if v != *value {
+            *value = v;
+            changed = true;
+        }
+        let dec = step_button(ui, "−", button_w);
+        let text = format!("{v:.0}");
+        let resp = crate::sai_ui::bar(ui, &mut v, min, max, text, w, true);
+        let inc = step_button(ui, "+", button_w);
+        if dec {
+            v = (v - 1.0).clamp(min, max);
+        }
+        if inc {
+            v = (v + 1.0).clamp(min, max);
+        }
+        if resp.changed() {
+            v = v.round().clamp(min, max);
+        }
+        if v != *value {
+            *value = v;
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn step_button(ui: &mut egui::Ui, text: &str, w: f32) -> bool {
+    ui.add_sized([w, crate::sai_ui::CTRL_H], egui::Button::new(egui::RichText::new(text).size(12.0))).clicked()
 }
 
 fn adjust_bar(ui: &mut egui::Ui, label: &str, value: &mut f32, min: f32, max: f32, decimals: usize, step: f32) -> bool {
@@ -137,9 +187,76 @@ fn paint_row(ui: &mut egui::Ui, p: &mut Paint) -> bool {
     changed
 }
 
+/// Последние числа каждой из трёх коррекций C3: новые слои получают их, а не заводские.
+static LAST_ADJUSTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<&'static str, Adjust>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn last_key(a: &Adjust) -> Option<&'static str> {
+    match a {
+        Adjust::CmykScreenPrint(_) => Some("adjust.last.cmyk"),
+        Adjust::LineArt(_) => Some("adjust.last.lineart"),
+        Adjust::Halftone(_) => Some("adjust.last.halftone"),
+        _ => None,
+    }
+}
+
+fn last_adjust(default: Adjust) -> Adjust {
+    let Some(key) = last_key(&default) else { return default };
+    if let Ok(map) = LAST_ADJUSTS.lock() {
+        if let Some(a) = map.get(key) {
+            return a.clone();
+        }
+    }
+    use crate::settings::{Settings, SettingsFile};
+    if let Some(a) = Settings::load().str(key).and_then(Adjust::from_text) {
+        if last_key(&a) == Some(key) {
+            if let Ok(mut map) = LAST_ADJUSTS.lock() {
+                map.insert(key, a.clone());
+            }
+            return a;
+        }
+    }
+    default
+}
+
+fn remember_adjust(a: &Adjust) {
+    let Some(key) = last_key(a) else { return };
+    if let Ok(mut map) = LAST_ADJUSTS.lock() {
+        map.insert(key, a.clone());
+    }
+}
+
+pub(crate) fn save_last_adjusts() {
+    use crate::settings::{Settings, SettingsFile};
+    let Ok(map) = LAST_ADJUSTS.lock() else { return };
+    if map.is_empty() {
+        return;
+    }
+    let mut s = Settings::load();
+    for (k, v) in map.iter() {
+        s.set(k, v.to_text());
+    }
+    s.save();
+}
+
+/// Заводские числа: у Halftone период 180/32 = 5.625, а в окне только целые — 6.
+fn default_adjust(a: &Adjust) -> Option<Adjust> {
+    Some(match a {
+        Adjust::CmykScreenPrint(_) => Adjust::CmykScreenPrint(CmykScreen::default()),
+        Adjust::LineArt(_) => Adjust::LineArt(LineArt::default()),
+        Adjust::Halftone(_) => {
+            let mut h = Halftone::default();
+            h.size = h.size.round();
+            Adjust::Halftone(h)
+        }
+        _ => return None,
+    })
+}
+
 impl PaintApp {
     /// Новый слой коррекции над выбранным; окно настроек открывается сразу.
     pub(crate) fn add_adjust_layer(&mut self, a: Adjust) {
+        let a = last_adjust(a);
         self.rec(crate::actions::Step::Adjust(a.to_text()));
         let mut path = self.selected.clone();
         let index = path.pop().map_or(0, |i| i + 1);
@@ -161,14 +278,17 @@ impl PaintApp {
         let mut changed = false;
         let mut bake = false;
         let path = self.selected.clone();
-        egui::Window::new(tr("Стиль и коррекция слоя")).id(egui::Id::new("layer_style")).open(&mut open).default_width(320.0).resizable(true).show(ctx, |ui| {
+        let title = self.doc.layer(&path).and_then(|l| l.adjust.as_ref()).map_or(tr("Стиль и коррекция слоя"), adjust_name);
+        egui::Window::new(title).id(egui::Id::new("layer_style")).open(&mut open).min_width(240.0).max_width(240.0).default_width(240.0).resizable(false).show(ctx, |ui| {
+            ui.set_min_width(224.0);
+            ui.set_max_width(224.0);
             let Some(layer) = self.doc.layer_mut(&path) else { return };
-            ui.label(egui::RichText::new(&layer.name).strong());
             if let Some(a) = layer.adjust.as_mut() {
                 let kind = adjust_name(a);
                 if layer.name != kind {
-                    ui.label(kind);
+                    ui.label(egui::RichText::new(&layer.name).small());
                 }
+                let mut reset = false;
                 match a {
                     Adjust::GradientMap(stops) => {
                         let w = ui.available_width().min(300.0);
@@ -237,20 +357,24 @@ impl PaintApp {
                     Adjust::Posterize(n) => changed |= adjust_u8_bar(ui, tr("уровней"), n, 2, 64),
                     Adjust::Threshold(t) => changed |= adjust_u8_bar(ui, tr("порог"), t, 1, 255),
                     Adjust::CmykScreenPrint(c) => {
-                        changed |= adjust_bar(ui, tr("Размер"), &mut c.dot_size, 2.0, 96.0, 0, 1.0);
+                        changed |= adjust_int_bar(ui, tr("Размер"), &mut c.dot_size, 2.0, 96.0);
                         changed |= adjust_angle_bar(ui, tr("Угол"), &mut c.angle);
-                        changed |= adjust_bar(ui, "C", &mut c.cyan, -100.0, 100.0, 0, 1.0);
-                        changed |= adjust_bar(ui, "M", &mut c.magenta, -100.0, 100.0, 0, 1.0);
-                        changed |= adjust_bar(ui, "Y", &mut c.yellow, -100.0, 100.0, 0, 1.0);
-                        changed |= adjust_bar(ui, "K", &mut c.black, -100.0, 100.0, 0, 1.0);
+                        changed |= adjust_int_bar(ui, "C", &mut c.cyan, -100.0, 100.0);
+                        changed |= adjust_int_bar(ui, "M", &mut c.magenta, -100.0, 100.0);
+                        changed |= adjust_int_bar(ui, "Y", &mut c.yellow, -100.0, 100.0);
+                        changed |= adjust_int_bar(ui, "K", &mut c.black, -100.0, 100.0);
+                        ui.separator();
+                        if ui.button(tr("Сбросить")).clicked() {
+                            reset = true;
+                        }
                     }
                     Adjust::LineArt(l) => {
-                        changed |= adjust_bar(ui, tr("Сила"), &mut l.intensity, 0.0, 300.0, 0, 1.0);
-                        changed |= adjust_bar(ui, tr("Резкость"), &mut l.sharpness, 0.0, 100.0, 0, 1.0);
-                        changed |= adjust_bar(ui, tr("Толщина"), &mut l.thickness, 0.1, 30.0, 1, 0.1);
-                        changed |= adjust_bar(ui, tr("Тени"), &mut l.shadows, 0.0, 100.0, 0, 1.0);
-                        changed |= adjust_bar(ui, tr("Средние тона"), &mut l.midtones, 0.0, 100.0, 0, 1.0);
-                        changed |= adjust_bar(ui, tr("Светлые тона"), &mut l.highlights, 0.0, 100.0, 0, 1.0);
+                        changed |= adjust_int_bar(ui, tr("Сила"), &mut l.intensity, 0.0, 300.0);
+                        changed |= adjust_int_bar(ui, tr("Резкость"), &mut l.sharpness, 0.0, 100.0);
+                        changed |= adjust_int_bar(ui, tr("Толщина"), &mut l.thickness, 1.0, 30.0);
+                        changed |= adjust_int_bar(ui, tr("Тени"), &mut l.shadows, 0.0, 100.0);
+                        changed |= adjust_int_bar(ui, tr("Средние тона"), &mut l.midtones, 0.0, 100.0);
+                        changed |= adjust_int_bar(ui, tr("Светлые тона"), &mut l.highlights, 0.0, 100.0);
                         ui.horizontal(|ui| {
                             ui.label(tr("Цвет"));
                             changed |= ui.color_edit_button_srgb(&mut l.color).changed();
@@ -262,13 +386,31 @@ impl PaintApp {
                                 }
                             }
                         });
+                        ui.separator();
+                        if ui.button(tr("Сбросить")).clicked() {
+                            reset = true;
+                        }
                     }
                     Adjust::Halftone(h) => {
-                        changed |= adjust_bar(ui, tr("Размер"), &mut h.size, 1.0, 180.0, 1, 0.1);
+                        // Форма точки — первой строкой на всю ширину панели, как в C3.
+                        ui.add_enabled_ui(!h.color, |ui| {
+                            let w = (ui.available_width() - 2.0).max(48.0);
+                            egui::ComboBox::from_id_salt("halftone_shape")
+                                .width(w)
+                                .selected_text(tr(h.shape.label()))
+                                .show_ui(ui, |ui| {
+                                    for s in HalftoneShape::ALL {
+                                        if ui.selectable_value(&mut h.shape, s, tr(s.label())).clicked() {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                        changed |= adjust_int_bar(ui, tr("Размер"), &mut h.size, 1.0, 180.0);
                         changed |= adjust_angle_bar(ui, tr("Угол"), &mut h.angle);
-                        changed |= adjust_bar(ui, tr("Плотность"), &mut h.density, 0.0, 100.0, 0, 1.0);
-                        changed |= adjust_bar(ui, tr("контраст"), &mut h.contrast, -100.0, 100.0, 0, 1.0);
-                        changed |= adjust_bar(ui, tr("яркость"), &mut h.brightness, -100.0, 100.0, 0, 1.0);
+                        changed |= adjust_int_bar(ui, tr("Плотность"), &mut h.density, 0.0, 100.0);
+                        changed |= adjust_int_bar(ui, tr("контраст"), &mut h.contrast, -100.0, 100.0);
+                        changed |= adjust_int_bar(ui, tr("яркость"), &mut h.brightness, -100.0, 100.0);
                         changed |= ui.checkbox(&mut h.color, tr("Цветной (CMYK)")).changed();
                         changed |= ui.checkbox(&mut h.preserve_white, tr("Сохранять белый")).changed();
                         if h.color {
@@ -276,16 +418,13 @@ impl PaintApp {
                             // дрожание и пороги бумаги к этой модели не относятся.
                             ui.label(egui::RichText::new(tr("CMYK: C+M — синий, C+Y — зелёный, M+Y — красный")).small());
                         } else {
-                            changed |= adjust_bar(ui, tr("Дрожание"), &mut h.jitter, 0.0, 100.0, 0, 1.0);
-                            egui::ComboBox::from_id_salt("halftone_shape").selected_text(tr(h.shape.label())).show_ui(ui, |ui| {
-                                for s in HalftoneShape::ALL {
-                                    if ui.selectable_value(&mut h.shape, s, tr(s.label())).clicked() {
-                                        changed = true;
-                                    }
-                                }
-                            });
-                            changed |= adjust_bar(ui, tr("Белый"), &mut h.white, 0.0, 100.0, 0, 1.0);
-                            changed |= adjust_bar(ui, tr("Чёрный"), &mut h.black, 0.0, 100.0, 0, 1.0);
+                            changed |= adjust_int_bar(ui, tr("Дрожание"), &mut h.jitter, 0.0, 100.0);
+                            changed |= adjust_int_bar(ui, tr("Белый"), &mut h.white, 0.0, 100.0);
+                            changed |= adjust_int_bar(ui, tr("Чёрный"), &mut h.black, 0.0, 100.0);
+                        }
+                        ui.separator();
+                        if ui.button(tr("Сбросить")).clicked() {
+                            reset = true;
                         }
                     }
                     Adjust::Invert => {}
@@ -294,8 +433,18 @@ impl PaintApp {
                         ui.label(egui::RichText::new(tr("Этот вид коррекции C3 пока сохраняется в SSSP как есть и не меняет цвет.")).small());
                     }
                 }
+                if reset {
+                    if let Some(d) = default_adjust(a) {
+                        *a = d;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    remember_adjust(a);
+                }
                 return;
             }
+            ui.label(egui::RichText::new(&layer.name).strong());
             if layer.children.is_some() || layer.vector.is_some() || layer.scene3d.is_some() {
                 ui.label(tr("Стили — только у обычных слоёв"));
                 return;
@@ -360,6 +509,7 @@ impl PaintApp {
             }
         });
         if !open {
+            save_last_adjusts();
             self.show_style = false;
         }
         if bake {
@@ -387,6 +537,10 @@ pub(crate) fn kinds() -> Vec<Adjust> {
         Adjust::Threshold(128),
         Adjust::CmykScreenPrint(CmykScreen::default()),
         Adjust::LineArt(LineArt::default()),
-        Adjust::Halftone(Halftone::default()),
+        Adjust::Halftone({
+            let mut h = Halftone::default();
+            h.size = h.size.round();
+            h
+        }),
     ]
 }

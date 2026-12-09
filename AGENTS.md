@@ -57,3 +57,16 @@ GrazySAI 是绘图软件，画面必须永远是“当前状态”的精确结�
 - 已知的最坏点：笔画首次进入新瓦片（缓存冷）时最坏 ~21 ms，允许一帧抖动；不得长期超过 16.7 ms。
 
 改动若使上述任一数值明显回退，必须先修复再交付。
+
+## 7. macOS 构建与打包（特殊规则）
+
+- **同一套代码**：macOS 版必须从 Windows 主线同一分支（`windows-wet-edge-v1`）编译，不得使用 `/Users/ddd/Documents/GrazySAI-mac` 的 `main` 另做独立实现。该 `main` 与本主线无共同祖先，属于历史遗留的第二套实现。
+- 编译：`cd <主线 checkout>; RUST_MIN_STACK=67108864 cargo build --release -p paint-app`。产物为 `target/release/GrazySAI`（Mach-O arm64）。
+- 出包前必须通过：`./target/release/GrazySAI --self-test <报告路径>` 全部 OK。
+- app 包结构：可执行文件放在 `GrazySAI.app/Contents/MacOS/GrazySAI`；`blotmap`、`bristle`、`brushtex`、`papertex`、`scatter` 五个素材目录也必须放在 `Contents/MacOS/` 下（程序只按可执行文件所在目录查找素材）。放在 `.app` 同级目录或 `Contents/Resources` 均不会被当前代码读取。
+- **先放素材，再签名**。顺序：组装 `.app` → 放入素材 → `codesign --force --deep --sign - <app>` → `codesign --verify --deep --strict <app>`。签名后再改包内文件会使签名失效。
+- 命名：`dist/GrazySAI-1.4.6-macOS-arm64-vNNN.app` 及同名 `.zip`，`vNNN` 递增，不得删除或覆盖历史包。
+- macOS 专属功能（原生菜单栏、触控板平移/旋转手势、系统字体等）必须保留；旋转手势依赖 `crates/paint-app/src/mac_gesture.rs`，不得删除。
+- macOS 上必须调用 `mouse_track::start()`（非 Windows 启动分支）。否则「Листок」只能拿到每帧一个指针事件，快速笔画会退化成折线。
+- macOS 的 Delete 键实际发送 Backspace；`keys.rs` 的「Очистить слой」必须同时接受 `Key::Delete` 和 `Key::Backspace`，否则 Mac 键盘删不掉图层内容。
+- 用户数据目录为 `~/.config/GrazySAI/`（设置、`brushtex`、`tips` 等），与 app 包内只读素材分开；不要往 app 包里写用户数据。
