@@ -1847,8 +1847,21 @@ struct PaintApp {
     /// Прошлое показанное положение кружка: по нему видно, убежал ли системный курсор вперёд
     /// событий окна или это просто мышь, стоящая в стороне.
     cursor_shown: Option<Pos2>,
+    /// Куда перо (нативный источник/WinTab) показывало в прошлом кадре. Если в этом кадре оно
+    /// не сдвинулось, а системный курсор ушёл — источник пера молчит, берём курсор.
+    pen_base: Option<Pos2>,
+    /// Куда перо показывает в этом кадре (до подмены системным курсором).
+    pen_cand: Option<Pos2>,
     /// Где и что рисовать кружком кисти в конце кадра (см. `CursorEnd`).
     cursor_end: Option<CursorEnd>,
+    /// Замер кадров наведении (`PAINT_HOVER`): интервалы между кадрами с кружком.
+    hover_log: bool,
+    hover_last: Option<Instant>,
+    hover_ms: Vec<f32>,
+    /// Прошлое положение кружка: пока оно меняется, кадры просим сами (`PAINT_HOVER_PUMP=0`
+    /// выключает) — иначе окно ждёт событий мыши, а они у пера приходят реже экрана.
+    hover_pos: Option<Pos2>,
+    hover_pump: bool,
     /// id последнего пера/касания из Windows Ink; по нему `GetPointerInfo` даёт свежую
     /// нативную позицию без мышиной совместимости.
     last_touch_id: Option<u64>,
@@ -2259,7 +2272,14 @@ impl PaintApp {
             pen,
             hwnd: 0,
             cursor_shown: None,
+            pen_base: None,
+            pen_cand: None,
             cursor_end: None,
+            hover_log: std::env::var_os("PAINT_HOVER").is_some(),
+            hover_last: None,
+            hover_ms: Vec::new(),
+            hover_pos: None,
+            hover_pump: std::env::var("PAINT_HOVER_PUMP").map_or(true, |v| v != "0"),
             last_touch_id: None,
             touch_force: None,
             touch_down: false,
@@ -12177,7 +12197,8 @@ app.open_canvas_dialog(d == "resolution")
         // показанного = свежее; так круг не отстаёт ни на кадр.
         let pen_candidates = [(native, 0u8), (touch, 1), (wintab, 2)];
         let have_pen = pen_candidates.iter().any(|(p, _)| p.is_some());
-        let out = if have_pen {
+        let down = ctx.input(|i| i.pointer.primary_down());
+        let mut out = if have_pen {
             match self.cursor_shown {
                 None => pen_candidates.iter().find_map(|(p, _)| *p),
                 Some(last) => {
@@ -12199,7 +12220,6 @@ app.open_canvas_dialog(d == "resolution")
         } else {
             // Мышь/неизвестный источник: прежний выбор между событием окна и системным
             // курсором, который успевает уйти вперёд при быстром движении.
-            let down = ctx.input(|i| i.pointer.primary_down());
             match (pointer, raw) {
                 (Some(p), Some(r)) => {
                     let ahead = self.cursor_shown.map_or(true, |last| {
@@ -12212,6 +12232,22 @@ app.open_canvas_dialog(d == "resolution")
                 (p, None) => p,
             }
         };
+        // На наведении источник пера (нативный/WinTab) может обновляться реже кадров: если он не
+        // сдвинулся с прошлого кадра, а системный курсор ушёл — берём курсор, иначе кружок стоит
+        // рывками, хотя кадры идут ровно. При нажатом пере курсор отстаёт от кончика (мышиная
+        // совместимость), поэтому там источник пера не трогаем.
+        let pen_out = out;
+        if have_pen && !down {
+            let frozen = self.pen_base.is_some_and(|b| pen_out.is_some_and(|p| (p - b).length() <= 0.5));
+            if frozen {
+                if let (Some(p), Some(r)) = (pen_out, raw) {
+                    if (r - p).length() > 0.5 && (r - p).length() <= 320.0 {
+                        out = Some(r);
+                    }
+                }
+            }
+        }
+        self.pen_cand = pen_out;
         self.cursor_shown = out;
         out
     }
@@ -12280,20 +12316,56 @@ app.open_canvas_dialog(d == "resolution")
     /// который сейчас уйдёт на экран. Так круг стоит там, где перо в этот момент, а не там,
     /// где оно было в начале кадра.
     fn paint_cursor_end(&mut self, ctx: &egui::Context) {
-        let Some(c) = self.cursor_end.take() else { return };
+        let Some(c) = self.cursor_end.take() else {
+            self.hover_last = None;
+            return;
+        };
         if !ctx.input(|i| i.focused) {
+            self.hover_last = None;
             return;
         }
         let pointer = ctx.input(|i| i.pointer.latest_pos());
-        let Some(pos) = self.fresh_cursor(ctx, c.rect, pointer, c.touch).filter(|p| c.rect.contains(*p)) else { return };
+        let Some(pos) = self.fresh_cursor(ctx, c.rect, pointer, c.touch).filter(|p| c.rect.contains(*p)) else {
+            self.hover_last = None;
+            return;
+        };
         // Над холстом открыто окно или меню (палитра, диалог) — там кружок не рисуем.
         if ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background) {
+            self.hover_last = None;
             return;
         }
         let painter = ctx
             .layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("brush_cursor_end")))
             .with_clip_rect(c.rect);
+        let visible = c.picking || (self.tool == Tool::Brush && self.tol_drag.is_none() && (self.win.brush_circle || self.win.dot_cursor));
         self.paint_brush_cursor(ctx, &painter, pos, c.rect, c.picking);
+        if !visible {
+            self.hover_last = None;
+            return;
+        }
+        // Замер кадров наведения (`PAINT_HOVER`): сколько на самом деле идёт кадр, когда
+        // перо только висит над холстом (60 Гц — 16,7 мс; 30 Гц — 33,3 мс).
+        if self.hover_log {
+            let now = Instant::now();
+            if let Some(last) = self.hover_last {
+                self.hover_ms.push(now.duration_since(last).as_secs_f32() * 1000.0);
+            }
+            self.hover_last = Some(now);
+            if self.hover_ms.len() >= 80 {
+                let mut v = std::mem::take(&mut self.hover_ms);
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let n = v.len();
+                eprintln!("hover: n={n} median={:.2} p90={:.2} min={:.2} max={:.2} ms", v[n / 2], v[(n * 9 / 10).min(n - 1)], v[0], v[n - 1]);
+            }
+        }
+        // Окно само просит кадры только по событиям мыши, а у пера они приходят реже экрана:
+        // кружок дёргается. Пока он смещается, просим следующий кадр сами; когда перо стоит —
+        // не просим, окно снова спит. Во время штриха этого не делаем, там свой бюджет.
+        let moved = self.hover_pos.map_or(true, |p| (pos - p).length() > 0.25);
+        self.hover_pos = Some(pos);
+        if self.hover_pump && moved && self.live.is_none() {
+            ctx.request_repaint();
+        }
     }
 
     /// Размер кисти или «Пластики» правили из панели: указатель в этот момент стоит на
@@ -15661,6 +15733,8 @@ impl eframe::App for PaintApp {
         self.ppp = ctx.pixels_per_point();
         // Кружок конца кадра собирается заново: если указатель ушёл с холста, старого не будет.
         self.cursor_end = None;
+        // Положение пера в прошлом кадре — опора для проверки «источник пера молчит».
+        self.pen_base = self.pen_cand.take();
         let _frame_timer = self.frame_stats.clone().filter(|_| self.live.is_some()).map(|s| FrameTimer(s, Instant::now()));
         self.ctx = Some(ctx.clone());
         self.poll_file_dialog();
