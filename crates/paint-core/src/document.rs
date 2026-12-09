@@ -147,6 +147,189 @@ pub struct LiveOver {
     pub tiles: HashMap<Key, Tile<Px>>,
 }
 
+/// Поле «线条强化» на видеокарте. Ядро в 1077 точек на пиксель (радиус 18 px) на процессоре
+/// стоит 10 мс на плитку — при штрихе это заметная задержка. Шейдер считает то же поле,
+/// чтобы плитка под кистью появлялась сразу. `paint-core` не зависит от wgpu: реализацию
+/// ставит окно, без неё считается процессор.
+pub trait LineArtFieldGpu: Send + Sync {
+    fn field(&self, padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32) -> Option<Vec<f32>>;
+}
+
+static LINE_ART_GPU: std::sync::RwLock<Option<std::sync::Arc<dyn LineArtFieldGpu>>> = std::sync::RwLock::new(None);
+
+/// Сведённая нижняя часть стопки по плитке: «линиям» нужны восемь соседей, а при штрихе
+/// меняется только плитка под краской. Ключ — отпечаток содержимого (пиксели, режимы,
+/// коррекции, цвет бумаги), поэтому устаревшая запись невозможна.
+static LINE_ART_BELOW: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(Key, u64), std::sync::Arc<Vec<[f32; 4]>>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn below_get(key: Key, hash: u64) -> Option<std::sync::Arc<Vec<[f32; 4]>>> {
+    LINE_ART_BELOW.lock().ok()?.get(&(key, hash)).cloned()
+}
+
+fn below_put(key: Key, hash: u64, buf: &[[f32; 4]]) {
+    if let Ok(mut map) = LINE_ART_BELOW.lock() {
+        if map.len() > 256 {
+            map.clear();
+        }
+        map.insert((key, hash), std::sync::Arc::new(buf.to_vec()));
+    }
+}
+
+/// Поле «линий» по отпечатку заполнения с запасом: у соседней плитки, которую пересчитали
+/// только ради влажного края, содержимое не изменилось — поле берём готовое.
+static LINE_ART_FIELDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(u64, u32, Key, u64), std::sync::Arc<Vec<f32>>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn field_get(uid: u64, thickness: f32, key: Key, hash: u64) -> Option<std::sync::Arc<Vec<f32>>> {
+    LINE_ART_FIELDS.lock().ok()?.get(&(uid, thickness.to_bits(), key, hash)).cloned()
+}
+
+fn field_put(uid: u64, thickness: f32, key: Key, hash: u64, field: &[f32]) {
+    if let Ok(mut map) = LINE_ART_FIELDS.lock() {
+        if map.len() > 512 {
+            map.clear();
+        }
+        map.insert((uid, thickness.to_bits(), key, hash), std::sync::Arc::new(field.to_vec()));
+    }
+}
+
+#[inline(never)]
+fn hpadded(padded: &[[f32; 4]]) -> u64 {
+    let (mut a, mut b, mut c, mut d) = (0xcbf2_9ce4_8422_2325u64, 1, 2, 3);
+    let mut i = 0;
+    while i + 4 <= padded.len() {
+        let w = |p: &[f32; 4]| {
+            (p[0].to_bits() as u64) ^ ((p[1].to_bits() as u64).rotate_left(16)) ^ ((p[2].to_bits() as u64).rotate_left(32)) ^ ((p[3].to_bits() as u64).rotate_left(48))
+        };
+        a = hword(a, w(&padded[i]));
+        b = hword(b, w(&padded[i + 1]));
+        c = hword(c, w(&padded[i + 2]));
+        d = hword(d, w(&padded[i + 3]));
+        i += 4;
+    }
+    while i < padded.len() {
+        let p = &padded[i];
+        a = hword(a, (p[0].to_bits() as u64) ^ ((p[1].to_bits() as u64).rotate_left(16)) ^ ((p[2].to_bits() as u64).rotate_left(32)) ^ ((p[3].to_bits() as u64).rotate_left(48)));
+        i += 1;
+    }
+    hword(hword(a, b), hword(c, d))
+}
+
+#[inline(never)]
+fn hword(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+#[inline(never)]
+fn hbytes(mut h: u64, b: &[u8]) -> u64 {
+    for &x in b {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[inline(never)]
+fn htile(h: u64, t: &[Px]) -> u64 {
+    // четыре независимые цепочки: у FNV зависимость по данным, в одну нить он упирается
+    // в задержку умножения — на плитку в 32 КБ это заметно
+    let (mut a, mut b, mut c, mut d) = (h, h ^ 1, h ^ 2, h ^ 3);
+    let mut i = 0;
+    while i + 4 <= t.len() {
+        let w = |p: &Px| (p[0] as u64) | ((p[1] as u64) << 16) | ((p[2] as u64) << 32) | ((p[3] as u64) << 48);
+        a = hword(a, w(&t[i]));
+        b = hword(b, w(&t[i + 1]));
+        c = hword(c, w(&t[i + 2]));
+        d = hword(d, w(&t[i + 3]));
+        i += 4;
+    }
+    while i < t.len() {
+        let p = &t[i];
+        a = hword(a, (p[0] as u64) | ((p[1] as u64) << 16) | ((p[2] as u64) << 32) | ((p[3] as u64) << 48));
+        i += 1;
+    }
+    hword(hword(a, b), hword(c, d))
+}
+
+#[inline(never)]
+fn hmask(h: u64, t: &[u16]) -> u64 {
+    let mut h = h;
+    for &v in t {
+        h = hword(h, v as u64);
+    }
+    h
+}
+
+/// Отпечаток того, что лежит ниже слоя «линий» в плитке `key`: пиксели слоёв (и предпросмотра
+/// штриха), их режимы и непрозрачность, параметры печатных коррекций, цвет бумаги. `None` —
+/// в стопке есть то, что так просто не описать (стили, эффекты, маски, папки, обтравка):
+/// такую плитку считаем целиком, без кэша.
+#[inline(never)]
+fn below_hash(layers: &[Layer], key: Key, base: &[[f32; 4]], over: Option<&LiveOver>) -> Option<u64> {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in base[0] {
+        h = hword(h, v.to_bits() as u64);
+    }
+    for l in layers {
+        if !l.visible || l.opacity <= 0.0 {
+            continue;
+        }
+        if l.clipping
+            || l.children.is_some()
+            || l.styles.is_some()
+            || l.effect.is_some()
+            || l.paper.is_some()
+            || l.vector.is_some()
+            || l.scene3d.is_some()
+            || l.puppet.is_some()
+            || l.anim.is_some()
+        {
+            return None;
+        }
+        h = hword(h, l.uid);
+        h = hword(h, l.opacity.to_bits() as u64);
+        h = hword(h, crate::blend::BlendMode::ALL.iter().position(|m| *m == l.mode)? as u64);
+        if let Some(m) = l.mask.as_ref() {
+            if let Some(t) = m.hide.tiles.get(&key) {
+                h = hmask(h, &t.0);
+            }
+        }
+        match &l.adjust {
+            None => {
+                if let Some(t) = l.pixels.tiles.get(&key) {
+                    h = htile(h, &t.0);
+                }
+                if let Some(o) = over {
+                    if o.uid == l.uid {
+                        if let Some(t) = o.tiles.get(&key) {
+                            h = htile(h, &t.0);
+                        }
+                    }
+                }
+            }
+            Some(a) if matches!(a, crate::adjust::Adjust::CmykScreenPrint(_) | crate::adjust::Adjust::Halftone(_)) => {
+                h = hbytes(h, format!("{a:?}").as_bytes());
+            }
+            Some(_) => return None,
+        }
+    }
+    Some(h)
+}
+
+/// Подключить поле на видеокарте (`None` — снова считать процессором). Только показ:
+/// сведение в файл всегда считает процессор.
+pub fn set_line_art_field_gpu(g: Option<std::sync::Arc<dyn LineArtFieldGpu>>) {
+    if let Ok(mut slot) = LINE_ART_GPU.write() {
+        *slot = g;
+    }
+}
+
+fn line_art_field_gpu() -> Option<std::sync::Arc<dyn LineArtFieldGpu>> {
+    LINE_ART_GPU.read().ok().and_then(|g| g.clone())
+}
+
 pub struct Document {
     /// Журнал изменений для записи процесса; `None` — запись не идёт (ничего не копится).
     pub journal: Option<Vec<Change>>,
@@ -344,6 +527,8 @@ impl Document {
     }
 
     fn live_paint(&mut self, live: &mut LiveStroke, finish: bool) -> Vec<Key> {
+        // пока перо не поднято, плитки под ним пересчитываются каждый кадр — «линиям» выгоднее
+        // держать прошлое поле, чем ждать восемь соседей
         if live.stroke.is_mixing() {
             // Смешивающая кисть рисует прямо в слой: краска зависит от того, что уже на холсте.
             let sel = std::mem::take(&mut self.selection);
@@ -1917,28 +2102,49 @@ impl Document {
         }
     }
 
-    /// Есть ли в стопке слой коррекции. Коррекция должна видеть только рисунок слоёв,
+    /// Есть ли в стопке видимый слой коррекции. Коррекция должна видеть только рисунок слоёв,
     /// а не фон холста или шашку прозрачности: иначе CMYK/сетка печатают сам фон.
     fn has_adjust(&self) -> bool {
         fn walk(layers: &[Layer]) -> bool {
-            layers.iter().any(|l| l.adjust.is_some() || l.children.as_deref().is_some_and(walk))
+            layers.iter().filter(|l| l.visible).any(|l| l.adjust.is_some() || l.children.as_deref().is_some_and(walk))
         }
         walk(&self.layers)
     }
 
-    /// Печатная коррекция (CMYK или «网点») кладёт краску на бумагу, а не на шашку
+    /// Печатная коррекция (CMYK, «网点» или «线条强化») кладёт краску на бумагу, а не на шашку
     /// прозрачности. На прозрачном холсте бумага белая; на цветном — цвет холста.
     fn paper_backdrop(&self) -> Option<[f32; 4]> {
         fn walk(layers: &[Layer]) -> bool {
-            layers.iter().any(|l| {
-                matches!(l.adjust, Some(crate::adjust::Adjust::CmykScreenPrint(_) | crate::adjust::Adjust::Halftone(_)))
-                    || l.children.as_deref().is_some_and(walk)
+            layers.iter().filter(|l| l.visible).any(|l| {
+                matches!(
+                    l.adjust,
+                    Some(crate::adjust::Adjust::CmykScreenPrint(_) | crate::adjust::Adjust::Halftone(_) | crate::adjust::Adjust::LineArt(_))
+                ) || l.children.as_deref().is_some_and(walk)
             })
         }
         if !walk(&self.layers) {
             return None;
         }
         Some(if self.background.is_some() { self.background_f32() } else { [1.0, 1.0, 1.0, 1.0] })
+    }
+
+    /// Пустая плитка при коррекции: если бумага белая и коррекции печатные, на ней ничего
+    /// не появляется — её можно класть белым, не сводя стопку. Иначе `None` (сводить целиком).
+    fn blank_color(&self) -> Option<[f32; 4]> {
+        // важны только слои коррекции: обычные слои пустую плитку не трогают (`blank` это уже
+        // проверил), а печатные коррекции на белой бумаге ничего не меняют
+        fn adjustments_only(layers: &[Layer]) -> bool {
+            layers.iter().filter(|l| l.visible).all(|l| match &l.adjust {
+                Some(crate::adjust::Adjust::CmykScreenPrint(_) | crate::adjust::Adjust::Halftone(_) | crate::adjust::Adjust::LineArt(_)) => l.mask.is_none(),
+                Some(_) => false,
+                None => l.children.as_deref().is_none_or(adjustments_only),
+            })
+        }
+        if !self.has_adjust() {
+            return self.background.map(|_| self.background_f32());
+        }
+        let paper = self.paper_backdrop()?;
+        (paper == [1.0, 1.0, 1.0, 1.0] && adjustments_only(&self.layers)).then_some(paper)
     }
 
     /// Для сведения на видеокарте: фон и слои снизу вверх со своими номером режима
@@ -1984,6 +2190,8 @@ impl Document {
             isolate_adjust: self.has_adjust(),
             paper: self.paper_backdrop(),
             line_art: has_line_art(&self.layers),
+            gpu: line_art_field_gpu(),
+            blank: self.blank_color(),
         }
     }
 
@@ -1998,14 +2206,18 @@ impl Document {
         // не нужно — на больших холстах это подавляющая часть плиток.
         if r.blank(self, key) {
             let mut out = vec![0u8; TILE_LEN * 4];
-            match self.background {
-                Some(_) => {
-                    let c = to_rgba8(from_f32(self.background_f32()));
-                    for px in out.chunks_exact_mut(4) {
-                        px.copy_from_slice(&c);
-                    }
+            if let Some(c) = r.blank {
+                let c = to_rgba8(from_f32(c));
+                for px in out.chunks_exact_mut(4) {
+                    px.copy_from_slice(&c);
                 }
-                None => self.fill_display_bg(key, &mut out),
+            } else if !r.isolate_adjust && self.background.is_some() {
+                let c = to_rgba8(from_f32(self.background_f32()));
+                for px in out.chunks_exact_mut(4) {
+                    px.copy_from_slice(&c);
+                }
+            } else {
+                self.fill_display_bg(key, &mut out);
             }
             return out;
         }
@@ -2018,14 +2230,20 @@ impl Document {
             } else {
                 buf.fill(self.background_f32());
                 if self.background.is_none() {
-                    // прозрачный холст на экране — шашкой или цветом, как выбрано в «Фоне холста»
-                    for (i, b) in buf.iter_mut().enumerate() {
-                        *b = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+                    // прозрачный холст: под печатными коррекциями это бумага, а не шашка —
+                    // иначе «линии» считали бы край по клеткам и рисовали бы их в холсте
+                    match self.paper_backdrop() {
+                        Some(p) => buf.fill(p),
+                        None => {
+                            for (i, b) in buf.iter_mut().enumerate() {
+                                *b = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+                            }
+                        }
                     }
                 }
             }
             let base = r.line_art.then(|| buf.to_vec());
-            render_group_over_base(&self.layers, key, &mut buf, &r.cx, self.live_over.as_ref(), base.as_deref());
+            render_group_over_base(&self.layers, key, &mut buf, &r.cx, self.live_over.as_ref(), base.as_deref(), r.gpu.as_deref());
             if r.isolate_adjust {
                 // Коррекция уже применена к рисунку; бумага ложится под него и не печатается.
                 match r.paper {
@@ -2076,6 +2294,19 @@ impl Document {
     fn layers_touch(&self, key: Key) -> bool {
         fn walk(layers: &[Layer], key: Key) -> bool {
             layers.iter().any(|l| l.visible && l.opacity > 0.0 && touches(l, key))
+        }
+        walk(&self.layers, key)
+    }
+
+    /// То же, но слои коррекции не считаются: пустая плитка под коррекцией — это бумага
+    /// (см. `blank_color`), её можно положить без сведения.
+    fn layers_paint_touch(&self, key: Key) -> bool {
+        fn walk(layers: &[Layer], key: Key) -> bool {
+            layers.iter().filter(|l| l.visible && l.opacity > 0.0).any(|l| match &l.children {
+                Some(children) => walk(children, key),
+                None if l.adjust.is_some() => false,
+                None => touches(l, key),
+            })
         }
         walk(&self.layers, key)
     }
@@ -2204,19 +2435,32 @@ pub struct DisplayRender {
     paper: Option<[f32; 4]>,
     /// В стопке есть контур: ему нужна копия фона до стопки (иначе её неоткуда взять).
     line_art: bool,
+    /// Поле контура на видеокарте (см. [`LineArtFieldGpu`]); `None` — процессор.
+    gpu: Option<std::sync::Arc<dyn LineArtFieldGpu>>,
+    /// Цвет, которым можно класть пустую плитку, не сводя стопку (`None` — только без коррекции).
+    blank: Option<[f32; 4]>,
 }
 
 impl DisplayRender {
     /// Плитка пуста: ни один видимый слой её не задевает. Такие плитки можно класть
     /// фоном без сведения — и считать их одной нитью, не плодя потоки.
     pub fn blank(&self, doc: &Document, key: Key) -> bool {
-        doc.live_over.is_none() && self.cx.onion.is_none() && !self.isolate_adjust && !doc.layers_touch(key)
+        doc.live_over.is_none()
+            && self.cx.onion.is_none()
+            && !doc.layers_paint_touch(key)
+            && (!self.isolate_adjust || self.blank.is_some())
     }
+}
+
+/// Есть ли в стопке видимый контурный слой — для окна: после штриха пересчитать и соседние
+/// плитки (поле берёт 10 пикселей за краем, иначе на стыке остаётся старый контур).
+pub fn has_line_art_visible(layers: &[Layer]) -> bool {
+    has_line_art(layers)
 }
 
 /// Есть ли в стопке контурный слой: для него `render_group_over_base` копирует фон.
 fn has_line_art(layers: &[Layer]) -> bool {
-    layers.iter().any(|l| {
+    layers.iter().filter(|l| l.visible).any(|l| {
         matches!(&l.adjust, Some(crate::adjust::Adjust::LineArt(_))) && l.children.is_none()
             || l.children.as_deref().is_some_and(has_line_art)
     })
@@ -2337,10 +2581,12 @@ fn line_art_into(
     cx: &Rcx,
     over: Option<&LiveOver>,
     base: &[[f32; 4]],
+    gpu: Option<&dyn LineArtFieldGpu>,
 ) {
     const PAD: usize = 10;
     const PW: usize = TILE as usize + PAD * 2;
     let mut padded = vec![[0.0f32; 4]; PW * PW];
+    let stamp = std::time::Instant::now();
     // центральная плитка уже сведена в `buf`
     for y in 0..TILE as usize {
         for x in 0..TILE as usize {
@@ -2353,8 +2599,20 @@ fn line_art_into(
                 continue;
             }
             let nk = (key.0 + dx, key.1 + dy);
-            let mut nb = base.to_vec();
-            render_group_over_base(&layers[..index], nk, &mut nb, cx, over, Some(base));
+            // нижняя часть стопки по соседу не меняется от кадра к кадру — держим её по
+            // отпечатку содержимого; при штрихе считается заново только плитка под краской
+            let hash = below_hash(&layers[..index], nk, base, over);
+            let nb = match hash.and_then(|h| below_get(nk, h)) {
+                Some(v) => v,
+                None => {
+                    let mut fresh = base.to_vec();
+                    render_group_over_base(&layers[..index], nk, &mut fresh, cx, over, Some(base), gpu);
+                    if let Some(h) = hash {
+                        below_put(nk, h, &fresh);
+                    }
+                    std::sync::Arc::new(fresh)
+                }
+            };
             let ox = (dx * TILE as i32) as isize;
             let oy = (dy * TILE as i32) as isize;
             for py in 0..PW {
@@ -2372,7 +2630,22 @@ fn line_art_into(
             }
         }
     }
-    let field = crate::adjust_fx::line_art_field(&padded, PW, PW, PAD, PAD, TILE as usize, TILE as usize, la.thickness);
+    let stamp_neighbours = stamp.elapsed();
+    let ph = hpadded(&padded);
+    let field = match field_get(layer.uid, la.thickness, key, ph) {
+        Some(f) => f,
+        None => {
+            let f = gpu
+                .and_then(|g| g.field(&padded, PW, PW, PAD, PAD, TILE as usize, TILE as usize, la.thickness))
+                .filter(|f| f.len() == TILE_LEN)
+                .unwrap_or_else(|| crate::adjust_fx::line_art_field(&padded, PW, PW, PAD, PAD, TILE as usize, TILE as usize, la.thickness));
+            field_put(layer.uid, la.thickness, key, ph, &f);
+            std::sync::Arc::new(f)
+        }
+    };
+    if std::env::var_os("PAINT_LA_TIME").is_some() {
+        eprintln!("lineart tile {key:?}: соседи {stamp_neighbours:?}, поле+наложение {:?}", stamp.elapsed() - stamp_neighbours);
+    }
     let mask = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
     let mut adjusted = buf.to_vec();
     crate::adjust_fx::line_art_apply(&mut adjusted, &field, la);
@@ -2541,7 +2814,7 @@ fn composite_background(buf: &mut [[f32; 4]], bg: [f32; 4]) {
 
 fn render_group_over(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: &Rcx, over: Option<&LiveOver>) {
     let base = has_line_art(layers).then(|| backdrop.to_vec());
-    render_group_over_base(layers, key, backdrop, cx, over, base.as_deref())
+    render_group_over_base(layers, key, backdrop, cx, over, base.as_deref(), None)
 }
 
 fn render_group_over_base(
@@ -2551,6 +2824,7 @@ fn render_group_over_base(
     cx: &Rcx,
     over: Option<&LiveOver>,
     base: Option<&[[f32; 4]]>,
+    gpu: Option<&dyn LineArtFieldGpu>,
 ) {
     let mut i = 0;
     while i < layers.len() {
@@ -2573,7 +2847,8 @@ fn render_group_over_base(
                 continue;
             }
             let mut inner = backdrop.to_vec();
-            render_group_over(base_layer.children.as_deref().unwrap_or(&[]), key, &mut inner, cx, over);
+            let inner_base = has_line_art(base_layer.children.as_deref().unwrap_or(&[])).then(|| inner.to_vec());
+            render_group_over_base(base_layer.children.as_deref().unwrap_or(&[]), key, &mut inner, cx, over, inner_base.as_deref(), gpu);
             let k = base_layer.opacity.clamp(0.0, 1.0);
             for (dst, src) in backdrop.iter_mut().zip(inner.iter()) {
                 for c in 0..4 {
@@ -2587,7 +2862,7 @@ fn render_group_over_base(
                 // «База» нужна только слою контура — здесь, до его наложения. Копию 64 КБ
                 // на каждую плитку ради редкого случая больше не делаем.
                 let base_before = base.expect("LineArt needs the backdrop before the stack").to_vec();
-                line_art_into(base_layer, la, layers, base_index, key, backdrop, cx, over, &base_before);
+                line_art_into(base_layer, la, layers, base_index, key, backdrop, cx, over, &base_before, gpu);
             } else {
                 adjust_into(base_layer, a, key, backdrop);
             }
@@ -2750,6 +3025,46 @@ mod smoke_tests {
             for x in 0..TILE {
                 let i = (y * TILE + x) as usize;
                 assert_eq!(&tile[i * 4..i * 4 + 4], &[255, 255, 255, 255], "CMYK must lay white paper at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn line_art_adjustment_prints_on_white_paper_too() {
+        let mut doc = Document::new(64, 64);
+        doc.layers.clear();
+        doc.background = None;
+        let mut adj = Layer::new("LineArt");
+        adj.adjust = Some(crate::adjust::Adjust::LineArt(crate::adjust::LineArt::default()));
+        doc.layers.push(adj);
+        // обычный слой без краски в этой плитке не должен возвращать шашку
+        let mut art = Layer::new("art");
+        art.pixels = ColorMap::new();
+        doc.layers.insert(0, art);
+        let tile = doc.render_tile((0, 0));
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let i = (y * TILE + x) as usize;
+                assert_eq!(&tile[i * 4..i * 4 + 4], &[255, 255, 255, 255], "LineArt must lay white paper at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_adjustment_leaves_the_canvas_transparent() {
+        let mut doc = Document::new(64, 64);
+        doc.layers.clear();
+        doc.background = None;
+        let mut adj = Layer::new("CMYK");
+        adj.adjust = Some(crate::adjust::Adjust::CmykScreenPrint(crate::adjust::CmykScreen::default()));
+        adj.visible = false;
+        doc.layers.push(adj);
+        let tile = doc.render_tile((0, 0));
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let i = (y * TILE + x) as usize;
+                let expected = to_rgba8(from_f32(doc.display_bg(x, y)));
+                assert_eq!(&tile[i * 4..i * 4 + 4], &expected, "hidden CMYK must not paint paper at {x},{y}");
             }
         }
     }

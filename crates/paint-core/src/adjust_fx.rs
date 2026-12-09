@@ -221,6 +221,36 @@ impl Default for Halftone {
 
 const PI: f32 = 3.141_592_7;
 
+/// sin/cos по углу с маленьким кэшем на поток: в сетках угол один на проход, а точек —
+/// тысячи; сам `sin_cos` стоит дороже всей остальной точки.
+fn sin_cos_deg(degrees: f32) -> (f32, f32) {
+    sin_cos_rad(degrees * PI / 180.0)
+}
+
+fn sin_cos_rad(radians: f32) -> (f32, f32) {
+    struct Cache {
+        slots: [(u32, f32, f32); 8],
+        next: usize,
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<Cache> = const { std::cell::RefCell::new(Cache { slots: [(u32::MAX, 0.0, 0.0); 8], next: 0 }) };
+    }
+    let bits = radians.to_bits();
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        for &(b, sin, cos) in c.slots.iter() {
+            if b == bits {
+                return (sin, cos);
+            }
+        }
+        let (sin, cos) = radians.sin_cos();
+        let i = c.next;
+        c.slots[i] = (bits, sin, cos);
+        c.next = (i + 1) % 8;
+        (sin, cos)
+    })
+}
+
 fn clamp01(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }
@@ -245,8 +275,7 @@ fn cmyk_dot(x: f32, y: f32, angle_degrees: f32, cell_size: f32, ink: f32) -> f32
     if ink <= 0.0 {
         return 0.0;
     }
-    let angle = angle_degrees * PI / 180.0;
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = sin_cos_deg(angle_degrees);
     let rotated = (x * cos - y * sin, x * sin + y * cos);
     let cell = cell_size.max(1.0);
     let cx = fract01(rotated.0 / cell) - 0.5;
@@ -330,8 +359,7 @@ fn cell_noise(x: i32, y: i32) -> f32 {
 
 fn halftone_dot(tone: f32, x: i32, y: i32, axis: usize, p: &Halftone) -> f32 {
     let period = p.size.clamp(1.0, 512.0);
-    let angle = (p.angle + [15.0, 75.0, 0.0][axis.min(2)]).to_radians();
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = sin_cos_rad((p.angle + [15.0, 75.0, 0.0][axis.min(2)]).to_radians());
     let u = x as f32 * cos + y as f32 * sin;
     let v = y as f32 * cos - x as f32 * sin;
     let iu = (u / period).floor();
@@ -453,7 +481,7 @@ fn ring(thickness: f32) -> (Vec<(i32, i32, f32)>, f32, i32) {
     (offsets, sum.max(1e-5), radius)
 }
 
-fn tap_value(center_luma: f32, center: [f32; 3], neighbor_luma: f32, neighbor: [f32; 3], weight: f32) -> f32 {
+fn tap_value(center_luma: f32, center: [f32; 3], neighbor_luma: f32, neighbor: &[f32; 4], weight: f32) -> f32 {
     let luma_term = (neighbor_luma - center_luma).abs() * 2.4;
     if luma_term >= 1.0 {
         return weight;
@@ -464,6 +492,13 @@ fn tap_value(center_luma: f32, center: [f32; 3], neighbor_luma: f32, neighbor: [
         return luma_term * weight;
     }
     (chroma_sq.sqrt() * 1.45).max(luma_term).min(1.0) * weight
+}
+
+/// Смещения кольца и сумма весов для видеокарты: то же поле, что [`line_art_field`],
+/// но ядро считается шейдером (там нужен список смещений).
+pub fn line_art_taps(thickness: f32) -> (Vec<[f32; 4]>, f32) {
+    let (offsets, sum, _radius) = ring(thickness);
+    (offsets.into_iter().map(|(dx, dy, w)| [dx as f32, dy as f32, w, 0.0]).collect(), sum)
 }
 
 /// Поле `maxDiff` для **центральной** плитки `w×h`, лежащей в `padded` с отступом
@@ -491,7 +526,9 @@ pub fn line_art_field(padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: 
                     continue;
                 }
                 let ni = ny as usize * pw + nx as usize;
-                acc += tap_value(center_luma, c, luma_all[ni], [padded[ni][0], padded[ni][1], padded[ni][2]], weight);
+                // nx, ny уже проверены по границам `padded`
+                let neighbor = unsafe { padded.get_unchecked(ni) };
+                acc += tap_value(center_luma, c, unsafe { *luma_all.get_unchecked(ni) }, neighbor, weight);
             }
             out[y * w + x] = clamp01(acc / weight_sum);
         }
@@ -599,6 +636,125 @@ mod tests {
         assert!(c.iter().any(|v| (*v - 0.5).abs() > 0.01));
         let h = halftone_pixel([0.5, 0.5, 0.5], 3, 4, &Halftone::default());
         assert!(h.iter().all(|v| (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    #[ignore = "замер"]
+    fn field_lanes_probe() {
+        let n = 84usize;
+        let mut px = vec![[0.0f32; 4]; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                let v = ((x * 7 + y * 13) % 200) as f32 / 255.0;
+                px[y * n + x] = [v, 1.0 - v, v * 0.5, 1.0];
+            }
+        }
+        let la = LineArt::default();
+        let (offsets, weight_sum, _radius) = ring(la.thickness);
+        let luma_all: Vec<f32> = px.iter().map(|p| luma([p[0], p[1], p[2]])).collect();
+        let lanes = 12;
+        for pass in 0..4 {
+            let t = std::time::Instant::now();
+            let mut out = vec![0.0f32; 64 * 64];
+            let chunk = (64usize).div_ceil(lanes);
+            std::thread::scope(|s| {
+                for (i, rows) in out.chunks_mut(chunk * 64).enumerate() {
+                    let offsets = &offsets;
+                    let luma_all = &luma_all;
+                    let padded = &px;
+                    s.spawn(move || {
+                        for (y, row) in rows.chunks_mut(64).enumerate() {
+                            let py = 10 + i * chunk + y;
+                            for x in 0..64 {
+                                let px_i = 10 + x;
+                                let i2 = py * n + px_i;
+                                if padded[i2][3] <= 0.0 {
+                                    continue;
+                                }
+                                let c = [padded[i2][0], padded[i2][1], padded[i2][2]];
+                                let center_luma = luma_all[i2];
+                                let mut acc = 0.0;
+                                for &(dx, dy, weight) in offsets {
+                                    let nx = px_i as i32 + dx;
+                                    let ny = py as i32 + dy;
+                                    if nx < 0 || ny < 0 || nx >= n as i32 || ny >= n as i32 {
+                                        continue;
+                                    }
+                                    let ni = ny as usize * n + nx as usize;
+                                    acc += tap_value(center_luma, c, luma_all[ni], &padded[ni], weight);
+                                }
+                                row[x] = clamp01(acc / weight_sum);
+                            }
+                        }
+                    });
+                }
+            });
+            eprintln!("lanes {lanes} pass {pass}: {:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    #[ignore = "замер"]
+    fn field_offset_major_probe() {
+        let n = 84usize;
+        let mut px = vec![[0.0f32; 4]; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                let v = ((x * 7 + y * 13) % 200) as f32 / 255.0;
+                px[y * n + x] = [v, 1.0 - v, v * 0.5, 1.0];
+            }
+        }
+        let la = LineArt::default();
+        let (offsets, weight_sum, _) = ring(la.thickness);
+        eprintln!("смещений: {}", offsets.len());
+        let luma_all: Vec<f32> = px.iter().map(|p| luma([p[0], p[1], p[2]])).collect();
+        for pass in 0..3 {
+            let t = std::time::Instant::now();
+            let mut out = vec![0.0f32; 64 * 64];
+            for &(dx, dy, weight) in &offsets {
+                for y in 0..64usize {
+                    let py = 10 + y;
+                    for x in 0..64usize {
+                        let pxx = 10 + x;
+                        let i = py * n + pxx;
+                        if px[i][3] <= 0.0 {
+                            continue;
+                        }
+                        let nx = (pxx as i32 + dx) as usize;
+                        let ny = (py as i32 + dy) as usize;
+                        let ni = ny * n + nx;
+                        out[y * 64 + x] += tap_value(luma_all[i], [px[i][0], px[i][1], px[i][2]], luma_all[ni], &px[ni], weight);
+                    }
+                }
+            }
+            for v in out.iter_mut() {
+                *v = clamp01(*v / weight_sum);
+            }
+            eprintln!("offset-major проход {pass}: {:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    #[ignore = "замер"]
+    fn field_speed_probe() {
+        let n = 84usize;
+        let mut px = vec![[0.0f32; 4]; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                let v = ((x * 7 + y * 13) % 200) as f32 / 255.0;
+                px[y * n + x] = [v, 1.0 - v, v * 0.5, 1.0];
+            }
+        }
+        let la = LineArt::default();
+        for pass in 0..3 {
+            let t = std::time::Instant::now();
+            let field = line_art_field(&px, n, n, 10, 10, 64, 64, la.thickness);
+            let e1 = t.elapsed();
+            let mut adj = px.clone();
+            let t2 = std::time::Instant::now();
+            line_art_apply(&mut adj, &field, &la);
+            eprintln!("pass {pass}: поле {e1:?}, наложение {:?}", t2.elapsed());
+        }
     }
 
     #[test]

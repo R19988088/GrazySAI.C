@@ -27,6 +27,7 @@ mod gpu_3d;
 mod gpu_composite;
 mod gpu_device;
 mod gpu_filter;
+mod gpu_lineart;
 mod gpu_wet;
 mod gpu_liquify;
 mod gpu_willow;
@@ -6277,11 +6278,67 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// Плитки по соседству с краской штриха: полю «линий» нужен запас 10 пикселей за краем,
+    /// поэтому сторона (и угол), к которой подошла кисть, тянет за собой соседнюю плитку.
+    fn line_art_edge_keys(&self, keys: &[Key]) -> Vec<Key> {
+        const PAD: usize = 10;
+        let t = TILE as usize;
+        let mut out = Vec::new();
+        let Some(live) = self.live.as_ref() else { return out };
+        for &(x, y) in keys {
+            let Some(m) = live.stroke.mask.tiles.get(&(x, y)) else { continue };
+            let (mut left, mut right, mut top, mut bottom) = (false, false, false, false);
+            for py in 0..t {
+                for px in 0..t {
+                    if m.0[py * t + px] == 0 {
+                        continue;
+                    }
+                    left |= px < PAD;
+                    right |= px + PAD >= t;
+                    top |= py < PAD;
+                    bottom |= py + PAD >= t;
+                }
+            }
+            if left {
+                out.push((x - 1, y));
+            }
+            if right {
+                out.push((x + 1, y));
+            }
+            if top {
+                out.push((x, y - 1));
+            }
+            if bottom {
+                out.push((x, y + 1));
+            }
+            if left && top {
+                out.push((x - 1, y - 1));
+            }
+            if right && top {
+                out.push((x + 1, y - 1));
+            }
+            if left && bottom {
+                out.push((x - 1, y + 1));
+            }
+            if right && bottom {
+                out.push((x + 1, y + 1));
+            }
+        }
+        out
+    }
+
     fn invalidate(&mut self, keys: impl IntoIterator<Item = Key>) {
         // стиль слоя (тень, обводка) выходит за изменённые плитки — пересчитать и соседние
         let n = paint_core::document::style_ring(&self.doc.layers);
+        let mut todo: Vec<Key> = keys.into_iter().collect();
+        // «линиям» край нужен сразу, а не после штриха: сосед обновляется, если краска подошла
+        // к его стороне ближе чем на 10 пикселей — иначе на стыке видна старая линия
+        if self.live.is_some() && paint_core::document::has_line_art_visible(&self.doc.layers) {
+            let edges = self.line_art_edge_keys(&todo);
+            todo.extend(edges);
+        }
         let mut fresh = Vec::new();
-        for key in keys {
+        for key in todo {
             for dy in -n..=n {
                 for dx in -n..=n {
                     let k = (key.0 + dx, key.1 + dy);
@@ -6366,7 +6423,9 @@ app.open_canvas_dialog(d == "resolution")
                 // и по делу: по куску на каждые 16 плиток, не больше числа ядер. Большая
                 // кисть задевает сотни плиток за кадр — порог 64 оставлял её на одной нити.
                 let blank = batch.iter().all(|k| dr.blank(doc, *k));
-                let parts = if blank { 1 } else { batch.len().div_ceil(16).clamp(1, threads) };
+                // Большая кисть задевает сотни плиток за кадр — порог 64 оставлял её на одной нити.
+                // При штрихе плиток единицы, и каждая должна появиться сразу: по нити на плитку.
+                let parts = if blank { 1 } else { batch.len().clamp(1, threads) };
                 if parts <= 1 {
                     batch.iter().map(|k| (*k, Rendered::Opaque(doc.render_tile_with(*k, &dr)))).collect()
                 } else {
@@ -15371,11 +15430,13 @@ impl eframe::App for PaintApp {
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
             gpu_wet::set_current(&rs.device, &rs.queue);
-        } else if gpu_filter::current().is_none() || gpu_wet::current().is_none() {
+            gpu_lineart::set_current(&rs.device, &rs.queue);
+        } else if gpu_filter::current().is_none() || gpu_wet::current().is_none() || gpu_lineart::current().is_none() {
             // окно рисуется через glow: вычисления всё равно должны получить wgpu-устройство
             if let Some((device, queue)) = gpu_device::device() {
                 gpu_filter::set_current(&device, &queue);
                 gpu_wet::set_current(&device, &queue);
+                gpu_lineart::set_current(&device, &queue);
             }
         }
         // готовый предпросмотр влажного края с видеокарты (считался в прошлом кадре)

@@ -3,7 +3,7 @@
 //! предумноженный), альфа не меняется; маска, непрозрачность и режим — как у обычного слоя.
 
 use crate::adjust_fx::{cmyk_pixel, halftone_pixel};
-pub use crate::adjust_fx::{CmykScreen, Halftone, HalftoneShape, LineArt, LineArtBlend};
+pub use crate::adjust_fx::{line_art_field, line_art_taps, CmykScreen, Halftone, HalftoneShape, LineArt, LineArtBlend};
 use crate::filters::{BrightnessContrast, HueSaturation, Levels};
 use crate::pixel::Px;
 
