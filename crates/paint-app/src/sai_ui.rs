@@ -1038,6 +1038,22 @@ pub fn quick_glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
         "reset" => {
             p.rect_filled(Rect::from_center_size(ctr, Vec2::splat(k * 0.8)), 1.0, c);
         }
+        "fit" => {
+            // Четыре стрелки из центра к углам — «по окну» (как Corners Out в меню вида).
+            for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let d = Vec2::new(dx, dy).normalized();
+                let start = ctr + d * (k * 0.22);
+                let end = ctr + d * (k * 0.82);
+                p.line_segment([start, end], Stroke::new(1.0_f32, c));
+                let base = end - d * (k * 0.3);
+                let side = Vec2::new(-d.y, d.x) * (k * 0.2);
+                p.add(egui::Shape::convex_polygon(
+                    vec![end + d * (k * 0.08), base + side, base - side],
+                    c,
+                    egui::Stroke::NONE,
+                ));
+            }
+        }
         "ccw" | "cw" => {
             let flip = name == "cw";
             let rad = k * 0.56;

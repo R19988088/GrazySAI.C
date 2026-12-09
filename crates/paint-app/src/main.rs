@@ -8796,6 +8796,33 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// Масштаб «по окну»: холст целиком в области просмотра (с полем 5 %). Маленькие холсты
+    /// тоже увеличиваются — до заполнения окна, в пределах общего предела масштаба.
+    /// `None`, пока область просмотра не размечена.
+    fn fit_zoom(&self) -> Option<f32> {
+        let r = self.view;
+        if r.width() <= 10.0 || r.height() <= 10.0 {
+            return None;
+        }
+        let (w, h) = (self.doc.width as f32, self.doc.height as f32);
+        Some(((r.width() / w).min(r.height() / h) * 0.95).clamp(0.02, 32.0))
+    }
+
+    /// Сейчас показан масштаб «по окну» — по этому признаку кнопка в строке состояния
+    /// решает, что включить следующим щелчком.
+    fn zoom_is_fit(&self) -> bool {
+        self.fit_zoom().is_some_and(|f| (self.zoom - f).abs() <= f * 0.002)
+    }
+
+    /// Кнопка ■ в строке состояния: переключает «по окну» ↔ «100 %».
+    fn toggle_zoom_fit(&mut self) {
+        if self.zoom_is_fit() {
+            self.set_zoom(1.0 / self.ppp);
+        } else {
+            self.fit_pending = true;
+        }
+    }
+
     fn set_zoom(&mut self, zoom: f32) {
         let zoom = zoom.clamp(0.02, 32.0);
         if self.view.is_positive() {
@@ -9532,12 +9559,20 @@ app.open_canvas_dialog(d == "resolution")
         {
             self.set_zoom(self.zoom * 1.25);
         }
-        if sai_ui::quick_button(ui, b, false, true, false, tr("Масштаб 100%"), |p, r, c| {
-            sai_ui::quick_glyph(p, r, c, "reset")
+        // Кнопка-переключатель: значок показывает, куда приведёт щелчок, — «по окну»
+        // (четыре стрелки) или «100 %» (квадрат сброса масштаба).
+        let at_fit = self.zoom_is_fit();
+        let (glyph, tip) = if at_fit {
+            ("reset", tr("Масштаб 100%").to_string())
+        } else {
+            ("fit", format!("{} / 100%", tr("По окну")))
+        };
+        if sai_ui::quick_button(ui, b, false, true, false, &tip, |p, r, c| {
+            sai_ui::quick_glyph(p, r, c, glyph)
         })
         .clicked()
         {
-            self.set_zoom(1.0 / self.ppp);
+            self.toggle_zoom_fit();
         }
         ui.separator();
         let deg = self.view_angle.to_degrees();
@@ -12283,7 +12318,9 @@ app.open_canvas_dialog(d == "resolution")
         painter.rect_filled(rect, 0.0, sai_ui::field());
         let (w, h) = (self.doc.width as f32, self.doc.height as f32);
         if self.fit_pending && rect.width() > 10.0 {
-            self.zoom = (rect.width() / w).min(rect.height() / h).min(1.0) * 0.95;
+            if let Some(fz) = self.fit_zoom() {
+                self.zoom = fz;
+            }
             self.offset = Vec2::new(
                 (w - rect.width() / self.zoom) / 2.0,
                 (h - rect.height() / self.zoom) / 2.0,
