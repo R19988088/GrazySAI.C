@@ -871,6 +871,16 @@ struct FrameStats {
     add: f32,
 }
 
+/// Кружок кисти/пипетка, который рисуется в самом конце кадра, после пересчёта плиток и
+/// всех панелей: так положение указателя читается максимально поздно, и круг не отстаёт
+/// от пера на всю длительность кадра.
+struct CursorEnd {
+    rect: Rect,
+    pointer: Option<Pos2>,
+    touch: Option<Pos2>,
+    picking: bool,
+}
+
 /// Кадр идёт, пока жив: при выходе из `update` пишет длительность, если рисуется штрих.
 struct FrameTimer(std::rc::Rc<std::cell::RefCell<FrameStats>>, Instant);
 
@@ -1837,6 +1847,8 @@ struct PaintApp {
     /// Прошлое показанное положение кружка: по нему видно, убежал ли системный курсор вперёд
     /// событий окна или это просто мышь, стоящая в стороне.
     cursor_shown: Option<Pos2>,
+    /// Где и что рисовать кружком кисти в конце кадра (см. `CursorEnd`).
+    cursor_end: Option<CursorEnd>,
     /// id последнего пера/касания из Windows Ink; по нему `GetPointerInfo` даёт свежую
     /// нативную позицию без мышиной совместимости.
     last_touch_id: Option<u64>,
@@ -2247,6 +2259,7 @@ impl PaintApp {
             pen,
             hwnd: 0,
             cursor_shown: None,
+            cursor_end: None,
             last_touch_id: None,
             touch_force: None,
             touch_down: false,
@@ -12218,6 +12231,7 @@ app.open_canvas_dialog(d == "resolution")
         let size = self.brushes[self.brush].params.size;
         let g = &self.brushes[self.brush].grain;
         let tip = g.tip.as_deref().and_then(paint_core::paper::stamp_of).or_else(|| (g.tip_ratio < 0.999).then(|| std::sync::Arc::new(paint_core::Stamp { color: None, width: 1, height: 1, alpha: vec![255] })));
+        let mut drawn = false;
         if self.win.brush_circle {
             match tip {
                 // отпечаток-картинка — её рамка с поворотом (большая сторона — размер кисти)
@@ -12246,11 +12260,40 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 }
             }
+            drawn = true;
         }
         if self.win.dot_cursor {
             painter.circle_filled(pos, 1.5, Color32::from_gray(40));
             ctx.set_cursor_icon(egui::CursorIcon::None);
+            drawn = true;
         }
+        // На холсте не оставляем системную стрелку рядом с кружком: иначе на быстром движении
+        // видно расстояние между ними, и кажется, что круг отстаёт. Курсор здесь — сам кружок
+        // (как в SAI); точку в его середине даёт «Курсор-точка у кистей».
+        if drawn {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+    }
+
+    /// Кружок кисти/пипетка в самом конце кадра: указатель перечитывается после пересчёта
+    /// плиток и всей тяжёлой работы, а фигура добавляется поверх интерфейса — в тот же кадр,
+    /// который сейчас уйдёт на экран. Так круг стоит там, где перо в этот момент, а не там,
+    /// где оно было в начале кадра.
+    fn paint_cursor_end(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.cursor_end.take() else { return };
+        if !ctx.input(|i| i.focused) {
+            return;
+        }
+        let pointer = ctx.input(|i| i.pointer.latest_pos());
+        let Some(pos) = self.fresh_cursor(ctx, c.rect, pointer, c.touch).filter(|p| c.rect.contains(*p)) else { return };
+        // Над холстом открыто окно или меню (палитра, диалог) — там кружок не рисуем.
+        if ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background) {
+            return;
+        }
+        let painter = ctx
+            .layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("brush_cursor_end")))
+            .with_clip_rect(c.rect);
+        self.paint_brush_cursor(ctx, &painter, pos, c.rect, c.picking);
     }
 
     /// Размер кисти или «Пластики» правили из панели: указатель в этот момент стоит на
@@ -13372,15 +13415,16 @@ app.open_canvas_dialog(d == "resolution")
                 painter.rect_stroke(hr, 0.0, egui::Stroke::new(1.0_f32, Color32::BLACK));
             }
         }
-        // Перед отрисовкой кружка перечитываем курсор: пока считали мазок и плитки,
-        // перо успело уйти вперёд, и круг должен стоять на его кончике.
+        // Кружок и пипетку рисуем в самом конце кадра (`paint_cursor_end`), когда пересчёт
+        // плиток и панели уже позади: здесь только запоминаем, где их показать. Если рисовать
+        // тут, круг уходит вперёд на всю оставшуюся работу кадра и отстаёт от пера.
         let cursor = self.fresh_cursor(ui.ctx(), rect, pointer, touch_moves.last().copied());
         let picking = !panning && (self.tool == Tool::Picker || (alt && self.live.is_none()));
         let on_canvas = cursor.filter(|p| rect.contains(*p));
-        if !covered {
-            if let Some(pos) = on_canvas {
-                self.paint_brush_cursor(ui.ctx(), &painter, pos, rect, picking);
-            }
+        // При панораме (пробел/средняя кнопка/«Рука») курсор остаётся системным: кружок
+        // кисти здесь не нужен, а прятать стрелку на время перетаскивания холста — мешает.
+        if on_canvas.is_some() && !panning {
+            self.cursor_end = Some(CursorEnd { rect, pointer, touch: touch_moves.last().copied(), picking });
         }
         // Любое изменение размера (полоса в панели, [ ], меню диапазона) включает кружок
         // в центре холста: во время правки указатель стоит на полосе, а не на холсте.
@@ -15615,6 +15659,8 @@ impl eframe::App for PaintApp {
             sai_ui::apply_style(ctx);
         }
         self.ppp = ctx.pixels_per_point();
+        // Кружок конца кадра собирается заново: если указатель ушёл с холста, старого не будет.
+        self.cursor_end = None;
         let _frame_timer = self.frame_stats.clone().filter(|_| self.live.is_some()).map(|s| FrameTimer(s, Instant::now()));
         self.ctx = Some(ctx.clone());
         self.poll_file_dialog();
@@ -16372,6 +16418,9 @@ impl eframe::App for PaintApp {
         let t = Instant::now();
         self.render_pending(Duration::from_millis(12));
         self.update_hold();
+        // Кружок кисти — в самом конце: к нему уже не остаётся работы, которая уводила бы
+        // его положение назад на кадр. Фигура добавляется в тот же кадр поверх интерфейса.
+        self.paint_cursor_end(ctx);
         if let Some(s) = &self.frame_stats {
             s.borrow_mut().render += t.elapsed().as_secs_f32() * 1000.0;
         }
@@ -16538,6 +16587,16 @@ fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result
         // не входит. В запасном glow-режиме поле не используется.
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             supported_backends: eframe::wgpu::Backends::PRIMARY,
+            // Очередь кадров 1 вместо 2: экран показывает кадр на один обмен с видеокартой
+            // раньше, поэтому кружок кисти отстаёт от пера вдвое меньше.
+            desired_maximum_frame_latency: Some(1),
+            // Совсем без ожидания вертикальной синхронизации (ценой разрывов кадра) —
+            // только вручную: PAINT_PRESENT=novsync.
+            present_mode: if matches!(std::env::var("PAINT_PRESENT").ok().as_deref(), Some("novsync") | Some("immediate")) {
+                eframe::wgpu::PresentMode::AutoNoVsync
+            } else {
+                eframe::wgpu::PresentMode::AutoVsync
+            },
             ..Default::default()
         },
         ..Default::default()
