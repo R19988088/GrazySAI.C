@@ -73,7 +73,6 @@ pub enum Cmd {
     LayerMask(u8),
     LayerColorize,
     LayerRasterize,
-    LayerOutline,
     LayerLuminance,
 }
 
@@ -287,7 +286,6 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(Cmd::LayerColorize),
             Entry::Sep,
             Entry::Cmd(Cmd::LayerRasterize),
-            Entry::Cmd(Cmd::LayerOutline),
             Entry::Cmd(Cmd::LayerLuminance),
         ],
         Menu::View => view_entries(),
@@ -562,7 +560,6 @@ fn label(cmd: Cmd) -> String {
         Cmd::LayerMask(_) => tr("Удалить маску").to_string(),
         Cmd::LayerColorize => tr("Раскрасить по контуру").to_string(),
         Cmd::LayerRasterize => tr("Растеризовать слой").to_string(),
-        Cmd::LayerOutline => tr("Обводка…").to_string(),
         Cmd::LayerLuminance => tr("Яркость в прозрачность").to_string(),
     }
 }

@@ -5,9 +5,9 @@
 use crate::i18n::tr;
 use crate::PaintApp;
 use eframe::egui::{self, Color32};
-use paint_core::adjust::{Adjust, CmykScreen, Halftone, HalftoneShape, LineArt, LineArtBlend, Stop};
+use paint_core::adjust::{Adjust, ChromaticAberration, CmykScreen, ColorBalance, ColorBalanceZone, Halftone, HalftoneShape, LineArt, LineArtBlend, Stop};
 use paint_core::filters::{BrightnessContrast, HueSaturation, Levels};
-use paint_core::style::Paint;
+use paint_core::style::{Paint, Stroke, StrokePos};
 
 /// Имя вида коррекции на языке интерфейса.
 pub(crate) fn adjust_name(a: &Adjust) -> &'static str {
@@ -22,6 +22,8 @@ pub(crate) fn adjust_name(a: &Adjust) -> &'static str {
         Adjust::CmykScreenPrint(_) => tr("CMYK"),
         Adjust::LineArt(_) => tr("Line Art"),
         Adjust::Halftone(_) => tr("Halftone"),
+        Adjust::ChromaticAberration(_) => tr("Дисперсия"),
+        Adjust::ColorBalance(_) => tr("Цветовой баланс"),
         Adjust::Unsupported(_) => tr("Коррекция C3"),
     }
 }
@@ -59,7 +61,7 @@ fn gradient_bar(ui: &mut egui::Ui, stops: &[Stop], w: f32) {
 }
 
 /// Строка параметра в общем стиле панелей SAI: подпись слева, полоса и число справа.
-fn adjust_i32_bar(ui: &mut egui::Ui, label: &str, value: &mut i32, min: i32, max: i32, step: f32) -> bool {
+pub(crate) fn adjust_i32_bar(ui: &mut egui::Ui, label: &str, value: &mut i32, min: i32, max: i32, step: f32) -> bool {
     let lw = 64.0;
     let mut v = *value as f32;
     let mut changed = false;
@@ -196,6 +198,8 @@ fn last_key(a: &Adjust) -> Option<&'static str> {
         Adjust::CmykScreenPrint(_) => Some("adjust.last.cmyk"),
         Adjust::LineArt(_) => Some("adjust.last.lineart"),
         Adjust::Halftone(_) => Some("adjust.last.halftone"),
+        Adjust::ChromaticAberration(_) => Some("adjust.last.chromatic"),
+        Adjust::ColorBalance(_) => Some("adjust.last.balance"),
         _ => None,
     }
 }
@@ -244,6 +248,8 @@ fn default_adjust(a: &Adjust) -> Option<Adjust> {
     Some(match a {
         Adjust::CmykScreenPrint(_) => Adjust::CmykScreenPrint(CmykScreen::default()),
         Adjust::LineArt(_) => Adjust::LineArt(LineArt::default()),
+        Adjust::ChromaticAberration(_) => Adjust::ChromaticAberration(ChromaticAberration::default()),
+        Adjust::ColorBalance(_) => Adjust::ColorBalance(ColorBalance::default()),
         Adjust::Halftone(_) => {
             let mut h = Halftone::default();
             h.size = h.size.round();
@@ -391,6 +397,34 @@ impl PaintApp {
                             reset = true;
                         }
                     }
+                    Adjust::ChromaticAberration(c) => {
+                        changed |= adjust_int_bar(ui, tr("Сила"), &mut c.strength, 0.0, 100.0);
+                        changed |= adjust_int_bar(ui, tr("Резкость края"), &mut c.edge_sharpen, 0.0, 100.0);
+                        changed |= adjust_angle_bar(ui, tr("Угол"), &mut c.angle);
+                        changed |= adjust_int_bar(ui, tr("Углы"), &mut c.corner_boost, 0.0, 100.0);
+                        changed |= adjust_int_bar(ui, tr("Размытие в светах"), &mut c.dynamic_blur, 0.0, 100.0);
+                        ui.label(egui::RichText::new(tr("Только SSSP")).small());
+                        ui.separator();
+                        if ui.button(tr("Сбросить")).clicked() {
+                            reset = true;
+                        }
+                    }
+                    Adjust::ColorBalance(b) => {
+                        let zone = |ui: &mut egui::Ui, name: &'static str, z: &mut ColorBalanceZone, changed: &mut bool| {
+                            ui.label(egui::RichText::new(tr(name)).strong());
+                            *changed |= adjust_i32_bar(ui, tr("голубой — красный"), &mut z.cyan_red, -100, 100, 1.0);
+                            *changed |= adjust_i32_bar(ui, tr("пурпурный — зелёный"), &mut z.magenta_green, -100, 100, 1.0);
+                            *changed |= adjust_i32_bar(ui, tr("жёлтый — синий"), &mut z.yellow_blue, -100, 100, 1.0);
+                        };
+                        zone(ui, "Тени", &mut b.shadows, &mut changed);
+                        zone(ui, "Средние тона", &mut b.midtones, &mut changed);
+                        zone(ui, "Светлые тона", &mut b.highlights, &mut changed);
+                        changed |= ui.checkbox(&mut b.preserve_luminosity, tr("Сохранять светлоту")).changed();
+                        ui.separator();
+                        if ui.button(tr("Сбросить")).clicked() {
+                            reset = true;
+                        }
+                    }
                     Adjust::Halftone(h) => {
                         // Форма точки — первой строкой на всю ширину панели, как в C3.
                         ui.add_enabled_ui(!h.color, |ui| {
@@ -458,13 +492,29 @@ impl PaintApp {
             // обводка
             let (on, c) = section(ui, st.stroke.is_some(), "Обводка");
             if c {
-                st.stroke = on.then_some((3, Paint { color: [0, 0, 0], opacity: 100 }));
+                st.stroke = on.then_some(Stroke { size: 3, position: StrokePos::Outside, paint: Paint { color: [0, 0, 0], opacity: 100 } });
                 changed = true;
             }
-            if let Some((w, p)) = st.stroke.as_mut() {
+            if let Some(s) = st.stroke.as_mut() {
                 ui.indent("stroke", |ui| {
-                    changed |= ui.add(egui::Slider::new(w, 1..=64).text(tr("толщина"))).changed();
-                    ui.horizontal(|ui| changed |= paint_row(ui, p));
+                    changed |= ui.add(egui::Slider::new(&mut s.size, 1..=128).text(tr("толщина"))).changed();
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Положение"));
+                        let name = match s.position {
+                            StrokePos::Inside => tr("Внутри"),
+                            StrokePos::Center => tr("По центру"),
+                            StrokePos::Outside => tr("Снаружи"),
+                        };
+                        egui::ComboBox::from_id_salt("stroke_pos").selected_text(name).show_ui(ui, |ui| {
+                            for (p, label) in [(StrokePos::Inside, tr("Внутри")), (StrokePos::Center, tr("По центру")), (StrokePos::Outside, tr("Снаружи"))] {
+                                if ui.selectable_label(s.position == p, label).clicked() {
+                                    s.position = p;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| changed |= paint_row(ui, &mut s.paint));
                 });
             }
             let (on, c) = section(ui, st.shadow.is_some(), "Тень");
@@ -542,5 +592,7 @@ pub(crate) fn kinds() -> Vec<Adjust> {
             h.size = h.size.round();
             h
         }),
+        Adjust::ChromaticAberration(ChromaticAberration::default()),
+        Adjust::ColorBalance(ColorBalance::default()),
     ]
 }

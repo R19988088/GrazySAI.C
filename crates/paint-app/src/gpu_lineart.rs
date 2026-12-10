@@ -11,6 +11,125 @@ use eframe::wgpu;
 use paint_core::document::LineArtFieldGpu;
 use std::sync::{Arc, Mutex};
 
+const CHROMA_SHADER: &str = r#"
+struct C {
+    meta: vec4<u32>,    // pw, ph, pad, 0
+    origin: vec4<i32>,  // kx, ky, cw, ch
+    p0: vec4<f32>,      // strength, edge, cos, sin
+    p1: vec4<f32>,      // corner, blur, paper_r, paper_g
+    p2: vec4<f32>,      // paper_b, 0, 0, 0
+};
+@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> taps: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> out: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform> c: C;
+
+fn luma(v: vec3<f32>) -> f32 { return 0.299 * v.r + 0.587 * v.g + 0.114 * v.b; }
+
+fn sample(ax: i32, ay: i32) -> vec3<f32> {
+    let cw = max(c.origin.z, 1);
+    let ch = max(c.origin.w, 1);
+    let x = clamp(ax, 0, cw - 1);
+    let y = clamp(ay, 0, ch - 1);
+    let px = x + i32(c.meta.z) - c.origin.x;
+    let py = y + i32(c.meta.z) - c.origin.y;
+    if (px < 0 || py < 0 || px >= i32(c.meta.x) || py >= i32(c.meta.y)) {
+        return vec3<f32>(c.p1.z, c.p1.w, c.p2.x);
+    }
+    let p = src[py * i32(c.meta.x) + px];
+    if (p.a <= 1e-6) { return vec3<f32>(c.p1.z, c.p1.w, c.p2.x); }
+    return p.rgb / p.a;
+}
+
+fn tap_r(cx: i32, cy: i32, bdx: i32, bdy: i32) -> f32 {
+    return sample(cx, cy).r * 0.4
+        + sample(cx + bdx, cy + bdy).r * 0.22
+        + sample(cx - bdx, cy - bdy).r * 0.22
+        + sample(cx + bdx * 2, cy + bdy * 2).r * 0.08
+        + sample(cx - bdx * 2, cy - bdy * 2).r * 0.08;
+}
+fn tap_b(cx: i32, cy: i32, bdx: i32, bdy: i32) -> f32 {
+    return sample(cx, cy).b * 0.4
+        + sample(cx + bdx, cy + bdy).b * 0.22
+        + sample(cx - bdx, cy - bdy).b * 0.22
+        + sample(cx + bdx * 2, cy + bdy * 2).b * 0.08
+        + sample(cx - bdx * 2, cy - bdy * 2).b * 0.08;
+}
+fn tap_g(cx: i32, cy: i32, bdx: i32, bdy: i32) -> f32 {
+    return sample(cx, cy).g * 0.4
+        + sample(cx + bdx, cy + bdy).g * 0.22
+        + sample(cx - bdx, cy - bdy).g * 0.22
+        + sample(cx + bdx * 2, cy + bdy * 2).g * 0.08
+        + sample(cx - bdx * 2, cy - bdy * 2).g * 0.08;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x = i32(id.x);
+    let y = i32(id.y);
+    let w = i32(c.meta.x) - 2 * i32(c.meta.z);
+    let h = i32(c.meta.y) - 2 * i32(c.meta.z);
+    if (x >= w || y >= h) { return; }
+    let ax = c.origin.x + x;
+    let ay = c.origin.y + y;
+    let alpha = src[(y + i32(c.meta.z)) * i32(c.meta.x) + (x + i32(c.meta.z))].a;
+    let oi = y * w + x;
+    if (alpha <= 0.0) {
+        out[oi] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    let strength = c.p0.x;
+    let edge_sharpen = c.p0.y;
+    let cos = c.p0.z;
+    let sin = c.p0.w;
+    let corner_boost = c.p1.x;
+    let dynamic_blur = c.p1.y;
+    let base_offset = max(strength / 100.0 * 12.0, 0.25);
+
+    let base = sample(ax, ay);
+    let center_luma = luma(base);
+    var edge_mask = 0.0;
+    if (edge_sharpen > 1e-6) {
+        let l = sample(ax - 1, ay);
+        let r = sample(ax + 1, ay);
+        let up = sample(ax, ay - 1);
+        let d = sample(ax, ay + 1);
+        let gx = abs(luma(r) - luma(l));
+        let gy = abs(luma(d) - luma(up));
+        edge_mask = clamp((gx + gy) * 1.75, 0.0, 1.0);
+    }
+    let cw = max(c.origin.z, 1);
+    let ch = max(c.origin.w, 1);
+    let edge_distance = min(min(ax, ay), min(max(cw - 1 - ax, 0), max(ch - 1 - ay, 0)));
+    let edge_t = 1.0 - clamp(f32(edge_distance) / (f32(min(cw, ch)) * 0.5), 0.0, 1.0);
+    let edge_norm = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+    let highlight0 = clamp((center_luma - 0.55) / 0.45, 0.0, 1.0);
+    let highlight = highlight0 * highlight0 * (3.0 - 2.0 * highlight0);
+    let offset_scale = 1.0 + edge_mask * edge_sharpen * 1.5 + edge_norm * corner_boost * 5.25;
+    let dx = round(cos * base_offset * offset_scale);
+    let dy = round(sin * base_offset * offset_scale);
+    let rx = ax + i32(dx);
+    let ry = ay + i32(dy);
+    let bx = ax - i32(dx);
+    let by = ay - i32(dy);
+    let blur_radius = base_offset * dynamic_blur * (0.35 + highlight * 1.85);
+    var rgb = vec3<f32>(0.0, 0.0, 0.0);
+    if (blur_radius <= 0.45) {
+        rgb = vec3<f32>(sample(rx, ry).r, base.g, sample(bx, by).b);
+    } else {
+        let bdx = round(cos * blur_radius);
+        let bdy = round(sin * blur_radius);
+        let r = tap_r(rx, ry, i32(bdx), i32(bdy));
+        let b = tap_b(bx, by, i32(bdx), i32(bdy));
+        let g_blur = tap_g(ax, ay, i32(bdx), i32(bdy));
+        let mixv = clamp(dynamic_blur * (0.15 + highlight * 0.4), 0.0, 1.0);
+        let g = base.g + (g_blur - base.g) * mixv;
+        rgb = vec3<f32>(r, g, b);
+    }
+    out[oi] = vec4<f32>(rgb.r * alpha, rgb.g * alpha, rgb.b * alpha, alpha);
+}
+"#;
+
 const SHADER: &str = r#"
 struct P {
     pw: i32, ph: i32, ox: i32, oy: i32,
@@ -83,6 +202,7 @@ pub struct Gpu {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     pipeline: wgpu::ComputePipeline,
+    chroma_pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     taps: Mutex<Vec<(u32, Arc<Taps>)>>,
     bufs: Mutex<Option<Bufs>>,
@@ -95,6 +215,10 @@ pub struct Gpu {
 impl Gpu {
     pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Option<Self> {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gpu_lineart"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let chroma_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpu_chroma"),
+            source: wgpu::ShaderSource::Wgsl(CHROMA_SHADER.into()),
+        });
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
         let storage = |read_only| wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -115,13 +239,21 @@ impl Gpu {
             compilation_options: Default::default(),
             cache: None,
         });
+        let chroma_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_chroma"),
+            layout: Some(&pl),
+            module: &chroma_module,
+            entry_point: "main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let e = pollster::block_on(device.pop_error_scope());
         if let Some(e) = e {
             eprintln!("поле контура на видеокарте: {e}");
             return None;
         }
-        Some(Self { device, queue, pipeline, layout, taps: Mutex::new(Vec::new()), bufs: Mutex::new(None), busy: Mutex::new(()), failed: Mutex::new(false) })
+        Some(Self { device, queue, pipeline, chroma_pipeline, layout, taps: Mutex::new(Vec::new()), bufs: Mutex::new(None), busy: Mutex::new(()), failed: Mutex::new(false) })
     }
 
     /// Буферы нужного размера: пересоздаются только когда выросла плитка.
@@ -143,7 +275,7 @@ impl Gpu {
                 out: make(out_cap, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
                 read: make(out_cap, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
                 out_cap,
-                uniform: make(48, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
+                uniform: make(80, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             });
         }
         slot
@@ -264,7 +396,136 @@ impl Gpu {
     }
 }
 
+impl Gpu {
+    #[allow(clippy::too_many_arguments)]
+    fn chromatic_inner(
+        &self,
+        padded: &[[f32; 4]],
+        pw: usize,
+        ph: usize,
+        pad: usize,
+        key: (i32, i32),
+        canvas: (i32, i32),
+        paper: [f32; 3],
+        ca: &paint_core::adjust::ChromaticAberration,
+    ) -> Option<Vec<[f32; 4]>> {
+        let timing = std::env::var_os("PAINT_CA_TIMING").is_some();
+        let t0 = std::time::Instant::now();
+        if pw == 0 || ph == 0 || padded.len() != pw * ph {
+            return None;
+        }
+        let mut src = Vec::with_capacity(padded.len() * 16);
+        for p in padded {
+            for v in p {
+                src.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let tile = paint_core::tile::TILE as usize;
+        let bytes = (tile * tile * 16) as u64;
+        let (kx, ky) = (key.0 * paint_core::tile::TILE, key.1 * paint_core::tile::TILE);
+        let bits = |v: f32| v.to_bits();
+        let params: [u32; 20] = [
+            pw as u32,
+            ph as u32,
+            pad as u32,
+            0,
+            kx as u32,
+            ky as u32,
+            canvas.0.max(1) as u32,
+            canvas.1.max(1) as u32,
+            bits(ca.strength.clamp(0.0, 100.0)),
+            bits(ca.edge_sharpen.clamp(0.0, 100.0) / 100.0),
+            bits((ca.angle * std::f32::consts::PI / 180.0).cos()),
+            bits((ca.angle * std::f32::consts::PI / 180.0).sin()),
+            bits(ca.corner_boost.clamp(0.0, 500.0) / 500.0),
+            bits(ca.dynamic_blur.clamp(0.0, 100.0) / 100.0),
+            bits(paper[0]),
+            bits(paper[1]),
+            bits(paper[2]),
+            0,
+            0,
+            0,
+        ];
+        let uniform_bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let guard = self.ensure(src.len() as u64, 16, bytes);
+        let Some(b) = guard.as_ref() else { return None };
+        self.queue.write_buffer(&b.src, 0, &src);
+        self.queue.write_buffer(&b.uniform, 0, &uniform_bytes);
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_chroma"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: b.src.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: b.taps.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: b.out.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: b.uniform.as_entire_binding() },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.chroma_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups((tile as u32).div_ceil(16), (tile as u32).div_ceil(16), 1);
+        }
+        enc.copy_buffer_to_buffer(&b.out, 0, &b.read, 0, bytes);
+        let sub = self.queue.submit(Some(enc.finish()));
+        let t_submit = t0.elapsed();
+        let slice = b.read.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r.is_ok());
+        });
+        self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+        let mapped = rx.recv().unwrap_or(false);
+        let t_map = t0.elapsed();
+        if timing {
+            eprintln!("色差: буферы+загрузка {t_submit:?}, счёт+ожидание {:?}", t_map - t_submit);
+        }
+        if !mapped {
+            return None;
+        }
+        let data = slice.get_mapped_range();
+        let mut out = vec![[0.0f32; 4]; tile * tile];
+        for (o, px) in out.iter_mut().zip(data.as_chunks::<16>().0) {
+            for i in 0..4 {
+                o[i] = f32::from_le_bytes([px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]]);
+            }
+        }
+        drop(data);
+        b.read.unmap();
+        if timing {
+            eprintln!("色差: чтение {:?}", t0.elapsed() - t_map);
+        }
+        Some(out)
+    }
+}
+
 impl LineArtFieldGpu for Gpu {
+    fn chromatic(
+        &self,
+        padded: &[[f32; 4]],
+        pw: usize,
+        ph: usize,
+        pad: usize,
+        key: (i32, i32),
+        canvas: (i32, i32),
+        paper: [f32; 3],
+        ca: &paint_core::adjust::ChromaticAberration,
+    ) -> Option<Vec<[f32; 4]>> {
+        if *self.failed.lock().unwrap_or_else(|e| e.into_inner()) {
+            return None;
+        }
+        let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let r = self.chromatic_inner(padded, pw, ph, pad, key, canvas, paper, ca);
+        if r.is_none() {
+            if let Ok(mut f) = self.failed.lock() {
+                *f = true;
+            }
+        }
+        r
+    }
+
     fn field(&self, padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32) -> Option<Vec<f32>> {
         if *self.failed.lock().unwrap_or_else(|e| e.into_inner()) {
             return None;
@@ -346,6 +607,27 @@ mod tests {
             eprintln!("толщина {thickness}: худшая разница {worst}");
             assert!(worst < 0.002, "толщина {thickness}: разница {worst}");
         }
+    }
+
+    /// Видеокарта считает ту же хроматическую аберрацию, что процессор (без устройства — пропуск).
+    #[test]
+    fn chromatic_matches_cpu() {
+        use paint_core::adjust::ChromaticAberration;
+        let Some(g) = device() else { return };
+        let n = 84usize;
+        let px = padded(n);
+        let ca = ChromaticAberration { strength: 98.0, edge_sharpen: 34.0, angle: 0.0, corner_boost: 32.0, dynamic_blur: 62.0, ..Default::default() };
+        let gpu = g.chromatic(&px, n, n, 10, (0, 0), (64, 64), [1.0, 1.0, 1.0], &ca).expect("считается");
+        let mut cpu = vec![[0.0f32; 4]; 64 * 64];
+        for y in 0..64 {
+            for x in 0..64 {
+                cpu[y * 64 + x][3] = px[(y + 10) * n + x + 10][3];
+            }
+        }
+        paint_core::adjust_fx::chromatic_apply(&mut cpu, &px, n, 10, (0, 0), (64, 64), [1.0, 1.0, 1.0], &ca);
+        let worst = gpu.iter().zip(&cpu).flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max);
+        eprintln!("色差: худшая разница {worst}");
+        assert!(worst < 0.02, "色差: разница {worst}");
     }
 
     /// Замер: `cargo test --release -p paint-app gpu_lineart_speed -- --ignored --nocapture`.

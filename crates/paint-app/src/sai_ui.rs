@@ -2,7 +2,7 @@
 //! светло-серые панели, мелкий шрифт, сиреневое выделение, числовые поля-полоски, цветовой круг,
 //! значки инструментов, нарисованные линиями.
 
-use eframe::egui::{self, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
+use eframe::egui::{self, Align2, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
 use std::f32::consts::{PI, TAU};
 
 static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -139,7 +139,11 @@ pub fn bar(
     width: f32,
     enabled: bool,
 ) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(
+    // Полоса никогда не выходит за отведённую строке область: иначе правый край
+    // уезжает под рамку панели и обрезается — все строки должны кончаться на одном x.
+    let avail = ui.available_width();
+    let width = if avail.is_finite() { width.min(avail) } else { width }.max(8.0);
+    let (rect, response) = ui.allocate_exact_size(
         Vec2::new(width, CTRL_H),
         if enabled {
             Sense::click_and_drag()
@@ -147,6 +151,21 @@ pub fn bar(
             Sense::hover()
         },
     );
+    bar_in_rect(ui, rect, value, min, max, text, enabled, response)
+}
+
+/// Та же полоса, но в заданном прямоугольнике: строке с цветным образцом нужно поставить
+/// полосу ровно в колонку контролов (как у соседних строк), а не «после образца».
+fn bar_in_rect(
+    ui: &Ui,
+    rect: Rect,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    text: String,
+    enabled: bool,
+    mut response: Response,
+) -> Response {
     if enabled {
         if let Some(pos) = response.interact_pointer_pos() {
             let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -518,8 +537,109 @@ pub fn row(ui: &mut Ui, label: &str, label_w: f32, enabled: bool, add: impl FnOn
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::new(label_w, CTRL_H), Sense::hover());
         fit_text(ui.painter(), r.left_center(), egui::Align2::LEFT_CENTER, label, label_w - 3.0, 12.0, if enabled { ink() } else { dim() });
-        ui.add_enabled_ui(enabled, add);
+        let content = row_content(ui);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+            ui.add_enabled_ui(enabled, add);
+        });
     });
+}
+
+/// Область контролов строки: от текущей позиции курсора до правого края панели.
+/// Считается по `max_rect`, но не шире видимой части (`clip_rect`): в узкой вкладке
+/// содержимое бывает шире окна, и тогда правый край контролов обрезался бы.
+fn row_content(ui: &Ui) -> Rect {
+    let start = ui.cursor().min;
+    let right = row_right(ui).max(start.x + 24.0);
+    Rect::from_min_max(start, egui::pos2(right, start.y + CTRL_H))
+}
+
+/// Правый край контролов строки — один на все строки панели.
+fn row_right(ui: &Ui) -> f32 {
+    let mut right = ui.max_rect().right() - 4.0;
+    let clip = ui.clip_rect();
+    if clip.right().is_finite() {
+        right = right.min(clip.right() - 8.0);
+    }
+    right
+}
+
+/// Цветная строка без подписи: образец слева, через 6 px — полоса до правого края панели
+/// (как строка цвета обводки в SAI 2). Возвращает (цвет изменён, полоса изменена).
+pub fn row_color_bar(
+    ui: &mut Ui,
+    label_w: f32,
+    color: &mut [u8; 3],
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    text: String,
+    enabled: bool,
+) -> (bool, bool) {
+    let (c, b, _, _) = color_row(ui, label_w, color, value, min, max, text, enabled);
+    (c, b)
+}
+
+/// Ширина цветного образца и зазор до полосы.
+const CHIP_W: f32 = 18.0;
+const CHIP_GAP: f32 = 6.0;
+/// Зазор между боковым переключателем («p», «×1») и полосой справа.
+const SIDE_GAP: f32 = 6.0;
+
+/// Та же цветная строка, но отдаёт ещё и прямоугольники полосы и образца — для проверок раскладки.
+fn color_row(ui: &mut Ui, label_w: f32, color: &mut [u8; 3], value: &mut f32, min: f32, max: f32, text: String, enabled: bool) -> (bool, bool, Rect, Rect) {
+    let mut color_changed = false;
+    let mut bar_changed = false;
+    let mut bar_rect = Rect::from_min_size(Pos2::ZERO, Vec2::ZERO);
+    let mut chip = bar_rect;
+    ui.horizontal(|ui| {
+        // Пустая колонка подписи: полоса встаёт в ту же колонку, что и контролы соседних строк.
+        let (label_rect, _) = ui.allocate_exact_size(Vec2::new(label_w, CTRL_H), Sense::hover());
+        let right = row_right(ui);
+        let content = row_content(ui);
+        let mut left = content.left();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                left = ui.cursor().left();
+                bar_rect = Rect::from_min_max(egui::pos2(left, label_rect.top()), egui::pos2(right.max(left + 8.0), label_rect.bottom()));
+                let resp = ui.interact(bar_rect, ui.id().with(("color_bar", bar_rect.top() as i32)), if enabled { Sense::click_and_drag() } else { Sense::hover() });
+                bar_changed = bar_in_rect(ui, bar_rect, value, min, max, text, enabled, resp).changed();
+            });
+        });
+        // Образец слева от полосы с зазором CHIP_GAP.
+        chip = Rect::from_min_max(
+            egui::pos2(left - CHIP_GAP - CHIP_W, label_rect.top()),
+            egui::pos2(left - CHIP_GAP, label_rect.bottom()),
+        );
+        color_changed = color_swatch(ui, chip, color, enabled);
+    });
+    (color_changed, bar_changed, bar_rect, chip)
+}
+
+/// Квадратик цвета, открывающий палитру вниз. В отличие от `color_edit_button_srgb`,
+/// не растягивает строку и не вылезает за панель.
+pub fn color_swatch(ui: &mut Ui, rect: Rect, color: &mut [u8; 3], enabled: bool) -> bool {
+    let id = ui.id().with(("color_swatch", rect.top() as i32));
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    let c = Color32::from_rgb(color[0], color[1], color[2]);
+    let p = ui.painter();
+    p.rect_filled(rect, 1.0, c);
+    p.rect_stroke(rect, 1.0, egui::Stroke::new(1.0_f32, if enabled { ink() } else { dim() }));
+    let mut changed = false;
+    if enabled {
+        let popup = id.with("popup");
+        if resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup));
+        }
+        egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            ui.set_min_width(180.0);
+            let mut col = c;
+            if egui::color_picker::color_picker_color32(ui, &mut col, egui::color_picker::Alpha::Opaque) {
+                *color = [col.r(), col.g(), col.b()];
+                changed = true;
+            }
+        });
+    }
+    changed
 }
 
 /// Строка с фиксированной сеткой: подпись и переключатель слева, значение справа.
@@ -548,10 +668,10 @@ pub fn row_two(
             egui::pos2(right_edge - right_w, r.top()),
             Vec2::new(right_w, CTRL_H),
         );
-        // Боковой переключатель/поле стоит вплотную слева от правого контрола,
-        // а не сразу после подписи. Так «p», «×1» и «随笔画» не отрываются от
-        // полосы/поля и занимают одно и то же место во всех строках.
-        let side_right = control_rect.left() - 2.0;
+        // Боковой переключатель/поле стоит слева от правого контрола с зазором 6 px,
+        // а не сразу после подписи: «p» и «×1» держатся у полосы и стоят в одном месте
+        // во всех строках.
+        let side_right = control_rect.left() - SIDE_GAP;
         let side_rect = Rect::from_min_max(
             egui::pos2(side_right - side_w.max(0.0), r.top()),
             egui::pos2(side_right, r.bottom()),
@@ -1149,11 +1269,53 @@ fn page_outline(p: &Painter, rect: Rect, s: Stroke) {
 }
 
 /// Значки общих инструментов и кнопок, нарисованные линиями.
+/// Значок панели: если он вынут из SAI 2 (`sai2_icons`), рисуется его настоящая картинка,
+/// иначе — векторный `glyph`. Цвет `c` нужен только векторному запасному варианту.
+pub fn glyph_or_bmp(p: &Painter, r: Rect, c: Color32, name: &str) {
+    if crate::sai2_icons::draw(p, r, c, name) {
+        return;
+    }
+    glyph(p, r, c, name);
+}
+
 pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
     let s = Stroke::new(1.05_f32, c);
     let ctr = r.center();
     let k = r.width().min(r.height()) / 2.0;
     match name {
+        // Переключатели панели цвета (верхний ряд над кругом). Раньше рисовались прямо
+        // в `left_panel`; вынесены сюда, чтобы их можно было заменить файлом из
+        // `assets/sai2_icons` — как остальные значки.
+        "view_wheel" => {
+            p.circle_stroke(ctr, r.width() / 2.0, Stroke::new(2.0_f32, Color32::from_rgb(200, 80, 160)));
+        }
+        "view_rgb" | "view_hsv" => {
+            for i in 0..3 {
+                let y = r.top() + 2.0 + i as f32 * 4.0;
+                p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], Stroke::new(1.5_f32, c));
+            }
+        }
+        "view_mix" => {
+            for i in 0..4 {
+                let y = r.top() + 2.0 + i as f32 * 3.5;
+                p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], Stroke::new(1.5_f32, c));
+            }
+        }
+        "view_swatch" => {
+            for i in 0..3 {
+                for j in 0..3 {
+                    let q = Rect::from_min_size(r.min + Vec2::new(j as f32 * 6.0, i as f32 * 6.0), Vec2::splat(4.5));
+                    p.rect_filled(q, 0.0, c);
+                }
+            }
+        }
+        "view_draft" => {
+            p.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(1.0_f32, c));
+            let pts: Vec<Pos2> = (0..=8)
+                .map(|i| Pos2::new(r.left() + 3.0 + i as f32 * (r.width() - 6.0) / 8.0, r.center().y + ((i as f32) * 1.4).sin() * r.height() * 0.22))
+                .collect();
+            p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, c)));
+        }
         "select" => {
             let q = r.shrink(1.0);
             for (a, b) in [
@@ -2339,6 +2501,65 @@ mod slider_tests {
         // HSL: L = 49 у (13, 7, 243)
         let [_, s, v] = rgb_to_hsv(Color32::from_rgb(13, 7, 243));
         assert_eq!((sliders_from_hsv(1, s, v).1 * 100.0).round() as i32, 49);
+    }
+}
+
+#[cfg(test)]
+mod row_align_tests {
+    use super::*;
+
+    /// Строки панели — сетка: подпись слева, контролы справа. Цветная строка (образец + полоса)
+    /// обязана кончаться на том же x, что и обычная, и ничего не должно вылезать за панель.
+    #[test]
+    fn color_row_and_plain_row_share_edges() {
+        for width in [120.0f32, 141.0, 170.0, 236.0] {
+            let ctx = egui::Context::default();
+            let mut plain_edge = 0.0f32;
+            let mut color_edge = 0.0f32;
+            let mut area_right = 0.0f32;
+            let mut plain = Rect::from_min_size(Pos2::ZERO, Vec2::ZERO);
+            let mut area_left = 0.0f32;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let area = Rect::from_min_size(ui.max_rect().min + Vec2::new(4.0, 4.0), Vec2::new(width, 200.0));
+                    area_right = area.right();
+                    area_left = area.left();
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                        let mut v = 5.0f32;
+                        let label_w = 58.0f32;
+                        // ширина полосы — как в панелях: available - lw - 18, где подпись = lw + 10
+                        let w = ui.available_width() - (label_w - 10.0) - 18.0;
+                        row(ui, "   Толщина", label_w, true, |ui| {
+                            plain = bar(ui, &mut v, 0.0, 100.0, "5".to_string(), w, true).rect;
+                        });
+                        plain_edge = ui.min_rect().right();
+                        let mut c = [0u8, 0, 0];
+                        let mut op = 50.0f32;
+                        let (_, _, bar_rect, chip_rect) = color_row(ui, label_w, &mut c, &mut op, 0.0, 100.0, "50".to_string(), true);
+                        // цветная полоса стоит в той же колонке контролов, что и обычная
+                        assert!((bar_rect.left() - plain.left()).abs() < 0.51, "ширина {width}: цветная полоса начинается на {}, обычная — на {}", bar_rect.left(), plain.left());
+                        assert!((bar_rect.right() - plain.right()).abs() < 0.51, "ширина {width}: цветная полоса кончается на {}, обычная — на {}", bar_rect.right(), plain.right());
+                        // образец отделён от полосы ровно на 6 px и не лезет за левый край
+                        let gap = bar_rect.left() - chip_rect.right();
+                        assert!((gap - 6.0).abs() < 0.51, "ширина {width}: зазор образец→полоса {gap}");
+                        assert!(chip_rect.left() >= area_left - 0.51, "ширина {width}: образец вылез влево ({})", chip_rect.left());
+                        color_edge = ui.min_rect().right();
+                        // боковой «p»/«×1» отделён от полосы теми же 6 px
+                        let mut side_r = Rect::from_min_size(Pos2::ZERO, Vec2::ZERO);
+                        let mut ctrl_r = side_r;
+                        let mut v2 = 7.0f32;
+                        row_two(ui, "Минимум", label_w, 16.0, w, true,
+                            |ui| { side_r = ui.allocate_exact_size(Vec2::new(16.0, CTRL_H), Sense::hover()).0; },
+                            |ui| { ctrl_r = bar(ui, &mut v2, 0.0, 100.0, "7%".to_string(), w, true).rect; });
+                        let sgap = ctrl_r.left() - side_r.right();
+                        assert!((sgap - 6.0).abs() < 0.51, "ширина {width}: зазор переключатель→полоса {sgap}");
+                        assert!(side_r.left() >= label_w * 0.5, "ширина {width}: переключатель наехал на подпись ({})", side_r.left());
+                    });
+                });
+            });
+            assert!((plain_edge - color_edge).abs() < 0.51, "ширина {width}: полосы кончаются на {plain_edge} и {color_edge}");
+            assert!(color_edge <= area_right + 0.51, "ширина {width}: строка вылезла за панель ({color_edge} > {area_right})");
+        }
     }
 }
 

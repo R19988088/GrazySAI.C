@@ -191,17 +191,12 @@ PSD (со слоями) = PSD (mit Ebenen)
 Перенести на нижний (F) = Auf untere Ebene übertragen (F)
 Слить с нижним (Ctrl+E) = Mit unterer zusammenfügen (Ctrl+E)
 Очистить слой (Delete) = Ebene leeren (Delete)
-Слой выше = Ebene darüber
-Слой ниже = Ebene darunter
 [ Нет ] = [ Keine ]
 Кайма = Saum
 Двухцветный = Zweifarbig
-Эффект = Effekt
 Ширина = Breite
 Сила = Stärke
 Порог = Schwelle
-Папка с текстурами бумаги (papertex из SAI): = Ordner mit Papiertexturen (papertex aus SAI):
-Выбрать = Wählen
 Файл «{0}.bmp» не найден = Datei „{0}.bmp“ nicht gefunden
 
 # Dialoge
@@ -342,12 +337,10 @@ GrazySAI на GitHub = GrazySAI auf GitHub
 Страница выпусков = Release-Übersicht
 
 # Форма и текстура кисти, подсказки клавиш / Brush form and texture, key hints
-[ Простой круг ] = [ Einfacher Kreis ]
 [ Нет текстуры ] = [ Keine Textur ]
 [ Бумага слоя ] = [ Ebenenpapier ]
 Зависит от мин. плотн. = Von Min. Deckkraft abh.
 Как «Affect by MinDens» в SAI: у тонкой кисти и при слабом нажиме текстура слабее = Wie „Affect by MinDens“ in SAI: bei dünnen Pinseln und leichtem Druck ist die Textur schwächer
-Папка SAI (с blotmap и brushtex): = SAI-Ordner (mit blotmap und brushtex):
 Показывать быстрые клавиши = Tastenkürzel anzeigen
 Клавиши в пунктах меню и во всплывающих подсказках = Tasten in Menüpunkten und Tooltips
 Рисунки = Bilder
@@ -542,14 +535,14 @@ S-кривая = S-Kurve
 
 # Фильтры «Эффекты» и «Отрисовка» (0.8.33)
 Эффекты = Effekte
-Хроматическая аберрация… = Chromatische Aberration…
+Дисперсия… = Dispersion…
 Шум… = Rauschen…
 Мозаика… = Mosaik…
 Кристаллизация… = Kristallisieren…
 Ретро-плёнка… = Retro-Film…
 Отрисовка = Rendern
 Шум Перлина… = Perlin-Rauschen…
-Хроматическая аберрация = Chromatische Aberration
+Дисперсия = Dispersion
 Шум = Rauschen
 Мозаика = Mosaik
 Кристаллизация = Kristallisieren
@@ -742,7 +735,6 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, mit Ebenen)
 Настройки… = Optionen…
 Общие = Allgemein
 Память и восстановление = Speicher und Wiederherstellung
-Память истории до переноса на диск, МБ: = Verlaufsspeicher vor Auslagerung, MB:
 По умолчанию = Standard
 Повторное нажатие клавиши инструмента возвращает прежний = Erneutes Drücken der Werkzeugtaste kehrt zum vorherigen zurück
 После сочетания с Ctrl или Alt Ctrl + перетаскивание не двигает слой, мс: = Nach Strg/Alt-Kürzel verschiebt Strg + Ziehen die Ebene nicht für, ms:
@@ -1552,8 +1544,6 @@ Esc — навигация вида: масштаб и поворот = Esc — 
 
 # Влажный край (C3 V1)
 Влажный край = Nasser Rand
-Смягчение = Weichzeichnen
-V1: акварель = V1: Aquarell
 
 # CMYK / Line Art / Halftone (C3)
 Тени = Schatten
@@ -1572,8 +1562,43 @@ TIFF (сведённая картинка) = TIFF (flaches Bild)
 Коррекция C3 = C3-Korrektur
 Проект C3 (.sssp) = C3-Projekt (.sssp)
 Путь к файлу проекта: = Pfad zur Projektdatei:
-Рисунки (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Zeichnungen (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
 Сохранено: {0}; упрощено: {1} = Gespeichert: {0}; vereinfacht: {1}
 Фильтры = Filter
 Цветной (CMYK) = Farbe (CMYK)
 Этот вид коррекции C3 пока сохраняется в SSSP как есть и не меняет цвет. = Diese C3-Korrektur wird derzeit unverändert in SSSP gespeichert und ändert die Farbe nicht.
+
+# --- Новые эффекты, замена цвета, бумага и A3 ---
+A3, 300 dpi (альбом) = A3, 300 dpi (Querformat)
+Только SSSP = Nur SSSP
+Сохранять светлоту = Helligkeit erhalten
+Резкость края = Kantenschärfe
+Размытие в светах = Unschärfe in Lichtern
+Углы = Ecken
+Цветовой баланс = Farbbalance
+голубой — красный = Cyan — Rot
+пурпурный — зелёный = Magenta — Grün
+жёлтый — синий = Gelb — Blau
+Дополнительно = Zusätzlich
+Заменить цвет = Farbe ersetzen
+Заменить цвет… = Farbe ersetzen…
+Исходный цвет: = Quellfarbe:
+Допуск: = Toleranz:
+Результат: = Ergebnis:
+Положение = Position
+Рисунки (*.sai, *.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Zeichnungen (*.sai, *.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
+Память истории, МБ (верхний предел; при нехватке свободной RAM снижается): = Verlaufspeicher, MB (Obergrenze; wird bei knappem freiem RAM gesenkt):
+Качество текстуры = Texturqualität
+Масштаб текстуры = Texturmaßstab
+Поворот текстуры = Texturdrehung
+МасштабБумаги = PapierSkalierung
+Применить к перу = Auf Stift anwenden
+Разброс отпечатков: число, шаг, разлёт, масштаб и дрожание = Stempelstreuung: Anzahl, Abstand, Streuung, Maßstab und Zittern
+Бумага = Papier
+Спецэффект = Spezialeffekt
+Исходный цвет = Quellfarbe
+Кликните по холсту = Auf die Leinwand klicken
+Взять цвет с холста = Farbe von der Leinwand nehmen
+Пипетка: щелчок по холсту задаёт исходный цвет = Pipette: Klick auf die Leinwand setzt die Quellfarbe
+Тон = Farbton
+Насыщенность = Sättigung
+Яркость = Helligkeit

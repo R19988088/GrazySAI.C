@@ -153,6 +153,22 @@ pub struct LiveOver {
 /// ставит окно, без неё считается процессор.
 pub trait LineArtFieldGpu: Send + Sync {
     fn field(&self, padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32) -> Option<Vec<f32>>;
+
+    /// «色差» по готовому полю соседей. По умолчанию — `None`, считается процессором.
+    #[allow(clippy::too_many_arguments)]
+    fn chromatic(
+        &self,
+        _padded: &[[f32; 4]],
+        _pw: usize,
+        _ph: usize,
+        _pad: usize,
+        _key: Key,
+        _canvas: (i32, i32),
+        _paper: [f32; 3],
+        _ca: &crate::adjust::ChromaticAberration,
+    ) -> Option<Vec<[f32; 4]>> {
+        None
+    }
 }
 
 static LINE_ART_GPU: std::sync::RwLock<Option<std::sync::Arc<dyn LineArtFieldGpu>>> = std::sync::RwLock::new(None);
@@ -309,7 +325,13 @@ fn below_hash(layers: &[Layer], key: Key, base: &[[f32; 4]], over: Option<&LiveO
                     }
                 }
             }
-            Some(a) if matches!(a, crate::adjust::Adjust::CmykScreenPrint(_) | crate::adjust::Adjust::Halftone(_)) => {
+            Some(a) if matches!(
+                a,
+                crate::adjust::Adjust::CmykScreenPrint(_)
+                    | crate::adjust::Adjust::Halftone(_)
+                    | crate::adjust::Adjust::ColorBalance(_)
+            ) =>
+            {
                 h = hbytes(h, format!("{a:?}").as_bytes());
             }
             Some(_) => return None,
@@ -2046,7 +2068,13 @@ impl Document {
     /// Цвет эффектов слоя (номер для `effects`/`paper`).
     /// Сведение для файла и команд: кадр таймлайна, без Onion skin.
     pub fn rcx(&self) -> Rcx {
-        Rcx { size: self.size(), fx: self.fx(), frame: self.timeline.enabled.then_some(self.timeline.frame), onion: None }
+        Rcx {
+            size: self.size(),
+            fx: self.fx(),
+            paper: if self.background.is_some() { self.background_f32() } else { [1.0, 1.0, 1.0, 1.0] },
+            frame: self.timeline.enabled.then_some(self.timeline.frame),
+            onion: None,
+        }
     }
 
     /// Сведение для экрана: ещё и Onion skin.
@@ -2128,6 +2156,29 @@ impl Document {
         Some(if self.background.is_some() { self.background_f32() } else { [1.0, 1.0, 1.0, 1.0] })
     }
 
+    /// Бумага, которую видно под слоями коррекции. В отличие от [`Self::paper_backdrop`]
+    /// она не участвует в расчёте краски: «Цветовой баланс» не должен тонировать пустой лист.
+    fn paper_display(&self) -> Option<[f32; 4]> {
+        fn walk(layers: &[Layer]) -> bool {
+            layers.iter().filter(|l| l.visible).any(|l| {
+                matches!(
+                    l.adjust,
+                    Some(
+                        crate::adjust::Adjust::CmykScreenPrint(_)
+                            | crate::adjust::Adjust::Halftone(_)
+                            | crate::adjust::Adjust::LineArt(_)
+                            | crate::adjust::Adjust::ChromaticAberration(_)
+                            | crate::adjust::Adjust::ColorBalance(_)
+                    )
+                ) || l.children.as_deref().is_some_and(walk)
+            })
+        }
+        if !walk(&self.layers) {
+            return None;
+        }
+        Some(if self.background.is_some() { self.background_f32() } else { [1.0, 1.0, 1.0, 1.0] })
+    }
+
     /// Пустая плитка при коррекции: если бумага белая и коррекции печатные, на ней ничего
     /// не появляется — её можно класть белым, не сводя стопку. Иначе `None` (сводить целиком).
     fn blank_color(&self) -> Option<[f32; 4]> {
@@ -2135,7 +2186,11 @@ impl Document {
         // проверил), а печатные коррекции на белой бумаге ничего не меняют
         fn adjustments_only(layers: &[Layer]) -> bool {
             layers.iter().filter(|l| l.visible).all(|l| match &l.adjust {
-                Some(crate::adjust::Adjust::CmykScreenPrint(_) | crate::adjust::Adjust::Halftone(_) | crate::adjust::Adjust::LineArt(_)) => l.mask.is_none(),
+                Some(crate::adjust::Adjust::CmykScreenPrint(_)
+                | crate::adjust::Adjust::Halftone(_)
+                | crate::adjust::Adjust::LineArt(_)
+                | crate::adjust::Adjust::ChromaticAberration(_)
+                | crate::adjust::Adjust::ColorBalance(_)) => l.mask.is_none(),
                 Some(_) => false,
                 None => l.children.as_deref().is_none_or(adjustments_only),
             })
@@ -2143,7 +2198,7 @@ impl Document {
         if !self.has_adjust() {
             return self.background.map(|_| self.background_f32());
         }
-        let paper = self.paper_backdrop()?;
+        let paper = self.paper_display()?;
         (paper == [1.0, 1.0, 1.0, 1.0] && adjustments_only(&self.layers)).then_some(paper)
     }
 
@@ -2189,6 +2244,7 @@ impl Document {
             cx: self.rcx_display(),
             isolate_adjust: self.has_adjust(),
             paper: self.paper_backdrop(),
+            display_paper: self.paper_display(),
             line_art: has_line_art(&self.layers),
             gpu: line_art_field_gpu(),
             blank: self.blank_color(),
@@ -2246,7 +2302,9 @@ impl Document {
             render_group_over_base(&self.layers, key, &mut buf, &r.cx, self.live_over.as_ref(), base.as_deref(), r.gpu.as_deref());
             if r.isolate_adjust {
                 // Коррекция уже применена к рисунку; бумага ложится под него и не печатается.
-                match r.paper {
+                // Цветовой баланс не должен тонировать сам лист, поэтому бумага для показа
+                // отделена от бумаги, которую видит краска (`r.paper`).
+                match r.display_paper.or(r.paper) {
                     Some(paper) => composite_background(&mut buf, paper),
                     None => {
                         for (i, b) in buf.iter_mut().enumerate() {
@@ -2424,6 +2482,9 @@ pub const DENSE_LIMIT: u64 = 1 << 29;
 pub struct Rcx {
     pub size: (i32, i32),
     pub fx: u8,
+    /// Цвет «бумаги» под прозрачными точками: его видят пространственные коррекции
+    /// (色差), чтобы край рисунка не темнел на пустом холсте.
+    pub paper: [f32; 4],
     pub frame: Option<u32>,
     pub onion: Option<crate::anim::Onion>,
 }
@@ -2433,6 +2494,8 @@ pub struct DisplayRender {
     cx: Rcx,
     isolate_adjust: bool,
     paper: Option<[f32; 4]>,
+    /// Бумага под коррекцией: показывается, но не участвует в расчёте краски.
+    display_paper: Option<[f32; 4]>,
     /// В стопке есть контур: ему нужна копия фона до стопки (иначе её неоткуда взять).
     line_art: bool,
     /// Поле контура на видеокарте (см. [`LineArtFieldGpu`]); `None` — процессор.
@@ -2458,10 +2521,12 @@ pub fn has_line_art_visible(layers: &[Layer]) -> bool {
     has_line_art(layers)
 }
 
-/// Есть ли в стопке контурный слой: для него `render_group_over_base` копирует фон.
+/// Есть ли в стопке пространственная коррекция (контур или аберрация): для неё
+/// `render_group_over_base` копирует фон до наложения стопки.
 fn has_line_art(layers: &[Layer]) -> bool {
     layers.iter().filter(|l| l.visible).any(|l| {
-        matches!(&l.adjust, Some(crate::adjust::Adjust::LineArt(_))) && l.children.is_none()
+        matches!(&l.adjust, Some(crate::adjust::Adjust::LineArt(_)) | Some(crate::adjust::Adjust::ChromaticAberration(_)))
+            && l.children.is_none()
             || l.children.as_deref().is_some_and(has_line_art)
     })
 }
@@ -2530,13 +2595,21 @@ fn styled_near(layer: &Layer, key: Key) -> bool {
     n > 0 && (-n..=n).any(|dy| (-n..=n).any(|dx| layer.pixels.tiles.contains_key(&(key.0 + dx, key.1 + dy))))
 }
 
-/// Насколько плиток вокруг выходят стили слоёв документа (0 — стилей нет).
+/// Насколько плиток вокруг выходят стили слоёв и пространственные коррекции документа
+/// (0 — ни стилей, ни «Хроматической аберрации»).
 pub fn style_ring(layers: &[Layer]) -> i32 {
     layers
         .iter()
         .map(|l| match &l.children {
             Some(c) => style_ring(c),
-            None => l.styles.as_deref().map_or(0, |s| (s.reach() + TILE - 1) / TILE),
+            None => {
+                let styles = l.styles.as_deref().map_or(0, |s| (s.reach() + TILE - 1) / TILE);
+                let chromatic = match &l.adjust {
+                    Some(crate::adjust::Adjust::ChromaticAberration(ca)) => (ca.reach() + TILE - 1) / TILE,
+                    _ => 0,
+                };
+                styles.max(chromatic)
+            }
         })
         .max()
         .unwrap_or(0)
@@ -2649,6 +2722,101 @@ fn line_art_into(
     let mask = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
     let mut adjusted = buf.to_vec();
     crate::adjust_fx::line_art_apply(&mut adjusted, &field, la);
+    for (i, b) in buf.iter_mut().enumerate() {
+        if b[3] <= 0.0 {
+            continue;
+        }
+        let k = mask.map_or(1.0, |t| 1.0 - t.0[i].min(0x4000) as f32 / 16384.0) * layer.opacity;
+        if k <= 0.0 {
+            continue;
+        }
+        let al = b[3];
+        let adj = adjusted[i];
+        let opaque = [b[0] / al, b[1] / al, b[2] / al, 1.0];
+        let top = [adj[0] / al, adj[1] / al, adj[2] / al, 1.0];
+        let mixed = composite(layer.mode, opaque, top, k);
+        *b = [mixed[0] * al, mixed[1] * al, mixed[2] * al, al];
+    }
+}
+
+/// C3 «Хроматическая аберрация»: как «линии», читает соседей, но запас шире — по параметрам
+/// слоя (до нескольких плиток). Нижняя стопка в соседях считается тем же стеком и кэшируется.
+#[allow(clippy::too_many_arguments)]
+fn chromatic_into(
+    layer: &Layer,
+    ca: &crate::adjust::ChromaticAberration,
+    layers: &[Layer],
+    index: usize,
+    key: Key,
+    buf: &mut [[f32; 4]],
+    cx: &Rcx,
+    over: Option<&LiveOver>,
+    base: &[[f32; 4]],
+    gpu: Option<&dyn LineArtFieldGpu>,
+) {
+    let pad = ca.reach().max(1) as usize;
+    let pw = TILE as usize + pad * 2;
+    let mut padded = vec![[0.0f32; 4]; pw * pw];
+    for y in 0..TILE as usize {
+        for x in 0..TILE as usize {
+            padded[(y + pad) * pw + x + pad] = buf[y * TILE as usize + x];
+        }
+    }
+    let n = pad.div_ceil(TILE as usize) as i32;
+    for dy in -n..=n {
+        for dx in -n..=n {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nk = (key.0 + dx, key.1 + dy);
+            let hash = below_hash(&layers[..index], nk, base, over);
+            let nb = match hash.and_then(|h| below_get(nk, h)) {
+                Some(v) => v,
+                None => {
+                    let mut fresh = base.to_vec();
+                    render_group_over_base(&layers[..index], nk, &mut fresh, cx, over, Some(base), gpu);
+                    if let Some(h) = hash {
+                        below_put(nk, h, &fresh);
+                    }
+                    std::sync::Arc::new(fresh)
+                }
+            };
+            let ox = (dx * TILE as i32) as isize;
+            let oy = (dy * TILE as i32) as isize;
+            for py in 0..pw {
+                let sy = py as isize - pad as isize - oy;
+                if !(0..TILE as isize).contains(&sy) {
+                    continue;
+                }
+                for px in 0..pw {
+                    let sx = px as isize - pad as isize - ox;
+                    if !(0..TILE as isize).contains(&sx) {
+                        continue;
+                    }
+                    padded[py * pw + px] = nb[sy as usize * TILE as usize + sx as usize];
+                }
+            }
+        }
+    }
+    let adjusted = gpu
+        .and_then(|g| {
+            g.chromatic(
+                &padded,
+                pw,
+                pw,
+                pad,
+                key,
+                cx.size,
+                [cx.paper[0], cx.paper[1], cx.paper[2]],
+                ca,
+            )
+        })
+        .unwrap_or_else(|| {
+            let mut a = buf.to_vec();
+            crate::adjust_fx::chromatic_apply(&mut a, &padded, pw, pad, key, cx.size, [cx.paper[0], cx.paper[1], cx.paper[2]], ca);
+            a
+        });
+    let mask = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
     for (i, b) in buf.iter_mut().enumerate() {
         if b[3] <= 0.0 {
             continue;
@@ -2863,6 +3031,9 @@ fn render_group_over_base(
                 // на каждую плитку ради редкого случая больше не делаем.
                 let base_before = base.expect("LineArt needs the backdrop before the stack").to_vec();
                 line_art_into(base_layer, la, layers, base_index, key, backdrop, cx, over, &base_before, gpu);
+            } else if let crate::adjust::Adjust::ChromaticAberration(ca) = a {
+                let base_before = base.expect("ChromaticAberration needs the backdrop before the stack").to_vec();
+                chromatic_into(base_layer, ca, layers, base_index, key, backdrop, cx, over, &base_before, gpu);
             } else {
                 adjust_into(base_layer, a, key, backdrop);
             }
@@ -3086,5 +3257,63 @@ mod smoke_tests {
                 assert_eq!(&tile[i * 4..i * 4 + 4], &expected, "checkerboard at {x},{y} must stay untouched");
             }
         }
+    }
+
+    #[test]
+    fn chromatic_and_color_balance_show_paper_not_checkerboard() {
+        for adjust in [
+            crate::adjust::Adjust::ChromaticAberration(crate::adjust::ChromaticAberration::default()),
+            crate::adjust::Adjust::ColorBalance(crate::adjust::ColorBalance::default()),
+        ] {
+            let mut doc = Document::new(64, 64);
+            doc.layers.clear();
+            doc.background = None;
+            let mut adj = Layer::new("adjust");
+            adj.adjust = Some(adjust);
+            doc.layers.push(adj);
+            let tile = doc.render_tile((0, 0));
+            for y in 0..TILE {
+                for x in 0..TILE {
+                    let i = (y * TILE + x) as usize;
+                    assert_eq!(&tile[i * 4..i * 4 + 4], &[255, 255, 255, 255], "paper at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chromatic_tiles_have_no_visible_seams() {
+        let mut doc = Document::new(128, 128);
+        doc.layers.clear();
+        doc.background = None;
+        let mut paint = Layer::new("paint");
+        for y in 0..128 {
+            for x in 0..128 {
+                paint.pixels.set(x, y, from_f32([x as f32 / 127.0, y as f32 / 127.0, 0.45, 1.0]));
+            }
+        }
+        doc.layers.push(paint);
+        let mut adj = Layer::new("chromatic");
+        adj.adjust = Some(crate::adjust::Adjust::ChromaticAberration(crate::adjust::ChromaticAberration::default()));
+        doc.layers.push(adj);
+        let a = doc.render_tile((0, 0));
+        let b = doc.render_tile((1, 0));
+        let c = doc.render_tile((0, 1));
+        let mut worst = 0i32;
+        for y in 0..TILE {
+            let i = (y * TILE + TILE - 1) as usize;
+            let j = (y * TILE) as usize;
+            for ch in 0..3 {
+                worst = worst.max((a[i * 4 + ch] as i32 - b[j * 4 + ch] as i32).abs());
+            }
+        }
+        for x in 0..TILE {
+            let i = ((TILE - 1) * TILE + x) as usize;
+            let j = x as usize;
+            for ch in 0..3 {
+                worst = worst.max((a[i * 4 + ch] as i32 - c[j * 4 + ch] as i32).abs());
+            }
+        }
+        assert!(worst <= 12, "шов между плитками: {worst}");
     }
 }

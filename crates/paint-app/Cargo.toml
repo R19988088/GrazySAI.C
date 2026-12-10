@@ -27,6 +27,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 # Значок окна: app.ico хранится как PNG внутри ICO, декодируем его при запуске.
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Значки панелей — 64×64 PNG (см. sai2_icons.rs).
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

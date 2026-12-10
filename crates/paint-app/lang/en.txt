@@ -194,19 +194,14 @@ PSD (со слоями) = PSD (with layers)
 Перенести на нижний (F) = Transfer to Next Layer (F)
 Слить с нижним (Ctrl+E) = Merge Down (Ctrl+E)
 Очистить слой (Delete) = Erase Layer (Delete)
-Слой выше = Layer Above
-Слой ниже = Layer Below
 [ Нет ] = [ None ]
 Спецэффект = Special Effect
 Бумага = Paper
 Кайма = Fringe
 Двухцветный = Binary Color
-Эффект = Effect
 Ширина = Width
 Сила = Strength
 Порог = Threshold
-Папка с текстурами бумаги (papertex из SAI): = Paper texture folder (papertex from SAI):
-Выбрать = Select
 Файл «{0}.bmp» не найден = File “{0}.bmp” not found
 
 # Dialogs
@@ -347,12 +342,10 @@ GrazySAI на GitHub = GrazySAI on GitHub
 Страница выпусков = Releases Page
 
 # Форма и текстура кисти, подсказки клавиш / Brush form and texture, key hints
-[ Простой круг ] = [ Simple Circle ]
 [ Нет текстуры ] = [ No Texture ]
 [ Бумага слоя ] = [ Layer Paper ]
 Зависит от мин. плотн. = Affect by MinDens
 Как «Affect by MinDens» в SAI: у тонкой кисти и при слабом нажиме текстура слабее = Like “Affect by MinDens” in SAI: the texture is weaker on thin brushes and at light pressure
-Папка SAI (с blotmap и brushtex): = SAI folder (with blotmap and brushtex):
 Показывать быстрые клавиши = Show shortcut keys
 Клавиши в пунктах меню и во всплывающих подсказках = Keys in menu items and tooltips
 Рисунки = Images
@@ -547,14 +540,14 @@ S-кривая = S-Curve Gradation
 
 # Фильтры «Эффекты» и «Отрисовка» (0.8.33)
 Эффекты = Effect
-Хроматическая аберрация… = Chromatic Aberration…
+Дисперсия… = Dispersion…
 Шум… = Noise…
 Мозаика… = Mosaic…
 Кристаллизация… = Crystallize…
 Ретро-плёнка… = Retro Film…
 Отрисовка = Render
 Шум Перлина… = Perlin Noise…
-Хроматическая аберрация = Chromatic Aberration
+Дисперсия = Dispersion
 Шум = Noise
 Мозаика = Mosaic
 Кристаллизация = Crystallize
@@ -747,7 +740,6 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, with layers)
 Настройки… = Options…
 Общие = Common
 Память и восстановление = Memory and recovery
-Память истории до переноса на диск, МБ: = History memory before moving to disk, MB:
 По умолчанию = Defaults
 Повторное нажатие клавиши инструмента возвращает прежний = Pressing the same tool key again returns the previous tool
 После сочетания с Ctrl или Alt Ctrl + перетаскивание не двигает слой, мс: = After a Ctrl or Alt shortcut, Ctrl + drag does not move the layer for, ms:
@@ -1557,8 +1549,6 @@ Esc — навигация вида: масштаб и поворот = Esc — 
 
 # Влажный край (C3 V1)
 Влажный край = Wet edge
-Смягчение = Softening
-V1: акварель = V1: watercolor
 
 # CMYK / Line Art / Halftone (C3)
 Тени = Shadows
@@ -1577,8 +1567,39 @@ TIFF (сведённая картинка) = TIFF (flattened picture)
 Коррекция C3 = C3 correction
 Проект C3 (.sssp) = C3 project (.sssp)
 Путь к файлу проекта: = Project file path:
-Рисунки (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Drawings (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
 Сохранено: {0}; упрощено: {1} = Saved: {0}; simplified: {1}
 Фильтры = Filters
 Цветной (CMYK) = Color (CMYK)
 Этот вид коррекции C3 пока сохраняется в SSSP как есть и не меняет цвет. = This C3 correction is currently stored in SSSP as is and does not change color.
+
+# --- Новые эффекты, замена цвета, бумага и A3 ---
+A3, 300 dpi (альбом) = A3, 300 dpi (landscape)
+Только SSSP = SSSP only
+Сохранять светлоту = Preserve luminosity
+Резкость края = Edge sharpness
+Размытие в светах = Highlight blur
+Углы = Corners
+Цветовой баланс = Color Balance
+голубой — красный = cyan — red
+пурпурный — зелёный = magenta — green
+жёлтый — синий = yellow — blue
+Дополнительно = Additional
+Заменить цвет = Replace Color
+Заменить цвет… = Replace Color…
+Исходный цвет: = Source color:
+Допуск: = Tolerance:
+Результат: = Result:
+Положение = Position
+Рисунки (*.sai, *.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Drawings (*.sai, *.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
+Память истории, МБ (верхний предел; при нехватке свободной RAM снижается): = History memory, MB (upper limit; reduced when free RAM runs low):
+Качество текстуры = Texture quality
+Масштаб текстуры = Texture scale
+Поворот текстуры = Texture rotation
+Разброс отпечатков: число, шаг, разлёт, масштаб и дрожание = Stamp scatter: count, spacing, spread, scale and jitter
+Исходный цвет = Source color
+Кликните по холсту = Click on the canvas
+Взять цвет с холста = Pick color from canvas
+Пипетка: щелчок по холсту задаёт исходный цвет = Eyedropper: click the canvas to set the source color
+Тон = Hue
+Насыщенность = Saturation
+Яркость = Brightness

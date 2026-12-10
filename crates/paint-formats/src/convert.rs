@@ -81,7 +81,8 @@ pub fn save(doc: &Document, path: &Path, psd: crate::psd::SaveOptions) -> Res<Ve
     if e != "sai2" && e != "sssp" && !doc.fits_flat() {
         return Err(format!("холст {}×{} слишком велик для .{e} — сохраните его в .sai2 или .sssp", doc.width, doc.height).into());
     }
-    let baked = if matches!(e.as_str(), "psd" | "psb" | "ora" | "sssp" | "tif" | "tiff") { with_baked_styles(doc) } else { None };
+    // PSD/TIFF/SSSP хранят стили и коррекцию своими блоками — печь их не нужно.
+    let baked = if e == "ora" { with_baked_styles(doc) } else { None };
     let doc = baked.as_ref().unwrap_or(doc);
     match e.as_str() {
         "sai2" => crate::sai2_write::save(doc, path)?,

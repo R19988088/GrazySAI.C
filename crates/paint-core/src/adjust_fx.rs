@@ -1,6 +1,124 @@
-//! Параметры и вычисления трёх коррекций C3, которых нет в SAI/PSD: CMYK, «线条强化»
-//! (Line Art) и «网点» (Halftone). Формулы перенесены из PhotoCraft (`compose::adjust`) —
-//! это те же проходы, что C3 считает на GPU, поэтому картинка должна совпадать.
+//! Параметры и вычисления коррекций C3, которых нет в SAI/PSD: CMYK, «线条强化»
+//! (Line Art), «网点» (Halftone) и «Хроматическая аберрация». Формулы перенесены из C3
+//! (`C2AdjustmentShaders.metal`) — это те же проходы, что C3 считает на GPU.
+
+use crate::adjust::{ChromaticAberration, ColorBalance};
+use crate::tile::TILE;
+
+/// C3 «Хроматическая аберрация» по готовому полю соседей (как `webApplyChromaticAberration`).
+/// `padded` — предумноженное сведение стопки под слоем с запасом `pad` вокруг плитки `key`.
+/// `canvas` — размер холста; выборка за краем повторяет крайний пиксель, как в C3.
+#[allow(clippy::too_many_arguments)]
+pub fn chromatic_apply(
+    out: &mut [[f32; 4]],
+    padded: &[[f32; 4]],
+    pw: usize,
+    pad: usize,
+    key: (i32, i32),
+    canvas: (i32, i32),
+    paper: [f32; 3],
+    ca: &ChromaticAberration,
+) {
+    let ph = padded.len() / pw;
+    let (kx, ky) = (key.0 * TILE, key.1 * TILE);
+    let (cw, ch) = (canvas.0, canvas.1);
+    let strength = ca.strength.clamp(0.0, 100.0);
+    if strength <= 1e-6 {
+        return;
+    }
+    let edge_sharpen = ca.edge_sharpen.clamp(0.0, 100.0) / 100.0;
+    let angle = ca.angle * std::f32::consts::PI / 180.0;
+    let corner_boost = ca.corner_boost.clamp(0.0, 500.0) / 500.0;
+    let dynamic_blur = ca.dynamic_blur.clamp(0.0, 100.0) / 100.0;
+    let (cos, sin) = (angle.cos(), angle.sin());
+    let base_offset = (strength / 100.0 * 12.0).max(0.25);
+    let lum = [0.299f32, 0.587, 0.114];
+
+    let sample = |ax: i32, ay: i32| -> [f32; 3] {
+        let x = ax.clamp(0, cw.max(1) - 1);
+        let y = ay.clamp(0, ch.max(1) - 1);
+        let px = (x + pad as i32 - kx) as usize;
+        let py = (y + pad as i32 - ky) as usize;
+        if px >= pw || py >= ph {
+            return paper;
+        }
+        let p = padded[py * pw + px];
+        if p[3] <= 1e-6 {
+            // Прозрачное — это бумага, а не чёрная дыра: иначе на стыке плиток
+            // и по краю мазка появляются тёмные квадраты.
+            return paper;
+        }
+        [p[0] / p[3], p[1] / p[3], p[2] / p[3]]
+    };
+
+    for y in 0..TILE as i32 {
+        for x in 0..TILE as i32 {
+            let i = y as usize * TILE as usize + x as usize;
+            let alpha = out[i][3];
+            if alpha <= 0.0 {
+                continue;
+            }
+            let ax = kx + x;
+            let ay = ky + y;
+            let base = sample(ax, ay);
+            let center_luma = base[0] * lum[0] + base[1] * lum[1] + base[2] * lum[2];
+            let mut edge_mask = 0.0;
+            if edge_sharpen > 1e-6 {
+                let l = sample(ax - 1, ay);
+                let r = sample(ax + 1, ay);
+                let u = sample(ax, ay - 1);
+                let d = sample(ax, ay + 1);
+                let gx = (r[0] * lum[0] + r[1] * lum[1] + r[2] * lum[2] - (l[0] * lum[0] + l[1] * lum[1] + l[2] * lum[2])).abs();
+                let gy = (d[0] * lum[0] + d[1] * lum[1] + d[2] * lum[2] - (u[0] * lum[0] + u[1] * lum[1] + u[2] * lum[2])).abs();
+                edge_mask = ((gx + gy) * 1.75).clamp(0.0, 1.0);
+            }
+            let edge_distance = ax.min(ay).min((cw - 1 - ax).max(0)).min((ch - 1 - ay).max(0));
+            let edge_t = 1.0 - (edge_distance as f32 / (cw.min(ch).max(1) as f32 * 0.5)).clamp(0.0, 1.0);
+            let edge_norm = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+            let highlight = ((center_luma - 0.55) / 0.45).clamp(0.0, 1.0);
+            let highlight = highlight * highlight * (3.0 - 2.0 * highlight);
+            let offset_scale = 1.0 + edge_mask * edge_sharpen * 1.5 + edge_norm * corner_boost * 5.25;
+            let dx = (cos * base_offset * offset_scale).round() as i32;
+            let dy = (sin * base_offset * offset_scale).round() as i32;
+            let (rx, ry) = (ax + dx, ay + dy);
+            let (bx, by) = (ax - dx, ay - dy);
+            let blur_radius = base_offset * dynamic_blur * (0.35 + highlight * 1.85);
+            let rgb;
+            if blur_radius <= 0.45 {
+                rgb = [sample(rx, ry)[0], base[1], sample(bx, by)[2]];
+            } else {
+                let bdx = (cos * blur_radius).round() as i32;
+                let bdy = (sin * blur_radius).round() as i32;
+                let tap = |cx: i32, cy: i32, ch: usize| -> f32 {
+                    sample(cx, cy)[ch] * 0.4
+                        + sample(cx + bdx, cy + bdy)[ch] * 0.22
+                        + sample(cx - bdx, cy - bdy)[ch] * 0.22
+                        + sample(cx + bdx * 2, cy + bdy * 2)[ch] * 0.08
+                        + sample(cx - bdx * 2, cy - bdy * 2)[ch] * 0.08
+                };
+                let r = tap(rx, ry, 0);
+                let b = tap(bx, by, 2);
+                let g_blur = tap(ax, ay, 1);
+                let mix = (dynamic_blur * (0.15 + highlight * 0.4)).clamp(0.0, 1.0);
+                let g = base[1] + (g_blur - base[1]) * mix;
+                rgb = [r, g, b];
+            }
+            out[i] = [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha];
+        }
+    }
+}
+
+/// «Цветовой баланс» по буферу плитки (предумноженные точки).
+pub fn color_balance_apply(cb: &ColorBalance, buf: &mut [[f32; 4]]) {
+    for p in buf.iter_mut() {
+        if p[3] <= 0.0 {
+            continue;
+        }
+        let a = p[3];
+        let c = cb.apply_rgb([p[0] / a, p[1] / a, p[2] / a]);
+        *p = [c[0] * a, c[1] * a, c[2] * a, a];
+    }
+}
 
 /// Форма растровой точки в «网点».
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

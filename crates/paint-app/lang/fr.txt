@@ -191,17 +191,12 @@ PSD (со слоями) = PSD (avec calques)
 Перенести на нижний (F) = Transférer sur le calque inférieur (F)
 Слить с нижним (Ctrl+E) = Fusionner avec le calque inférieur (Ctrl+E)
 Очистить слой (Delete) = Effacer le calque (Suppr)
-Слой выше = Calque au-dessus
-Слой ниже = Calque en dessous
 [ Нет ] = [ Aucun ]
 Кайма = Liseré
 Двухцветный = Bicolore
-Эффект = Effet
 Ширина = Largeur
 Сила = Intensité
 Порог = Seuil
-Папка с текстурами бумаги (papertex из SAI): = Dossier des textures de papier (papertex de SAI) :
-Выбрать = Choisir
 Файл «{0}.bmp» не найден = Fichier « {0}.bmp » introuvable
 
 # Dialogues
@@ -342,12 +337,10 @@ GrazySAI на GitHub = GrazySAI sur GitHub
 Страница выпусков = Page des versions
 
 # Форма и текстура кисти, подсказки клавиш / Brush form and texture, key hints
-[ Простой круг ] = [ Cercle simple ]
 [ Нет текстуры ] = [ Aucune texture ]
 [ Бумага слоя ] = [ Papier du calque ]
 Зависит от мин. плотн. = Selon densité min.
 Как «Affect by MinDens» в SAI: у тонкой кисти и при слабом нажиме текстура слабее = Comme « Affect by MinDens » dans SAI : la texture est plus faible pour les pinceaux fins et à faible pression
-Папка SAI (с blotmap и brushtex): = Dossier SAI (avec blotmap et brushtex) :
 Показывать быстрые клавиши = Afficher les raccourcis
 Клавиши в пунктах меню и во всплывающих подсказках = Raccourcis dans les menus et les infobulles
 Рисунки = Images
@@ -542,14 +535,14 @@ S-кривая = Courbe en S
 
 # Фильтры «Эффекты» и «Отрисовка» (0.8.33)
 Эффекты = Effets
-Хроматическая аберрация… = Aberration chromatique…
+Дисперсия… = Dispersion…
 Шум… = Bruit…
 Мозаика… = Mosaïque…
 Кристаллизация… = Cristalliser…
 Ретро-плёнка… = Film rétro…
 Отрисовка = Rendu
 Шум Перлина… = Bruit de Perlin…
-Хроматическая аберрация = Aberration chromatique
+Дисперсия = Dispersion
 Шум = Bruit
 Мозаика = Mosaïque
 Кристаллизация = Cristalliser
@@ -742,7 +735,6 @@ OpenRaster (.ora, со слоями) = OpenRaster (.ora, avec calques)
 Настройки… = Options…
 Общие = Général
 Память и восстановление = Mémoire et récupération
-Память истории до переноса на диск, МБ: = Mémoire de l'historique avant le disque, Mo :
 По умолчанию = Par défaut
 Повторное нажатие клавиши инструмента возвращает прежний = Rappuyer sur la touche d'outil revient à l'outil précédent
 После сочетания с Ctrl или Alt Ctrl + перетаскивание не двигает слой, мс: = Après un raccourci Ctrl ou Alt, Ctrl + glisser ne déplace pas le calque pendant, ms :
@@ -1552,8 +1544,6 @@ Esc — навигация вида: масштаб и поворот = Esc — 
 
 # Влажный край (C3 V1)
 Влажный край = Bord humide
-Смягчение = Adoucissement
-V1: акварель = V1 : aquarelle
 
 # CMYK / Line Art / Halftone (C3)
 Тени = Ombres
@@ -1572,8 +1562,43 @@ TIFF (сведённая картинка) = TIFF (image aplatie)
 Коррекция C3 = Correction C3
 Проект C3 (.sssp) = Projet C3 (.sssp)
 Путь к файлу проекта: = Chemin du fichier de projet :
-Рисунки (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Dessins (*.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
 Сохранено: {0}; упрощено: {1} = Enregistré : {0} ; simplifié : {1}
 Фильтры = Filtres
 Цветной (CMYK) = Couleur (CMYK)
 Этот вид коррекции C3 пока сохраняется в SSSP как есть и не меняет цвет. = Cette correction C3 est pour l’instant enregistrée telle quelle dans SSSP et ne modifie pas la couleur.
+
+# --- Новые эффекты, замена цвета, бумага и A3 ---
+A3, 300 dpi (альбом) = A3, 300 dpi (paysage)
+Только SSSP = SSSP uniquement
+Сохранять светлоту = Conserver la luminosité
+Резкость края = Netteté des bords
+Размытие в светах = Flou des hautes lumières
+Углы = Coins
+Цветовой баланс = Balance des couleurs
+голубой — красный = Cyan — rouge
+пурпурный — зелёный = Magenta — vert
+жёлтый — синий = Jaune — bleu
+Дополнительно = Supplémentaire
+Заменить цвет = Remplacer la couleur
+Заменить цвет… = Remplacer la couleur…
+Исходный цвет: = Couleur source :
+Допуск: = Tolérance :
+Результат: = Résultat :
+Положение = Position
+Рисунки (*.sai, *.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi) = Dessins (*.sai, *.sai2, *.sssp, *.psd, *.psb, *.ora, *.png, *.jpg, *.bmp, *.tga, *.tif, *.webp, *.qoi)
+Память истории, МБ (верхний предел; при нехватке свободной RAM снижается): = Mémoire de l'historique, Mo (limite haute ; réduite si la RAM libre manque) :
+Качество текстуры = Qualité de la texture
+Масштаб текстуры = Échelle de la texture
+Поворот текстуры = Rotation de la texture
+МасштабБумаги = ÉchellePapier
+Применить к перу = Appliquer au stylet
+Разброс отпечатков: число, шаг, разлёт, масштаб и дрожание = Dispersion des empreintes : nombre, espacement, écart, échelle et vibration
+Бумага = Papier
+Спецэффект = Effet spécial
+Исходный цвет = Couleur source
+Кликните по холсту = Cliquez sur le canevas
+Взять цвет с холста = Prendre la couleur du canevas
+Пипетка: щелчок по холсту задаёт исходный цвет = Pipette : cliquez sur le canevas pour définir la couleur source
+Тон = Teinte
+Насыщенность = Saturation
+Яркость = Luminosité

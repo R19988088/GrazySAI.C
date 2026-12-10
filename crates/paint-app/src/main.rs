@@ -11,6 +11,7 @@ mod icons;
 mod pen;
 mod ruler;
 mod sai_ui;
+mod sai2_icons;
 mod sai2_metrics;
 mod keys;
 mod settings;
@@ -643,6 +644,8 @@ enum FilterKind {
     Levels,
     Curves,
     Median,
+    /// «Заменить цвет» (C3 replaceColor): допуск и сдвиг HSB исходного цвета.
+    ReplaceColor,
 }
 
 /// Название фильтра на языке интерфейса.
@@ -659,7 +662,8 @@ fn filter_title(k: FilterKind) -> &'static str {
         FilterKind::Levels => tr("Уровни"),
         FilterKind::Curves => tr("Кривые"),
         FilterKind::Median => tr("Медиана"),
-        FilterKind::Aberration => tr("Хроматическая аберрация"),
+        FilterKind::ReplaceColor => tr("Заменить цвет"),
+        FilterKind::Aberration => tr("Дисперсия"),
         FilterKind::Noise => tr("Шум"),
         FilterKind::Mosaic => tr("Мозаика"),
         FilterKind::Crystallize => tr("Кристаллизация"),
@@ -712,6 +716,7 @@ fn filter_result(f: &FilterDialog, w: u32, h: u32, color: Color32) -> paint_core
             let c = f.curve;
             map_pixels(&f.original, &amount, &|p| paint_core::filters::curves(&c, p))
         }
+        FilterKind::ReplaceColor => paint_core::filters::replace_color(&f.original, &amount, &f.replace),
         FilterKind::Median => paint_core::filters::median(&f.original, w, h, f.median_r, &amount),
         FilterKind::Sharpen | FilterKind::SharpenMore => {
             let s = if f.kind == FilterKind::Sharpen { 0.5 } else { 1.0 };
@@ -814,6 +819,10 @@ struct FilterDialog {
     bc: paint_core::filters::BrightnessContrast,
     levels: paint_core::filters::Levels,
     curve: paint_core::curve::PressureCurve,
+    /// «Заменить цвет»: исходный цвет, допуск и сдвиги HSB.
+    replace: paint_core::filters::ReplaceColor,
+    /// «Заменить цвет»: следующий щелчок по холсту берёт исходный цвет (пипетка).
+    pick_source: bool,
     median_r: u32,
     radius: f64,
     /// Нерезкая маска: сила (1 = 100 %) и порог 0–255.
@@ -858,7 +867,80 @@ struct FilterDialog {
     dirty: bool,
 }
 
+/// Строка панели C3: подпись слева, `−`, полоса со значением, `+`.
+fn c3_i32_row(ui: &mut egui::Ui, label: &str, value: &mut i32, min: i32, max: i32, step: i32) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let lw = 64.0;
+        ui.add_sized(
+            [lw, sai_ui::CTRL_H],
+            egui::Label::new(egui::RichText::new(label).size(12.0)).selectable(false),
+        );
+        if ui.add_sized([18.0, sai_ui::CTRL_H], egui::Button::new("−")).clicked() {
+            *value = (*value - step).clamp(min, max);
+            changed = true;
+        }
+        let w = (ui.available_width() - 20.0).max(40.0);
+        let mut v = *value as f32;
+        if sai_ui::bar(ui, &mut v, min as f32, max as f32, format!("{}", *value), w, true).changed() {
+            *value = (v.round() as i32).clamp(min, max);
+            changed = true;
+        }
+        if ui.add_sized([18.0, sai_ui::CTRL_H], egui::Button::new("+")).clicked() {
+            *value = (*value + step).clamp(min, max);
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// «Заменить цвет» в духе панели C3: компактные полосы с −/+, исходный цвет берётся
+/// не палитрой, а щелчком по холсту.
+fn replace_color_filter_ui(ui: &mut egui::Ui, f: &mut FilterDialog, changed: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label(tr("Исходный цвет:"));
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 18.0), egui::Sense::click());
+        let c = Color32::from_rgb(f.replace.source[0], f.replace.source[1], f.replace.source[2]);
+        ui.painter().rect_filled(rect, 1.0, c);
+        ui.painter().rect_stroke(rect, 1.0, egui::Stroke::new(1.0_f32, sai_ui::ink()));
+        if resp.clicked() {
+            f.pick_source = true;
+            *changed = true;
+        }
+        let hint = if f.pick_source { tr("Кликните по холсту") } else { tr("Взять цвет с холста") };
+        ui.label(egui::RichText::new(hint).small());
+    });
+    if f.pick_source {
+        ui.label(egui::RichText::new(tr("Пипетка: щелчок по холсту задаёт исходный цвет")).small());
+    }
+    let mut tol = f.replace.tolerance as i32;
+    if c3_i32_row(ui, tr("Допуск"), &mut tol, 0, 100, 1) {
+        f.replace.tolerance = tol.clamp(0, 100) as u8;
+        *changed = true;
+    }
+    if c3_i32_row(ui, tr("Тон"), &mut f.replace.hue, -180, 180, 1) {
+        *changed = true;
+    }
+    if c3_i32_row(ui, tr("Насыщенность"), &mut f.replace.saturation, -100, 100, 1) {
+        *changed = true;
+    }
+    if c3_i32_row(ui, tr("Яркость"), &mut f.replace.lightness, -100, 100, 1) {
+        *changed = true;
+    }
+    ui.horizontal(|ui| {
+        ui.label(tr("Результат:"));
+        let t = f.replace.target();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 18.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 1.0, Color32::from_rgb(t[0], t[1], t[2]));
+        ui.painter().rect_stroke(rect, 1.0, egui::Stroke::new(1.0_f32, sai_ui::ink()));
+        ui.label(format!("#{:02X}{:02X}{:02X}", t[0], t[1], t[2]));
+    });
+}
+
 /// Замер кадров во время штриха (`PAINT_FRAMES`): длительность кадров и счёта штриха, мс.
+
+
 #[derive(Default)]
 struct FrameStats {
     frames: Vec<f32>,
@@ -2162,7 +2244,7 @@ impl PaintApp {
         let mut groups = tool_groups();
         add_sai2_groups(&mut brushes, &mut groups);
         let mut app = Self {
-            doc: new_document(1200, 900),
+            doc: new_document(4960, 3508),
             file: None,
             open_path: path
                 .as_ref()
@@ -2289,14 +2371,14 @@ impl PaintApp {
             view: Rect::NOTHING,
             show_open: false,
             show_new: false,
-            new_size: [1200, 900],
+            new_size: [4960, 3508],
             canvas_presets: vec![
-                ("512 × 512".into(), 512, 512),
-                ("1200 × 900".into(), 1200, 900),
+                ("A3, 300 dpi (альбом)".into(), 4960, 3508),
                 ("A4, 300 dpi".into(), 2480, 3508),
+                ("512 × 512".into(), 512, 512),
                 ("4096 × 4096".into(), 4096, 4096),
             ],
-            preset_sel: None,
+            preset_sel: Some(0),
             show_about: false,
             mac_menu_ready: false,
             dirty: false,
@@ -4422,7 +4504,7 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Содержимое меню «Фильтр»: выпадающий список кнопки в правом верхнем углу.
     fn filters_menu(&mut self, ui: &mut egui::Ui) {
-        for (item, key, kind) in [("Тон и насыщенность…", "Ctrl+U", FilterKind::HueSaturation), ("Яркость и контраст…", "", FilterKind::BrightnessContrast), ("Уровни…", "", FilterKind::Levels), ("Кривые…", "", FilterKind::Curves)] {
+        for (item, key, kind) in [("Тон и насыщенность…", "Ctrl+U", FilterKind::HueSaturation), ("Яркость и контраст…", "", FilterKind::BrightnessContrast), ("Уровни…", "", FilterKind::Levels), ("Кривые…", "", FilterKind::Curves), ("Заменить цвет…", "", FilterKind::ReplaceColor)] {
             if ui.add(menu_item(item, key)).clicked() {
                 self.open_filter(kind);
                 ui.close_menu();
@@ -4449,7 +4531,7 @@ app.open_canvas_dialog(d == "resolution")
         });
         ui.menu_button(menu_icons::label("Эффекты"), |ui| {
             for (item, kind) in [
-                ("Хроматическая аберрация…", FilterKind::Aberration),
+                ("Дисперсия…", FilterKind::Aberration),
                 ("Шум…", FilterKind::Noise),
                 ("Мозаика…", FilterKind::Mosaic),
                 ("Кристаллизация…", FilterKind::Crystallize),
@@ -7207,7 +7289,7 @@ app.open_canvas_dialog(d == "resolution")
             let edge = paint_core::wetedge::edge_at(map, gx, gy, r, a);
             let out_a = wet.alpha(a, edge, paint_core::wetedge::Phase::Preview);
             report.push_str(&format!(
-                "плитка {:?}: макс. разница {worst} (пиксель {x},{y}, канал {})\n  краска {:?}\n  основа {:?}\n  покрытие {a:.4} -> {out_a:.4}, край {edge:.4}, d={r}\n  процессор {:?}\n  видеокарта {:?}\n",
+                "плитка {:?}: макс. разница {worst} (пиксель {x},{y}, канал {})\n  краска {:?}\n  основа {:?}\n  покрытие {a:.4} -> {out_a:.4}, край {edge:.4}, d={r}\n  процессор {:?}\n  видеокарта {:?}\n", // не перевод
                 j.key,
                 at % 4,
                 j.pigment.0[i],
@@ -8127,6 +8209,8 @@ app.open_canvas_dialog(d == "resolution")
             bc: Default::default(),
             levels: Default::default(),
             curve: Default::default(),
+            replace: Default::default(),
+            pick_source: kind == FilterKind::ReplaceColor,
             median_r: 1,
             radius: if kind == FilterKind::Unsharp { 2.0 } else { 1.0 },
             amount: 1.0,
@@ -8653,6 +8737,25 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// Пипетка фильтра «Заменить цвет»: берём видимый цвет холста и сразу выходим из режима.
+    fn filter_pick_source_at(&mut self, x: f32, y: f32) -> bool {
+        let Some(f) = self.filter.as_ref() else { return false };
+        if f.kind != FilterKind::ReplaceColor || !f.pick_source {
+            return false;
+        }
+        let key = ((x as i32).div_euclid(TILE), (y as i32).div_euclid(TILE));
+        let rgba = self.doc.render_tile(key);
+        let i = (((y as i32).rem_euclid(TILE) * TILE + (x as i32).rem_euclid(TILE)) * 4) as usize;
+        let rgb = [rgba[i], rgba[i + 1], rgba[i + 2]];
+        if let Some(f) = self.filter.as_mut() {
+            f.replace.source = rgb;
+            f.pick_source = false;
+            f.dirty = true;
+        }
+        self.status = format!("{}: #{:02X}{:02X}{:02X}", tr("Исходный цвет"), rgb[0], rgb[1], rgb[2]);
+        true
+    }
+
     fn pick_color(&mut self, x: f32, y: f32) {
         // пиксельное перо с пипеткой «Layer ARGB»: цвет и прозрачность точки текущего слоя
         let argb = self.tool == Tool::Brush && self.brushes.get(self.brush).is_some_and(|b| b.kind == ToolKind::PixelPen && b.argb_pick);
@@ -9075,7 +9178,7 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 });
                 // как в SAI 2017: цвет каймы и бумаги у эффектов слоя (метка в заголовке .sai2)
-                ui.menu_button(menu_icons::label("Цвет эффектов слоя"), |ui| {
+                ui.menu_button(menu_icons::label(tr("Цвет эффектов слоя")), |ui| {
                     for (fx, name) in [
                         (4u8, "Как в версии 1"),
                         (3, "Умножение"),
@@ -9083,7 +9186,7 @@ app.open_canvas_dialog(d == "resolution")
                         (1, "Яркий"),
                         (0, "Обычный"),
                     ] {
-                        if ui.radio(self.doc.fx() == fx, name).clicked() {
+                        if ui.radio(self.doc.fx() == fx, tr(name)).clicked() {
                             self.doc.effect_color = paint_core::paper::fx_tag(fx);
                             self.invalidate_all();
                             self.dirty = true;
@@ -9214,14 +9317,6 @@ app.open_canvas_dialog(d == "resolution")
                     self.dirty = true;
                     ui.close_menu();
                 }
-                let can_outline = self.outline_dialog.is_none() && self.doc.layer(&self.selected).is_some_and(|l| l.children.is_none() && l.paintable());
-                if ui.add_enabled(can_outline, menu_icons::button("Обводка…")).clicked() {
-                    if let Some(l) = self.doc.layer(&self.selected) {
-                        let (width, position, canvas_edges) = self.outline_last;
-                        self.outline_dialog = Some(OutlineDialog { path: self.selected.clone(), original: l.pixels.clone(), width, position, canvas_edges, preview: true, dirty: true });
-                    }
-                    ui.close_menu();
-                }
                 if ui.add(menu_icons::button("Яркость в прозрачность")).clicked() {
                     let keys = self.doc.luminance_to_alpha(&self.selected.clone());
                     self.invalidate(keys);
@@ -9229,7 +9324,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
             });
             ui.menu_button(menu_title(keys::hint(tr("Фильтр(T)"))), |ui| {
-                for (item, key, kind) in [("Тон и насыщенность…", "Ctrl+U", FilterKind::HueSaturation), ("Яркость и контраст…", "", FilterKind::BrightnessContrast), ("Уровни…", "", FilterKind::Levels), ("Кривые…", "", FilterKind::Curves)] {
+                for (item, key, kind) in [("Тон и насыщенность…", "Ctrl+U", FilterKind::HueSaturation), ("Яркость и контраст…", "", FilterKind::BrightnessContrast), ("Уровни…", "", FilterKind::Levels), ("Кривые…", "", FilterKind::Curves), ("Заменить цвет…", "", FilterKind::ReplaceColor)] {
                     if ui.add(menu_item(item, key)).clicked() {
                         self.open_filter(kind);
                         ui.close_menu();
@@ -9256,7 +9351,7 @@ app.open_canvas_dialog(d == "resolution")
                 });
                 ui.menu_button(menu_icons::label("Эффекты"), |ui| {
                     for (item, kind) in [
-                        ("Хроматическая аберрация…", FilterKind::Aberration),
+                        ("Дисперсия…", FilterKind::Aberration),
                         ("Шум…", FilterKind::Noise),
                         ("Мозаика…", FilterKind::Mosaic),
                         ("Кристаллизация…", FilterKind::Crystallize),
@@ -9723,19 +9818,16 @@ app.open_canvas_dialog(d == "resolution")
         // показывается или прячется отдельно.
         ui.horizontal(|ui| {
             let b = Vec2::splat(18.0);
-            if sai_ui::icon_button(ui, b, self.color_views[0], true, tr("Цветовой круг"), |p, r, _| {
-                p.circle_stroke(r.center(), r.width() / 2.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(200, 80, 160)));
+            if sai_ui::icon_button(ui, b, self.color_views[0], true, tr("Цветовой круг"), |p, r, c| {
+                sai_ui::glyph_or_bmp(p, r, c, "view_wheel")
             })
             .clicked()
             {
                 self.color_views[0] = !self.color_views[0];
             }
-            for (i, tip) in [(1, tr("Ползунки RGB")), (2, tr("Ползунки HSV"))] {
+            for (i, tip, g) in [(1, tr("Ползунки RGB"), "view_rgb"), (2, tr("Ползунки HSV"), "view_hsv")] {
                 if sai_ui::icon_button(ui, b, self.color_views[i], true, tip, |p, r, c| {
-                    for k in 0..3 {
-                        let y = r.top() + 2.0 + k as f32 * 4.0;
-                        p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], egui::Stroke::new(1.5_f32, c));
-                    }
+                    sai_ui::glyph_or_bmp(p, r, c, g)
                 })
                 .clicked()
                 {
@@ -9743,31 +9835,21 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             if sai_ui::icon_button(ui, b, self.color_views[3], true, tr("Смеситель цвета"), |p, r, c| {
-                for k in 0..4 {
-                    let y = r.top() + 2.0 + k as f32 * 3.5;
-                    p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], egui::Stroke::new(1.5_f32, c));
-                }
+                sai_ui::glyph_or_bmp(p, r, c, "view_mix")
             })
             .clicked()
             {
                 self.color_views[3] = !self.color_views[3];
             }
             if sai_ui::icon_button(ui, b, self.color_views[4], true, tr("Образцы цвета"), |p, r, c| {
-                for k in 0..3 {
-                    for j in 0..3 {
-                        let q = Rect::from_min_size(r.min + Vec2::new(j as f32 * 6.0, k as f32 * 6.0), Vec2::splat(4.5));
-                        p.rect_filled(q, 0.0, c);
-                    }
-                }
+                sai_ui::glyph_or_bmp(p, r, c, "view_swatch")
             })
             .clicked()
             {
                 self.color_views[4] = !self.color_views[4];
             }
             if sai_ui::icon_button(ui, b, self.color_views[5], true, tr("Черновик"), |p, r, c| {
-                p.rect_stroke(r.shrink(1.0), 0.0, egui::Stroke::new(1.0_f32, c));
-                let pts: Vec<Pos2> = (0..=8).map(|i| Pos2::new(r.left() + 3.0 + i as f32 * (r.width() - 6.0) / 8.0, r.center().y + ((i as f32) * 1.4).sin() * r.height() * 0.22)).collect();
-                p.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, c)));
+                sai_ui::glyph_or_bmp(p, r, c, "view_draft")
             })
             .clicked()
             {
@@ -9875,14 +9957,14 @@ app.open_canvas_dialog(d == "resolution")
                         ("lasso", tr("Лассо (L): Shift — добавить, Alt — вычесть"), Tool::Lasso),
                         ("wand", tr("Волшебная палочка (W): Shift — добавить, Alt — вычесть"), Tool::Wand),
                     ] {
-                        if sai_ui::icon_button(ui, b, self.tool == tool, true, tip, |p, r, c| sai_ui::glyph(p, r, c, g)).clicked() {
+                        if sai_ui::icon_button(ui, b, self.tool == tool, true, tip, |p, r, c| sai_ui::glyph_or_bmp(p, r, c, g)).clicked() {
                             self.tool = tool;
                         }
                     }
-                    if sai_ui::icon_button(ui, b, self.tool == Tool::Fill, true, &keys::hint(tr("Заливка (Alt+Delete — залить выделенное)")), |p, r, c| sai_ui::glyph(p, r, c, "bucket")).clicked() {
+                    if sai_ui::icon_button(ui, b, self.tool == Tool::Fill, true, &keys::hint(tr("Заливка (Alt+Delete — залить выделенное)")), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "bucket")).clicked() {
                         self.tool = Tool::Fill;
                     }
-                    if sai_ui::icon_button(ui, b, self.tool == Tool::Text, true, tr("Текст: щелчок — новая надпись, по текстовому слою — правка"), |p, r, c| sai_ui::glyph(p, r, c, "text")).clicked() {
+                    if sai_ui::icon_button(ui, b, self.tool == Tool::Text, true, tr("Текст: щелчок — новая надпись, по текстовому слою — правка"), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "text")).clicked() {
                         self.tool = Tool::Text;
                     }
                 });
@@ -9893,7 +9975,7 @@ app.open_canvas_dialog(d == "resolution")
                         self.tool == Tool::Move,
                         true,
                         &keys::hint(tr("Перемещение слоя или выделенного (Ctrl + перетаскивание, Alt+стрелки)")),
-                        |p, r, c| sai_ui::glyph(p, r, c, "move"),
+                        |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "move"),
                     )
                     .clicked()
                     {
@@ -9905,13 +9987,13 @@ app.open_canvas_dialog(d == "resolution")
                         self.tool == Tool::Zoom,
                         true,
                         tr("Масштаб: щелчок — крупнее, Alt+щелчок — мельче"),
-                        |p, r, c| sai_ui::glyph(p, r, c, "zoom"),
+                        |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "zoom"),
                     )
                     .clicked()
                     {
                         self.tool = Tool::Zoom;
                     }
-                    if sai_ui::icon_button(ui, b, self.tool == Tool::RotateView, true, tr("Поворот вида: тянуть по холсту, двойной щелчок — сброс"), |p, r, c| sai_ui::glyph(p, r, c, "rotate")).clicked() {
+                    if sai_ui::icon_button(ui, b, self.tool == Tool::RotateView, true, tr("Поворот вида: тянуть по холсту, двойной щелчок — сброс"), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "rotate")).clicked() {
                         self.tool = Tool::RotateView;
                     }
                     if sai_ui::icon_button(
@@ -9920,7 +10002,7 @@ app.open_canvas_dialog(d == "resolution")
                         self.tool == Tool::Hand,
                         true,
                         tr("Рука (пробел)"),
-                        |p, r, c| sai_ui::glyph(p, r, c, "hand"),
+                        |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "hand"),
                     )
                     .clicked()
                     {
@@ -9932,7 +10014,7 @@ app.open_canvas_dialog(d == "resolution")
                         self.tool == Tool::Picker,
                         true,
                         &keys::hint(tr("Пипетка (Alt)")),
-                        |p, r, c| sai_ui::glyph(p, r, c, "picker"),
+                        |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "picker"),
                     )
                     .clicked()
                     {
@@ -10024,7 +10106,7 @@ app.open_canvas_dialog(d == "resolution")
                                     if !extra.is_empty() {
                                         sai_ui::fit_text(p, r.left_top() + Vec2::new(0.0, 11.0), egui::Align2::LEFT_TOP, &extra, r.width() - 16.0, 9.0, c);
                                     }
-                                    sai_ui::glyph(p, Rect::from_min_size(r.right_bottom() - Vec2::splat(16.0), Vec2::splat(16.0)), c, icon);
+                                    sai_ui::glyph_or_bmp(p, Rect::from_min_size(r.right_bottom() - Vec2::splat(16.0), Vec2::splat(16.0)), c, icon);
                                 });
                                 if r.clicked() {
                                     self.tool = Tool::Brush;
@@ -11091,7 +11173,7 @@ app.open_canvas_dialog(d == "resolution")
             let eye = Rect::from_min_size(Pos2::new(x0, rect.top() + 4.0), Vec2::splat(sai2_metrics::layer::EYE));
             p.rect_stroke(eye, 0.0, egui::Stroke::new(1.0_f32, sai_ui::border()));
             if visible {
-                sai_ui::glyph(p, eye.shrink(2.0), sai_ui::ink(), "eye");
+                sai_ui::glyph_or_bmp(p, eye.shrink(2.0), sai_ui::ink(), "eye");
             }
             if is_folder && self.doc.layer(path).is_some_and(|l| l.marked) {
                 // отметка папки — уголок в окошке глаза
@@ -11527,6 +11609,7 @@ app.open_canvas_dialog(d == "resolution")
         if sai_ui::section_open(ui, "sec_special_effect", tr("Спецэффект")) {
             changed |= self.paper_panel(ui, lw_fx);
             changed |= self.effect_panel(ui, lw_fx);
+            changed |= self.additional_panel(ui, lw_fx);
         }
         let lw2 = sai_ui::label_w(ui, 46.0, &[tr("Замок")]);
         let path = self.selected.clone();
@@ -11539,7 +11622,7 @@ app.open_canvas_dialog(d == "resolution")
                     layer.preserve_opacity,
                     true,
                     tr("Сохранять непрозрачность"),
-                    |p, r, c| sai_ui::glyph(p, r, c, "lock_alpha"),
+                    |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "lock_alpha"),
                 )
                 .clicked()
                 {
@@ -11551,7 +11634,7 @@ app.open_canvas_dialog(d == "resolution")
                     ("lock_all", tr("Запрет всего"), 2),
                 ] {
                     let on = [layer.lock_paint, layer.lock_move, layer.lock_all][which];
-                    if sai_ui::icon_button(ui, b, on, true, tip, |p, r, c| sai_ui::glyph(p, r, c, g)).clicked() {
+                    if sai_ui::icon_button(ui, b, on, true, tip, |p, r, c| sai_ui::glyph_or_bmp(p, r, c, g)).clicked() {
                         match which {
                             0 => layer.lock_paint = !on,
                             1 => layer.lock_move = !on,
@@ -11588,17 +11671,17 @@ app.open_canvas_dialog(d == "resolution")
             let gap = ((ui.available_width() - 5.0 * b2.x) / 4.0).max(2.0);
             ui.spacing_mut().item_spacing.x = gap;
             if sai_ui::icon_button_flat(ui, b2, false, true, tr("Новый слой"), |p, r, c| {
-                sai_ui::glyph(p, r, c, "new_layer")
+                sai_ui::glyph_or_bmp(p, r, c, "new_layer")
             })
             .clicked()
             {
                 self.add_layer(false);
             }
-            if sai_ui::icon_button_flat(ui, b2, false, true, tr("Новый слой контура"), |p, r, c| sai_ui::glyph(p, r, c, "new_linework")).clicked() {
+            if sai_ui::icon_button_flat(ui, b2, false, true, tr("Новый слой контура"), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "new_linework")).clicked() {
                 self.add_linework_layer();
             }
             if sai_ui::icon_button_flat(ui, b2, false, true, tr("Новая папка"), |p, r, c| {
-                sai_ui::glyph(p, r, c, "new_folder")
+                sai_ui::glyph_or_bmp(p, r, c, "new_folder")
             })
             .clicked()
             {
@@ -11628,7 +11711,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
             });
             let masked = self.doc.layer(&self.selected).is_some_and(|l| l.mask.is_some());
-            if sai_ui::icon_button_flat(ui, b2, false, !masked, tr("Новая маска слоя"), |p, r, c| sai_ui::glyph(p, r, c, "mask")).clicked() {
+            if sai_ui::icon_button_flat(ui, b2, false, !masked, tr("Новая маска слоя"), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "mask")).clicked() {
                 self.mask_command(0);
             }
         });
@@ -11641,7 +11724,7 @@ app.open_canvas_dialog(d == "resolution")
                 ("clear", &keys::hint(tr("Очистить слой (Delete)")), LayerAction::Clear),
                 ("delete", &tr("Удалить слой").to_string(), LayerAction::Delete),
             ] {
-                if sai_ui::icon_button_flat(ui, b2, false, true, tip, |p, r, c| sai_ui::glyph(p, r, c, g)).clicked() {
+                if sai_ui::icon_button_flat(ui, b2, false, true, tip, |p, r, c| sai_ui::glyph_or_bmp(p, r, c, g)).clicked() {
                     self.layer_action(action);
                 }
             }
@@ -11918,6 +12001,73 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
         }
+        changed
+    }
+
+    /// «Дополнительно»: обводка слоя как постоянный эффект (не разовый фильтр). Толщина,
+    /// положение (внутри/по центру/снаружи) и цвет; считается при каждом сведении плитки.
+    fn additional_panel(&mut self, ui: &mut egui::Ui, lw: f32) -> bool {
+        use paint_core::style::{Paint, Stroke, StrokePos};
+        let mut changed = false;
+        let path = self.selected.clone();
+        let Some(layer) = self.doc.layer_mut(&path) else { return false };
+        let enabled = layer.children.is_none() && layer.vector.is_none() && layer.scene3d.is_none();
+        let has = layer.styles.as_deref().is_some_and(|s| s.stroke.is_some());
+        let current = if has { tr("Обводка") } else { tr("[ Нет ]") };
+        ui.separator();
+        sai_ui::row(ui, tr("   Дополнительно"), lw + 10.0, enabled, |ui| {
+            egui::ComboBox::from_id_salt("additional_effect").selected_text(current).width(ui.available_width()).show_ui(ui, |ui| {
+                let choices = [(tr("[ Нет ]"), false), (tr("Обводка"), true)];
+                for (name, on) in choices {
+                    if ui.selectable_label(has == on, name).clicked() && has != on {
+                        if on {
+                            let st = layer.styles.get_or_insert_with(Default::default);
+                            st.stroke = Some(Stroke { size: 3, position: StrokePos::Outside, paint: Paint { color: [0, 0, 0], opacity: 100 } });
+                        } else if let Some(st) = layer.styles.as_mut() {
+                            st.stroke = None;
+                            if st.is_empty() {
+                                layer.styles = None;
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+            });
+        });
+        if !enabled || !has {
+            return changed;
+        }
+        let Some(st) = layer.styles.as_mut().and_then(|s| s.stroke.as_mut()) else { return changed };
+        let w = ui.available_width() - lw - 18.0;
+        sai_ui::row(ui, tr("   Толщина"), lw + 10.0, true, |ui| {
+            let mut v = st.size as f32;
+            if sai_ui::bar(ui, &mut v, 1.0, 128.0, format!("{}", st.size), w, true).changed() {
+                st.size = v.round().clamp(1.0, 128.0) as u16;
+                changed = true;
+            }
+        });
+        sai_ui::row(ui, tr("   Положение"), lw + 10.0, true, |ui| {
+            let name = match st.position {
+                StrokePos::Inside => tr("Внутри"),
+                StrokePos::Center => tr("По центру"),
+                StrokePos::Outside => tr("Снаружи"),
+            };
+            egui::ComboBox::from_id_salt("additional_position").selected_text(name).width(ui.available_width()).show_ui(ui, |ui| {
+                for (p, label) in [(StrokePos::Inside, tr("Внутри")), (StrokePos::Center, tr("По центру")), (StrokePos::Outside, tr("Снаружи"))] {
+                    if ui.selectable_label(st.position == p, label).clicked() && st.position != p {
+                        st.position = p;
+                        changed = true;
+                    }
+                }
+            });
+        });
+        let mut opacity = st.paint.opacity as f32;
+        let (cc, cb) = sai_ui::row_color_bar(ui, lw + 10.0, &mut st.paint.color, &mut opacity, 0.0, 100.0, format!("{}", st.paint.opacity), true);
+        if cb {
+            st.paint.opacity = opacity.round().clamp(0.0, 100.0) as u8;
+            changed = true;
+        }
+        changed |= cc;
         changed
     }
 
@@ -12398,6 +12548,8 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
+        // Поле холста закрашиваем на всю вкладку: иначе просветы у края остаются чёрными.
+        ui.painter().rect_filled(ui.max_rect(), 0.0, sai_ui::field());
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         self.view = rect;
@@ -12555,6 +12707,17 @@ app.open_canvas_dialog(d == "resolution")
             zoom_delta = 1.0;
             wheel_pan = Vec2::ZERO;
             pressed = false;
+        }
+        // Пипетка фильтра «Заменить цвет»: первый щелчок по холсту берёт цвет, а не рисует.
+        if pressed && response.hovered() && !covered {
+            if let Some(pos) = cursor.filter(|p| rect.contains(*p)) {
+                let c = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip).to_canvas(pos);
+                if self.filter_pick_source_at(c.x, c.y) {
+                    pressed = false;
+                    released = false;
+                    moves.clear();
+                }
+            }
         }
         for (phase, force) in touches {
             match phase {
@@ -13968,6 +14131,9 @@ impl PaintApp {
             egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
                 let before = (f.hs, f.bc, f.radius, f.preview, f.amount, f.threshold, (f.width_px, f.thicken, f.dust_size, f.dust_mode));
                 let mut ch = false;
+                if f.kind == FilterKind::ReplaceColor {
+                    replace_color_filter_ui(ui, f, &mut ch);
+                } else {
                 egui::Grid::new("filter").num_columns(2).show(ui, |ui| {
                     match f.kind {
                         FilterKind::HueSaturation => {
@@ -13982,6 +14148,27 @@ impl PaintApp {
                             ui.end_row();
                             ui.label("");
                             ui.checkbox(&mut f.hs.colorize, tr("Окрасить"));
+                            ui.end_row();
+                        }
+                        FilterKind::ReplaceColor => {
+                            ui.label(tr("Исходный цвет:"));
+                            ch |= ui.color_edit_button_srgb(&mut f.replace.source).changed();
+                            ui.end_row();
+                            ui.label(tr("Допуск:"));
+                            ch |= ui.add(egui::Slider::new(&mut f.replace.tolerance, 0..=100)).changed();
+                            ui.end_row();
+                            ui.label(tr("Тон:"));
+                            ch |= ui.add(egui::Slider::new(&mut f.replace.hue, -180..=180).suffix("°")).changed();
+                            ui.end_row();
+                            ui.label(tr("Насыщенность:"));
+                            ch |= ui.add(egui::Slider::new(&mut f.replace.saturation, -100..=100)).changed();
+                            ui.end_row();
+                            ui.label(tr("Яркость:"));
+                            ch |= ui.add(egui::Slider::new(&mut f.replace.lightness, -100..=100)).changed();
+                            ui.end_row();
+                            ui.label(tr("Результат:"));
+                            let t = f.replace.target();
+                            ui.label(format!("#{:02X}{:02X}{:02X}", t[0], t[1], t[2]));
                             ui.end_row();
                         }
                         FilterKind::BrightnessContrast => {
@@ -14313,6 +14500,7 @@ impl PaintApp {
                         }
                     }
                 });
+                }
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut f.preview, tr("Предпросмотр"));
                     if ui.button("OK").clicked() {
@@ -15461,24 +15649,6 @@ impl PaintApp {
                 self.invalidate(keys);
                 self.thumbs.clear();
                 self.dirty = true;
-            }
-            M::LayerOutline => {
-                let can_outline = self.outline_dialog.is_none()
-                    && self.doc.layer(&self.selected).is_some_and(|l| l.children.is_none() && l.paintable());
-                if can_outline {
-                    if let Some(l) = self.doc.layer(&self.selected) {
-                        let (width, position, canvas_edges) = self.outline_last;
-                        self.outline_dialog = Some(OutlineDialog {
-                            path: self.selected.clone(),
-                            original: l.pixels.clone(),
-                            width,
-                            position,
-                            canvas_edges,
-                            preview: true,
-                            dirty: true,
-                        });
-                    }
-                }
             }
             M::LayerLuminance => {
                 let keys = self.doc.luminance_to_alpha(&self.selected.clone());
