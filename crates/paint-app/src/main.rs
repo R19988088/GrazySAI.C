@@ -1765,6 +1765,9 @@ struct PaintApp {
     paper_names: Option<Vec<String>>,
     /// Имена форм (`blotmap`) и текстур кисти (`brushtex`) из папки SAI.
     grain_names: Option<GrainNames>,
+    /// Слепок папок `tips` и время последней проверки: новые картинки видны без перезапуска.
+    tip_stamp: Option<u64>,
+    tip_scan_at: Option<Instant>,
     /// Кисти из мастерской (`brushes/dev/`): когда смотрели и время отметки `.changed`.
     dev_checked: Instant,
     dev_stamp: Option<std::time::SystemTime>,
@@ -2252,6 +2255,8 @@ impl PaintApp {
                 .unwrap_or_default(),
             paper_names: None,
             grain_names: None,
+            tip_stamp: None,
+            tip_scan_at: None,
             dev_checked: Instant::now(),
             dev_stamp: None,
             plugins: Vec::new(),
@@ -10346,6 +10351,17 @@ app.open_canvas_dialog(d == "resolution")
         if self.tool != Tool::Brush {
             return;
         }
+        // Папку `tips` можно пополнить при работающей программе: раз в секунду сверяем слепок и
+        // пересобираем список (без этого новый отпечаток появлялся бы только после перезапуска).
+        if self.tip_scan_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+            self.tip_scan_at = Some(Instant::now());
+            let stamp = paint_core::paper::tips_stamp();
+            if self.tip_stamp != Some(stamp) {
+                self.tip_stamp = Some(stamp);
+                paint_core::paper::forget_tips();
+                self.grain_names = None;
+            }
+        }
         if self.grain_names.is_none() {
             use paint_core::paper::names_of;
             self.grain_names = Some((names_of("blotmap"), names_of("brushtex"), names_of("bristle"), paint_core::paper::tip_names()));
@@ -10777,6 +10793,21 @@ app.open_canvas_dialog(d == "resolution")
             });
             pct_bar(ui, tr("Толщина"), &mut grain.tip_ratio, true);
             grain.tip_ratio = grain.tip_ratio.max(0.01);
+            // «间距»: шаг отпечатков в долях диаметра. 0 — как в SAI (по образцу);
+            // по бокам полосы — «−1» и «+1» (как в SAI), двойной щелчок по полосе — 0.
+            // У щетины шаг свой (по толщине волоска) — полоса неактивна.
+            let spacing_on = grain.bristle.is_none();
+            sai_ui::row_two(ui, tr("Шаг"), lw, 0.0, w, spacing_on, |_ui| {}, |ui| {
+                let mut x = brush.spacing * 100.0;
+                let text = format!("{:.0}", x);
+                let r = sai_ui::stepper_bar(ui, &mut x, 0.0, 300.0, text, w, spacing_on);
+                if r.changed {
+                    brush.spacing = (x.round() / 100.0).clamp(0.0, 3.0);
+                }
+                if r.reset {
+                    brush.spacing = 0.0;
+                }
+            });
             sai_ui::row_two(ui, tr("Поворот"), lw, 72.0, button_w, true, |ui| {
                 // переключатель — в левой колонке, поле справа короткое, как у SAI 2
                 sai_ui::check(ui, &mut grain.tip_follow, tr("随笔画")).on_hover_text(tr("Отпечаток поворачивается по направлению мазка"));

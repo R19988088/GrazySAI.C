@@ -128,6 +128,94 @@ pub fn apply_style(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Light, style);
 }
 
+/// Ответ степпера «− / полоса / +»: значение менялось или просили сброс двойным щелчком.
+pub struct StepperResponse {
+    pub changed: bool,
+    pub reset: bool,
+}
+
+/// Строка «− [значение] +» одной высоты с соседними полями: кнопки и полоса рисуются в
+/// общем прямоугольнике `CTRL_H`, поэтому верх/низ совпадают с «Толщиной» и «Поворотом».
+pub fn stepper_bar(ui: &mut Ui, value: &mut f32, min: f32, max: f32, text: String, width: f32, enabled: bool) -> StepperResponse {
+    let gap = 6.0;
+    let width = width.max(CTRL_H * 2.0 + gap * 2.0 + 8.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, CTRL_H), Sense::hover());
+    // `allocate_exact_size` может вернуть высоту больше CTRL_H (минимальный размер
+    // взаимодействия темы). Кнопки берут ровно высоту полосы, иначе «−» и «+» ниже неё.
+    let btn = rect.height();
+    let bar_rect = Rect::from_min_max(
+        egui::pos2(rect.left() + btn + gap, rect.top()),
+        egui::pos2(rect.right() - btn - gap, rect.bottom()),
+    );
+    let minus_rect = Rect::from_min_size(rect.min, Vec2::splat(btn));
+    let plus_rect = Rect::from_min_size(egui::pos2(rect.right() - btn, rect.top()), Vec2::splat(btn));
+    let mut changed = false;
+    for (r, sign, name) in [(minus_rect, -1.0, "minus"), (plus_rect, 1.0, "plus")] {
+        let response = ui.interact(
+            r,
+            ui.id().with(("stepper", name, r.left() as i32, r.top() as i32)),
+            if enabled { Sense::click() } else { Sense::hover() },
+        );
+        let p = ui.painter();
+        // как тёмные кнопки навигатора: серая плашка, белый знак
+        let (bg, edge, fg) = if !enabled {
+            (gray(235), gray(205), dim())
+        } else if response.hovered() {
+            (gray(138), gray(90), gray(255))
+        } else {
+            (gray(150), gray(100), gray(255))
+        };
+        p.rect_filled(r, RADIUS, bg);
+        p.rect_stroke(r.shrink(0.5), RADIUS, Stroke::new(1.0_f32, edge));
+        glyph(p, r.shrink(2.0), fg, name);
+        if enabled && response.clicked() {
+            *value = (*value + sign).round().clamp(min, max);
+            changed = true;
+        }
+    }
+    let mut bar_response = ui.interact(
+        bar_rect,
+        ui.id().with(("stepper", "bar", bar_rect.left() as i32, bar_rect.top() as i32)),
+        if enabled { Sense::click_and_drag() } else { Sense::hover() },
+    );
+    if enabled {
+        if let Some(pos) = bar_response.interact_pointer_pos() {
+            let t = ((pos.x - bar_rect.left()) / bar_rect.width()).clamp(0.0, 1.0);
+            let new = min + t * (max - min);
+            if (new - *value).abs() > f32::EPSILON {
+                *value = new;
+                bar_response.mark_changed();
+            }
+        }
+        if bar_response.hovered() {
+            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll != 0.0 {
+                *value = (*value + scroll.signum() * (max - min) / 100.0).clamp(min, max);
+                bar_response.mark_changed();
+            }
+        }
+    }
+    let p = ui.painter();
+    p.rect_filled(bar_rect, RADIUS, gray(255));
+    let inner = bar_rect.shrink(2.0);
+    p.rect_filled(inner, 1.0, gray(248));
+    let t = ((*value - min) / (max - min)).clamp(0.0, 1.0);
+    p.rect_filled(
+        Rect::from_min_size(inner.min, Vec2::new(inner.width() * t, inner.height())),
+        1.0,
+        if enabled { gray(192) } else { gray(235) },
+    );
+    p.rect_stroke(bar_rect, RADIUS, Stroke::new(1.0_f32, outline()));
+    p.text(
+        inner.right_center() - Vec2::new(4.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        text,
+        egui::FontId::proportional(12.0),
+        if enabled { ink() } else { dim() },
+    );
+    StepperResponse { changed: changed || bar_response.changed(), reset: bar_response.double_clicked() }
+}
+
 /// Числовое поле-полоска, как «Плотн.» и «Непроз.» у образца: рамка, заливка по значению, число
 /// справа. Тянуть мышью, крутить колесом.
 pub fn bar(

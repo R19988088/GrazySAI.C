@@ -392,6 +392,9 @@ S-кривая = S-Curve Gradation
 Изменить размер = Resize
 Деформация = Deform
 Поворот = Rotate
+Шаг = Spacing
+Вернуть шаг как в SAI = Reset spacing to the SAI default
+Двойной щелчок — 0, как в SAI = Double-click for 0 (as in SAI)
 Перспектива = Perspective
 
 # Свои инструменты в сетке (0.8.16)

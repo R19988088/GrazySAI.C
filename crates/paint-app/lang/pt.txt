@@ -387,6 +387,9 @@ S-кривая = Curva em S
 Изменить размер = Redimensionar
 Деформация = Deformar
 Поворот = Girar
+Шаг = Espaçamento
+Вернуть шаг как в SAI = Restaurar o espaçamento como no SAI
+Двойной щелчок — 0, как в SAI = Clique duplo para 0 (como no SAI)
 Перспектива = Perspectiva
 
 # Свои инструменты в сетке (0.8.16)
