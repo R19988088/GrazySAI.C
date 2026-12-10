@@ -76,9 +76,9 @@ fn u32_at(d: &[u8], o: usize) -> io::Result<u32> {
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-/// Расшифровывает все страницы файла на месте и проверяет их контрольные суммы.
+/// Расшифровывает все страницы файла на месте.
 fn decrypt_volume(mut data: Vec<u8>) -> io::Result<Vec<u8>> {
-    if data.is_empty() || data.len() % PAGE != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(PAGE) {
         return Err(bad("размер файла SAI не кратен странице 4096"));
     }
     let pages = data.len() / PAGE;
@@ -100,8 +100,8 @@ fn decrypt_volume(mut data: Vec<u8>) -> io::Result<Vec<u8>> {
 
 fn decrypt_table(index: u32, block: &mut [u8]) {
     let mut prev = index & !511;
-    for chunk in block.chunks_exact_mut(4) {
-        let cur = u32::from_le_bytes(chunk.try_into().unwrap());
+    for chunk in block.as_chunks_mut::<4>().0 {
+        let cur = u32::from_le_bytes(*chunk);
         let key = USER_KEY[(prev >> 24) as usize & 255]
             .wrapping_add(USER_KEY[(prev >> 16) as usize & 255])
             .wrapping_add(USER_KEY[(prev >> 8) as usize & 255])
@@ -114,8 +114,8 @@ fn decrypt_table(index: u32, block: &mut [u8]) {
 
 fn decrypt_data(vector: u32, block: &mut [u8]) {
     let mut prev = vector;
-    for chunk in block.chunks_exact_mut(4) {
-        let cur = u32::from_le_bytes(chunk.try_into().unwrap());
+    for chunk in block.as_chunks_mut::<4>().0 {
+        let cur = u32::from_le_bytes(*chunk);
         let key = USER_KEY[prev as usize & 255]
             .wrapping_add(USER_KEY[(prev >> 8) as usize & 255])
             .wrapping_add(USER_KEY[(prev >> 16) as usize & 255])
@@ -172,7 +172,7 @@ impl Volume {
             }
             guard += 1;
             let page = self.page(index)?;
-            for e in page.chunks_exact(64) {
+            for e in page.as_chunks::<64>().0 {
                 let flags = u32::from_le_bytes(e[0..4].try_into().unwrap());
                 if flags == 0 {
                     return Ok(out);
@@ -216,6 +216,11 @@ impl Volume {
     }
 
     pub fn read_range(&self, start: u32, size: u32) -> io::Result<Vec<u8>> {
+        // Размер объявлен самим файлом. Он не может быть больше всего контейнера,
+        // иначе повреждённая запись FAT могла бы запросить гигантское выделение памяти.
+        if size as usize > self.data.len() {
+            return Err(bad("размер файла внутри SAI больше контейнера"));
+        }
         let mut out = Vec::with_capacity(size as usize);
         let mut index = start;
         let mut guard = 0usize;
@@ -239,7 +244,7 @@ impl Volume {
     }
 }
 
-/// ANSI-имя слоя (в китайской SAI — GBK). На Windows переводим через системный кодек,
+/// ANSI-имя слоя. На Windows переводим через кодовую страницу системы,
 /// иначе оставляем UTF-8/латиницу.
 #[cfg(windows)]
 fn decode_ansi(raw: &[u8]) -> String {
@@ -249,13 +254,12 @@ fn decode_ansi(raw: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(raw) {
         return s.to_string();
     }
-    use windows_sys::Win32::Globalization::MultiByteToWideChar;
-    for cp in [936u32, 932, 1252] {
-        let mut wide = vec![0u16; raw.len() * 2 + 4];
-        let n = unsafe { MultiByteToWideChar(cp, 0, raw.as_ptr(), raw.len() as i32, wide.as_mut_ptr(), wide.len() as i32) };
-        if n > 0 {
-            return String::from_utf16_lossy(&wide[..n as usize]);
-        }
+    use windows_sys::Win32::Globalization::{GetACP, MultiByteToWideChar};
+    let mut wide = vec![0u16; raw.len() * 2 + 4];
+    // SAFETY: оба буфера живы во время вызова; длины соответствуют их размерам.
+    let n = unsafe { MultiByteToWideChar(GetACP(), 0, raw.as_ptr(), raw.len() as i32, wide.as_mut_ptr(), wide.len() as i32) };
+    if n > 0 {
+        return String::from_utf16_lossy(&wide[..n as usize]);
     }
     String::from_utf8_lossy(raw).into_owned()
 }
@@ -321,7 +325,7 @@ fn parse_canvas(data: &[u8]) -> io::Result<(u32, u32, Option<f64>)> {
             let x = u16::from_le_bytes([body[0], body[1]]) as f64;
             let y = u16::from_le_bytes([body[2], body[3]]) as f64;
             let n = if x > 0.0 { x } else { y };
-            if n >= 24.0 && n <= 1200.0 {
+            if (24.0..=1200.0).contains(&n) {
                 dpi = Some(n);
             }
         }
@@ -561,8 +565,8 @@ pub fn read_layer(volume: &Volume, layer: &Sai1Layer) -> io::Result<ColorMap> {
                 }
                 let body = data.get(o..o + len).ok_or_else(|| bad("поток RLE слоя SAI оборван"))?;
                 o += len;
-                if c < 4 {
-                    channels[c] = Some(rle(body));
+                if let Some(channel) = channels.get_mut(c) {
+                    *channel = Some(rle(body));
                 }
             }
             let (Some(b), Some(g), Some(r), Some(a)) = (&channels[0], &channels[1], &channels[2], &channels[3]) else {
@@ -593,4 +597,15 @@ pub fn layer_children(layers: &[Sai1Layer]) -> HashMap<u32, Vec<usize>> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Volume, PAGE};
+
+    #[test]
+    fn declared_file_size_cannot_exceed_container() {
+        let volume = Volume { data: vec![0; PAGE], pages: 1 };
+        assert!(volume.read_range(0, u32::MAX).is_err());
+    }
 }

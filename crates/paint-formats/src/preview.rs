@@ -101,7 +101,7 @@ fn decode_sai1_thumbnail(data: &[u8]) -> Option<Rgba> {
     }
     let src = data.get(8..8usize.checked_add(count.checked_mul(4)?)?)?;
     let mut out = Vec::with_capacity(count * 4);
-    for p in src.chunks_exact(4) {
+    for p in src.as_chunks::<4>().0 {
         out.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
     }
     Some((w, h, out))
