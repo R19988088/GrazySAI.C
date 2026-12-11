@@ -60,6 +60,7 @@ pub struct RecoveryStrip {
     thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
     requested: HashSet<PathBuf>,
     selected: Option<PathBuf>,
+    clicked_any: bool,
     scroll: f32,
     target: f32,
     drag: Option<(f32, f32)>,
@@ -74,6 +75,7 @@ impl Default for RecoveryStrip {
             thumbs: HashMap::new(),
             requested: HashSet::new(),
             selected: None,
+            clicked_any: false,
             scroll: 0.0,
             target: 0.0,
             drag: None,
@@ -108,7 +110,22 @@ impl RecoveryStrip {
         }
     }
 
+    /// Синее выделение живёт только в одном месте страницы: снять его здесь,
+    /// когда выбрана карточка холста или работа из «недавних».
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    pub fn clicked_any(&self) -> bool {
+        self.clicked_any
+    }
+
     pub fn ui(&mut self, ctx: &egui::Context, ui: &mut Ui, rect: Rect, entries: &[RecoveryEntry]) -> RecoveryAction {
+        self.clicked_any = false;
         while let Ok((p, img)) = self.rx.try_recv() {
             if let Some(img) = img {
                 let name = format!("recovery_thumb_{}", self.thumbs.len());
@@ -178,7 +195,6 @@ impl RecoveryStrip {
         }
 
         let mut action = RecoveryAction::None;
-        let thumb_h = (area.height() - 28.0).max(48.0);
         for (i, entry) in entries.iter().enumerate() {
             let left = area.left() + i as f32 * (card_w + RECOVERY_GAP) - self.scroll;
             if left > area.right() || left + card_w < area.left() {
@@ -189,78 +205,70 @@ impl RecoveryStrip {
                 self.request(&entry.file);
             }
             let resp = ui.interact(slot, ui.id().with(("recovery", i)), Sense::click());
-            let over_close = resp.hovered() && pointer.x > slot.right() - 24.0 && pointer.y < slot.top() + 24.0;
-            if resp.hovered() && !over_close {
+            if resp.hovered() {
                 let path = if entry.original.is_empty() { tr("Несохранённая работа").to_string() } else { entry.original.clone() };
                 resp.clone().on_hover_text(format!("{} ×2\n{}\n{}×{} px", tr("Восстановить"), path, entry.size[0], entry.size[1]));
             }
-            if resp.double_clicked() && !over_close {
+            if resp.double_clicked() {
                 action = RecoveryAction::Restore(i);
-            } else if resp.clicked() && !over_close {
+            } else if resp.clicked() {
                 self.selected = Some(entry.file.clone());
+                self.clicked_any = true;
             }
 
             let tex = self.thumbs.get(&entry.file).and_then(|t| t.as_ref());
+            let selected = self.selected.as_ref() == Some(&entry.file);
             let max_w = card_w - 16.0;
-            let max_h = (thumb_h - 20.0).max(36.0);
-            let mut w = max_h;
-            let mut h = max_h;
+            let img_h = (area.height() - 60.0).max(36.0);
+            let mut bw = img_h;
+            let mut bh = img_h;
             if let Some(tex) = tex {
                 let size = tex.size_vec2();
                 if size.x > 0.0 && size.y > 0.0 {
-                    let s = (max_w / size.x).min(max_h / size.y);
-                    w = size.x * s;
-                    h = size.y * s;
+                    let s = (max_w / size.x).min(img_h / size.y);
+                    bw = size.x * s;
+                    bh = size.y * s;
                 }
             }
-            let paper = Rect::from_min_size(
-                egui::pos2(slot.center().x - w * 0.5, area.top() + 4.0),
-                Vec2::new(w, h),
+            let paper = Rect::from_center_size(
+                egui::pos2(slot.center().x, area.top() + 12.0 + img_h * 0.5),
+                Vec2::new(bw, bh),
             );
-            for (off, alpha) in [(4.0, 18), (3.0, 24), (2.0, 32)] {
-                painter.rect_filled(
-                    paper.translate(Vec2::new(1.0, off)),
-                    Rounding::same(2.0),
-                    Color32::from_black_alpha(if sai_ui::is_dark() { alpha } else { alpha / 2 }),
-                );
-            }
-            painter.rect_filled(paper, Rounding::same(2.0), Color32::WHITE);
-            if let Some(tex) = tex {
-                painter.image(tex.id(), paper.shrink(1.0), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-            } else {
-                painter.rect_filled(paper.shrink(2.0), Rounding::same(1.0), sai_ui::gray(226));
-            }
-            painter.rect_stroke(
-                paper,
-                Rounding::same(2.0),
-                Stroke::new(
-                    if resp.hovered() || self.selected.as_ref() == Some(&entry.file) { 2.0_f32 } else { 1.0 },
-                    if resp.hovered() || self.selected.as_ref() == Some(&entry.file) { sai_ui::select_edge() } else { sai_ui::border() },
-                ),
-            );
-
-            // Крестик удаления — только при наведении, чтобы не спорить с миниатюрой.
-            if resp.hovered() {
-                let c = slot.right_top() + Vec2::new(-11.0, 11.0);
-                let close = Rect::from_center_size(c, Vec2::splat(18.0));
-                let cr = ui.interact(close, ui.id().with(("recovery_del", i)), Sense::click());
-                ui.painter().circle_filled(c, 7.0, Color32::from_black_alpha(150));
-                let s = Stroke::new(1.2, Color32::WHITE);
-                ui.painter().line_segment([c + Vec2::new(-3.0, -3.0), c + Vec2::new(3.0, 3.0)], s);
-                ui.painter().line_segment([c + Vec2::new(-3.0, 3.0), c + Vec2::new(3.0, -3.0)], s);
-                if cr.clicked() {
-                    action = RecoveryAction::Delete(i);
-                }
-            }
-
             let room = ((card_w - 10.0) / 6.8).floor().max(3.0) as usize;
             let title = elide(&entry.title(), room);
-            let text_rect = Rect::from_min_size(
+            let label = Rect::from_min_size(
                 egui::pos2(slot.left() + 5.0, paper.bottom() + 5.0),
                 Vec2::new(card_w - 10.0, 15.0),
             );
-            ui.painter().with_clip_rect(text_rect.intersect(area)).text(
-                text_rect.center_top(),
+            // Синяя подложка выбранного — вместе с подписью, как у карточки холста; шире на 20 px.
+            let title_w = ui.fonts(|f| f.layout_no_wrap(title.clone(), FontId::proportional(11.0), sai_ui::ink()).size().x);
+            let bg_half = (paper.width().max(title_w) * 0.5 + 6.0 + 20.0).min(card_w * 0.5 - 2.0);
+            let bg = Rect::from_min_max(
+                egui::pos2(slot.center().x - bg_half, paper.top() - 6.0),
+                egui::pos2(slot.center().x + bg_half, label.bottom() + 24.0),
+            );
+            if selected {
+                painter.rect_filled(bg, Rounding::same(3.0), sai_ui::select_bg());
+            }
+            // Тень принадлежит миниатюре, а не синему выделению; строго вниз, без сдвига вбок.
+            painter.rect_filled(
+                paper.translate(Vec2::new(0.0, 4.0)),
+                Rounding::same(2.0),
+                Color32::from_black_alpha(if sai_ui::is_dark() { 55 } else { 24 }),
+            );
+            if selected {
+                painter.rect_stroke(bg, Rounding::same(3.0), Stroke::new(2.0, sai_ui::select_edge()));
+            }
+            if let Some(tex) = tex {
+                painter.image(tex.id(), paper, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            } else {
+                painter.rect_filled(paper, Rounding::same(1.0), sai_ui::gray(226));
+            }
+            // Обводка миниатюры: чёрный 30%.
+            painter.rect_stroke(paper, Rounding::same(1.0), Stroke::new(1.0, Color32::from_black_alpha(77)));
+
+            ui.painter().with_clip_rect(label.intersect(area)).text(
+                label.center_top(),
                 Align2::CENTER_TOP,
                 title,
                 FontId::proportional(11.0),
@@ -299,16 +307,29 @@ pub struct RecentWorks {
     target: f32,
     drag: Option<(f32, f32)>,
     selected: Option<PathBuf>,
+    clicked_any: bool,
 }
 
 impl Default for RecentWorks {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx, thumbs: HashMap::new(), requested: HashSet::new(), page: 0.0, target: 0.0, drag: None, selected: None }
+        Self { tx, rx, thumbs: HashMap::new(), requested: HashSet::new(), page: 0.0, target: 0.0, drag: None, selected: None, clicked_any: false }
     }
 }
 
 impl RecentWorks {
+    /// Снять синее выделение, когда выбрана карточка холста или копия для восстановления.
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    pub fn clicked_any(&self) -> bool {
+        self.clicked_any
+    }
     fn request(&mut self, path: &Path) {
         if !self.requested.insert(path.to_path_buf()) {
             return;
@@ -327,6 +348,7 @@ impl RecentWorks {
     }
 
     pub fn ui(&mut self, ctx: &egui::Context, ui: &mut Ui, rect: Rect, paths: &[PathBuf]) -> Option<PathBuf> {
+        self.clicked_any = false;
         while let Ok((p, img)) = self.rx.try_recv() {
             if let Some(img) = img {
                 let name = format!("recent_thumb_{}", self.thumbs.len());
@@ -363,7 +385,6 @@ impl RecentWorks {
         );
         let page_w = area.width();
         let slot_w = page_w / RECENT_PER_PAGE as f32;
-        let thumb_h = (area.height() * 0.96).clamp(100.0, 340.0);
         let mut picked = None;
         let mut hovered_any = false;
 
@@ -418,55 +439,29 @@ impl RecentWorks {
                 let resp = resp.on_hover_text(label.clone());
                 if resp.clicked() {
                     self.selected = Some(path.clone());
+                    self.clicked_any = true;
                 }
                 if resp.double_clicked() {
                     picked = Some(path.clone());
                 }
                 let tex = self.thumbs.get(path).and_then(|t| t.as_ref());
+                let selected = self.selected.as_ref().is_some_and(|p| p == path);
+                // Без увеличения/уменьшения: все миниатюры одного размера.
                 let max_w = slot.width() - 18.0;
-                let max_h = (thumb_h - 24.0).max(40.0);
-                let mut w = max_h;
-                let mut h = max_h;
+                let img_h = (area.height() - 56.0).clamp(60.0, 320.0);
+                let mut bw = img_h;
+                let mut bh = img_h;
                 if let Some(tex) = tex {
                     let size = tex.size_vec2();
                     if size.x > 0.0 && size.y > 0.0 {
-                        let s = (max_w / size.x).min(max_h / size.y);
-                        w = size.x * s;
-                        h = size.y * s;
+                        let s = (max_w / size.x).min(img_h / size.y);
+                        bw = size.x * s;
+                        bh = size.y * s;
                     }
                 }
-                let paper = Rect::from_min_size(
-                    egui::pos2(slot.center().x - w * 0.5, area.top() + 8.0),
-                    Vec2::new(w, h),
-                );
-                // Мягкая тень под миниатюрой: несколько смещённых слоёв, без размытия кадра.
-                for (off, alpha) in [(4.0, 18), (3.0, 24), (2.0, 32)] {
-                    painter.rect_filled(
-                        paper.translate(Vec2::new(1.0, off)),
-                        Rounding::same(2.0),
-                        Color32::from_black_alpha(if sai_ui::is_dark() { alpha } else { alpha / 2 }),
-                    );
-                }
-                painter.rect_filled(paper, Rounding::same(2.0), Color32::WHITE);
-                if let Some(tex) = tex {
-                    painter.image(tex.id(), paper.shrink(1.0), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                } else {
-                    painter.rect_filled(paper.shrink(2.0), Rounding::same(1.0), sai_ui::gray(226));
-                }
-                let selected = self.selected.as_ref().is_some_and(|p| p == path);
-                painter.rect_stroke(
-                    paper,
-                    Rounding::same(2.0),
-                    Stroke::new(
-                        if selected || resp.hovered() { 2.0_f32 } else { 1.0 },
-                        if selected {
-                            sai_ui::select_edge()
-                        } else if resp.hovered() {
-                            sai_ui::border()
-                        } else {
-                            sai_ui::border()
-                        },
-                    ),
+                let paper = Rect::from_center_size(
+                    egui::pos2(slot.center().x, area.top() + 8.0 + img_h * 0.5),
+                    Vec2::new(bw, bh),
                 );
 
                 // Подпись — имя документа с расширением, по центру под миниатюрой.
@@ -490,6 +485,33 @@ impl RecentWorks {
                     egui::pos2(slot.left() + 5.0, paper.bottom() + 5.0),
                     Vec2::new(slot.width() - 10.0, 15.0),
                 );
+                // Синяя подложка выбранного — вместе с именем файла; на 20 px шире с каждой стороны.
+                let title_w = ui.fonts(|f| f.layout_no_wrap(title.clone(), FontId::proportional(11.0), sai_ui::ink()).size().x);
+                let bg_half = (paper.width().max(title_w) * 0.5 + 6.0 + 20.0).min(slot.width() * 0.5 - 2.0);
+                let bg = Rect::from_min_max(
+                    egui::pos2(slot.center().x - bg_half, paper.top() - 6.0),
+                    egui::pos2(slot.center().x + bg_half, text_rect.bottom() + 24.0),
+                );
+                if selected {
+                    painter.rect_filled(bg, Rounding::same(3.0), sai_ui::select_bg());
+                }
+                // Мягкая тень только у самой миниатюры; строго вниз, без сдвига вбок.
+                painter.rect_filled(
+                    paper.translate(Vec2::new(0.0, 4.0)),
+                    Rounding::same(2.0),
+                    Color32::from_black_alpha(if sai_ui::is_dark() { 55 } else { 24 }),
+                );
+                if selected {
+                    painter.rect_stroke(bg, Rounding::same(3.0), Stroke::new(2.0, sai_ui::select_edge()));
+                }
+                if let Some(tex) = tex {
+                    painter.image(tex.id(), paper, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                } else {
+                    painter.rect_filled(paper, Rounding::same(1.0), sai_ui::gray(226));
+                }
+                // Обводка миниатюры: чёрный 30%.
+                painter.rect_stroke(paper, Rounding::same(1.0), Stroke::new(1.0, Color32::from_black_alpha(77)));
+
                 ui.painter().with_clip_rect(text_rect.intersect(area)).text(
                     text_rect.center_top(),
                     Align2::CENTER_TOP,
@@ -574,7 +596,7 @@ impl PaintApp {
         // Ширина по числу карточек: 4 → 510 px контента (542 px окно).
         // Больше четырёх — горизонтальная прокрутка при максимальной ширине.
         let cards = self.canvas_presets.len();
-        let win_w = (CARD_W * cards as f32 + 10.0 * cards.saturating_sub(1) as f32).clamp(430.0, 648.0);
+        let win_w = (CARD_W * cards as f32 + 26.0 * cards.saturating_sub(1) as f32).clamp(430.0, 648.0);
         // `screen_rect` может быть размером всего монитора; окно держим по центру
         // именно окна приложения, иначе на широком экране оно уезжает за край.
         let avail_w = ctx.available_rect().width().min(screen.width());
@@ -671,10 +693,12 @@ impl PaintApp {
             .max_height(CARD_H + 8.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 26.0;
                     for (i, (name, w, h)) in presets.iter().enumerate() {
                         let selected = self.preset_sel == Some(i);
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click());
+                        let (slot, _) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::hover());
+                        let rect = slot;
+                        let resp = ui.interact(rect, ui.id().with(("preset", i)), Sense::click());
                         draw_card(ui, rect, *w, *h, name, selected, angle);
                         if resp
                             .on_hover_text(format!("{name} — {w}×{h} px"))
@@ -690,6 +714,9 @@ impl PaintApp {
             if let Some((_, w, h)) = self.canvas_presets.get(i).cloned() {
                 self.finish_new_rotation();
                 self.preset_sel = Some(i);
+                // На странице только одно синее выделение: карточка холста ИЛИ миниатюра.
+                self.recent_works.clear_selection();
+                self.recovery_strip.clear_selection();
                 self.new_size = if self.new_rotated { [h, w] } else { [w, h] };
                 self.finish_new_rotation();
             }
@@ -853,9 +880,12 @@ impl PaintApp {
 /// Карточка заготовки C3: лист в пропорциях холста и только название (без цифр).
 fn draw_card(ui: &Ui, rect: Rect, paper_w: u32, paper_h: u32, name: &str, selected: bool, angle: f32) {
     let p = ui.painter();
-    let rounding = Rounding::same(3.0);
+    // Размер карточки уже задан снаружи (120% для выбранной, 90% для остальных),
+    // поэтому внутренние отступы и подписи масштабируем вместе с ней.
+    let k = rect.height() / CARD_H;
+    let rounding = Rounding::same(3.0 * k);
     let shadow = Color32::from_black_alpha(if sai_ui::is_dark() { 45 } else { 20 });
-    p.rect_filled(rect.translate(Vec2::new(1.0, 2.0)), rounding, shadow);
+    p.rect_filled(rect.translate(Vec2::new(k, 2.0 * k)), rounding, shadow);
     let fill = if selected { sai_ui::select_bg() } else { sai_ui::gray(255) };
     p.rect_filled(rect, rounding, fill);
     p.rect_stroke(
@@ -866,27 +896,19 @@ fn draw_card(ui: &Ui, rect: Rect, paper_w: u32, paper_h: u32, name: &str, select
 
     // Лист: вписываем пропорции в верхние 3/4 карточки, снизу остаётся подпись.
     let area = Rect::from_min_size(
-        rect.min + Vec2::new(14.0, 10.0),
-        Vec2::new(rect.width() - 28.0, rect.height() - 42.0),
+        rect.min + Vec2::new(14.0 * k, 10.0 * k),
+        Vec2::new(rect.width() - 28.0 * k, rect.height() - 42.0 * k),
     );
     draw_paper(p, area, paper_w, paper_h, angle, shadow);
 
-    let name_size = if name.chars().count() > 8 { 10.0 } else { 12.0 };
+    let name_size = if name.chars().count() > 8 { 10.0 } else { 12.0 } * k;
     p.text(
-        egui::pos2(rect.center().x, rect.bottom() - 18.0),
+        egui::pos2(rect.center().x, rect.bottom() - 18.0 * k),
         Align2::CENTER_CENTER,
         name,
         FontId::proportional(name_size),
         sai_ui::ink(),
     );
-
-    if selected {
-        let c = rect.right_top() + Vec2::new(-12.0, 12.0);
-        p.circle_filled(c, 6.0, sai_ui::select_edge());
-        let stroke = Stroke::new(1.3, Color32::WHITE);
-        p.line_segment([c + Vec2::new(-3.0, 0.0), c + Vec2::new(-1.0, 2.2)], stroke);
-        p.line_segment([c + Vec2::new(-1.0, 2.2), c + Vec2::new(3.0, -2.8)], stroke);
-    }
 }
 
 /// Белый лист с поворотом вокруг центра. Угол 0 — обычный прямоугольник,

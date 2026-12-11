@@ -6042,6 +6042,7 @@ app.open_canvas_dialog(d == "resolution")
         // Стартовая страница открывается заново: миниатюры могли устареть
         // (автосохранение перезаписало копию под тем же именем).
         self.recovery_strip = Default::default();
+        self.recent_works.clear_selection();
         self.preset_sel = Some(0);
         if let Some((_, w, h)) = self.canvas_presets.first().cloned() {
             self.new_size = [w, h];
@@ -16627,7 +16628,7 @@ impl eframe::App for PaintApp {
                     // Нижняя полоса — все копии для восстановления. Она занимает место
                     // только когда копии есть; «недавние» подстраиваются над ней.
                     let recovery_h = if self.recovery.is_empty() { 0.0 } else { (full.height() * 0.25).clamp(168.0, 250.0) };
-                    let recent_bottom = full.bottom() - 78.0 - recovery_h;
+                    let recent_bottom = full.bottom() - 64.0 - recovery_h;
                     // Под окном выбора холста — недавние работы: четыре миниатюры
                     // на страницу, перетаскивание/колесо и точки внизу.
                     let top = full.top() + 350.0;
@@ -16639,14 +16640,23 @@ impl eframe::App for PaintApp {
                         );
                         let recent = self.recent.clone();
                         open_recent = self.recent_works.ui(ctx, ui, rect, &recent);
+                        if self.recent_works.clicked_any() {
+                            // Одно синее выделение на странице: миниатюра гасит карточку холста.
+                            self.preset_sel = None;
+                            self.recovery_strip.clear_selection();
+                        }
                     }
                     if !self.recovery.is_empty() {
                         let width = (full.width() * 0.78).clamp(620.0, 1180.0);
                         let rect = Rect::from_min_max(
-                            egui::pos2(full.center().x - width * 0.5, full.bottom() - 78.0 - recovery_h + 4.0),
-                            egui::pos2(full.center().x + width * 0.5, full.bottom() - 82.0),
+                            egui::pos2(full.center().x - width * 0.5, full.bottom() - 64.0 - recovery_h + 4.0),
+                            egui::pos2(full.center().x + width * 0.5, full.bottom() - 68.0),
                         );
                         recovery_action = self.recovery_strip.ui(ctx, ui, rect, &self.recovery);
+                        if self.recovery_strip.clicked_any() {
+                            self.preset_sel = None;
+                            self.recent_works.clear_selection();
+                        }
                     }
                     // Нижний вход на странице запуска: открыть готовый файл.
                     let open_rect = Rect::from_center_size(
