@@ -104,20 +104,21 @@ fn cache_dir() -> Option<PathBuf> {
     crate::settings::dir().map(|d| d.join("thumbnails"))
 }
 
-fn cache_file(path: &Path, mtime: u64, size: u64) -> Option<PathBuf> {
+fn cache_file(path: &Path, mtime: u64, size: u64, px: u32) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (path, mtime, size).hash(&mut h);
+    (path, mtime, size, px).hash(&mut h);
     cache_dir().map(|d| d.join(format!("{:016x}.png", h.finish())))
 }
 
-fn load_thumb(path: &Path, mtime: u64, size: u64) -> Option<egui::ColorImage> {
-    let cached = cache_file(path, mtime, size);
+/// Миниатюра заданного размера: стартовый экран просит крупнее, чем обозреватель файлов.
+pub(crate) fn load_thumb_px(path: &Path, mtime: u64, size: u64, px: u32) -> Option<egui::ColorImage> {
+    let cached = cache_file(path, mtime, size, px);
     let img = cached
         .as_ref()
         .and_then(|c| paint_core::io::load_png(c).ok())
         .or_else(|| {
-            let t = paint_formats::preview::thumbnail(path, THUMB)?;
+            let t = paint_formats::preview::thumbnail(path, px)?;
             if let Some(c) = &cached {
                 let _ = std::fs::create_dir_all(c.parent()?);
                 let _ = paint_core::io::save_png(c, t.0, t.1, &t.2);
@@ -125,6 +126,10 @@ fn load_thumb(path: &Path, mtime: u64, size: u64) -> Option<egui::ColorImage> {
             Some(t)
         })?;
     Some(egui::ColorImage::from_rgba_unmultiplied([img.0 as usize, img.1 as usize], &img.2))
+}
+
+fn load_thumb(path: &Path, mtime: u64, size: u64) -> Option<egui::ColorImage> {
+    load_thumb_px(path, mtime, size, THUMB)
 }
 
 impl FileViewer {

@@ -309,6 +309,7 @@ impl Shape {
 }
 use crate::mix::{Mixer, Sample};
 use crate::paper::PaperTexture;
+use crate::tip_gpu;
 use std::sync::Arc;
 use crate::pixel::{Px, ONE};
 use crate::tile::{index_of, key_of, ColorMap, Key, MaskMap, Tile, TILE};
@@ -490,6 +491,36 @@ impl Placed {
         }
     }
 
+    /// Отпечаток для видеокарты, если он чистый: картинка без текстуры/пятна и без своих
+    /// цветов. Маски формы у картинки нет, поэтому она сюда подходит.
+    fn gpu_dab(&self) -> Option<tip_gpu::TipDab> {
+        let Shape::Stamp(st, r, cos, sin, ratio) = &self.shape else { return None };
+        if st.color.is_some() {
+            return None;
+        }
+        if let Some(g) = &self.grain {
+            if g.blot.is_some() || g.tex.is_some() {
+                return None;
+            }
+        }
+        Some(tip_gpu::TipDab {
+            stamp: st.clone(),
+            x: self.p.x,
+            y: self.p.y,
+            r: *r,
+            cos: *cos,
+            sin: *sin,
+            ratio: *ratio,
+            opacity: self.opacity,
+            cap: self.cap,
+            density: 0.0,
+            x0: self.x0,
+            y0: self.y0,
+            x1: self.x1,
+            y1: self.y1,
+        })
+    }
+
     /// Накладывает отпечаток на одну плитку покрытия (создаёт её при первом попадании).
     /// Возвращает, было ли попадание.
     fn paint_tile(&self, key: Key, tile: &mut Option<Tile<u16>>, mask: Option<&Tile<u16>>) -> bool {
@@ -627,6 +658,38 @@ struct Pending {
     density: f32,
     /// Своя краска отпечатка (кисть-разброс с цветом у каждой формы), с предумножением.
     color: Option<[f64; 4]>,
+}
+
+impl Pending {
+    /// Отпечаток для видеокарты — те же условия, что и у `Placed::gpu_dab`.
+    fn gpu_dab(&self) -> Option<tip_gpu::TipDab> {
+        let Shape::Stamp(st, r, cos, sin, ratio) = &self.shape else { return None };
+        if st.color.is_some() {
+            return None;
+        }
+        if let Some(g) = &self.grain {
+            if g.blot.is_some() || g.tex.is_some() {
+                return None;
+            }
+        }
+        let reach = self.shape.outer() + 1.0;
+        Some(tip_gpu::TipDab {
+            stamp: st.clone(),
+            x: self.x,
+            y: self.y,
+            r: *r,
+            cos: *cos,
+            sin: *sin,
+            ratio: *ratio,
+            opacity: 1.0,
+            cap: ONE,
+            density: self.density,
+            x0: (self.x - reach).floor() as i32,
+            y0: (self.y - reach).floor() as i32,
+            x1: (self.x + reach).ceil() as i32,
+            y1: (self.y + reach).ceil() as i32,
+        })
+    }
 }
 
 
@@ -1284,6 +1347,26 @@ impl Stroke {
         }
         let mut jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>)> =
             per_tile.into_iter().map(|(k, list)| (k, self.mask.tiles.remove(&k), list)).collect();
+        // Отпечатки-картинки — на видеокарту; всё остальное и любой сбой — на CPU.
+        if let Some(accel) = tip_gpu::get() {
+            if let Some(gpu_dabs) = dabs.iter().map(Placed::gpu_dab).collect::<Option<Vec<_>>>() {
+                let mut gpu_jobs: Vec<tip_gpu::MaskJob> = jobs
+                    .iter()
+                    .map(|(key, tile, list)| tip_gpu::MaskJob { key: *key, tile: tile.clone(), dabs: list.clone(), hit: false })
+                    .collect();
+                if accel.mask(&gpu_dabs, &mut gpu_jobs) {
+                    for (job, (key, _, _)) in gpu_jobs.into_iter().zip(jobs) {
+                        if let Some(t) = job.tile {
+                            self.mask.tiles.insert(key, t);
+                        }
+                        if job.hit {
+                            self.touched.insert(key);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         let hard_mask = &self.hard_mask;
         let run = |job: &mut (Key, Option<Tile<u16>>, Vec<usize>)| -> bool {
             let (key, tile, list) = job;
@@ -1640,6 +1723,39 @@ fn lay_batch(
             None => t.clone(),
         })
         .collect();
+    // Чистые отпечатки-картинки со смешивающей кистью — на видеокарту. Маркер, цветной кончик
+    // и текстуры остаются на CPU: там своя формула или свои данные.
+    if marker.is_none() && !tip_colour {
+        if let Some(accel) = tip_gpu::get() {
+            if let Some(gpu_dabs) = batch.iter().map(Pending::gpu_dab).collect::<Option<Vec<_>>>() {
+                let mut gpu_jobs: Vec<tip_gpu::LayJob> = jobs
+                    .iter()
+                    .map(|(key, tile, cov, list)| tip_gpu::LayJob {
+                        key: *key,
+                        pixels: tile.clone(),
+                        cov: cov.clone(),
+                        dabs: list.clone(),
+                        hit: false,
+                    })
+                    .collect();
+                if accel.lay(&gpu_dabs, &mut gpu_jobs, paint, preserve_opacity, sel) {
+                    for (((key, _, _, _), old), job) in jobs.into_iter().zip(base_tiles).zip(gpu_jobs) {
+                        if job.hit {
+                            originals.entry(key).or_insert(old);
+                            changed.insert(key);
+                        }
+                        if let Some(t) = job.pixels {
+                            pixels.tiles.insert(key, t);
+                        }
+                        if let Some(t) = job.cov {
+                            mix_cov.tiles.insert(key, t);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
     // одна плитка: отпечатки по очереди, точки — как в `for_rows`, только в пределах плитки
     let run = |job: &mut (Key, Option<Tile<Px>>, Option<Tile<u16>>, Vec<usize>)| -> bool {
         let ((tx, ty), tile, cov_tile, list) = job;

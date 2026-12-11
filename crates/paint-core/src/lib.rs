@@ -30,6 +30,7 @@ pub mod stabilizer;
 pub mod stroke;
 pub mod style;
 pub mod tile;
+pub mod tip_gpu;
 pub mod vector;
 pub mod vectorize;
 pub mod wetedge;

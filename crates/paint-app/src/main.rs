@@ -29,6 +29,7 @@ mod gpu_composite;
 mod gpu_device;
 mod gpu_filter;
 mod gpu_wet;
+mod gpu_tip;
 mod gpu_liquify;
 mod gpu_willow;
 mod mouse_track;
@@ -43,6 +44,7 @@ mod lassofill;
 mod liquify;
 mod layer_style;
 mod layer_row_ui;
+mod new_canvas;
 
 use i18n::{tr, trf};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
@@ -1963,6 +1965,28 @@ struct PaintApp {
     view: Rect,
     show_open: bool,
     show_new: bool,
+    /// Окно нового холста открыто само при запуске: закрыть его без холста нельзя.
+    startup_new: bool,
+    /// Бумага, выбранная для нового холста (пусто — без текстуры).
+    new_paper: String,
+    /// 0…1 — идёт поворот листа в окне нового холста; 1 — покой.
+    new_rot: f32,
+    /// Углы листа до и после текущего поворота (0° или 90°).
+    new_rot_start: f32,
+    new_rot_target: f32,
+    /// Все заготовки показаны повёрнутыми на 90° (как в C3).
+    new_rotated: bool,
+    /// Размер до поворота: по нему показываются цифры, пока лист крутится.
+    new_rot_from: [u32; 2],
+    /// Верхнее меню «…» и панель «添加尺寸».
+    new_opts_open: bool,
+    new_size_open: bool,
+    /// Имя новой заготовки в панели «添加尺寸».
+    new_preset_name: String,
+    /// Выбрана карточка восстановления, а не заготовка.
+    new_recovery_sel: bool,
+    /// Размер копии восстановления (из заголовка recovery.sai2).
+    new_recovery_size: Option<[u32; 2]>,
     new_size: [u32; 2],
     /// Заготовки размеров холста (SAI 2018+): имя, ширина, высота; выбранная — по номеру.
     canvas_presets: Vec<(String, u32, u32)>,
@@ -1980,6 +2004,9 @@ struct PaintApp {
     exit_saving: bool,
     exit_waiting: Option<usize>,
     exit_ok: bool,
+    /// Выход запрошен из меню/системного Quit: красная кнопка macOS не должна
+    /// возвращать на стартовую страницу вместо настоящего выхода.
+    quit_requested: bool,
     /// Инструмент «Текст»: шрифт и размер по умолчанию, открытая правка, строка поиска шрифта.
     text_font: String,
     text_size: f32,
@@ -2084,6 +2111,8 @@ struct PaintApp {
     bg_color_edit: Option<[u8; 3]>,
     /// Недавние файлы, сверху — последний.
     recent: Vec<PathBuf>,
+    /// Полоса недавних работ на стартовом экране (миниатюры и страницы).
+    recent_works: new_canvas::RecentWorks,
     /// Системный буфер обмена и клавиша «Вставить».
     clip: clip::Clip,
     /// Где лежало последнее скопированное у нас (x, y, ширина, высота) — вставка на то же место.
@@ -2246,8 +2275,15 @@ impl PaintApp {
         let mut brushes = brush_tools();
         let mut groups = tool_groups();
         add_sai2_groups(&mut brushes, &mut groups);
+        // Запуск без файла — сразу выбор холста, как в SAI. Переменные для снимков,
+        // самопроверки и виртуального пера оставляют прежний холст по умолчанию.
+        let startup_new = path.is_none()
+            && std::env::var_os("PAINT_CANVAS").is_none()
+            && std::env::var_os("PAINT_SHOW_DIALOG").is_none()
+            && std::env::var_os("PAINT_VIRTUAL_PEN").is_none()
+            && std::env::var_os("PAINT_TEST_KIND").is_none();
         let mut app = Self {
-            doc: new_document(4960, 3508),
+            doc: if startup_new { new_document(1, 1) } else { new_document(4960, 3508) },
             file: None,
             open_path: path
                 .as_ref()
@@ -2375,13 +2411,25 @@ impl PaintApp {
             last_source: tr("мышь"),
             view: Rect::NOTHING,
             show_open: false,
-            show_new: false,
-            new_size: [4960, 3508],
+            show_new: startup_new,
+            startup_new,
+            new_paper: String::new(),
+            new_rot: 1.0,
+            new_rot_start: 0.0,
+            new_rot_target: 0.0,
+            new_rotated: false,
+            new_rot_from: [2480, 3508],
+            new_opts_open: false,
+            new_size_open: false,
+            new_preset_name: String::new(),
+            new_recovery_sel: false,
+            new_recovery_size: None,
+            new_size: [2480, 3508],
             canvas_presets: vec![
-                ("A3, 300 dpi (альбом)".into(), 4960, 3508),
-                ("A4, 300 dpi".into(), 2480, 3508),
-                ("512 × 512".into(), 512, 512),
-                ("4096 × 4096".into(), 4096, 4096),
+                ("A4".into(), 2480, 3508),
+                ("A3".into(), 4961, 3508),
+                ("1:1".into(), 3000, 3000),
+                ("4K".into(), 3840, 2160),
             ],
             preset_sel: Some(0),
             show_about: false,
@@ -2393,6 +2441,7 @@ impl PaintApp {
             exit_saving: false,
             exit_waiting: None,
             exit_ok: false,
+            quit_requested: false,
             text_font: String::new(),
             text_size: 20.0,
             straight: false,
@@ -2449,6 +2498,7 @@ impl PaintApp {
             keys_filter: String::new(),
             clip: clip::Clip::new(),
             recent: Vec::new(),
+            recent_works: new_canvas::RecentWorks::default(),
             bg_color_edit: None,
             win: WindowOpts::default(),
             tabs: vec![None],
@@ -2548,10 +2598,27 @@ impl PaintApp {
             sym_center: None,
         };
         app.load_settings();
+        if app.startup_new {
+            // Как в C3: новое окно открывается на A4, а не на последнем размере.
+            if let Some((_, w, h)) = app.canvas_presets.first().cloned() {
+                app.new_size = [w, h];
+            }
+            app.new_rot_from = app.new_size;
+            app.new_rot = 1.0;
+            app.new_rot_start = 0.0;
+            app.new_rot_target = 0.0;
+            app.new_rotated = false;
+            app.preset_sel = Some(0);
+        }
         app.recovery_found = recovery_files().filter(|(f, _)| f.exists()).map(|(f, info)| {
             let original = std::fs::read_to_string(&info).unwrap_or_default();
             (f, original.trim().to_string())
         });
+        app.new_recovery_size = app
+            .recovery_found
+            .as_ref()
+            .and_then(|(f, _)| paint_formats::sai2::read_info(f).ok())
+            .map(|i| [i.width, i.height]);
         match path {
             Some(p) => app.open(p),
             None => app.invalidate_all(),
@@ -2870,7 +2937,7 @@ app.open_canvas_dialog(d == "resolution")
             self.win.swatch_size = (v as u8).min(2);
         }
         if let Some(n) = s.f32("canvas_preset.count").map(|v| v as usize).filter(|&n| n <= 200) {
-            self.canvas_presets = (0..n)
+            let loaded: Vec<(String, u32, u32)> = (0..n)
                 .filter_map(|i| {
                     let v = s.str(&format!("canvas_preset.{i}"))?;
                     let mut it = v.rsplitn(3, '|');
@@ -2879,9 +2946,26 @@ app.open_canvas_dialog(d == "resolution")
                     Some((it.next()?.to_string(), w.clamp(1, MAX_SIDE), h.clamp(1, MAX_SIDE)))
                 })
                 .collect();
+            // Старые settings.txt хранят чужие заготовки (512×512 и т.п.). В C3 первые
+            // четыре всегда A4/A3/正方形/4K; если это не так — заменяем весь список.
+            const C3: [(&str, u32, u32); 4] =
+                [("A4", 2480, 3508), ("A3", 4961, 3508), ("正方形", 3000, 3000), ("4K", 3840, 2160)];
+            let c3_ok = loaded.len() >= 4
+                && loaded[..4]
+                    .iter()
+                    .zip(C3.iter())
+                    .all(|((n, w, h), (cn, cw, ch))| n == cn && w == cw && h == ch);
+            self.canvas_presets = if c3_ok {
+                loaded
+            } else {
+                C3.iter().map(|(n, w, h)| (n.to_string(), *w, *h)).collect()
+            };
         }
         if let (Some(w), Some(h)) = (s.f32("new_width"), s.f32("new_height")) {
             self.new_size = [(w as u32).clamp(1, MAX_SIDE), (h as u32).clamp(1, MAX_SIDE)];
+        }
+        if let Some(v) = s.str("new_paper") {
+            self.new_paper = v.to_string();
         }
         if let (Some(c), Some(r)) = (s.f32("grid_cols"), s.f32("grid_rows")) {
             self.grid_div = [c.clamp(1.0, 32.0) as u8, r.clamp(1.0, 32.0) as u8];
@@ -3148,6 +3232,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         s.set("new_width", self.new_size[0]);
         s.set("new_height", self.new_size[1]);
+        s.set("new_paper", self.new_paper.clone());
         s.set("lasso_polygon", self.lasso_polygon);
         s.set("lasso_aa", self.lasso_aa);
         s.set("gradient_circle", self.grad_opts.circle);
@@ -3957,6 +4042,7 @@ app.open_canvas_dialog(d == "resolution")
                                     .add_enabled(!self.dirty, egui::Button::new(tr("Перезапустить сейчас")))
                                     .on_disabled_hover_text(tr("Сначала сохраните холст"));
                                 if restart.clicked() && update::restart() {
+                                    self.quit_requested = true;
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                                 if ui.button(tr("Позже")).clicked() {
@@ -5639,6 +5725,8 @@ app.open_canvas_dialog(d == "resolution")
                     self.notes = notes;
                     self.remember_recent(&path);
                     self.file = Some(path);
+                    self.show_new = false;
+                    self.startup_new = false;
                     self.selected = first_raster(&self.doc.layers).unwrap_or_default();
                     self.live = None;
                     self.fit_pending = true;
@@ -5663,6 +5751,8 @@ app.open_canvas_dialog(d == "resolution")
                     self.notes = loaded.warnings;
                     self.remember_recent(&path);
                     self.file = Some(path);
+                    self.show_new = false;
+                    self.startup_new = false;
                     self.selected = first_raster(&self.doc.layers).unwrap_or_default();
                     self.live = None;
                     self.fit_pending = true;
@@ -5873,7 +5963,7 @@ app.open_canvas_dialog(d == "resolution")
         self.ruler = ruler::Ruler::default();
     }
 
-    /// Закрыть вкладку `i` (без вопросов); последняя закрытая — пустой новый холст.
+    /// Закрыть вкладку `i` (без вопросов); последняя закрытая — стартовая страница.
     fn close_tab(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
@@ -5888,10 +5978,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         self.settle();
         if self.tabs.len() == 1 {
-            self.new_canvas_in_place(self.doc.width.max(1), self.doc.height.max(1));
-            self.dirty = false;
-            self.views.truncate(1);
-            self.active_view = 0;
+            self.enter_startup_page();
             return;
         }
         self.stop_recording();
@@ -5901,6 +5988,48 @@ app.open_canvas_dialog(d == "resolution")
         self.active_tab = next;
         self.put_tab(t);
         self.drop_views_of(i);
+    }
+
+    /// Вернуться на стартовую страницу: сверху выбор нового холста, снизу «Открыть».
+    /// Вызывается, когда закрыт последний холст, и по красной кнопке окна на macOS.
+    fn enter_startup_page(&mut self) {
+        self.closing_all = false;
+        self.close_ask = None;
+        self.exit_ask = false;
+        self.exit_saving = false;
+        self.exit_waiting = None;
+        self.new_canvas_in_place(1, 1);
+        self.tabs = vec![None];
+        self.views = vec![TabView { canvas: 0, view: FloatView { zoom: 1.0, offset: Vec2::ZERO, angle: 0.0, flip: false } }];
+        self.active_tab = 0;
+        self.active_view = 0;
+        self.dirty = false;
+        self.startup_new = true;
+        self.show_new = true;
+        self.show_open = false;
+        self.file_dialog = None;
+        self.show_save_as = false;
+        self.recovery_found = recovery_files().filter(|(f, _)| f.exists()).map(|(f, info)| {
+            let original = std::fs::read_to_string(&info).unwrap_or_default();
+            (f, original.trim().to_string())
+        });
+        self.new_recovery_size = self
+            .recovery_found
+            .as_ref()
+            .and_then(|(f, _)| paint_formats::sai2::read_info(f).ok())
+            .map(|i| [i.width, i.height]);
+        self.new_recovery_sel = false;
+        self.preset_sel = Some(0);
+        if let Some((_, w, h)) = self.canvas_presets.first().cloned() {
+            self.new_size = [w, h];
+        }
+        self.new_rot = 1.0;
+        self.new_rot_start = 0.0;
+        self.new_rot_target = 0.0;
+        self.new_rotated = false;
+        self.new_rot_from = self.new_size;
+        self.new_opts_open = false;
+        self.new_size_open = false;
     }
 
     /// Закрыть вкладку, спросив, если в ней есть несохранённое.
@@ -8984,6 +9113,14 @@ app.open_canvas_dialog(d == "resolution")
         egui::menu::bar(ui, |ui| {
             ui.menu_button(menu_title(keys::hint(tr("Файл(F)"))), |ui| {
                 if ui.add(menu_icons::button("Создать холст…")).clicked() {
+                    // Берём текстуру с текущего холста: выбор в окне — это та же
+                    // «画布纹理», что и в свойствах слоя.
+                    self.new_paper = self
+                        .doc
+                        .layers
+                        .first()
+                        .and_then(|l| l.paper.as_ref())
+                        .map_or_else(String::new, |p| p.name.clone());
                     self.show_new = true;
                     ui.close_menu();
                 }
@@ -8997,6 +9134,10 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 if ui.add(menu_item("Сохранить как…", "Shift+Ctrl+S")).clicked() {
                     self.ask_save_as();
+                    ui.close_menu();
+                }
+                if ui.add(menu_item("Закрыть", "Ctrl+W")).clicked() {
+                    self.request_close_view(self.active_view);
                     ui.close_menu();
                 }
                 if ui.add(menu_item("Сохранить с номером", "")).clicked() {
@@ -9067,10 +9208,6 @@ app.open_canvas_dialog(d == "resolution")
                         self.recent.retain(|r| *r != p);
                     }
                 }
-                if ui.add(menu_item("Закрыть", "Ctrl+W")).clicked() {
-                    self.request_close_view(self.active_view);
-                    ui.close_menu();
-                }
                 ui.separator();
                 if ui.add(menu_item("Холст из буфера обмена", "Ctrl+B")).clicked() {
                     self.canvas_from_clipboard();
@@ -9078,6 +9215,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 ui.separator();
                 if ui.add(menu_icons::button("Выход")).clicked() {
+                    self.quit_requested = true;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
@@ -13771,6 +13909,39 @@ fn draw_eyedropper(painter: &egui::Painter, tip: Pos2, bounds: Rect) {
 }
 
 impl PaintApp {
+    /// Забрать копию восстановления в текущий документ. Файлы копии удаляются
+    /// только после успешной загрузки, чтобы при ошибке можно было повторить.
+    fn restore_recovery_now(&mut self) -> bool {
+        let Some((file, original)) = self.recovery_found.take() else {
+            return false;
+        };
+        match paint_formats::sai2_doc::load(&file) {
+            Ok(loaded) => {
+                self.stop_recording();
+                self.willow_drop_session();
+                self.doc = loaded.document;
+                self.file = (!original.is_empty()).then(|| PathBuf::from(&original));
+                self.dirty = true;
+                self.selected = first_raster(&self.doc.layers).unwrap_or_default();
+                self.fit_pending = true;
+                self.invalidate_all();
+                self.status = String::from(&keys::hint(tr("Работа восстановлена — сохраните её (Ctrl+S)")));
+                if let Some((f, info)) = recovery_files() {
+                    let _ = std::fs::remove_file(f);
+                    let _ = std::fs::remove_file(info);
+                }
+                self.new_recovery_size = None;
+                self.new_recovery_sel = false;
+                true
+            }
+            Err(e) => {
+                self.status = trf("Не удалось восстановить: {0}", &[&e]);
+                self.recovery_found = Some((file, original));
+                false
+            }
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.show_keys {
             let mut open = true;
@@ -13820,45 +13991,35 @@ impl PaintApp {
             }
         }
         let mut answer = None;
-        if let Some((_, original)) = &self.recovery_found {
-            egui::Window::new(tr("Восстановление работы")).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(tr("Прошлый сеанс закончился без сохранения."));
-                if !original.is_empty() {
-                    ui.label(trf("Файл: {0}", &[&original]));
-                }
-                ui.label(tr("Есть копия холста, записанная перед сбоем."));
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Восстановить")).clicked() {
-                        answer = Some(true);
+        if !self.startup_new {
+            if let Some((_, original)) = &self.recovery_found {
+                egui::Window::new(tr("Восстановление работы")).collapsible(false).resizable(false).show(ctx, |ui| {
+                    ui.label(tr("Прошлый сеанс закончился без сохранения."));
+                    if !original.is_empty() {
+                        ui.label(trf("Файл: {0}", &[&original]));
                     }
-                    if ui.button(tr("Удалить копию")).clicked() {
-                        answer = Some(false);
-                    }
+                    ui.label(tr("Есть копия холста, записанная перед сбоем."));
+                    ui.horizontal(|ui| {
+                        if ui.button(tr("Восстановить")).clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button(tr("Удалить копию")).clicked() {
+                            answer = Some(false);
+                        }
+                    });
                 });
-            });
+            }
         }
         if let Some(restore) = answer {
-            if let Some((file, original)) = self.recovery_found.take() {
-                if restore {
-                    match paint_formats::sai2_doc::load(&file) {
-                        Ok(loaded) => {
-                            self.stop_recording();
-                            self.willow_drop_session();
-                            self.doc = loaded.document;
-                            self.file = (!original.is_empty()).then(|| PathBuf::from(&original));
-                            self.dirty = true;
-                            self.selected = first_raster(&self.doc.layers).unwrap_or_default();
-                            self.fit_pending = true;
-                            self.invalidate_all();
-                            self.status = String::from(&keys::hint(tr("Работа восстановлена — сохраните её (Ctrl+S)")));
-                        }
-                        Err(e) => self.status = trf("Не удалось восстановить: {0}", &[&e]),
-                    }
-                }
-                if let Some((f, info)) = recovery_files() {
-                    let _ = std::fs::remove_file(f);
+            if restore {
+                self.restore_recovery_now();
+            } else if let Some((file, _)) = self.recovery_found.take() {
+                let _ = std::fs::remove_file(file);
+                if let Some((_, info)) = recovery_files() {
                     let _ = std::fs::remove_file(info);
                 }
+                self.new_recovery_size = None;
+                self.new_recovery_sel = false;
             }
         }
         // градиент применяется, если сменили инструмент или слой; лассо без инструмента — отменяется
@@ -14719,105 +14880,7 @@ impl PaintApp {
                 }
             }
         }
-        if self.show_new {
-            let mut open = true;
-            egui::Window::new(tr("Новый холст"))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    egui::Grid::new("newcanvas").num_columns(2).show(ui, |ui| {
-                        ui.label(tr("Ширина:"));
-                        ui.add(
-                            egui::DragValue::new(&mut self.new_size[0])
-                                .range(1..=MAX_SIDE)
-                                .suffix(" px"),
-                        );
-                        ui.end_row();
-                        ui.label(tr("Высота:"));
-                        ui.add(
-                            egui::DragValue::new(&mut self.new_size[1])
-                                .range(1..=MAX_SIDE)
-                                .suffix(" px"),
-                        );
-                        ui.end_row();
-                    });
-                    // заготовки: выбрать, добавить текущий размер, изменить, удалить, порядок
-                    if self.preset_sel.is_none() {
-                        self.preset_sel = self.canvas_presets.iter().position(|p| [p.1, p.2] == self.new_size);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(tr("Заготовка:"));
-                        let shown = self.preset_sel.and_then(|i| self.canvas_presets.get(i)).map_or(String::from(tr("(свой размер)")), |p| format!("{} — {}×{}", p.0, p.1, p.2));
-                        egui::ComboBox::from_id_salt("canvas_preset").selected_text(shown).width(220.0).show_ui(ui, |ui| {
-                            for (i, (n, w, h)) in self.canvas_presets.iter().enumerate() {
-                                if ui.selectable_label(self.preset_sel == Some(i), format!("{n} — {w}×{h}")).clicked() {
-                                    self.preset_sel = Some(i);
-                                    self.new_size = [*w, *h];
-                                }
-                            }
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        let mut changed = false;
-                        if ui.small_button("+").on_hover_text(tr("Добавить текущий размер в заготовки")).clicked() {
-                            let [w, h] = self.new_size;
-                            self.canvas_presets.push((format!("{w} × {h}"), w, h));
-                            self.preset_sel = Some(self.canvas_presets.len() - 1);
-                            changed = true;
-                        }
-                        if let Some(i) = self.preset_sel.filter(|&i| i < self.canvas_presets.len()) {
-                            if ui.small_button(tr("Изменить")).on_hover_text(tr("Поставить заготовке текущий размер")).clicked() {
-                                let [w, h] = self.new_size;
-                                self.canvas_presets[i].1 = w;
-                                self.canvas_presets[i].2 = h;
-                                changed = true;
-                            }
-                            if ui.small_button("↑").clicked() && i > 0 {
-                                self.canvas_presets.swap(i, i - 1);
-                                self.preset_sel = Some(i - 1);
-                                changed = true;
-                            }
-                            if ui.small_button("↓").clicked() && i + 1 < self.canvas_presets.len() {
-                                self.canvas_presets.swap(i, i + 1);
-                                self.preset_sel = Some(i + 1);
-                                changed = true;
-                            }
-                            if ui.small_button(tr("Удалить")).clicked() {
-                                self.canvas_presets.remove(i);
-                                self.preset_sel = None;
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            self.save_settings();
-                        }
-                    });
-                    if let Some(i) = self.preset_sel.filter(|&i| i < self.canvas_presets.len()) {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Имя заготовки:"));
-                            if ui.text_edit_singleline(&mut self.canvas_presets[i].0).lost_focus() {
-                                self.save_settings();
-                            }
-                        });
-                        let (_, w, h) = self.canvas_presets[i];
-                        if self.new_size != [w, h] {
-                            self.preset_sel = None;
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
-                            let [w, h] = self.new_size;
-                            self.new_canvas(w, h);
-                            self.show_new = false;
-                        }
-                        if ui.button(tr("Отмена")).clicked() {
-                            self.show_new = false;
-                        }
-                    });
-                });
-            self.show_new &= open;
-        }
+        self.new_canvas_window(ctx);
         if self.show_save_as {
             let mut open = true;
             egui::Window::new(tr("Сохранить как")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
@@ -15250,6 +15313,23 @@ impl PaintApp {
 
     /// Закрытие окна программы: при несохранённом — вопрос (как у SAI при выходе).
     fn check_exit(&mut self, ctx: &egui::Context) {
+        // macOS: красная кнопка последнего окна с рисунком возвращает на стартовую
+        // страницу, а не завершает программу. Выход из меню (Cmd+Q) помечен
+        // `quit_requested` и проходит обычным путём.
+        #[cfg(target_os = "macos")]
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.exit_ok
+            && !self.quit_requested
+            && !self.startup_new
+            && self.close_ask.is_none()
+        {
+            let open_tabs = self.tabs.iter().filter(|t| t.is_some()).count();
+            if open_tabs <= 1 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.request_close_tab(self.active_tab);
+                return;
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.exit_ok {
             if self.any_dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -15270,6 +15350,7 @@ impl PaintApp {
             if still {
                 // сохранение отменили — программа остаётся открытой
                 self.exit_saving = false;
+                self.quit_requested = false;
                 self.status = String::from(tr("Выход отменён: холст не сохранён"));
                 return;
             }
@@ -15331,7 +15412,10 @@ impl PaintApp {
                 self.exit_ok = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            Some(2) => self.exit_ask = false,
+            Some(2) => {
+                self.exit_ask = false;
+                self.quit_requested = false;
+            }
             _ => {}
         }
     }
@@ -15537,7 +15621,10 @@ impl PaintApp {
                 update::check(&self.update, ctx);
                 self.show_update = true;
             }
-            M::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            M::Quit => {
+                self.quit_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             M::Plugins => self.show_plugins = true,
             M::PluginsFolder => {
                 if let Some(d) = plugins::dir() {
@@ -15853,12 +15940,14 @@ impl eframe::App for PaintApp {
         if let Some(rs) = frame.wgpu_render_state() {
             gpu_filter::set_current(&rs.device, &rs.queue);
             gpu_wet::set_current(&rs.device, &rs.queue);
+            gpu_tip::set_current(&rs.device, &rs.queue);
             paint_gpu_lineart::set_current(&rs.device, &rs.queue);
         } else if gpu_filter::current().is_none() || gpu_wet::current().is_none() || paint_gpu_lineart::current().is_none() {
             // окно рисуется через glow: вычисления всё равно должны получить wgpu-устройство
             if let Some((device, queue)) = gpu_device::device() {
                 gpu_filter::set_current(&device, &queue);
                 gpu_wet::set_current(&device, &queue);
+                gpu_tip::set_current(&device, &queue);
                 paint_gpu_lineart::set_current(&device, &queue);
             }
         }
@@ -16451,14 +16540,18 @@ impl eframe::App for PaintApp {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
         // Заголовок окна — имя документа и его размер: снизу эти сведения больше не нужны.
-        let title = format!(
-            "GrazySAI {} — {}{} {}×{}",
-            env!("CARGO_PKG_VERSION"),
-            self.file_name(),
-            if self.dirty { " (*)" } else { "" },
-            self.doc.width,
-            self.doc.height
-        );
+        let title = if self.startup_new {
+            format!("GrazySAI {}", env!("CARGO_PKG_VERSION"))
+        } else {
+            format!(
+                "GrazySAI {} — {}{} {}×{}",
+                env!("CARGO_PKG_VERSION"),
+                self.file_name(),
+                if self.dirty { " (*)" } else { "" },
+                self.doc.width,
+                self.doc.height
+            )
+        };
         // только при смене: каждая команда окну просит у egui новый кадр, и заголовок в каждом
         // кадре гонял перерисовку без остановки (~130 кадров в секунду в простое)
         if self.last_title != title {
@@ -16467,6 +16560,51 @@ impl eframe::App for PaintApp {
         }
         #[cfg(not(target_os = "macos"))]
         egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui));
+        // До создания холста окно пустое: ни вкладки, ни белого листа, ни панелей.
+        // Так же выглядит запуск SAI: только меню и окно выбора холста.
+        if self.startup_new {
+            let mut open_recent = None;
+            let mut open_file = false;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |ui| {
+                    let full = ui.max_rect();
+                    // Стартовый экран без отдельной «подложки»: фон — обычная панель,
+                    // чтобы окно выбора холста не читалось как белый лист на сером.
+                    ui.painter().rect_filled(full, 0.0, sai_ui::panel());
+                    // Под окном выбора холста — недавние работы: четыре миниатюры
+                    // на страницу, перетаскивание/колесо и точки внизу.
+                    let top = full.top() + 374.0;
+                    if top < full.bottom() - 240.0 {
+                        let width = (full.width() * 0.78).clamp(620.0, 1180.0);
+                        let rect = Rect::from_min_max(
+                            egui::pos2(full.center().x - width * 0.5, top),
+                            egui::pos2(full.center().x + width * 0.5, full.bottom() - 78.0),
+                        );
+                        let recent = self.recent.clone();
+                        open_recent = self.recent_works.ui(ctx, ui, rect, &recent);
+                    }
+                    // Нижний вход на странице запуска: открыть готовый файл.
+                    let open_rect = Rect::from_center_size(
+                        egui::pos2(full.center().x, full.bottom() - 46.0),
+                        Vec2::new(190.0, 30.0),
+                    );
+                    if ui
+                        .put(open_rect, egui::Button::new(tr("打开…")).min_size(Vec2::new(190.0, 30.0)))
+                        .clicked()
+                    {
+                        open_file = true;
+                    }
+                });
+            if let Some(p) = open_recent {
+                self.open(p);
+            }
+            if open_file {
+                self.ask_open();
+            }
+            self.dialogs(ctx);
+            return;
+        }
         // Нижняя строка окна, как в SAI 2: слева — кнопки холста (отмена, выделение,
         // масштаб, поворот, сглаживание, линейка), справа — сообщение, перо, диск и память.
         let quick_row = !self.win.panels_hidden && self.win.show[4];
