@@ -1983,10 +1983,6 @@ struct PaintApp {
     new_size_open: bool,
     /// Имя новой заготовки в панели «添加尺寸».
     new_preset_name: String,
-    /// Выбрана карточка восстановления, а не заготовка.
-    new_recovery_sel: bool,
-    /// Размер копии восстановления (из заголовка recovery.sai2).
-    new_recovery_size: Option<[u32; 2]>,
     new_size: [u32; 2],
     /// Заготовки размеров холста (SAI 2018+): имя, ширина, высота; выбранная — по номеру.
     canvas_presets: Vec<(String, u32, u32)>,
@@ -2190,13 +2186,17 @@ struct PaintApp {
     show_keys: bool,
     key_capture: Option<keys::Action>,
     /// Восстановление после сбоя: когда последний раз писали копию; копия пишется сейчас;
-    /// найдена копия прошлого запуска (путь копии и исходного файла).
+    /// найденные копии прошлых запусков (файл, исходный путь, размер, метка запуска).
     recovery_at: Instant,
     recovery_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Поток, пишущий копию для восстановления (при выходе — дождаться его).
     recovery_job: Option<std::thread::JoinHandle<()>>,
     recovery_dirty: bool,
-    recovery_found: Option<(PathBuf, String)>,
+    /// Метка текущего запуска: при нормальном выходе удаляем только свои копии.
+    recovery_session: String,
+    /// Все копии для восстановления — нижняя полоса стартовой страницы.
+    recovery: Vec<new_canvas::RecoveryEntry>,
+    recovery_strip: new_canvas::RecoveryStrip,
     /// Поворот вида (радианы) и зеркало вида по горизонтали — только показ, рисунок не меняется.
     view_angle: f32,
     view_flip: bool,
@@ -2422,8 +2422,6 @@ impl PaintApp {
             new_opts_open: false,
             new_size_open: false,
             new_preset_name: String::new(),
-            new_recovery_sel: false,
-            new_recovery_size: None,
             new_size: [2480, 3508],
             canvas_presets: vec![
                 ("A4".into(), 2480, 3508),
@@ -2554,7 +2552,13 @@ impl PaintApp {
             recovery_busy: Default::default(),
             recovery_job: None,
             recovery_dirty: false,
-            recovery_found: None,
+            recovery_session: format!(
+                "{:x}{:x}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+            ),
+            recovery: Vec::new(),
+            recovery_strip: new_canvas::RecoveryStrip::default(),
             view_angle: 0.0,
             view_flip: false,
             sel_outline: Vec::new(),
@@ -2610,15 +2614,7 @@ impl PaintApp {
             app.new_rotated = false;
             app.preset_sel = Some(0);
         }
-        app.recovery_found = recovery_files().filter(|(f, _)| f.exists()).map(|(f, info)| {
-            let original = std::fs::read_to_string(&info).unwrap_or_default();
-            (f, original.trim().to_string())
-        });
-        app.new_recovery_size = app
-            .recovery_found
-            .as_ref()
-            .and_then(|(f, _)| paint_formats::sai2::read_info(f).ok())
-            .map(|i| [i.width, i.height]);
+        app.recovery = recovery_entries();
         match path {
             Some(p) => app.open(p),
             None => app.invalidate_all(),
@@ -3052,10 +3048,13 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
-    /// Раз в 3 минуты, если были правки, записать копию холста в фоне (`recovery.sai2`).
+    /// Раз в 3 минуты, если были правки, записать копии всех холстов в фоне
+    /// (`recovery/recovery-*.sai2`). Одна копия на документ: несколько работ —
+    /// несколько копий, все они видны на стартовой странице.
     fn autosave(&mut self) {
         use std::sync::atomic::Ordering;
-        if self.dirty {
+        let any_dirty = self.dirty || self.tabs.iter().flatten().any(|t| t.dirty);
+        if any_dirty {
             self.recovery_dirty = true;
         }
         // PAINT_AUTOSAVE_SECS — другой промежуток (для проверок)
@@ -3066,24 +3065,54 @@ app.open_canvas_dialog(d == "resolution")
         if self.live.is_some() || self.transform.is_some() || self.filter.is_some() || self.move_drag.is_some() {
             return;
         }
-        let Some((file, info)) = recovery_files() else { return };
+        let Some(dir) = recovery_dir() else { return };
+        let session = self.recovery_session.clone();
+        // Снимки делаем до запуска потока: документы остаются в интерфейсе.
+        let mut jobs: Vec<(PathBuf, PathBuf, String, Document)> = Vec::new();
+        let mut collect = |dirty: bool, file: Option<&PathBuf>, doc: &Document| {
+            if !dirty || doc.width.max(doc.height) <= 1 {
+                return;
+            }
+            let key = recovery_key(file.map(PathBuf::as_path), doc, &session);
+            let copy = dir.join(format!("recovery-{key}.sai2"));
+            let info = copy.with_extension("txt");
+            let original = file.map(|f| f.display().to_string()).unwrap_or_default();
+            jobs.push((copy, info, original, doc.snapshot()));
+        };
+        collect(self.dirty, self.file.as_ref(), &self.doc);
+        for t in self.tabs.iter().flatten() {
+            collect(t.dirty, t.file.as_ref(), &t.doc);
+        }
+        if jobs.is_empty() {
+            self.recovery_dirty = false;
+            return;
+        }
         if self.recovery_busy.swap(true, Ordering::SeqCst) {
             return;
         }
         self.recovery_at = Instant::now();
         self.recovery_dirty = false;
-        let doc = self.doc.snapshot();
-        let original = self.file.as_ref().map(|f| f.display().to_string()).unwrap_or_default();
         let busy = self.recovery_busy.clone();
         self.recovery_job = Some(std::thread::spawn(move || {
-            if let Some(d) = file.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            if paint_formats::sai2_write::save(&doc, &file).is_ok() {
-                let _ = std::fs::write(&info, original);
+            let _ = std::fs::create_dir_all(&dir);
+            for (copy, info, original, doc) in jobs {
+                if paint_formats::sai2_write::save(&doc, &copy).is_ok() {
+                    let _ = std::fs::write(&info, format!("{original}\nsession={session}\n"));
+                }
             }
             busy.store(false, Ordering::SeqCst);
         }));
+    }
+
+    /// Сохранённая работа больше не «несохранённая»: убираем её копию, чтобы она
+    /// не висела в нижней полосе восстановления как отдельное произведение.
+    fn drop_recovery_key(&mut self, key: &str) {
+        let Some(dir) = recovery_dir() else { return };
+        let copy = dir.join(format!("recovery-{key}.sai2"));
+        let _ = std::fs::remove_file(&copy);
+        let _ = std::fs::remove_file(copy.with_extension("txt"));
+        self.recovery_strip.forget(&copy);
+        self.recovery.retain(|e| e.file != copy);
     }
 
     /// Общие переключатели меню: одинаково для Windows и macOS, чтобы состояние
@@ -6009,16 +6038,10 @@ app.open_canvas_dialog(d == "resolution")
         self.show_open = false;
         self.file_dialog = None;
         self.show_save_as = false;
-        self.recovery_found = recovery_files().filter(|(f, _)| f.exists()).map(|(f, info)| {
-            let original = std::fs::read_to_string(&info).unwrap_or_default();
-            (f, original.trim().to_string())
-        });
-        self.new_recovery_size = self
-            .recovery_found
-            .as_ref()
-            .and_then(|(f, _)| paint_formats::sai2::read_info(f).ok())
-            .map(|i| [i.width, i.height]);
-        self.new_recovery_sel = false;
+        self.recovery = recovery_entries();
+        // Стартовая страница открывается заново: миниатюры могли устареть
+        // (автосохранение перезаписало копию под тем же именем).
+        self.recovery_strip = Default::default();
         self.preset_sel = Some(0);
         if let Some((_, w, h)) = self.canvas_presets.first().cloned() {
             self.new_size = [w, h];
@@ -6297,6 +6320,7 @@ app.open_canvas_dialog(d == "resolution")
         if self.transform.is_some() {
             self.finish_transform(true);
         }
+        let old_key = recovery_key(self.file.as_deref(), &self.doc, &self.recovery_session);
         let started = Instant::now();
         let result: Result<Vec<String>, Box<dyn std::error::Error>> =
             paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact });
@@ -6309,9 +6333,11 @@ app.open_canvas_dialog(d == "resolution")
                 self.status = msg;
                 self.remember_recent(&path);
                 self.recording_saved_as(&path);
-                self.file = Some(path);
+                self.file = Some(path.clone());
                 self.dirty = false;
                 self.had_vectors = false;
+                self.drop_recovery_key(&old_key);
+                self.drop_recovery_key(&recovery_key(Some(&path), &self.doc, &self.recovery_session));
             }
             Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
         }
@@ -13911,32 +13937,27 @@ fn draw_eyedropper(painter: &egui::Painter, tip: Pos2, bounds: Rect) {
 impl PaintApp {
     /// Забрать копию восстановления в текущий документ. Файлы копии удаляются
     /// только после успешной загрузки, чтобы при ошибке можно было повторить.
-    fn restore_recovery_now(&mut self) -> bool {
-        let Some((file, original)) = self.recovery_found.take() else {
-            return false;
-        };
-        match paint_formats::sai2_doc::load(&file) {
+    fn restore_recovery(&mut self, entry: &new_canvas::RecoveryEntry) -> bool {
+        match paint_formats::sai2_doc::load(&entry.file) {
             Ok(loaded) => {
                 self.stop_recording();
                 self.willow_drop_session();
                 self.doc = loaded.document;
-                self.file = (!original.is_empty()).then(|| PathBuf::from(&original));
+                self.file = (!entry.original.is_empty()).then(|| PathBuf::from(&entry.original));
                 self.dirty = true;
                 self.selected = first_raster(&self.doc.layers).unwrap_or_default();
                 self.fit_pending = true;
                 self.invalidate_all();
                 self.status = String::from(&keys::hint(tr("Работа восстановлена — сохраните её (Ctrl+S)")));
-                if let Some((f, info)) = recovery_files() {
-                    let _ = std::fs::remove_file(f);
-                    let _ = std::fs::remove_file(info);
-                }
-                self.new_recovery_size = None;
-                self.new_recovery_sel = false;
+                remove_recovery_entry(entry);
+                self.recovery.retain(|e| e.file != entry.file);
+                self.recovery_strip.forget(&entry.file);
+                self.show_new = false;
+                self.startup_new = false;
                 true
             }
             Err(e) => {
                 self.status = trf("Не удалось восстановить: {0}", &[&e]);
-                self.recovery_found = Some((file, original));
                 false
             }
         }
@@ -13988,38 +14009,6 @@ impl PaintApp {
             if !open {
                 self.show_keys = false;
                 self.key_capture = None;
-            }
-        }
-        let mut answer = None;
-        if !self.startup_new {
-            if let Some((_, original)) = &self.recovery_found {
-                egui::Window::new(tr("Восстановление работы")).collapsible(false).resizable(false).show(ctx, |ui| {
-                    ui.label(tr("Прошлый сеанс закончился без сохранения."));
-                    if !original.is_empty() {
-                        ui.label(trf("Файл: {0}", &[&original]));
-                    }
-                    ui.label(tr("Есть копия холста, записанная перед сбоем."));
-                    ui.horizontal(|ui| {
-                        if ui.button(tr("Восстановить")).clicked() {
-                            answer = Some(true);
-                        }
-                        if ui.button(tr("Удалить копию")).clicked() {
-                            answer = Some(false);
-                        }
-                    });
-                });
-            }
-        }
-        if let Some(restore) = answer {
-            if restore {
-                self.restore_recovery_now();
-            } else if let Some((file, _)) = self.recovery_found.take() {
-                let _ = std::fs::remove_file(file);
-                if let Some((_, info)) = recovery_files() {
-                    let _ = std::fs::remove_file(info);
-                }
-                self.new_recovery_size = None;
-                self.new_recovery_sel = false;
             }
         }
         // градиент применяется, если сменили инструмент или слой; лассо без инструмента — отменяется
@@ -15602,9 +15591,76 @@ fn first_raster(layers: &[Layer]) -> Option<Vec<usize>> {
     None
 }
 
-/// Файлы восстановления: копия холста и путь исходного файла.
-fn recovery_files() -> Option<(PathBuf, PathBuf)> {
-    settings::dir().map(|d| (d.join("recovery.sai2"), d.join("recovery.txt")))
+/// Папка копий для восстановления (внутри папки настроек).
+fn recovery_dir() -> Option<PathBuf> {
+    settings::dir().map(|d| d.join("recovery"))
+}
+
+/// Ключ копии: путь сохранённого файла либо метка запуска и слой несохранённого холста.
+/// Один документ — одна копия; разные работы не затирают друг друга.
+fn recovery_key(file: Option<&std::path::Path>, doc: &Document, session: &str) -> String {
+    if let Some(f) = file {
+        // Пути Windows нечувствительны к регистру: один файл — одна копия.
+        let path = f.to_string_lossy().to_lowercase();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in path.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("f{hash:016x}")
+    } else {
+        let layer = doc.layers.first().map_or(0, |l| l.uid);
+        format!("{session}u{layer}")
+    }
+}
+
+/// Прочитать все копии для восстановления: новые сверху; битые и заглушки 1×1 пропускаем.
+fn recovery_entries() -> Vec<new_canvas::RecoveryEntry> {
+    let Some(dir) = settings::dir() else { return Vec::new() };
+    let mut out = Vec::new();
+    // Копия прежних версий лежала прямо в папке настроек.
+    let legacy = dir.join("recovery.sai2");
+    if legacy.is_file() {
+        if let Some(e) = recovery_entry(&legacy, &dir.join("recovery.txt")) {
+            out.push(e);
+        }
+    }
+    if let Ok(list) = std::fs::read_dir(dir.join("recovery")) {
+        for item in list.flatten() {
+            let path = item.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sai2") {
+                continue;
+            }
+            if let Some(e) = recovery_entry(&path, &path.with_extension("txt")) {
+                out.push(e);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out
+}
+
+fn recovery_entry(file: &std::path::Path, info: &std::path::Path) -> Option<new_canvas::RecoveryEntry> {
+    let size = paint_formats::sai2::read_info(file).ok()?;
+    if size.width.max(size.height) <= 1 {
+        return None;
+    }
+    let text = std::fs::read_to_string(info).unwrap_or_default();
+    let mut lines = text.lines();
+    let original = lines.next().unwrap_or("").trim().to_string();
+    let mut session = String::new();
+    for line in lines {
+        if let Some(v) = line.strip_prefix("session=") {
+            session = v.trim().to_string();
+        }
+    }
+    let modified = std::fs::metadata(file).ok().and_then(|m| m.modified().ok());
+    Some(new_canvas::RecoveryEntry { file: file.to_path_buf(), original, size: [size.width, size.height], modified, session })
+}
+
+fn remove_recovery_entry(entry: &new_canvas::RecoveryEntry) {
+    let _ = std::fs::remove_file(&entry.file);
+    let _ = std::fs::remove_file(entry.file.with_extension("txt"));
 }
 
 #[cfg(target_os = "macos")]
@@ -15834,16 +15890,11 @@ impl eframe::App for PaintApp {
             let r = paint_formats::sai2_write::save(&self.doc, std::path::Path::new(&out));
             eprintln!("save: {} -> {out}", if r.is_ok() { "saved" } else { "failed" });
         }
-        // нормальный выход: копия для восстановления не нужна (если её не предлагали восстановить)
-        if self.recovery_found.is_none() {
-            if let Some((file, info)) = recovery_files() {
-                // копия пишется в фоне — дождаться потока, а не опрашивать флаг
-                if let Some(job) = self.recovery_job.take() {
-                    let _ = job.join();
-                }
-                let _ = std::fs::remove_file(file);
-                let _ = std::fs::remove_file(info);
-            }
+        // Копии, оставшиеся на диске, не трогаем: если работу закрыли с «не сохранять»,
+        // её всё ещё можно восстановить на стартовой странице. Сохранённые работы
+        // удаляют свою копию сразу в save_to.
+        if let Some(job) = self.recovery_job.take() {
+            let _ = job.join();
         }
         if let Ok(out) = std::env::var("PAINT_EXPORT_ON_EXIT") {
             let r = paint_core::io::save_png(std::path::Path::new(&out), self.doc.width, self.doc.height, &self.doc.flatten());
@@ -16565,6 +16616,7 @@ impl eframe::App for PaintApp {
         if self.startup_new {
             let mut open_recent = None;
             let mut open_file = false;
+            let mut recovery_action = new_canvas::RecoveryAction::None;
             egui::CentralPanel::default()
                 .frame(egui::Frame::none())
                 .show(ctx, |ui| {
@@ -16572,17 +16624,29 @@ impl eframe::App for PaintApp {
                     // Стартовый экран без отдельной «подложки»: фон — обычная панель,
                     // чтобы окно выбора холста не читалось как белый лист на сером.
                     ui.painter().rect_filled(full, 0.0, sai_ui::panel());
+                    // Нижняя полоса — все копии для восстановления. Она занимает место
+                    // только когда копии есть; «недавние» подстраиваются над ней.
+                    let recovery_h = if self.recovery.is_empty() { 0.0 } else { (full.height() * 0.25).clamp(168.0, 250.0) };
+                    let recent_bottom = full.bottom() - 78.0 - recovery_h;
                     // Под окном выбора холста — недавние работы: четыре миниатюры
                     // на страницу, перетаскивание/колесо и точки внизу.
-                    let top = full.top() + 374.0;
-                    if top < full.bottom() - 240.0 {
+                    let top = full.top() + 350.0;
+                    if top < recent_bottom - 200.0 {
                         let width = (full.width() * 0.78).clamp(620.0, 1180.0);
                         let rect = Rect::from_min_max(
                             egui::pos2(full.center().x - width * 0.5, top),
-                            egui::pos2(full.center().x + width * 0.5, full.bottom() - 78.0),
+                            egui::pos2(full.center().x + width * 0.5, recent_bottom),
                         );
                         let recent = self.recent.clone();
                         open_recent = self.recent_works.ui(ctx, ui, rect, &recent);
+                    }
+                    if !self.recovery.is_empty() {
+                        let width = (full.width() * 0.78).clamp(620.0, 1180.0);
+                        let rect = Rect::from_min_max(
+                            egui::pos2(full.center().x - width * 0.5, full.bottom() - 78.0 - recovery_h + 4.0),
+                            egui::pos2(full.center().x + width * 0.5, full.bottom() - 82.0),
+                        );
+                        recovery_action = self.recovery_strip.ui(ctx, ui, rect, &self.recovery);
                     }
                     // Нижний вход на странице запуска: открыть готовый файл.
                     let open_rect = Rect::from_center_size(
@@ -16596,6 +16660,21 @@ impl eframe::App for PaintApp {
                         open_file = true;
                     }
                 });
+            match recovery_action {
+                new_canvas::RecoveryAction::Restore(i) => {
+                    if let Some(e) = self.recovery.get(i).cloned() {
+                        self.restore_recovery(&e);
+                    }
+                }
+                new_canvas::RecoveryAction::Delete(i) => {
+                    if let Some(e) = self.recovery.get(i).cloned() {
+                        remove_recovery_entry(&e);
+                        self.recovery_strip.forget(&e.file);
+                        self.recovery.remove(i);
+                    }
+                }
+                new_canvas::RecoveryAction::None => {}
+            }
             if let Some(p) = open_recent {
                 self.open(p);
             }

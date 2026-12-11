@@ -1605,3 +1605,5 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paisagem)
 Тон = Tom
 Насыщенность = Saturação
 Яркость = Brilho
+Копии для восстановления = Cópias de recuperação
+Несохранённая работа = Trabalho não salvo

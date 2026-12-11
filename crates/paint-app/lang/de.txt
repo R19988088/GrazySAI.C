@@ -1605,3 +1605,5 @@ A3, 300 dpi (альбом) = A3, 300 dpi (Querformat)
 Тон = Farbton
 Насыщенность = Sättigung
 Яркость = Helligkeit
+Копии для восстановления = Wiederherstellungskopien
+Несохранённая работа = Nicht gespeicherte Arbeit

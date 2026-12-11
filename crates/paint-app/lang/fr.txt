@@ -1605,3 +1605,5 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paysage)
 Тон = Teinte
 Насыщенность = Saturation
 Яркость = Luminosité
+Копии для восстановления = Copies de récupération
+Несохранённая работа = Travail non enregistré

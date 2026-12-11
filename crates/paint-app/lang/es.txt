@@ -1605,3 +1605,5 @@ A3, 300 dpi (альбом) = A3, 300 dpi (horizontal)
 Тон = Tono
 Насыщенность = Saturación
 Яркость = Brillo
+Копии для восстановления = Copias de recuperación
+Несохранённая работа = Trabajo sin guardar
