@@ -159,7 +159,6 @@ fn lay_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
     var s = 32768u;
     if (!all) { s = sel[wg.x * 4096u + p]; }
     if (s == 0u) { return; }
-    var prev = f32(cov[idx]) / 32768.0;
     var any = false;
     for (var n = 0u; n < job.j.w; n = n + 1u) {
         let d = dabs[job.j.z + n];
@@ -169,20 +168,9 @@ fn lay_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
         var c = coverage(d, gx, gy);
         if (c <= 0.0) { continue; }
         c = c * f32(s) / 32768.0;
-        let den = clamp(d.b.w, 0.0, 1.0);
-        let ceiling = max(den, prev);
-        var a = 0.0;
-        var keep = false;
-        if (prev + 1e-6 < ceiling) {
-            let nx = clamp(prev + (ceiling - prev) * c, 0.0, 1.0);
-            let q = u32(nx * 32768.0 + 0.5);
-            cov[idx] = q;
-            a = nx - prev;
-            prev = f32(q) / 32768.0;
-        } else {
-            a = c * den;
-            keep = true;
-        }
+        // Непрозрачность отпечатка уже решена по шагу и диаметру (как у круглой кисти):
+        // каждый отпечаток добавляет свою долю, а не прыгает сразу к потолку плотности.
+        let a = c * clamp(d.b.z, 0.0, 1.0);
         if (a <= 0.0) { continue; }
         any = true;
         let o = idx * 2u;
@@ -192,7 +180,7 @@ fn lay_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
             f32(lo & 65535u), f32(lo >> 16u),
             f32(hi & 65535u), f32(hi >> 16u)) / 32768.0;
         var out = px + (par.paint - px) * a;
-        if (par.flags.x != 0u || keep) {
+        if (par.flags.x != 0u) {
             let olda = px.a;
             var scale = 0.0;
             if (out.a > 1e-9) { scale = olda / out.a; }
@@ -930,8 +918,9 @@ mod tests {
         out
     }
 
-    /// Видеокарта и процессор дают одинаковый мазок отпечатком-картинкой, с потолком
-    /// плотности (`mix_cov`) и без него. Разница — только в младших битах округления.
+    /// Видеокарта и процессор дают одинаковый мазок отпечатком-картинкой — и в смешивающем
+    /// пути, где каждый отпечаток несёт свою непрозрачность, решённую по шагу и диаметру.
+    /// Разница — только в младших битах округления.
     #[test]
     fn tip_matches_cpu() {
         let Some((d, q)) = device() else { return };
