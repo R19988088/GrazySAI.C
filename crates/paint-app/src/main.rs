@@ -17907,7 +17907,10 @@ fn imported_brush(b: &paint_formats::brush_tip::ImportedBrush, from: &str, set: 
 fn size_grid(ui: &mut egui::Ui, current: f32, numbers: bool, top: bool) -> Option<f32> {
     let rows = (SIZES.len() + 4) / 5;
     let cell_h = if numbers { 24.0 } else { 40.0 };
-    let visible_rows = if top { if numbers { 4 } else { 3 } } else { rows };
+    // сетка всегда в три ряда (в числовом виде — четыре) и прокручивается:
+    // раньше нижняя сетка растягивалась на все размеры и уезжала под панель,
+    // рисуясь поверх холста
+    let visible_rows = if numbers { 4 } else { 3 };
     // Явная внешняя рамка: 2 px воздуха внутри и замкнутый контур со всех четырёх сторон.
     let outer_h = cell_h * visible_rows as f32 + 4.0;
     let (outer, _) = ui.allocate_exact_size(
@@ -17971,18 +17974,14 @@ fn size_grid(ui: &mut egui::Ui, current: f32, numbers: bool, top: bool) -> Optio
             }
         };
 
-        if top {
-            egui::ScrollArea::vertical()
-                // у верхней и нижней сетки свой сдвиг: иначе при переносе наверх
-                // сохранялся старый scroll offset и первый ряд прятался под рамкой
-                .id_salt(if top { "size_grid_top" } else { "size_grid" })
-                .auto_shrink([false, false])
-                .min_scrolled_height(inner.height())
-                .max_height(inner.height())
-                .show(ui, |ui| draw_cells(ui, &mut pick));
-        } else {
-            draw_cells(ui, &mut pick);
-        }
+        egui::ScrollArea::vertical()
+            // у верхней и нижней сетки свой сдвиг: иначе при переносе наверх
+            // сохранялся старый scroll offset и первый ряд прятался под рамкой
+            .id_salt(if top { "size_grid_top" } else { "size_grid" })
+            .auto_shrink([false, false])
+            .min_scrolled_height(inner.height())
+            .max_height(inner.height())
+            .show(ui, |ui| draw_cells(ui, &mut pick));
     });
     // Контур рисуем поверх содержимого, иначе ScrollArea перекрывает нижнюю грань.
     ui.painter().rect_stroke(outer, 0.0, egui::Stroke::new(1.0_f32, sai_ui::border()));
