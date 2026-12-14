@@ -17907,10 +17907,7 @@ fn imported_brush(b: &paint_formats::brush_tip::ImportedBrush, from: &str, set: 
 fn size_grid(ui: &mut egui::Ui, current: f32, numbers: bool, top: bool) -> Option<f32> {
     let rows = (SIZES.len() + 4) / 5;
     let cell_h = if numbers { 24.0 } else { 40.0 };
-    // сетка всегда в три ряда (в числовом виде — четыре) и прокручивается:
-    // раньше нижняя сетка растягивалась на все размеры и уезжала под панель,
-    // рисуясь поверх холста
-    let visible_rows = if numbers { 4 } else { 3 };
+    let visible_rows = if top { if numbers { 4 } else { 3 } } else { rows };
     // Явная внешняя рамка: 2 px воздуха внутри и замкнутый контур со всех четырёх сторон.
     let outer_h = cell_h * visible_rows as f32 + 4.0;
     let (outer, _) = ui.allocate_exact_size(
