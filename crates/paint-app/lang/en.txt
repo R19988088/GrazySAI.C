@@ -1608,3 +1608,24 @@ A3, 300 dpi (альбом) = A3, 300 dpi (landscape)
 Яркость = Brightness
 Копии для восстановления = Recovery copies
 Несохранённая работа = Unsaved work
+
+# Пресеты инструментов
+Пресеты = Presets
+Пресет сохранён: {0} = Preset saved: {0}
+Пресет обновлён: {0} = Preset updated: {0}
+Пресет переименован = Preset renamed
+Пресет импортирован: {0} = Preset imported: {0}
+Новый пресет = New preset
+Обновить пресет = Update preset
+Импорт пресета… = Import preset…
+Поделиться пресетом… = Share preset…
+Имя пресета: = Preset name:
+Встроенный пресет нельзя переименовать = A built-in preset cannot be renamed
+Щелчок — применить пресет; двойной щелчок по имени — переименовать = Click to apply the preset; double-click the name to rename
+Нет своих пресетов — создайте или импортируйте = No custom presets yet — create or import one
+Окно выбора файла недоступно = The system file dialog is unavailable
+Пресеты GrazySAI = GrazySAI presets
+# Preset card views
+Вид «Наконечник»: образцы мазков = Nib view: brush stroke samples
+Вид «Форма»: имена и значки инструментов = Tile view: names and tool icons
+Сохранить как новый пресет… = Save as a new preset…

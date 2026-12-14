@@ -1607,3 +1607,24 @@ A3, 300 dpi (альбом) = A3, 300 dpi (Querformat)
 Яркость = Helligkeit
 Копии для восстановления = Wiederherstellungskopien
 Несохранённая работа = Nicht gespeicherte Arbeit
+
+# Presets der Werkzeuge
+Пресеты = Presets
+Пресет сохранён: {0} = Preset gespeichert: {0}
+Пресет обновлён: {0} = Preset aktualisiert: {0}
+Пресет переименован = Preset umbenannt
+Пресет импортирован: {0} = Preset importiert: {0}
+Новый пресет = Neues Preset
+Обновить пресет = Preset aktualisieren
+Импорт пресета… = Preset importieren…
+Поделиться пресетом… = Preset teilen…
+Имя пресета: = Preset-Name:
+Встроенный пресет нельзя переименовать = Ein eingebautes Preset kann nicht umbenannt werden
+Щелчок — применить пресет; двойной щелчок по имени — переименовать = Klicken zum Anwenden; Doppelklick auf den Namen zum Umbenennen
+Нет своих пресетов — создайте или импортируйте = Noch keine eigenen Presets — erstellen oder importieren
+Окно выбора файла недоступно = Der Systemdateidialog ist nicht verfügbar
+Пресеты GrazySAI = GrazySAI-Presets
+# Ansichten der Preset-Karten
+Вид «Наконечник»: образцы мазков = Ansicht „Nadel“: Pinselstrichproben
+Вид «Форма»: имена и значки инструментов = Ansicht „Form“: Namen und Werkzeugsymbole
+Сохранить как новый пресет… = Als neues Preset speichern…

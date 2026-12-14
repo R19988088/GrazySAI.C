@@ -870,6 +870,10 @@ impl PaintApp {
         self.new_rot = 1.0;
         self.new_rot_from = self.new_size;
         self.show_new = false;
+        // со стартовой страницы панель пресетов появляется вместе с первым холстом
+        if self.startup_new {
+            self.presets_ui.open = true;
+        }
         self.startup_new = false;
         self.fit_pending = true;
         self.dirty = false;

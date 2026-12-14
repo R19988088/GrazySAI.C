@@ -16,6 +16,10 @@ pub fn is_dark() -> bool {
     DARK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Ширина левой панели кистей (в точках). Панель пресетов берёт ту же ширину,
+/// чтобы клетки сетки пресетов были ровно такими же, как у кистей.
+pub const TOOLS_PANEL_W: f32 = 236.0;
+
 /// Серый интерфейса в текущей теме: в светлой — как есть, в тёмной — зеркально в тёмный
 /// диапазон (белое поле 32, панель 43, рамка 102, текст 206), разница оттенков сохраняется.
 pub fn gray(g: u8) -> Color32 {
@@ -1087,7 +1091,33 @@ fn icon_button_impl(
         dim()
     };
     draw(p, rect.shrink(2.0), color);
-    response.on_hover_text(tip)
+    if tip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tip)
+    }
+}
+
+/// Ячейка сетки инструментов: имя сверху слева, необязательная вторая строка под ним,
+/// значок вида снизу справа. Одна и та же отрисовка у сетки кистей и у панели пресетов,
+/// чтобы вид карточек не расходился с основным интерфейсом.
+pub fn tool_cell(
+    ui: &mut Ui,
+    size: Vec2,
+    selected: bool,
+    enabled: bool,
+    tip: &str,
+    title: &str,
+    extra: &str,
+    icon: &str,
+) -> Response {
+    icon_button(ui, size, selected, enabled, tip, |p, r, c| {
+        fit_text(p, r.left_top(), egui::Align2::LEFT_TOP, title, r.width(), 10.0, c);
+        if !extra.is_empty() {
+            fit_text(p, r.left_top() + Vec2::new(0.0, 11.0), egui::Align2::LEFT_TOP, extra, r.width() - 16.0, 9.0, c);
+        }
+        glyph_or_bmp(p, Rect::from_min_size(r.right_bottom() - Vec2::splat(16.0), Vec2::splat(16.0)), c, icon);
+    })
 }
 
 /// Вкладка группы инструментов: прямоугольная плашка во всю ширину сетки,
@@ -2048,11 +2078,42 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
                 p.add(Shape::line(pts, s));
             }
         }
+        "preset_import" => {
+            // лоток и стрелка вниз: взять чужой пресет
+            p.add(Shape::line(
+                vec![ctr + Vec2::new(-k * 0.9, k * 0.05), ctr + Vec2::new(-k * 0.9, k * 0.8), ctr + Vec2::new(k * 0.9, k * 0.8), ctr + Vec2::new(k * 0.9, k * 0.05)],
+                s,
+            ));
+            p.line_segment([ctr + Vec2::new(0.0, -k * 0.95), ctr + Vec2::new(0.0, k * 0.28)], s);
+            p.add(Shape::convex_polygon(
+                vec![ctr + Vec2::new(0.0, k * 0.5), ctr + Vec2::new(-k * 0.34, k * 0.1), ctr + Vec2::new(k * 0.34, k * 0.1)],
+                c,
+                Stroke::NONE,
+            ));
+        }
         "export" => {
             // стрелка из коробки
             p.add(Shape::line(vec![ctr + Vec2::new(-k * 0.3, -k * 0.6), ctr + Vec2::new(-k * 0.9, -k * 0.6), ctr + Vec2::new(-k * 0.9, k * 0.9), ctr + Vec2::new(k * 0.6, k * 0.9), ctr + Vec2::new(k * 0.6, k * 0.3)], s));
             p.line_segment([ctr + Vec2::new(-k * 0.3, k * 0.3), ctr + Vec2::new(k * 0.9, -k * 0.9)], s);
             p.add(Shape::line(vec![ctr + Vec2::new(k * 0.2, -k * 0.9), ctr + Vec2::new(k * 0.9, -k * 0.9), ctr + Vec2::new(k * 0.9, -k * 0.2)], s));
+        }
+        "preset_tip" => {
+            // наконечник пера: контур, прорезь и точка — вид «образцы мазков»
+            let a = ctr + Vec2::new(-k * 0.55, -k * 0.9);
+            let b = ctr + Vec2::new(k * 0.55, -k * 0.9);
+            let tip = ctr + Vec2::new(0.0, k * 0.95);
+            p.add(Shape::line(vec![a, b, tip, a], s));
+            p.line_segment([ctr + Vec2::new(0.0, -k * 0.5), ctr + Vec2::new(0.0, k * 0.42)], s);
+            p.circle_filled(ctr + Vec2::new(0.0, -k * 0.64), k * 0.14, c);
+        }
+        "preset_tiles" => {
+            // четыре плитки — вид «имена и значки»
+            let d = k * 0.48;
+            let sz = k * 0.68;
+            for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let q = Rect::from_center_size(ctr + Vec2::new(dx * d, dy * d), Vec2::splat(sz));
+                p.rect_stroke(q, 0.0, Stroke::new(1.0_f32, c));
+            }
         }
         "sel_replace" | "sel_add" | "sel_sub" | "sel_int" => {
             // два квадрата: что остаётся выделенным — закрашено

@@ -1607,3 +1607,24 @@ A3, 300 dpi (альбом) = A3, 300 dpi (horizontal)
 Яркость = Brillo
 Копии для восстановления = Copias de recuperación
 Несохранённая работа = Trabajo sin guardar
+
+# Ajustes de herramientas
+Пресеты = Ajustes
+Пресет сохранён: {0} = Ajuste guardado: {0}
+Пресет обновлён: {0} = Ajuste actualizado: {0}
+Пресет переименован = Ajuste renombrado
+Пресет импортирован: {0} = Ajuste importado: {0}
+Новый пресет = Nuevo ajuste
+Обновить пресет = Actualizar ajuste
+Импорт пресета… = Importar ajuste…
+Поделиться пресетом… = Compartir ajuste…
+Имя пресета: = Nombre del ajuste:
+Встроенный пресет нельзя переименовать = Un ajuste integrado no se puede renombrar
+Щелчок — применить пресет; двойной щелчок по имени — переименовать = Clic para aplicar; doble clic en el nombre para renombrar
+Нет своих пресетов — создайте или импортируйте = Aún no hay ajustes propios: crea o importa uno
+Окно выбора файла недоступно = El diálogo de archivos del sistema no está disponible
+Пресеты GrazySAI = Ajustes de GrazySAI
+# Vistas de las tarjetas de ajustes
+Вид «Наконечник»: образцы мазков = Vista «Plumín»: muestras de trazo
+Вид «Форма»: имена и значки инструментов = Vista «Forma»: nombres e iconos de herramientas
+Сохранить как новый пресет… = Guardar como ajuste nuevo…

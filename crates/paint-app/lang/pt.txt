@@ -1607,3 +1607,24 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paisagem)
 Яркость = Brilho
 Копии для восстановления = Cópias de recuperação
 Несохранённая работа = Trabalho não salvo
+
+# Predefinições de ferramentas
+Пресеты = Predefinições
+Пресет сохранён: {0} = Predefinição salva: {0}
+Пресет обновлён: {0} = Predefinição atualizada: {0}
+Пресет переименован = Predefinição renomeada
+Пресет импортирован: {0} = Predefinição importada: {0}
+Новый пресет = Nova predefinição
+Обновить пресет = Atualizar predefinição
+Импорт пресета… = Importar predefinição…
+Поделиться пресетом… = Compartilhar predefinição…
+Имя пресета: = Nome da predefinição:
+Встроенный пресет нельзя переименовать = Uma predefinição integrada não pode ser renomeada
+Щелчок — применить пресет; двойной щелчок по имени — переименовать = Clique para aplicar; clique duplo no nome para renomear
+Нет своих пресетов — создайте или импортируйте = Nenhuma predefinição própria — crie ou importe uma
+Окно выбора файла недоступно = A janela de arquivos do sistema não está disponível
+Пресеты GrazySAI = Predefinições do GrazySAI
+# Vistas dos cartões de predefinição
+Вид «Наконечник»: образцы мазков = Vista «Ponta»: amostras de traço
+Вид «Форма»: имена и значки инструментов = Vista «Forma»: nomes e ícones de ferramentas
+Сохранить как новый пресет… = Salvar como nova predefinição…

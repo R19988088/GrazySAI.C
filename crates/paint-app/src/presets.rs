@@ -1,0 +1,341 @@
+//! Пресеты инструментов: имя, вид, настройки кисти и образец мазка.
+//!
+//! Свои пресеты лежат отдельно от встроенных — каждый файл `<id>.gspreset` в своей папке
+//! `presets`: в Windows рядом с программой (в переносном пакете — папка рядом с exe), в
+//! macOS и Linux — в папке настроек (`~/.config/GrazySAI/presets`). Файл — обычный zip из
+//! двух частей: `preset.json` (чистый текст: имя, вид, настройки) и `preview.png` (образец
+//! мазка). Картинки внутри JSON нет — её всегда отдельный файл, поэтому пресет можно
+//! переслать одним архивом и прочитать его без программы.
+//!
+//! Встроенные пресеты — виды инструментов по умолчанию; они не файлы и не меняются.
+
+use paint_brush::{Brush, Kv, ToolKind};
+use std::path::{Path, PathBuf};
+
+/// Расширение файла пресета (zip: `preset.json` + `preview.png`).
+pub const EXT: &str = "gspreset";
+const FILE_JSON: &str = "preset.json";
+const FILE_PNG: &str = "preview.png";
+const FORMAT: &str = "grazysai-preset";
+const VERSION: u32 = 1;
+/// Размер образца мазка в файле.
+pub const PREVIEW: (u32, u32) = (256, 64);
+
+/// Один пресет: свой (файл) или встроенный.
+#[derive(Clone)]
+pub struct Preset {
+    pub id: String,
+    /// Имя своего пресета; у встроенного пустое — имя берётся из вида на языке интерфейса.
+    pub name: String,
+    pub brush: Brush,
+    pub builtin: bool,
+    /// Файл своего пресета (у встроенного — `None`).
+    pub file: Option<PathBuf>,
+}
+
+impl Preset {
+    /// Имя для показа: своё или вид инструмента на языке интерфейса.
+    pub fn title(&self) -> String {
+        if self.builtin {
+            crate::i18n::tr(self.brush.kind.label()).to_string()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// Папка своих пресетов.
+pub fn dir() -> PathBuf {
+    // Windows и переносной пакет: папка `presets` рядом с программой
+    if cfg!(windows) {
+        if let Some(base) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            let d = base.join("presets");
+            if std::fs::create_dir_all(&d).is_ok() {
+                return d;
+            }
+        }
+    }
+    // macOS и Linux: своя папка данных программы
+    let base = crate::settings::dir().unwrap_or_else(|| std::env::temp_dir().join("GrazySAI"));
+    let d = base.join("presets");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Свои пресеты в папке; порядок — по именам файлов (новые в конце).
+pub struct Store {
+    pub dir: PathBuf,
+    pub items: Vec<Preset>,
+}
+
+impl Store {
+    pub fn open() -> Self {
+        Self::at(dir())
+    }
+
+    pub fn at(dir: PathBuf) -> Self {
+        let mut s = Self { dir, items: Vec::new() };
+        s.reload();
+        s
+    }
+
+    /// Прочитать папку заново (после записи, импорта или правки в проводнике).
+    pub fn reload(&mut self) {
+        self.items.clear();
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXT)))
+            .collect();
+        files.sort();
+        for f in files {
+            let Some(id) = f.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).map(str::to_string) else { continue };
+            let Some((name, brush)) = read_file(&f) else { continue };
+            self.items.push(Preset { id, name, brush, builtin: false, file: Some(f) });
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Preset> {
+        self.items.iter().find(|p| p.id == id)
+    }
+
+    fn fresh_id(&self) -> String {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+        let mut n = 0u32;
+        loop {
+            let id = format!("p{t:x}{n}");
+            if !self.items.iter().any(|p| p.id == id) && !self.dir.join(format!("{id}.{EXT}")).exists() {
+                return id;
+            }
+            n += 1;
+        }
+    }
+
+    /// Новый пресет из настроек кисти; возвращает его id.
+    pub fn create(&mut self, name: &str, b: &Brush) -> Result<String, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let id = self.fresh_id();
+        let path = self.dir.join(format!("{id}.{EXT}"));
+        let mut brush = b.clone();
+        brush.custom = Some(name.to_string());
+        save_at(&path, name, &brush)?;
+        self.reload();
+        Ok(id)
+    }
+
+    /// Записать текущие настройки в свой пресет (имя и файл — прежние).
+    pub fn update(&mut self, id: &str, b: &Brush) -> Result<String, String> {
+        let p = self.get(id).cloned().ok_or("no preset")?;
+        let path = p.file.clone().ok_or("builtin preset")?;
+        let mut brush = b.clone();
+        brush.custom = Some(p.name.clone());
+        save_at(&path, &p.name, &brush)?;
+        self.reload();
+        Ok(p.name)
+    }
+
+    /// Переименовать свой пресет (файл остаётся на месте).
+    pub fn rename(&mut self, id: &str, name: &str) -> Result<(), String> {
+        let p = self.get(id).cloned().ok_or("no preset")?;
+        let path = p.file.clone().ok_or("builtin preset")?;
+        let mut files = paint_formats::pack::read(&path).map_err(|e| e.to_string())?;
+        let at = files.iter().position(|(n, _)| n.eq_ignore_ascii_case(FILE_JSON)).ok_or("no json")?;
+        let mut v: serde_json::Value = serde_json::from_slice(&files[at].1).map_err(|e| e.to_string())?;
+        v["name"] = serde_json::Value::String(name.to_string());
+        files[at].1 = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+        paint_formats::pack::write(&path, &files).map_err(|e| e.to_string())?;
+        self.reload();
+        Ok(())
+    }
+
+    /// Добавить чужой файл пресета к себе (копией); возвращает id нового пресета.
+    pub fn import(&mut self, path: &Path) -> Result<String, String> {
+        read_file(path).ok_or("bad preset")?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let id = self.fresh_id();
+        let dest = self.dir.join(format!("{id}.{EXT}"));
+        std::fs::copy(path, &dest).map_err(|e| e.to_string())?;
+        self.reload();
+        Ok(id)
+    }
+
+    /// Сохранить пресет отдельным файлом для пересылки (встроенный тоже можно).
+    pub fn export(&self, p: &Preset, dest: &Path) -> Result<(), String> {
+        if let Some(f) = &p.file {
+            if let Some(d) = dest.parent() {
+                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(f, dest).map_err(|e| e.to_string())?;
+            Ok(())
+        } else {
+            save_at(dest, &p.title(), &p.brush)
+        }
+    }
+
+    /// Образец мазка для показа: RGBA и размер.
+    pub fn preview(&self, p: &Preset) -> Option<(u32, u32, Vec<u8>)> {
+        match &p.file {
+            Some(f) => {
+                let files = paint_formats::pack::read(f).ok()?;
+                let (_, png) = files.iter().find(|(n, _)| n.eq_ignore_ascii_case(FILE_PNG))?;
+                paint_core::io::decode_png(png).ok()
+            }
+            None => Some((PREVIEW.0, PREVIEW.1, p.brush.preview_layer_rgba(PREVIEW.0, PREVIEW.1))),
+        }
+    }
+}
+
+/// Встроенные пресеты — инструменты по умолчанию (как первый ряд сетки SAI).
+pub fn builtin() -> Vec<Preset> {
+    use ToolKind::*;
+    [Pencil, AirBrush, Brush, Water, Marker, Eraser, SelPen, SelErs, Gradient, Liquify, Willow]
+        .into_iter()
+        .map(|k| Preset { id: format!("b:{}", k.key()), name: String::new(), brush: k.new_brush(), builtin: true, file: None })
+        .collect()
+}
+
+/// Настройки кисти — в JSON: `params` — те же ключи, что у файла кисти, числа числами.
+fn to_json(name: &str, b: &Brush) -> serde_json::Value {
+    let mut kv = Kv::default();
+    paint_brush::write(b, &mut kv, "");
+    let mut params = serde_json::Map::new();
+    for line in kv.to_text().lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        let value = match v.parse::<f64>() {
+            Ok(n) if n.is_finite() => serde_json::Number::from_f64(n).map_or_else(|| serde_json::Value::String(v.to_string()), serde_json::Value::Number),
+            _ => serde_json::Value::String(v.to_string()),
+        };
+        params.insert(k.trim().to_string(), value);
+    }
+    serde_json::json!({ "format": FORMAT, "version": VERSION, "name": name, "tool": b.kind.key(), "params": params })
+}
+
+fn from_json(v: &serde_json::Value) -> Option<(String, Brush)> {
+    let kind = v.get("tool").and_then(|t| t.as_str()).and_then(ToolKind::from_key).unwrap_or(ToolKind::Pencil);
+    let mut b = kind.new_brush();
+    let mut kv = Kv::default();
+    if let Some(map) = v.get("params").and_then(|p| p.as_object()) {
+        for (k, val) in map {
+            let text = match val {
+                serde_json::Value::String(s) => {
+                    // «NaN» и «inf» из чужого файла не должны попасть в настройки кисти
+                    if s.parse::<f64>().is_ok_and(|n| !n.is_finite()) {
+                        continue;
+                    }
+                    s.clone()
+                }
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(on) => if *on { "1".to_string() } else { "0".to_string() },
+                _ => continue,
+            };
+            kv.set(k, text);
+        }
+    }
+    paint_brush::read(&mut b, &kv, "");
+    let name: String = v.get("name").and_then(|n| n.as_str()).unwrap_or("").trim().chars().take(64).collect();
+    let name = if name.is_empty() { b.kind.label().to_string() } else { name };
+    b.custom = Some(name.clone());
+    Some((name, b))
+}
+
+fn read_file(path: &Path) -> Option<(String, Brush)> {
+    let files = paint_formats::pack::read(path).ok()?;
+    let (_, json) = files.iter().find(|(n, _)| n.eq_ignore_ascii_case(FILE_JSON))?;
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    from_json(&v)
+}
+
+/// Записать пресет: `preset.json` чистым текстом и `preview.png` отдельным файлом.
+pub fn save_at(path: &Path, name: &str, b: &Brush) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(&to_json(name, b)).map_err(|e| e.to_string())?;
+    let (w, h) = PREVIEW;
+    let png = paint_core::io::encode_png(w, h, &b.preview_layer_rgba(w, h)).map_err(|e| e.to_string())?;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    paint_formats::pack::write(path, &[(FILE_JSON.to_string(), json), (FILE_PNG.to_string(), png)]).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gs-presets-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn create_reload_rename_update_export_import() {
+        let dir = temp("round");
+        let mut store = Store::at(dir.clone());
+        let mut b = ToolKind::Brush.new_brush();
+        b.params.size = 37.5;
+        b.grain.tip_angle = 12.0;
+        let id = store.create("Проба", &b).unwrap();
+        assert!(dir.join(format!("{id}.{EXT}")).exists());
+
+        let back = Store::at(dir.clone());
+        assert_eq!(back.items.len(), 1);
+        assert_eq!(back.items[0].name, "Проба");
+        assert_eq!(back.items[0].brush.params.size, 37.5);
+        assert_eq!(back.items[0].brush.grain.tip_angle, 12.0);
+        assert_eq!(back.items[0].brush.custom.as_deref(), Some("Проба"));
+
+        let mut again = Store::at(dir.clone());
+        again.rename(&id, "Новое имя").unwrap();
+        assert_eq!(Store::at(dir.clone()).items[0].name, "Новое имя");
+
+        let mut b2 = b.clone();
+        b2.params.size = 88.0;
+        again.update(&id, &b2).unwrap();
+        assert_eq!(Store::at(dir.clone()).items[0].brush.params.size, 88.0);
+
+        let out = temp("export").join("share.gspreset");
+        again.export(&again.items[0].clone(), &out).unwrap();
+        assert!(out.exists());
+
+        let mut other = Store::at(temp("import"));
+        let new_id = other.import(&out).unwrap();
+        assert_eq!(other.items.len(), 1);
+        assert_eq!(other.get(&new_id).unwrap().name, "Новое имя");
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(other.dir).ok();
+        std::fs::remove_dir_all(out.parent().unwrap()).ok();
+    }
+
+    /// В архиве ровно две части, JSON — текст без картинки.
+    #[test]
+    fn file_is_json_and_png_only() {
+        let dir = temp("files");
+        let mut store = Store::at(dir.clone());
+        let mut b = ToolKind::Water.new_brush();
+        b.params.size = 50.0;
+        let id = store.create("Проверка", &b).unwrap();
+        let files = paint_formats::pack::read(&dir.join(format!("{id}.{EXT}"))).unwrap();
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec![FILE_JSON, FILE_PNG]);
+        let json = String::from_utf8(files[0].1.clone()).unwrap();
+        assert!(json.contains("\"format\": \"grazysai-preset\""));
+        assert!(json.contains("\"tool\": \"water\""));
+        assert!(!json.contains("base64") && !json.contains("data:image"));
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["params"]["size"], serde_json::json!(50.0));
+        assert_eq!(files[1].1[..8], [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn builtin_list_is_distinct() {
+        let all = builtin();
+        assert_eq!(all.len(), 11);
+        let mut ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), all.len());
+        assert!(all.iter().all(|p| p.builtin && p.file.is_none()));
+    }
+}
