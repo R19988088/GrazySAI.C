@@ -6361,7 +6361,9 @@ app.open_canvas_dialog(d == "resolution")
             // ширина — из той же ширины панели, что у кистей.
             let rows = cards.len().max(1).div_ceil(4);
             let full_h = rows as f32 * 36.0;
-            let h = full_h.min(auto_h);
+            // без собственной прокрутки: панель целиком прокручивается снаружи,
+            // иначе у сетки оставался старый сдвиг и первый ряд прятался под вкладками
+            let h = full_h.max(36.0);
             egui::Frame::none()
                 .stroke(egui::Stroke::new(1.0_f32, sai_ui::border()))
                 .fill(sai_ui::gray(255))
@@ -6403,17 +6405,8 @@ app.open_canvas_dialog(d == "resolution")
                             });
                         }
                     };
-                    // высота задаётся точно: по содержимому или выставленная перетаскиванием
-                    let out = ui.allocate_ui_with_layout(Vec2::new(inner_w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("presets_tiles")
-                            .max_height(h)
-                            .auto_shrink([false, false])
-                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                            .show(ui, &mut draw)
-                    })
-                    .inner;
-                    measured = out.inner_rect.height();
+                    let out = ui.allocate_ui_with_layout(Vec2::new(inner_w, h), egui::Layout::top_down(egui::Align::Min), |ui| draw(ui));
+                    measured = out.response.rect.height();
                 });
             // подсказка «нет своих пресетов» убрана по просьбе — под сеткой сразу кнопки
         } else {
