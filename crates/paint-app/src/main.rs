@@ -5741,122 +5741,6 @@ app.open_canvas_dialog(d == "resolution")
         self.status = trf("Кисть «{0}» — в группе «{1}»", &[&entry.map(|e| e.name).unwrap_or_default(), &tr("Библиотека")]);
     }
 
-    /// Окно «Пресеты»: сетка карточек с образцами мазков, свои и встроенные.
-    /// На стартовой странице (холста ещё нет) окно не показывается — оно относится к работе
-    /// с холстом и появляется вместе с ним.
-    fn presets_window(&mut self, ctx: &egui::Context) {
-        if !self.presets_ui.open || self.startup_new {
-            return;
-        }
-        // Окно не должно вылезать за край экрана: нижние кнопки иначе остаются за кадром.
-        // Если сообщённый размер вида больше монитора, значит egui получил «сырые» пиксели
-        // окна (масштаб Windows не учтён) — переводим их в точки и всё равно режем по монитору.
-        let scr = ctx.screen_rect();
-        let mon = ctx.input(|i| i.viewport().monitor_size);
-        let ppp = ctx.pixels_per_point().max(1.0);
-        let mut space = scr.size();
-        if let Some(m) = mon {
-            if space.x > m.x || space.y > m.y {
-                space = space / ppp;
-            }
-            space = Vec2::new(space.x.min(m.x), space.y.min(m.y));
-        }
-        // Ширина окна фиксированная и ровно как у панели кистей слева (`TOOLS_PANEL_W`):
-        // клетки пресетов получаются такими же, как клетки сетки кистей.
-        // `default/min/max_width` у egui задают ВНУТРЕННЮЮ ширину (без полей окна), поэтому
-        // из константы вычитаем поля — иначе окно выходит на 2 поля шире панели кистей,
-        // а клетки, посчитанные от внутренней ширины, не добирают справа пустую полосу.
-        // Высота — по содержимому, пока её не потянули за низ; потолок только по краю экрана.
-        let w_margin = ctx.style().spacing.window_margin.left + ctx.style().spacing.window_margin.right;
-        let w = (sai_ui::TOOLS_PANEL_W - w_margin).max(120.0);
-        let list_cap = (space.y - 170.0).max(160.0);
-        let h = (space.y - 150.0).max(240.0);
-        let title = tr("Пресеты");
-        // линия под заголовком окна рисуется стилем egui: на время этого окна убираем её,
-        // чтобы между заголовком и содержимым не было горизонтальной черты
-        let mut sty = (*ctx.style()).clone();
-        let saved_stroke = sty.visuals.widgets.noninteractive.bg_stroke;
-        sty.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-        ctx.set_style(sty);
-        // Окно тянется за заголовок вручную: позиция берётся у системного курсора, иначе
-        // склеенные события указателя дают паузу перед началом движения.
-        let area_id = egui::Id::new("presets_window");
-        let pos_id = egui::Id::new("presets_window_pos");
-        let grab_id = egui::Id::new("presets_window_grab");
-        let title_h = window_title_height(ctx);
-        let mut pos = ctx
-            .data(|d| d.get_temp::<egui::Pos2>(pos_id))
-            .or_else(|| ctx.memory(|m| m.area_rect(area_id)).map(|r| r.min))
-            .unwrap_or(egui::pos2(16.0, 16.0));
-        let dragging = drag_window_by_title(ctx, area_id, pos_id, grab_id, &mut pos, title_h, self.hwnd, self.ppp);
-        let known = ctx.data(|d| d.get_temp::<egui::Pos2>(pos_id)).is_some();
-        ctx.data_mut(|d| d.insert_temp(pos_id, pos));
-        let mut win = egui::Window::new(title).id(area_id).movable(false);
-        if known || dragging {
-            // позиция наша: в первый показ окно ставит egui по своей памяти
-            win = win.current_pos(pos);
-        }
-        let win = win
-            .default_width(w)
-            .default_height(h)
-            .min_width(w)
-            .max_width(w)
-            .resizable(false)
-            .show(ctx, |ui| self.presets_panel(ui, list_cap));
-        // фактическое место окна (egui мог прижать его к краю) — обратно в состояние перетаскивания
-        if let Some(rect) = ctx.memory(|m| m.area_rect(area_id)) {
-            ctx.data_mut(|d| d.insert_temp(pos_id, rect.min));
-        }
-        // вернуть стиль сразу: остальные окна кадра должны рисоваться как обычно
-        let mut back = (*ctx.style()).clone();
-        back.visuals.widgets.noninteractive.bg_stroke = saved_stroke;
-        ctx.set_style(back);
-        // Кнопки вида в полосе заголовка временно скрыты (по просьбе): остаётся только
-        // сетка имён. Код вида «наконечник»/«форма» сохранён ниже — вернуть = снять комментарий.
-        // В полосе заголовка вместо крестика закрытия — две кнопки вида карточек:
-        // «наконечник» (образцы мазков) и «форма» (плитки с именем и значком вида, как у
-        // сетки кистей). egui не даёт класть виджеты в свою полосу заголовка, поэтому они
-        // рисуются отдельным слоем ровно поверх неё.
-        if false {
-            if let Some(shown) = win {
-                let rect = shown.response.rect;
-            let st = ctx.style();
-            let heading = egui::TextStyle::Heading.resolve(&st);
-            let title_h = ctx.fonts(|f| f.row_height(&heading));
-            let bar_h = title_h + st.spacing.window_margin.top + st.spacing.window_margin.bottom;
-            if rect.height() > bar_h + 16.0 {
-                let size = Vec2::splat(20.0);
-                let gap = 4.0;
-                // вертикально по центру полосы заголовка, но без выхода за её нижнюю кромку
-                let y = rect.top() + ((bar_h - size.y) * 0.5).clamp(1.0, (bar_h - size.y).max(1.0));
-                let x = rect.right() - 4.0 - size.x * 2.0 - gap;
-                let mut pick: Option<bool> = None;
-                egui::Area::new(egui::Id::new("presets_views"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(egui::pos2(x, y))
-                    .show(ctx, |ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        ui.horizontal(|ui| {
-                            let names = self.presets_ui.names;
-                            if sai_ui::icon_button(ui, size, !names, true, tr("Вид «Наконечник»: образцы мазков"), |p, r, c| sai_ui::glyph(p, r, c, "preset_tip")).clicked() {
-                                pick = Some(false);
-                            }
-                            if sai_ui::icon_button(ui, size, names, true, tr("Вид «Форма»: имена и значки инструментов"), |p, r, c| sai_ui::glyph(p, r, c, "preset_tiles")).clicked() {
-                                pick = Some(true);
-                            }
-                        });
-                    });
-                if let Some(n) = pick {
-                    self.presets_ui.names = n;
-                    ctx.request_repaint();
-                }
-            }
-            }
-        }
-        self.new_preset_window(ctx);
-        self.rename_preset_window(ctx);
-    }
-
     /// Содержимое окна пресетов: карточки (плитки с именами и значками вида или полосы
     /// образцов мазка), внизу «импорт» слева и «новый», «обновить», «поделиться» справа.
     /// Щелчок по карточке применяет пресет, двойной щелчок по имени — переименование.
@@ -6399,10 +6283,9 @@ app.open_canvas_dialog(d == "resolution")
         let mut apply: Option<String> = None;
         let mut start_rename: Option<(String, String)> = None;
         let mut builtin_rename = false;
-        // высота списка: пока низ не тянули — по содержимому (до края экрана),
-        // после — ровно та, что выставили перетаскиванием нижней кромки
-        let manual_h = self.presets_ui.h.map(|v| v.clamp(54.0, list_cap));
-        let auto_h = (ui.available_height() - 36.0).clamp(60.0, list_cap);
+        // панель теперь стоит слева, на месте сетки кистей: высота — ровно три ряда,
+        // лишнее прокручивается, чтобы нижние разделы не съезжали
+        let auto_h = list_cap.max(60.0);
         let mut measured = 0.0_f32;
         // только id, подписи и значки: сами кисти в кадре не копируются
         let cards: Vec<(String, String, bool, &'static str)> = self
@@ -6419,7 +6302,7 @@ app.open_canvas_dialog(d == "resolution")
             // ширина — из той же ширины панели, что у кистей.
             let rows = cards.len().max(1).div_ceil(4);
             let full_h = rows as f32 * 36.0;
-            let h = manual_h.unwrap_or(full_h.min(auto_h));
+            let h = full_h.min(auto_h);
             egui::Frame::none()
                 .stroke(egui::Stroke::new(1.0_f32, sai_ui::border()))
                 .fill(sai_ui::gray(255))
@@ -6513,24 +6396,12 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 // подсказка «нет своих пресетов» убрана по просьбе
             };
-            let out = if let Some(h) = manual_h {
-                ui.allocate_ui_with_layout(Vec2::new(inner_w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("presets_grid")
-                        .max_height(h)
-                        .auto_shrink([false, false])
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, &mut draw)
-                })
-                .inner
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("presets_grid")
-                    .max_height(auto_h)
-                    .auto_shrink([false, true])
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, &mut draw)
-            };
+            let out = egui::ScrollArea::vertical()
+                .id_salt("presets_grid")
+                .max_height(auto_h)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, &mut draw);
             measured = out.inner_rect.height();
         }
         self.presets_ui.cur_h = measured;
@@ -6538,7 +6409,6 @@ app.open_canvas_dialog(d == "resolution")
         let mut create = false;
         let mut update = false;
         let mut share = false;
-        let mut drag_dy = 0.0_f32;
         let user_sel = selected.as_ref().is_some_and(|id| self.presets.items.iter().any(|p| &p.id == id));
         ui.horizontal(|ui| {
             let b = Vec2::splat(22.0);
@@ -6547,7 +6417,7 @@ app.open_canvas_dialog(d == "resolution")
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // «поделиться» — крайняя справа, после «нового» и «обновить»
-                if sai_ui::icon_button(ui, b, false, selected.is_some(), tr("Поделиться пресетом…"), |p, r, c| sai_ui::glyph(p, r, c, "export")).clicked() {
+                if sai_ui::icon_button(ui, b, false, true, tr("Экспорт всех пресетов в ZIP…"), |p, r, c| sai_ui::glyph(p, r, c, "export")).clicked() {
                     share = true;
                 }
                 // «обновить» больше не гаснет: без своего пресета она сохранит новый (имя спросим)
@@ -6558,22 +6428,8 @@ app.open_canvas_dialog(d == "resolution")
                 if sai_ui::icon_button(ui, b, false, true, tr("Новый пресет"), |p, r, c| sai_ui::glyph(p, r, c, "plus")).clicked() {
                     create = true;
                 }
-                // остаток строки — ручка высоты: тянем вверх-вниз, как за нижнюю кромку
-                let rest = ui.available_width();
-                if rest > 8.0 {
-                    let (_, resp) = ui.allocate_exact_size(Vec2::new(rest, b.y), egui::Sense::drag());
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
-                    if resp.dragged() {
-                        drag_dy += resp.drag_delta().y;
-                    }
-                }
             });
         });
-        if drag_dy != 0.0 {
-            let base = self.presets_ui.h.unwrap_or(self.presets_ui.cur_h).max(54.0);
-            self.presets_ui.h = Some((base + drag_dy).clamp(54.0, list_cap));
-            ui.ctx().request_repaint();
-        }
         if let Some(id) = apply {
             if let Some(p) = self.selected_preset(&id) {
                 self.apply_preset(&p);
@@ -6754,21 +6610,22 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// Выгрузить выбранный пресет отдельным файлом для пересылки.
+    /// Выгрузить все свои пресеты одним архивом: у каждого — настройки текстом
+    /// (JSON со всеми параметрами) и образец мазка PNG, плюс общий `presets.json`.
     fn export_preset_dialog(&mut self) {
-        let Some(p) = self.presets_ui.sel.clone().and_then(|id| self.selected_preset(&id)) else { return };
-        // не в папку пресетов: иначе выгруженный файл всплывёт второй карточкой
+        self.presets.reload();
+        // не в папку пресетов: иначе выгруженный архив всплывёт рядом с ними
         let base = crate::settings::dir().unwrap_or_else(|| self.presets.dir.clone());
-        let path = base.join(format!("{}.{}", safe_file_stem(&p.title()), presets::EXT));
+        let path = base.join("GrazySAI-presets.zip");
         if !self.native_dialog(files::Ask::SavePreset, &path) {
             self.status = tr("Окно выбора файла недоступно").to_string();
         }
     }
 
-    fn export_preset_to(&mut self, path: std::path::PathBuf) {
-        let Some(p) = self.presets_ui.sel.clone().and_then(|id| self.selected_preset(&id)) else { return };
-        let path = files::with_ext(path, presets::EXT);
-        match self.presets.export(&p, &path) {
-            Ok(()) => self.status = trf("Сохранено: {0}", &[&path.display()]),
+    fn export_presets_to(&mut self, path: std::path::PathBuf) {
+        let path = files::with_ext(path, "zip");
+        match self.presets.export_all(&path) {
+            Ok(n) => self.status = trf("Выгружено пресетов: {0} → {1}", &[&n.to_string(), &path.display().to_string()]),
             Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&path.display(), &e]),
         }
     }
@@ -7419,7 +7276,7 @@ app.open_canvas_dialog(d == "resolution")
             }
             (files::Answer::Path(p), files::Ask::SaveBrush(i)) => self.save_brush_file(files::with_ext(p, "gsbrush"), Some(i)),
             (files::Answer::Path(p), files::Ask::SaveBrushSet) => self.save_brush_file(files::with_ext(p, "gsbrushes"), None),
-            (files::Answer::Path(p), files::Ask::SavePreset) => self.export_preset_to(p),
+            (files::Answer::Path(p), files::Ask::SavePreset) => self.export_presets_to(p),
             (files::Answer::Path(p), files::Ask::ImportPreset) => self.import_preset_file(&p),
             (files::Answer::Unavailable, files::Ask::SavePreset) | (files::Answer::Unavailable, files::Ask::ImportPreset) => {
                 self.status = String::from(tr("Окно выбора файла недоступно"))
@@ -10766,13 +10623,6 @@ app.open_canvas_dialog(d == "resolution")
                 if ui.checkbox(&mut self.show_history, tr("История")).clicked() {
                     ui.close_menu();
                 }
-                if ui.checkbox(&mut self.presets_ui.open, tr("Пресеты")).changed() {
-                    if self.presets_ui.open {
-                        self.presets.reload();
-                    }
-                    self.save_settings();
-                    ui.close_menu();
-                }
                 if ui.add(menu_icons::button("Опорная картинка…")).on_hover_text(tr("Или перетащите картинку в окно с Ctrl")).clicked() {
                     let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
                     if !self.native_dialog(files::Ask::Reference, &dir) {
@@ -11249,8 +11099,6 @@ app.open_canvas_dialog(d == "resolution")
         if !tools {
             return;
         }
-        // вкладки групп — над общими инструментами, как в SAI 2
-        self.tool_group_tabs(ui);
         // Общие инструменты и два цвета.
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -11365,89 +11213,9 @@ app.open_canvas_dialog(d == "resolution")
             response.on_hover_text(tr("Стрелка — поменять цвета; клетка — прозрачный цвет (кисть стирает)"));
         });
         ui.add_space(2.0);
-        // Кисти слоя: 4 в ряд, имя сверху, значок снизу справа. Как в SAI: правый щелчок по пустой
-        // ячейке — новый инструмент выбранного вида, по инструменту — копия, удаление, свойства.
-        let mut grid_action: Option<(usize, GridAction)> = None;
-        // в сетке — инструменты открытой группы (номера — общие)
-        let shown: Vec<usize> = (0..self.brushes.len()).filter(|&i| self.brushes[i].group == self.tool_group).collect();
-        let groups = self.tool_groups.clone();
-        egui::Frame::none()
-            .stroke(egui::Stroke::new(1.0_f32, sai_ui::border()))
-            .fill(sai_ui::gray(255))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                // пустые ячейки — только до конца текущего ряда; лишний пустой ряд
-                // при `size_top` вылезал из-под рамки и попадал под сетку размеров
-                let cells = shown.len().max(1).div_ceil(4) * 4;
-                egui::ScrollArea::vertical().id_salt("tool_grid").max_height(36.0 * 3.0).auto_shrink([false, true]).show(ui, |ui| {
-                    // ширина — внутри прокрутки: при больше чем трёх рядах полоса прокрутки занимает
-                    // своё место, и ячейки, посчитанные по всей ширине, выталкивали панель за край
-                    let w = ui.available_width() / 4.0;
-                    for row in 0..cells / 4 {
-                        ui.horizontal(|ui| {
-                            for cell in row * 4..row * 4 + 4 {
-                                let Some((i, tool)) = shown.get(cell).map(|&i| (i, &self.brushes[i])) else {
-                                    let r = sai_ui::icon_button(ui, Vec2::new(w, 36.0), false, true, tr("Правый щелчок — новый инструмент"), |_, _, _| {});
-                                    r.context_menu(|ui| {
-                                        for k in ToolKind::ALL {
-                                            let k_icon = k.new_brush().icon;
-                                            if icons::item(ui, k_icon, tr(k.label())).clicked() {
-                                                grid_action = Some((0, GridAction::Add(k)));
-                                                ui.close_menu();
-                                            }
-                                        }
-                                    });
-                                    continue;
-                                };
-                                let (title, extra, icon, enabled) = (tool.title(), tool.extra.clone(), tool.icon, tool.enabled);
-                                let selected = self.tool == Tool::Brush && self.brush == i;
-                                let tip = match tool.key.filter(|_| keys::hints()) {
-                                    Some(k) => format!("{title} ({})", k.label()),
-                                    None => title.clone(),
-                                };
-                                let r = sai_ui::tool_cell(ui, Vec2::new(w, 36.0), selected, enabled, &tip, &title, &extra, icon);
-                                if r.clicked() {
-                                    self.tool = Tool::Brush;
-                                    self.brush = i;
-                                }
-                                let (has_res, has_undo) = (tool.reserved.is_some(), tool.before_restore.is_some());
-                                r.context_menu(|ui| {
-                                    for (act, name) in [(GridAction::Duplicate, "Копия"), (GridAction::Delete, "Удалить"), (GridAction::Property, "Свойства…"), (GridAction::Save, "Сохранить кисть…")] {
-                                        if ui.add(menu_icons::button(name)).clicked() {
-                                            grid_action = Some((i, act));
-                                            ui.close_menu();
-                                        }
-                                    }
-                                    if groups.len() > 1 {
-                                        ui.menu_button(menu_icons::label("В группу"), |ui| {
-                                            for (g, name) in groups.iter().enumerate() {
-                                                if ui.radio(tool.group == g, name).clicked() {
-                                                    grid_action = Some((i, GridAction::ToGroup(g)));
-                                                    ui.close_menu();
-                                                }
-                                            }
-                                        });
-                                    }
-                                    ui.separator();
-                                    for (act, name, on) in [
-                                        (GridAction::Reserve, "Запомнить настройки", true),
-                                        (GridAction::Restore, "Вернуть запомненные", has_res),
-                                        (GridAction::UndoRestore, "Отменить возврат", has_undo),
-                                    ] {
-                                        if ui.add_enabled(on, menu_icons::button(name)).clicked() {
-                                            grid_action = Some((i, act));
-                                            ui.close_menu();
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    }
-                });
-            });
-        if let Some((i, act)) = grid_action {
-            self.grid_action(i, act);
-        }
+        // Пресеты: раньше это было отдельное плавающее окно, теперь — прямо здесь,
+        // на месте сетки кистей. Панель всегда на виду, тянуть заголовок не нужно.
+        self.presets_panel(ui, 36.0 * 3.0 + 2.0);
         ui.add_space(4.0);
         let lw = sai_ui::label_w(
             ui,
@@ -15639,7 +15407,8 @@ impl PaintApp {
         if self.show_history {
             self.history_window(ctx);
         }
-        self.presets_window(ctx);
+        self.new_preset_window(ctx);
+        self.rename_preset_window(ctx);
         self.brush_params_window(ctx);
         if self.popup_at.is_some() {
             self.popup_palette(ctx);
