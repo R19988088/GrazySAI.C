@@ -6302,7 +6302,7 @@ app.open_canvas_dialog(d == "resolution")
             // высота вкладок и кнопки — одна; ряд уже сетки и отступает от обоих
             // её краёв одинаково — как вкладки в SAI
             let h = sai_ui::CTRL_H;
-            let b = Vec2::new(h + 6.0, h);
+            let b = Vec2::splat(h);
             let gap = 4.0;
             let inset = 6.0;
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -6316,7 +6316,7 @@ app.open_canvas_dialog(d == "resolution")
                 pick_tab = Some(1);
             }
             ui.add_space(gap);
-            if sai_ui::icon_button_dark(ui, b, false, true, tr("Параметры кисти"), |p, r, c| sai_ui::glyph(p, r, c, "params")).clicked() {
+            if sai_ui::icon_button_dark_round(ui, b, false, true, tr("Параметры кисти"), |p, r, c| sai_ui::glyph(p, r, c, "params")).clicked() {
                 toggle_params = true;
             }
             ui.add_space(inset);
