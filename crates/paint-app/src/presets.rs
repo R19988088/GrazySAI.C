@@ -213,7 +213,8 @@ impl Store {
 /// Встроенные пресеты — инструменты по умолчанию (как первый ряд сетки SAI).
 pub fn builtin() -> Vec<Preset> {
     use ToolKind::*;
-    [Pencil, AirBrush, Brush, Water, Marker, Eraser, SelPen, SelErs, Gradient, Liquify, Willow]
+    // «Основные» и «Двоичные» — обе вкладки пресетов должны быть с готовыми образцами
+    [Pencil, AirBrush, Brush, Water, Marker, Eraser, SelPen, SelErs, Gradient, Liquify, Willow, Binary, PixelPen, BinEraser, BinSelPen, BinSelErs]
         .into_iter()
         .map(|k| Preset { id: format!("b:{}", k.key()), name: String::new(), brush: k.new_brush(), builtin: true, file: None })
         .collect()
@@ -442,7 +443,8 @@ mod tests {
     #[test]
     fn builtin_list_is_distinct() {
         let all = builtin();
-        assert_eq!(all.len(), 11);
+        assert_eq!(all.len(), 16);
+        assert_eq!(all.iter().filter(|p| p.brush.params.binary).count(), 5);
         let mut ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
         ids.sort();
         ids.dedup();
