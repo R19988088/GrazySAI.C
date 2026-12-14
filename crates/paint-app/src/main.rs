@@ -17911,7 +17911,10 @@ fn size_grid(ui: &mut egui::Ui, current: f32, numbers: bool, top: bool) -> Optio
     let mut pick = None;
     ui.painter().rect_filled(outer, 0.0, sai_ui::gray(255));
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-        ui.set_clip_rect(inner);
+        // режем по родительской области: иначе сетка рисовалась поверх нижней строки,
+        // хотя сама панель уже обрезана
+        let clip = ui.clip_rect().intersect(inner);
+        ui.set_clip_rect(clip);
         // как у SAI: своя полоса прокрутки сбоку, ячейки её не перекрывают; не меньше 3 рядов
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
         let v = ui.visuals_mut();
