@@ -129,7 +129,11 @@ impl TabViewer for Viewer<'_> {
         ui.set_min_width(if avail.is_finite() { need.min(avail) } else { need });
         if i >= 2 {
             // панель инструментов бывает выше вкладки: прокрутка и обрезка по её краю,
-            // иначе содержимое (сетка размеров) рисуется поверх нижней строки
+            // иначе содержимое (сетка размеров) рисуется поверх нижней строки окна
+            let mut clip = ui.max_rect();
+            let status_h = ui.style().spacing.interact_size.y + 11.0;
+            clip.max.y = clip.max.y.min(ui.ctx().screen_rect().bottom() - status_h);
+            ui.set_clip_rect(ui.clip_rect().intersect(clip));
             egui::ScrollArea::vertical()
                 .id_salt(("dock_tools_scroll", i))
                 .auto_shrink([false, true])
