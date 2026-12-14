@@ -161,16 +161,16 @@ pub fn stepper_bar(ui: &mut Ui, value: &mut f32, min: f32, max: f32, text: Strin
             if enabled { Sense::click() } else { Sense::hover() },
         );
         let p = ui.painter();
-        // обычная кнопка SAI: белая плашка с тонкой рамкой и чёрным знаком
+        // как тёмные кнопки навигатора: серая плашка, белый знак
         let (bg, edge, fg) = if !enabled {
-            (gray(240), gray(205), dim())
+            (gray(235), gray(205), dim())
         } else if response.hovered() {
-            (gray(232), gray(170), ink())
+            (gray(138), gray(90), gray(255))
         } else {
-            (gray(240), gray(185), ink())
+            (gray(150), gray(100), gray(255))
         };
-        p.rect_filled(r, 0.0, bg);
-        p.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.0_f32, edge));
+        p.rect_filled(r, RADIUS, bg);
+        p.rect_stroke(r.shrink(0.5), RADIUS, Stroke::new(1.0_f32, edge));
         glyph(p, r.shrink(2.0), fg, name);
         if enabled && response.clicked() {
             *value = (*value + sign).round().clamp(min, max);

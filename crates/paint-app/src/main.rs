@@ -6316,7 +6316,7 @@ app.open_canvas_dialog(d == "resolution")
                 pick_tab = Some(1);
             }
             ui.add_space(gap);
-            if sai_ui::icon_button(ui, b, false, true, tr("Параметры кисти"), |p, r, c| sai_ui::glyph(p, r, c, "params")).clicked() {
+            if sai_ui::icon_button_dark(ui, b, false, true, tr("Параметры кисти"), |p, r, c| sai_ui::glyph(p, r, c, "params")).clicked() {
                 toggle_params = true;
             }
             ui.add_space(inset);
