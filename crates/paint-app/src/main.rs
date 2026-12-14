@@ -1255,12 +1255,14 @@ struct PresetsUi {
     h: Option<f32>,
     /// Фактическая высота списка в прошлом кадре — от неё идёт отсчёт при перетаскивании.
     cur_h: f32,
+    /// Вкладка списка: 0 — обычные кисти, 1 — двоичные (画笔 / 二值笔).
+    tab: u8,
 }
 
 impl Default for PresetsUi {
     fn default() -> Self {
         // Панель показывается при первом запуске; закрыли — запомнится.
-        Self { open: true, sel: None, ask_new: None, rename: None, builtin: presets::builtin(), tex: HashMap::new(), names: true, h: None, cur_h: 108.0 }
+        Self { open: true, sel: None, ask_new: None, rename: None, builtin: presets::builtin(), tex: HashMap::new(), names: true, h: None, cur_h: 108.0, tab: 0 }
     }
 }
 
@@ -1965,6 +1967,8 @@ struct PaintApp {
     /// Пресеты инструментов: свои (папка `presets`) и встроенные; окно и его состояние.
     presets: presets::Store,
     presets_ui: PresetsUi,
+    /// Плавающее окно «Параметры кисти» открыто (кнопка рядом с вкладками пресетов).
+    params_open: bool,
     /// Высота плавающего окна «Параметры кисти»: None — по краю экрана, Some — тянули снизу.
     bp_h: Option<f32>,
     bp_cur: f32,
@@ -2438,6 +2442,7 @@ impl PaintApp {
             lib_tex: HashMap::new(),
             presets: presets::Store::open(),
             presets_ui: PresetsUi::default(),
+            params_open: false,
             bp_h: None,
             bp_cur: 320.0,
             bp_content_h: 620.0,
@@ -2994,6 +2999,7 @@ app.open_canvas_dialog(d == "resolution")
         s.read_bool("lib.separate", &mut self.lib_win.separate);
         s.read_bool("lib.on_top", &mut self.lib_win.on_top);
         s.read_bool("presets.open", &mut self.presets_ui.open);
+        s.read_bool("params.open", &mut self.params_open);
         s.read_bool("size_list_top", &mut self.win.size_list_top);
         if let Some(v) = s.f32("hsv_mode") {
             self.win.hsv_mode = (v as u8).min(2);
@@ -3322,6 +3328,7 @@ app.open_canvas_dialog(d == "resolution")
         s.set("lib.separate", self.lib_win.separate as u8);
         s.set("lib.on_top", self.lib_win.on_top as u8);
         s.set("presets.open", self.presets_ui.open as u8);
+        s.set("params.open", self.params_open as u8);
         s.set("size_list_top", w.size_list_top as u8);
         s.set("hsv_mode", w.hsv_mode);
         s.set("swatch_size", w.swatch_size);
@@ -5747,7 +5754,7 @@ app.open_canvas_dialog(d == "resolution")
     /// Плавающее окно «Параметры кисти»: рамка, ширина и тяга высоты снизу — как у окна
     /// пресетов. Внутри — разделы, которые раньше шли в левой панели ниже «Смешивания».
     fn brush_params_window(&mut self, ctx: &egui::Context) {
-        if self.startup_new {
+        if self.startup_new || !self.params_open {
             return;
         }
         let scr = ctx.screen_rect();
@@ -6278,6 +6285,40 @@ app.open_canvas_dialog(d == "resolution")
         // ровно до правого края — отступ слева и справа одинаковый.
         let inner_w = ui.available_width().max(120.0);
         ui.set_min_width(inner_w);
+        // выбран другой инструмент — открываем его вкладку: обычные кисти или двоичные
+        if self.tab_brush != self.brush {
+            self.tab_brush = self.brush;
+            if let Some(b) = self.brushes.get(self.brush) {
+                self.presets_ui.tab = b.params.binary as u8;
+            }
+        }
+        // Вкладки «Основные / Двоичные» — как раньше над сеткой кистей; справа кнопка
+        // с ползунками открывает плавающее окно «Параметры кисти».
+        let mut pick_tab: Option<u8> = None;
+        let mut toggle_params = false;
+        ui.horizontal(|ui| {
+            let b = Vec2::splat(22.0);
+            let tw = ((inner_w - b.x - 10.0) / 2.0).max(28.0);
+            for (i, name) in [(0u8, tr("Основные")), (1u8, tr("Двоичные"))] {
+                if sai_ui::tab_button(ui, name, self.presets_ui.tab == i, tw).clicked() {
+                    pick_tab = Some(i);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if sai_ui::icon_button(ui, b, self.params_open, true, tr("Параметры кисти"), |p, r, c| sai_ui::glyph(p, r, c, "params")).clicked() {
+                    toggle_params = true;
+                }
+            });
+        });
+        if let Some(t) = pick_tab {
+            self.presets_ui.tab = t;
+        }
+        if toggle_params {
+            self.params_open = !self.params_open;
+            self.save_settings();
+            ui.ctx().request_repaint();
+        }
+        let binary_tab = self.presets_ui.tab == 1;
         let cell = inner_w / 4.0;
         let selected = self.presets_ui.sel.clone();
         let mut apply: Option<String> = None;
@@ -6292,8 +6333,15 @@ app.open_canvas_dialog(d == "resolution")
             .presets_ui
             .builtin
             .iter()
+            .filter(|p| p.brush.params.binary == binary_tab)
             .map(|p| (p.id.clone(), p.title(), true, p.brush.icon))
-            .chain(self.presets.items.iter().map(|p| (p.id.clone(), p.title(), false, p.brush.icon)))
+            .chain(
+                self.presets
+                    .items
+                    .iter()
+                    .filter(|p| p.brush.params.binary == binary_tab)
+                    .map(|p| (p.id.clone(), p.title(), false, p.brush.icon)),
+            )
             .collect();
         let names = self.presets_ui.names;
         if names {
@@ -6558,6 +6606,7 @@ app.open_canvas_dialog(d == "resolution")
             (t.group, t.key)
         };
         let mut b = p.brush.clone();
+        let binary = b.params.binary;
         // имя ячейки — имя пресета: иначе на панели остался бы старый ярлык
         b.custom = Some(p.title());
         let t = &mut self.brushes[i];
@@ -6568,6 +6617,7 @@ app.open_canvas_dialog(d == "resolution")
         t.lib_id = None;
         self.tool = Tool::Brush;
         self.presets_ui.sel = Some(p.id.clone());
+        self.presets_ui.tab = binary as u8;
         self.grain_names = None;
         self.status = format!("{} {}", tr("Пресет:"), p.title());
     }

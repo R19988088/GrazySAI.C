@@ -1685,6 +1685,15 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
             p.add(Shape::line(pts, Stroke::new(1.0_f32, c)));
             p.circle_filled(ctr, k * 0.3, c);
         }
+        "params" => {
+            // три ползунка — «настройки кисти»
+            for (i, off) in [-0.62_f32, 0.0, 0.62].into_iter().enumerate() {
+                let y = ctr.y + off * k * 0.62;
+                p.line_segment([Pos2::new(ctr.x - k * 0.92, y), Pos2::new(ctr.x + k * 0.92, y)], s);
+                let knob = [-0.30_f32, 0.34, -0.02][i] * k;
+                p.circle_filled(Pos2::new(ctr.x + knob, y), k * 0.16, c);
+            }
+        }
         "deselect" | "invert" => {
             glyph(p, r, c, "select");
             if name == "invert" {
