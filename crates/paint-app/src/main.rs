@@ -6299,23 +6299,27 @@ app.open_canvas_dialog(d == "resolution")
         // сверху втрое больше воздуха, чем было: вкладки не липнут к палитре цветов
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            // высота вкладок и кнопки — одна; ряд занимает ровно ширину сетки,
-            // поэтому отступы слева и справа одинаковые
+            // высота вкладок и кнопки — одна; ряд уже сетки и отступает от обоих
+            // её краёв одинаково — как вкладки в SAI
             let h = sai_ui::CTRL_H;
             let b = Vec2::new(h + 6.0, h);
             let gap = 4.0;
-            ui.spacing_mut().item_spacing.x = gap;
-            let tw = ((inner_w - b.x - gap * 2.0) / 2.0).max(28.0);
-            for (i, name) in [(0u8, tr("Основные")), (1u8, tr("Двоичные"))] {
-                if sai_ui::tab_button(ui, name, self.presets_ui.tab == i, tw).clicked() {
-                    pick_tab = Some(i);
-                }
+            let inset = 6.0;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let tw = ((inner_w - b.x - gap * 2.0 - inset * 2.0) / 2.0).max(28.0);
+            ui.add_space(inset);
+            if sai_ui::tab_button(ui, tr("Основные"), self.presets_ui.tab == 0, tw).clicked() {
+                pick_tab = Some(0);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if sai_ui::icon_button(ui, b, self.params_open, true, tr("Параметры кисти"), |p, r, c| sai_ui::glyph(p, r, c, "params")).clicked() {
-                    toggle_params = true;
-                }
-            });
+            ui.add_space(gap);
+            if sai_ui::tab_button(ui, tr("Двоичные"), self.presets_ui.tab == 1, tw).clicked() {
+                pick_tab = Some(1);
+            }
+            ui.add_space(gap);
+            if sai_ui::icon_button(ui, b, self.params_open, true, tr("Параметры кисти"), |p, r, c| sai_ui::glyph(p, r, c, "params")).clicked() {
+                toggle_params = true;
+            }
+            ui.add_space(inset);
         });
         if let Some(t) = pick_tab {
             self.presets_ui.tab = t;
