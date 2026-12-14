@@ -44,7 +44,12 @@ impl Kv {
     }
 
     pub fn bool(&self, key: &str) -> Option<bool> {
-        self.map.get(key).map(|v| v == "1" || v == "true")
+        self.map.get(key).map(|v| match v.as_str() {
+            "true" => true,
+            "false" => false,
+            // в JSON логическое значение могло сохраниться числом: 1, 1.0, 0.0
+            _ => v.parse::<f64>().is_ok_and(|n| n != 0.0),
+        })
     }
 
     pub fn remove(&mut self, key: &str) {
@@ -982,6 +987,18 @@ mod tests {
         assert_eq!((g.tip.as_deref(), g.tip_angle, g.tip_ratio, g.tip_follow, g.tex_scale), (Some("Звезда"), 20.0, 0.4, true, 150));
         assert!(g.tex == TexChoice::File("Бумага".into()));
         assert_eq!(back.dynamics.len(), 1);
+    }
+
+    /// JSON-пресеты хранят логические ключи числом (`1.0`): такие значения должны читаться как «да».
+    #[test]
+    fn bool_values_survive_json_numbers() {
+        let mut s = Kv::default();
+        s.set("on", "1.0");
+        s.set("off", "0.0");
+        s.set("word", "true");
+        assert_eq!(s.bool("on"), Some(true));
+        assert_eq!(s.bool("off"), Some(false));
+        assert_eq!(s.bool("word"), Some(true));
     }
 
     #[test]

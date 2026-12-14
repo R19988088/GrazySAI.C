@@ -233,6 +233,17 @@ fn from_json(v: &serde_json::Value) -> Option<(String, Brush)> {
             kv.set(k, text);
         }
     }
+    // `read` заполняет разделы `mix`/`scatter`/`effect` только у уже существующих разделов,
+    // а у новой кисти их может не быть — тогда сохранённые «Смешивание», «Россыпь» и режим
+    // «Эффекта» терялись. Состав разделов задаёт сам файл: есть ключи — включаем, нет — гасим.
+    let has = |key: &str| kv.str(key).is_some();
+    if has("blending") || has("dilution") || has("persistence") {
+        b.params.mix.get_or_insert_with(|| paint_core::mix::MixParams::new(0.0, 0.0, 0.5));
+    } else {
+        b.params.mix = None;
+    }
+    b.params.scatter = has("sc_count").then(paint_core::scatter::ScatterParams::default);
+    b.params.effect = has("effect").then_some(paint_core::blend::BlendMode::Normal);
     paint_brush::read(&mut b, &kv, "");
     let name: String = v.get("name").and_then(|n| n.as_str()).unwrap_or("").trim().chars().take(64).collect();
     let name = if name.is_empty() { b.kind.label().to_string() } else { name };
@@ -325,6 +336,61 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["params"]["size"], serde_json::json!(50.0));
         assert_eq!(files[1].1[..8], [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Параметры-разделы (смешивание, россыпь, эффект, влажный край) и флаги переживают
+    /// сохранение: у новой кисти этих разделов нет, и `read` раньше просто пропускал их ключи.
+    #[test]
+    fn sections_and_flags_survive_round_trip() {
+        let dir = temp("sections");
+        let mut store = Store::at(dir.clone());
+        let mut b = ToolKind::Brush.new_brush();
+        b.params.mix = Some(paint_core::mix::MixParams::new(0.42, 0.17, 0.33));
+        let mut sc = paint_core::scatter::ScatterParams::default();
+        sc.count = 7;
+        sc.scattering = 0.25;
+        b.params.scatter = Some(sc);
+        b.params.effect = Some(paint_core::blend::BlendMode::Multiply);
+        b.params.wet = Some(paint_core::wetedge::WetEdge { width: 2.5, strength: 1.25, ..Default::default() });
+        b.anti_hook = 12.0;
+        b.argb_pick = true;
+        b.line_tool = 2;
+        // логические ключи раньше превращались в «1.0» и читались как ложь
+        b.params.size_by_pressure = false;
+        b.params.density_by_pressure = true;
+        b.params.ver1_density = true;
+        b.params.flat_ripple = false;
+        b.params.density_fix_off = true;
+        b.grain.tip_follow = true;
+        b.grain.tip_random = true;
+        b.grain.tex_flip_density = true;
+        b.grain.by_min_density = true;
+        let id = store.create("Разделы", &b).unwrap();
+
+        let back = Store::at(dir.clone());
+        let r = &back.get(&id).unwrap().brush;
+        let m = r.params.mix.expect("смешивание потерялось");
+        assert!((m.blending - 0.42).abs() < 1e-6 && (m.dilution - 0.17).abs() < 1e-6 && (m.persistence - 0.33).abs() < 1e-6);
+        let sc = r.params.scatter.expect("россыпь потерялась");
+        assert_eq!(sc.count, 7);
+        assert!((sc.scattering - 0.25).abs() < 1e-6);
+        assert_eq!(r.params.effect, Some(paint_core::blend::BlendMode::Multiply));
+        let w = r.params.wet.expect("влажный край потерялся");
+        assert!((w.width - 2.5).abs() < 1e-6 && (w.strength - 1.25).abs() < 1e-6);
+        assert!((r.anti_hook - 12.0).abs() < 1e-6);
+        assert!(r.argb_pick);
+        assert_eq!(r.line_tool, 2);
+        assert!(!r.params.size_by_pressure && r.params.density_by_pressure && r.params.ver1_density);
+        assert!(!r.params.flat_ripple && r.params.density_fix_off);
+        assert!(r.grain.tip_follow && r.grain.tip_random && r.grain.tex_flip_density && r.grain.by_min_density);
+
+        // кисть сохранили с выключенным смешиванием — после загрузки оно не должно вернуться
+        let mut plain = ToolKind::Brush.new_brush();
+        plain.params.mix = None;
+        let id2 = store.create("Без смешивания", &plain).unwrap();
+        let back = Store::at(dir.clone());
+        assert!(back.get(&id2).unwrap().brush.params.mix.is_none());
         std::fs::remove_dir_all(dir).ok();
     }
 

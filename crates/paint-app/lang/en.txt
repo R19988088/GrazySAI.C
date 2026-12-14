@@ -1610,6 +1610,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (landscape)
 Несохранённая работа = Unsaved work
 
 # Пресеты инструментов
+Параметры кисти = Brush parameters
 Пресеты = Presets
 Пресет сохранён: {0} = Preset saved: {0}
 Пресет обновлён: {0} = Preset updated: {0}
