@@ -6296,9 +6296,16 @@ app.open_canvas_dialog(d == "resolution")
         // с ползунками открывает плавающее окно «Параметры кисти».
         let mut pick_tab: Option<u8> = None;
         let mut toggle_params = false;
+        // сверху втрое больше воздуха, чем было: вкладки не липнут к палитре цветов
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let b = Vec2::splat(22.0);
-            let tw = ((inner_w - b.x - 10.0) / 2.0).max(28.0);
+            // высота вкладок и кнопки — одна; ряд занимает ровно ширину сетки,
+            // поэтому отступы слева и справа одинаковые
+            let h = sai_ui::CTRL_H;
+            let b = Vec2::new(h + 6.0, h);
+            let gap = 4.0;
+            ui.spacing_mut().item_spacing.x = gap;
+            let tw = ((inner_w - b.x - gap * 2.0) / 2.0).max(28.0);
             for (i, name) in [(0u8, tr("Основные")), (1u8, tr("Двоичные"))] {
                 if sai_ui::tab_button(ui, name, self.presets_ui.tab == i, tw).clicked() {
                     pick_tab = Some(i);
