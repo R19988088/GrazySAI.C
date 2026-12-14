@@ -169,8 +169,8 @@ pub fn stepper_bar(ui: &mut Ui, value: &mut f32, min: f32, max: f32, text: Strin
         } else {
             (gray(150), gray(100), gray(255))
         };
-        p.rect_filled(r, RADIUS, bg);
-        p.rect_stroke(r.shrink(0.5), RADIUS, Stroke::new(1.0_f32, edge));
+        p.rect_filled(r, 3.0, bg);
+        p.rect_stroke(r.shrink(0.5), 3.0, Stroke::new(1.0_f32, edge));
         glyph(p, r.shrink(2.0), fg, name);
         if enabled && response.clicked() {
             *value = (*value + sign).round().clamp(min, max);
@@ -1006,7 +1006,19 @@ pub fn icon_button(
     tip: &str,
     draw: impl FnOnce(&Painter, Rect, Color32),
 ) -> Response {
-    icon_button_impl(ui, size, selected, enabled, tip, false, draw)
+    icon_button_impl(ui, size, selected, enabled, tip, false, false, draw)
+}
+
+/// Тёмная кнопка со скруглёнными углами — для новых кнопок-квадратов.
+pub fn icon_button_dark_round(
+    ui: &mut Ui,
+    size: Vec2,
+    selected: bool,
+    enabled: bool,
+    tip: &str,
+    draw: impl FnOnce(&Painter, Rect, Color32),
+) -> Response {
+    icon_button_impl(ui, size, selected, enabled, tip, true, true, draw)
 }
 
 /// Кнопка навигатора: стандартная тёмная плашка SAI 2 и белый значок.
@@ -1018,7 +1030,7 @@ pub fn icon_button_dark(
     tip: &str,
     draw: impl FnOnce(&Painter, Rect, Color32),
 ) -> Response {
-    icon_button_impl(ui, size, selected, enabled, tip, true, draw)
+    icon_button_impl(ui, size, selected, enabled, tip, true, false, draw)
 }
 
 /// Кнопка-иконка без постоянной рамки/квадрата: как панель инструментов слоёв в SAI 2.
@@ -1057,6 +1069,7 @@ fn icon_button_impl(
     enabled: bool,
     tip: &str,
     dark: bool,
+    round: bool,
     draw: impl FnOnce(&Painter, Rect, Color32),
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(
@@ -1081,8 +1094,9 @@ fn icon_button_impl(
     } else {
         (gray(240), gray(185))
     };
-    p.rect_filled(rect, 0.0, bg);
-    p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, edge));
+    let radius = if round { 3.0 } else { 0.0 };
+    p.rect_filled(rect, radius, bg);
+    p.rect_stroke(rect.shrink(0.5), radius, Stroke::new(1.0_f32, edge));
     let color = if dark && !selected {
         gray(255)
     } else if enabled {
@@ -1135,8 +1149,8 @@ pub fn tab_button(ui: &mut Ui, text: &str, selected: bool, width: f32) -> Respon
     } else {
         (panel(), gray(185))
     };
-    p.rect_filled(rect, 0.0, bg);
-    p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, edge));
+    p.rect_filled(rect, 3.0, bg);
+    p.rect_stroke(rect.shrink(0.5), 3.0, Stroke::new(1.0_f32, edge));
     p.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
