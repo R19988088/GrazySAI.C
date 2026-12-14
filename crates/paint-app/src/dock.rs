@@ -121,8 +121,12 @@ impl TabViewer for Viewer<'_> {
             return;
         };
         // во вкладке — только эта панель (как у отделённой панели);
-        // виджеты SAI — постоянной ширины: в узкой вкладке прокрутка, а не наезд
-        ui.set_min_width(if i >= 2 { 220.0 } else { 170.0 });
+        // виджеты SAI — постоянной ширины: в узкой вкладке прокрутка, а не наезд.
+        // Но шире самой вкладки минимум не ставим: иначе правый край контролов уходит
+        // под рамку и обрезается — полосы в строках перестают совпадать.
+        let need: f32 = if i >= 2 { 220.0 } else { 170.0 };
+        let avail = ui.available_width();
+        ui.set_min_width(if avail.is_finite() { need.min(avail) } else { need });
         if i >= 2 {
             self.app.left_panel(ui, i == 2, i == 3);
         } else {
@@ -250,6 +254,8 @@ impl PaintApp {
         t.window.close_button_tooltip = tr("Закрыть").to_string();
         self.panels_busy.set(true);
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+            // Просветы между колонками egui_dock не закрашивает: без подложки они чёрные.
+            ui.painter().rect_filled(ui.max_rect(), 0.0, crate::sai_ui::panel());
             DockArea::new(&mut dock)
                 .id(egui::Id::new("dock"))
                 .style(style)

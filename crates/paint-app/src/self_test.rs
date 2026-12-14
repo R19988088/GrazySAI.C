@@ -157,6 +157,35 @@ pub fn run(report: Option<PathBuf>) -> bool {
             }
             Ok(name)
         })),
+        ("пресеты: JSON и PNG одним архивом", Box::new(|d| {
+            let dir = d.join("presets");
+            let mut store = crate::presets::Store::at(dir.clone());
+            let mut b = paint_brush::ToolKind::Brush.new_brush();
+            b.params.size = 42.0;
+            let id = store.create("проба", &b)?;
+            let file = dir.join(format!("{id}.{}", crate::presets::EXT));
+            let files = paint_formats::pack::read(&file)?;
+            if files.len() != 2 {
+                return Err(format!("в архиве {} файлов вместо 2", files.len()).into());
+            }
+            let (_, json) = files.iter().find(|(n, _)| n == "preset.json").ok_or("в архиве нет preset.json")?;
+            let text = String::from_utf8(json.clone())?;
+            if !text.contains("\"tool\": \"brush\"") || text.contains("data:image") {
+                return Err("JSON не тот: вид или картинка внутри".into());
+            }
+            if !files.iter().any(|(n, _)| n == "preview.png") {
+                return Err("в архиве нет preview.png".into());
+            }
+            store.rename(&id, "проба 2")?;
+            let out = d.join("share.gspreset");
+            store.export(&store.get(&id).cloned().ok_or("пресет пропал")?, &out)?;
+            let mut other = crate::presets::Store::at(d.join("presets-import"));
+            let id2 = other.import(&out)?;
+            if other.get(&id2).map(|p| p.name.as_str()) != Some("проба 2") {
+                return Err("имя после импорта не то".into());
+            }
+            Ok(format!("{} байт", std::fs::metadata(&file)?.len()))
+        })),
         ("плагин Luau в песочнице", Box::new(|_| {
             let p = paint_plugin::parse("id=selftest\ncommand.0.menu=x\ncommand.0.function=f\n", "function f(p) canvas.map(function(r, g, b) return 255 - r, g, b end) assert(io == nil and os == nil and require == nil) end")?;
             let mut c = paint_plugin::MemoryCanvas::new(8, 8, [10, 20, 30, 255]);

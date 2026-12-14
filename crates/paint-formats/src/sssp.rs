@@ -14,12 +14,13 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use paint_core::adjust::{Adjust, CmykScreen, Halftone, HalftoneShape, LineArt, LineArtBlend, Stop};
+use paint_core::adjust::{Adjust, ChromaticAberration, CmykScreen, ColorBalance, ColorBalanceZone, Halftone, HalftoneShape, LineArt, LineArtBlend, Stop};
 use paint_core::blend::BlendMode;
 use paint_core::document::Document;
 use paint_core::filters::{BrightnessContrast, HueSaturation, Levels};
 use paint_core::layer::Layer;
 use paint_core::pixel::{from_f32, from_rgba8, Px, ONE};
+use paint_core::style::{Paint, Stroke, StrokePos};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -293,6 +294,23 @@ fn build(metadata: Value, container: Option<(&Connection, &[TileRecord])>) -> Re
         layer.lock_all = boolean(&meta, "locked", false);
         layer.lock_paint = layer.lock_all;
         layer.lock_move = layer.lock_all;
+        if let Some(stroke) = meta.get("style").and_then(|s| s.get("stroke")) {
+            if boolean(stroke, "enabled", false) {
+                let size = number(stroke, "size").unwrap_or(25.0).clamp(1.0, 128.0) as u16;
+                let position = match text(stroke, "position").unwrap_or("outside") {
+                    "inside" => StrokePos::Inside,
+                    "center" => StrokePos::Center,
+                    _ => StrokePos::Outside,
+                };
+                let color = text(stroke, "color").and_then(hex_color).unwrap_or([0x78, 0x80, 0x00]);
+                let opacity = number(stroke, "opacity").unwrap_or(1.0).clamp(0.0, 1.0);
+                layer.styles.get_or_insert_with(Default::default).stroke = Some(Stroke {
+                    size,
+                    position,
+                    paint: Paint { color, opacity: (opacity * 100.0).round().clamp(0.0, 100.0) as u8 },
+                });
+            }
+        }
         let kind = text(&meta, "type").unwrap_or("raster");
         if kind == "adjustment" {
             let adjustment = meta.get("adjustment").cloned().unwrap_or(Value::Null);
@@ -477,6 +495,8 @@ fn adjust_from_c3(adjustment: &Value, warnings: &mut Vec<String>) -> (Adjust, Op
             "cmykScreenPrint" => cmyk_from_c3(adjustment),
             "lineArt" => lineart_from_c3(adjustment),
             "halftone" => halftone_from_c3(adjustment),
+            "chromaticAberration" => chromatic_from_c3(adjustment),
+            "psColorBalance" => balance_from_c3(adjustment),
             _ => None,
         };
         if let Some(adjust) = mapped {
@@ -603,6 +623,36 @@ fn halftone_from_c3(adjustment: &Value) -> Option<Adjust> {
         preserve_white: boolean(p, "preserveWhite", true),
         white: number(p, "white").unwrap_or(0.0).clamp(0.0, 100.0) as f32,
         black: number(p, "black").unwrap_or(0.0).clamp(0.0, 100.0) as f32,
+    }))
+}
+
+fn chromatic_from_c3(adjustment: &Value) -> Option<Adjust> {
+    let p = adjustment.get("payload")?.get("chromaticAberration")?;
+    Some(Adjust::ChromaticAberration(ChromaticAberration {
+        strength: number(p, "strength").unwrap_or(0.0).clamp(0.0, 100.0) as f32,
+        edge_sharpen: number(p, "edgeSharpen").unwrap_or(0.0).clamp(0.0, 100.0) as f32,
+        angle: number(p, "angle").unwrap_or(0.0).clamp(-180.0, 180.0) as f32,
+        corner_boost: number(p, "cornerBoost").unwrap_or(0.0).clamp(0.0, 500.0) as f32,
+        dynamic_blur: number(p, "dynamicBlur").unwrap_or(0.0).clamp(0.0, 100.0) as f32,
+    }))
+}
+
+fn balance_from_c3(adjustment: &Value) -> Option<Adjust> {
+    let p = adjustment.get("payload")?.get("psColorBalance")?;
+    let zone = |key: &str| -> Option<ColorBalanceZone> {
+        let z = p.get(key)?;
+        Some(ColorBalanceZone {
+            cyan_red: number(z, "cyanRed").unwrap_or(0.0).round().clamp(-100.0, 100.0) as i32,
+            magenta_green: number(z, "magentaGreen").unwrap_or(0.0).round().clamp(-100.0, 100.0) as i32,
+            yellow_blue: number(z, "yellowBlue").unwrap_or(0.0).round().clamp(-100.0, 100.0) as i32,
+        })
+    };
+    Some(Adjust::ColorBalance(ColorBalance {
+        shadows: zone("shadows")?,
+        midtones: zone("midtones")?,
+        highlights: zone("highlights")?,
+        preserve_luminosity: boolean(p, "preserveLuminosity", true),
+        tolerance: number(p, "tolerance").unwrap_or(0.0).clamp(0.0, 100.0) as u8,
     }))
 }
 
@@ -756,6 +806,33 @@ fn stack_for(layer: &Layer, mut stack: Value) -> Value {
             }
             Some("halftone")
         }
+        Adjust::ChromaticAberration(c) => {
+            payload.insert(
+                "chromaticAberration".into(),
+                json!({
+                    "strength": c.strength,
+                    "edgeSharpen": c.edge_sharpen,
+                    "angle": c.angle,
+                    "cornerBoost": c.corner_boost,
+                    "dynamicBlur": c.dynamic_blur,
+                }),
+            );
+            Some("chromaticAberration")
+        }
+        Adjust::ColorBalance(c) => {
+            payload.insert(
+                "psColorBalance".into(),
+                json!({
+                    "tone": "midtones",
+                    "preserveLuminosity": c.preserve_luminosity,
+                    "tolerance": c.tolerance,
+                    "shadows": { "cyanRed": c.shadows.cyan_red, "magentaGreen": c.shadows.magenta_green, "yellowBlue": c.shadows.yellow_blue },
+                    "midtones": { "cyanRed": c.midtones.cyan_red, "magentaGreen": c.midtones.magenta_green, "yellowBlue": c.midtones.yellow_blue },
+                    "highlights": { "cyanRed": c.highlights.cyan_red, "magentaGreen": c.highlights.magenta_green, "yellowBlue": c.highlights.yellow_blue },
+                }),
+            );
+            Some("psColorBalance")
+        }
         Adjust::Unsupported(_) => return stack,
         Adjust::Invert | Adjust::Threshold(_) => None,
     };
@@ -804,6 +881,31 @@ fn layer_json(layer: &Layer, id: &str, warnings: &mut Vec<String>) -> Value {
     obj.entry("isSolidBackground").or_insert_with(|| json!(false));
     obj.entry("colorHex").or_insert_with(|| json!("#FFFFFF"));
     obj.entry("style").or_insert_with(|| json!({}));
+    if let Some(style) = obj.get_mut("style").and_then(Value::as_object_mut) {
+        let stroke = match layer.styles.as_deref().and_then(|s| s.stroke) {
+            Some(s) => json!({
+                "enabled": true,
+                "color": hex_of(s.paint.color),
+                "size": s.size,
+                "position": match s.position {
+                    StrokePos::Inside => "inside",
+                    StrokePos::Center => "center",
+                    StrokePos::Outside => "outside",
+                },
+                "blendMode": "normal",
+                "opacity": s.paint.opacity as f64 / 100.0,
+            }),
+            None => json!({
+                "enabled": false,
+                "color": "#788000",
+                "size": 25,
+                "position": "outside",
+                "blendMode": "normal",
+                "opacity": 1.0,
+            }),
+        };
+        style.insert("stroke".into(), stroke);
+    }
     if layer.adjust.is_some() {
         let stack = obj.get("adjustment").cloned().unwrap_or_else(|| {
             json!({ "kind": "colorAdjust", "payload": {}, "enabledKinds": [], "strengths": {}, "processingOrder": [] })
@@ -1200,6 +1302,46 @@ mod tests {
         assert!(matches!(loaded.document.layers[2].adjust, Some(Adjust::LineArt(_))));
         assert!(matches!(loaded.document.layers[3].adjust, Some(Adjust::Halftone(_))));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn c3_chromatic_and_balance_round_trip() {
+        let mut ca = Layer::new("CA");
+        ca.adjust = Some(Adjust::ChromaticAberration(ChromaticAberration { strength: 42.0, edge_sharpen: 61.0, angle: -33.0, corner_boost: 77.0, dynamic_blur: 18.0 }));
+        let mut cb = Layer::new("CB");
+        cb.adjust = Some(Adjust::ColorBalance(ColorBalance {
+            shadows: ColorBalanceZone { cyan_red: 12, magenta_green: -7, yellow_blue: 3 },
+            midtones: ColorBalanceZone { cyan_red: -4, magenta_green: 9, yellow_blue: -2 },
+            highlights: ColorBalanceZone { cyan_red: 5, magenta_green: 1, yellow_blue: -8 },
+            preserve_luminosity: false,
+            tolerance: 17,
+        }));
+        for layer in [&ca, &cb] {
+            let stack = stack_for(layer, json!({ "kind": "colorAdjust", "payload": {}, "enabledKinds": [], "strengths": {}, "processingOrder": [] }));
+            let mut warnings = Vec::new();
+            let (read, _) = adjust_from_c3(&stack, &mut warnings);
+            match (layer.adjust.as_ref().unwrap(), read) {
+                (Adjust::ChromaticAberration(want), Adjust::ChromaticAberration(got)) => assert_eq!(*want, got),
+                (Adjust::ColorBalance(want), Adjust::ColorBalance(got)) => assert_eq!(*want, got),
+                _ => panic!("тип не совпал: {}", layer.name),
+            }
+        }
+    }
+
+    #[test]
+    fn sssp_stroke_style_is_written() {
+        let mut layer = Layer::new("stroke-test");
+        layer.styles = Some(Box::new(paint_core::style::Styles {
+            stroke: Some(Stroke { size: 9, position: StrokePos::Center, paint: Paint { color: [20, 140, 220], opacity: 64 } }),
+            ..Default::default()
+        }));
+        let mut warnings = Vec::new();
+        let v = layer_json(&layer, "7", &mut warnings);
+        assert_eq!(v["style"]["stroke"]["enabled"], true);
+        assert_eq!(v["style"]["stroke"]["size"], 9);
+        assert_eq!(v["style"]["stroke"]["position"], "center");
+        assert_eq!(v["style"]["stroke"]["color"], "#148CDC");
+        assert!(warnings.is_empty());
     }
 
     #[test]

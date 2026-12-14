@@ -189,9 +189,11 @@ mod tests {
     fn prop_is_four_pixels_shorter_with_gaps() {
         let row = Rect::from_min_size(Pos2::new(20.0, 10.0), egui::vec2(160.0, ROW_HEIGHT));
         let r = prop_rect(row, 100.0);
-        assert!((r.height() - 18.0).abs() < 1e-4);
-        assert!((r.top() - (row.top() + 19.0)).abs() < 1e-4);
-        assert!((row.bottom() - r.bottom() - 5.0).abs() < 1e-4);
+        // высота полосы — отступ сверху PROP_TOP и зазор снизу PROP_BOTTOM_PAD, а не константа:
+        // высота строки задаётся метриками SAI и меняется
+        assert!((r.height() - (ROW_HEIGHT - PROP_TOP - PROP_BOTTOM_PAD)).abs() < 1e-4);
+        assert!((r.top() - (row.top() + PROP_TOP)).abs() < 1e-4);
+        assert!((row.bottom() - r.bottom() - PROP_BOTTOM_PAD).abs() < 1e-4);
     }
 
     #[test]

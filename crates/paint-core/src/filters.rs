@@ -192,6 +192,90 @@ impl HueSaturation {
     }
 }
 
+/// «Заменить цвет» (C3 `replaceColor`): точки рядом с исходным цветом тянутся к цвету,
+/// полученному сдвигом HSB исходного. Допуск 0–100 — доля хорды куба RGB (как в шейдере C3):
+/// вес точки `1 - расстояние / (допуск · √3)`; за пределом допуска цвет не меняется.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReplaceColor {
+    /// Исходный цвет (sRGB 8 бит).
+    pub source: [u8; 3],
+    /// Допуск 0–100 (в C3 — `tolerance`).
+    pub tolerance: u8,
+    /// Сдвиг тона −180…180°.
+    pub hue: i32,
+    /// Сдвиг насыщенности −100…100.
+    pub saturation: i32,
+    /// Сдвиг яркости −100…100.
+    pub lightness: i32,
+}
+
+impl Default for ReplaceColor {
+    fn default() -> Self {
+        Self { source: [255, 0, 0], tolerance: 30, hue: 0, saturation: 0, lightness: 0 }
+    }
+}
+
+/// Сдвинуть цвет в HSB (HSV), как `HSBColor` в C3: тон 0…1, насыщенность и яркость 0…1.
+pub fn shift_hsb(rgb: [u8; 3], hue: f64, saturation: f64, brightness: f64) -> [u8; 3] {
+    let r = rgb[0] as f64 / 255.0;
+    let g = rgb[1] as f64 / 255.0;
+    let b = rgb[2] as f64 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let chroma = max - min;
+    let mut h = if chroma <= 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / chroma).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / chroma + 2.0
+    } else {
+        (r - g) / chroma + 4.0
+    };
+    let s = if max <= 0.0 { 0.0 } else { chroma / max };
+    h = (h / 6.0 + hue).rem_euclid(1.0) * 6.0;
+    let s = (s + saturation).clamp(0.0, 1.0);
+    let v = (max + brightness).clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h.rem_euclid(2.0) - 1.0)).abs());
+    let m = v - c;
+    let sect = h as usize % 6;
+    let rgb1 = match sect {
+        0 => [c, x, 0.0],
+        1 => [x, c, 0.0],
+        2 => [0.0, c, x],
+        3 => [0.0, x, c],
+        4 => [x, 0.0, c],
+        _ => [c, 0.0, x],
+    };
+    rgb1.map(|q| ((q + m).clamp(0.0, 1.0) * 255.0) as u8)
+}
+
+impl ReplaceColor {
+    pub fn target(&self) -> [u8; 3] {
+        shift_hsb(self.source, self.hue as f64 / 360.0, self.saturation as f64 / 100.0, self.lightness as f64 / 100.0)
+    }
+
+    /// Точка после замены. `strength` 0…1 — доля эффекта (у фильтра 1).
+    pub fn apply(&self, p: Px, strength: f64) -> Px {
+        let Some((c, a)) = straight(p) else { return p };
+        let src = self.source.map(|v| v as f64 / 255.0);
+        let dst = self.target().map(|v| v as f64 / 255.0);
+        let tol = (self.tolerance as f64 / 100.0 * 1.732_050_8).max(0.001);
+        let d = ((c[0] - src[0]).powi(2) + (c[1] - src[1]).powi(2) + (c[2] - src[2]).powi(2)).sqrt();
+        if d >= tol {
+            return p;
+        }
+        let w = (1.0 - d / tol) * strength.clamp(0.0, 1.0);
+        pack([c[0] + (dst[0] - c[0]) * w, c[1] + (dst[1] - c[1]) * w, c[2] + (dst[2] - c[2]) * w], a)
+    }
+}
+
+/// «Заменить цвет» по всему слою в пределах выделения.
+pub fn replace_color(src: &ColorMap, sel: &dyn Fn(i32, i32) -> u32, rc: &ReplaceColor) -> ColorMap {
+    map_pixels(src, sel, &|p| rc.apply(p, 1.0))
+}
+
 /// Применить к каждой точке слоя (в пределах выделения: доля `sel(x, y)` 0..=ONE).
 pub fn map_pixels(src: &ColorMap, sel: &dyn Fn(i32, i32) -> u32, f: &dyn Fn(Px) -> Px) -> ColorMap {
     let mut out = src.clone();

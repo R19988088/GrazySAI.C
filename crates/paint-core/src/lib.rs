@@ -30,11 +30,13 @@ pub mod stabilizer;
 pub mod stroke;
 pub mod style;
 pub mod tile;
+pub mod tip_gpu;
 pub mod vector;
 pub mod vectorize;
 pub mod wetedge;
 
 pub use blend::BlendMode;
+pub use adjust_fx::chromatic_apply;
 pub use brush::BrushParams;
 pub use document::{Change, Document, LiveStroke, StepInfo, StepKind};
 pub use layer::Layer;

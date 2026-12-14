@@ -7,6 +7,116 @@ pub use crate::adjust_fx::{line_art_field, line_art_taps, CmykScreen, Halftone, 
 use crate::filters::{BrightnessContrast, HueSaturation, Levels};
 use crate::pixel::Px;
 
+/// Одна зона «Цветового баланса» Photoshop: сдвиги по трём осям, −100…100.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColorBalanceZone {
+    /// Голубой (−) ↔ красный (+).
+    pub cyan_red: i32,
+    /// Пурпурный (−) ↔ зелёный (+).
+    pub magenta_green: i32,
+    /// Жёлтый (−) ↔ синий (+).
+    pub yellow_blue: i32,
+}
+
+/// «Цветовой баланс» Photoshop (`blnc`): тени, средние тона, света; сохранять светлоту.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorBalance {
+    pub shadows: ColorBalanceZone,
+    pub midtones: ColorBalanceZone,
+    pub highlights: ColorBalanceZone,
+    pub preserve_luminosity: bool,
+    /// Поле Photoshop `tolerance`; в расчёте C3 не участвует, хранится для совместимости.
+    pub tolerance: u8,
+}
+
+impl Default for ColorBalance {
+    fn default() -> Self {
+        Self {
+            shadows: ColorBalanceZone::default(),
+            midtones: ColorBalanceZone::default(),
+            highlights: ColorBalanceZone::default(),
+            preserve_luminosity: true,
+            tolerance: 0,
+        }
+    }
+}
+
+impl ColorBalance {
+    /// Точка прямого цвета 0…1, как `webApplyPsColorBalance` в C3.
+    pub fn apply_rgb(&self, mut c: [f32; 3]) -> [f32; 3] {
+        let luma = c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114;
+        let s = (1.0 - luma * 2.0).min(1.0).max(0.0);
+        let h = (luma * 2.0 - 1.0).min(1.0).max(0.0);
+        let m = (1.0 - s - h).max(0.0);
+        let z = |v: ColorBalanceZone| [v.cyan_red as f32, v.magenta_green as f32, v.yellow_blue as f32];
+        let (zs, zm, zh) = (z(self.shadows), z(self.midtones), z(self.highlights));
+        for ch in 0..3 {
+            let off = (zs[ch] * s + zm[ch] * m + zh[ch] * h) / 100.0 * 0.5;
+            c[ch] = (c[ch] + off).clamp(0.0, 1.0);
+        }
+        if self.preserve_luminosity {
+            let nb = (c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114).max(1e-6);
+            let k = luma / nb;
+            for v in c.iter_mut() {
+                *v = (*v * k).clamp(0.0, 1.0);
+            }
+        }
+        c
+    }
+
+    pub fn apply(&self, p: Px) -> Px {
+        if p[3] == 0 {
+            return p;
+        }
+        let a = p[3] as f32;
+        let c = self.apply_rgb([p[0] as f32 / a, p[1] as f32 / a, p[2] as f32 / a]);
+        let q = |v: f32| (v.clamp(0.0, 1.0) * a + 0.5) as u16;
+        [q(c[0]), q(c[1]), q(c[2]), a as u16]
+    }
+}
+
+/// C3 «Хроматическая аберрация»: каналы расходятся от краёв и углов, край подчёркивается,
+/// при `dynamic_blur > 0` — размытие в слабых тонах. Ширина в пикселях холста.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChromaticAberration {
+    /// Сила 0–100.
+    pub strength: f32,
+    /// Подчёркивание края 0–100.
+    pub edge_sharpen: f32,
+    /// Угол расхождения −180…180°.
+    pub angle: f32,
+    /// Добавка к углам 0–500 (в интерфейсе C3 0–100).
+    pub corner_boost: f32,
+    /// Динамическое размытие 0–100.
+    pub dynamic_blur: f32,
+}
+
+impl Default for ChromaticAberration {
+    fn default() -> Self {
+        Self { strength: 30.0, edge_sharpen: 0.0, angle: 0.0, corner_boost: 0.0, dynamic_blur: 0.0 }
+    }
+}
+
+impl ChromaticAberration {
+    /// Базовый сдвиг каналов в пикселях.
+    pub fn base_offset(&self) -> f32 {
+        (self.strength / 100.0 * 12.0).max(0.25)
+    }
+
+    /// Радиус размытия в пикселях.
+    pub fn blur_radius(&self) -> f32 {
+        self.base_offset() * self.dynamic_blur.max(0.0) / 100.0 * 2.2
+    }
+
+    /// Наибольший сдвиг выборки от точки: запас соседних плиток.
+    pub fn reach(&self) -> i32 {
+        let corner = (self.corner_boost / 500.0).clamp(0.0, 1.0) * 3.0;
+        let scale = 1.0 + self.edge_sharpen.max(0.0) / 100.0 * 1.5 + corner * 5.25;
+        let blur = self.blur_radius();
+        (self.base_offset() * scale + blur * 2.0 + 2.0).ceil() as i32
+    }
+}
+
 /// Узел карты градиента: место 0..=1 (от тёмного к светлому) и цвет.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stop {
@@ -33,6 +143,10 @@ pub enum Adjust {
     LineArt(LineArt),
     /// C3 «网点»: растровая сетка по тону.
     Halftone(Halftone),
+    /// C3 «Хроматическая аберрация»: каналы расходятся от центра/углов (только SSSP).
+    ChromaticAberration(ChromaticAberration),
+    /// Photoshop «Цветовой баланс» (`blnc`), совместим с PSD/TIFF.
+    ColorBalance(ColorBalance),
     /// Коррекция C3, которой у нас ещё нет: вид хранится для показа и записи, считается
     /// без изменений (пропускает цвет). Полные числа — в `Layer::sssp_meta`.
     Unsupported(String),
@@ -117,15 +231,19 @@ impl Adjust {
                 let (color, a) = straight(p);
                 pack(halftone_pixel(color, x, y, h), a)
             }
+            Adjust::ColorBalance(cb) => cb.apply(p),
+            // «Хроматическая аберрация» читает соседей: её считает документ в `document.rs`.
+            Adjust::ChromaticAberration(_) => p,
             // «线条强化» читает соседей: его считает документ в `document.rs`, не точка.
             Adjust::LineArt(_) => p,
             Adjust::Unsupported(_) => p,
         }
     }
 
-    /// Эти три вида C3 нельзя выразить в PSD/SAI: полные числа сохраняет только SSSP.
+    /// Эти виды C3 нельзя выразить в PSD/SAI: полные числа сохраняет только SSSP.
+    /// «Цветовой баланс» — обычный блок Photoshop `blnc`, поэтому не в списке.
     pub fn sssp_only(&self) -> bool {
-        matches!(self, Adjust::CmykScreenPrint(_) | Adjust::LineArt(_) | Adjust::Halftone(_))
+        matches!(self, Adjust::CmykScreenPrint(_) | Adjust::LineArt(_) | Adjust::Halftone(_) | Adjust::ChromaticAberration(_))
     }
 
     /// Текст для блока файла: вид и числа через пробел.
@@ -174,6 +292,14 @@ impl Adjust {
                 h.white,
                 h.black
             ),
+            Adjust::ChromaticAberration(c) => format!(
+                "chromatic {} {} {} {} {}",
+                c.strength, c.edge_sharpen, c.angle, c.corner_boost, c.dynamic_blur
+            ),
+            Adjust::ColorBalance(b) => {
+                let z = |v: &ColorBalanceZone| format!("{} {} {}", v.cyan_red, v.magenta_green, v.yellow_blue);
+                format!("balance {} {} {} {} {}", z(&b.shadows), z(&b.midtones), z(&b.highlights), b.preserve_luminosity as u8, b.tolerance)
+            }
             Adjust::Unsupported(kind) => format!("c3 {kind}"),
         }
     }
@@ -239,6 +365,29 @@ impl Adjust {
                 })
             }
             "c3" => Adjust::Unsupported(s.split_once(' ')?.1.to_string()),
+            "chromatic" => Adjust::ChromaticAberration(ChromaticAberration {
+                strength: f_at(0, 0.0).clamp(0.0, 100.0),
+                edge_sharpen: f_at(1, 0.0).clamp(0.0, 100.0),
+                angle: f_at(2, 0.0).clamp(-180.0, 180.0),
+                corner_boost: f_at(3, 0.0).clamp(0.0, 500.0),
+                dynamic_blur: f_at(4, 0.0).clamp(0.0, 100.0),
+            }),
+            "balance" => {
+                let zone = |i: usize| -> Option<ColorBalanceZone> {
+                    Some(ColorBalanceZone {
+                        cyan_red: i32_at(i, 100)?,
+                        magenta_green: i32_at(i + 1, 100)?,
+                        yellow_blue: i32_at(i + 2, 100)?,
+                    })
+                };
+                Adjust::ColorBalance(ColorBalance {
+                    shadows: zone(0)?,
+                    midtones: zone(3)?,
+                    highlights: zone(6)?,
+                    preserve_luminosity: b_at(9, true),
+                    tolerance: u8_at(10).unwrap_or(0),
+                })
+            }
             _ => return None,
         })
     }

@@ -32,7 +32,7 @@ pub enum Step {
     Fill,
 }
 
-pub(crate) const FILTERS: [FilterKind; 33] = [
+pub(crate) const FILTERS: [FilterKind; 34] = [
     FilterKind::HueSaturation,
     FilterKind::BrightnessContrast,
     FilterKind::GaussianBlur,
@@ -66,6 +66,7 @@ pub(crate) const FILTERS: [FilterKind; 33] = [
     FilterKind::Levels,
     FilterKind::Curves,
     FilterKind::Median,
+    FilterKind::ReplaceColor,
 ];
 
 const LAYER_ACTIONS: [LayerAction; 7] = [LayerAction::Duplicate, LayerAction::Delete, LayerAction::Clear, LayerAction::Merge, LayerAction::Transfer, LayerAction::Up, LayerAction::Down];
@@ -88,6 +89,7 @@ pub(crate) fn filter_params(f: &FilterDialog) -> Vec<f64> {
         f.distort.center.0, f.distort.center.1, f.distort.radius, f.distort.amount, f.distort.amplitude, f.distort.wavelength, f.distort.angle, f.distort.shape as f64, b(f.distort.to_polar),
         f.pencil.thickness, f.pencil.darkness, f.pencil.hatching, b(f.pencil.color),
         f.artistic.radius as f64, f.artistic.levels as f64, f.artistic.edges,
+        f.replace.source[0] as f64, f.replace.source[1] as f64, f.replace.source[2] as f64, f.replace.tolerance as f64, f.replace.hue as f64, f.replace.saturation as f64, f.replace.lightness as f64,
     ]
 }
 
@@ -119,6 +121,8 @@ pub(crate) fn set_filter_params(f: &mut FilterDialog, v: &[f64]) {
     put!(f.distort.center.0, f64); put!(f.distort.center.1, f64); put!(f.distort.radius, f64); put!(f.distort.amount, f64); put!(f.distort.amplitude, f64); put!(f.distort.wavelength, f64); put!(f.distort.angle, f64); put!(f.distort.shape, u8); put!(f.distort.to_polar, bool);
     put!(f.pencil.thickness, f64); put!(f.pencil.darkness, f64); put!(f.pencil.hatching, f64); put!(f.pencil.color, bool);
     put!(f.artistic.radius, u32); put!(f.artistic.levels, u32); put!(f.artistic.edges, f64);
+    put!(f.replace.source[0], u8); put!(f.replace.source[1], u8); put!(f.replace.source[2], u8);
+    put!(f.replace.tolerance, u8); put!(f.replace.hue, i32); put!(f.replace.saturation, i32); put!(f.replace.lightness, i32);
     if let FilterKind::Distort(k) = f.kind {
         f.distort.kind = k;
     }

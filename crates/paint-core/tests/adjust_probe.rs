@@ -1,7 +1,9 @@
 //! Замер: сколько стоит плитка показа при слоях коррекции CMYK / Line Art / Halftone.
 //! `cargo test --release -p paint-core --test adjust_probe -- --ignored --nocapture`
 
-use paint_core::adjust::{Adjust, CmykScreen, Halftone, LineArt};
+use paint_core::adjust::{
+    Adjust, ChromaticAberration, CmykScreen, ColorBalance, Halftone, LineArt,
+};
 use paint_core::pixel::{from_rgba8, ONE};
 use paint_core::tile::{ColorMap, TILE};
 use paint_core::{Document, Layer, Stroke};
@@ -77,6 +79,9 @@ fn adjust_tile_speed() {
         ("Halftone", 2),
         ("Line Art", 3),
         ("все три", 4),
+        ("Chromatic", 5),
+        ("Chromatic high", 7),
+        ("Color balance", 6),
     ] {
         let mut doc = painted(w, h, 4);
         match extra {
@@ -88,6 +93,15 @@ fn adjust_tile_speed() {
                 doc.layers.push(adjust_layer(Adjust::Halftone(Halftone::default())));
                 doc.layers.push(adjust_layer(Adjust::LineArt(LineArt::default())));
             }
+            5 => doc.layers.push(adjust_layer(Adjust::ChromaticAberration(ChromaticAberration::default()))),
+            6 => doc.layers.push(adjust_layer(Adjust::ColorBalance(ColorBalance::default()))),
+            7 => doc.layers.push(adjust_layer(Adjust::ChromaticAberration(ChromaticAberration {
+                strength: 98.0,
+                edge_sharpen: 34.0,
+                angle: 0.0,
+                corner_boost: 32.0,
+                dynamic_blur: 62.0,
+            }))),
             _ => {}
         }
         measure(&doc, label, &keys);
@@ -99,7 +113,10 @@ fn adjust_tile_speed() {
 fn adjust_single_tile_speed() {
     // одна плитка — как при штрихе: важно, за сколько она появится на экране
     let (w, h) = (2048u32, 2048u32);
-    for (label, extra) in [("без коррекции", 0usize), ("CMYK", 1), ("Halftone", 2), ("Line Art", 3), ("все три", 4)] {
+    for (label, extra) in [
+        ("без коррекции", 0usize), ("CMYK", 1), ("Halftone", 2), ("Line Art", 3), ("все три", 4),
+        ("Chromatic", 5), ("Chromatic high", 7), ("Color balance", 6),
+    ] {
         let mut doc = painted(w, h, 4);
         match extra {
             1 => doc.layers.push(adjust_layer(Adjust::CmykScreenPrint(CmykScreen::default()))),
@@ -110,6 +127,15 @@ fn adjust_single_tile_speed() {
                 doc.layers.push(adjust_layer(Adjust::Halftone(Halftone::default())));
                 doc.layers.push(adjust_layer(Adjust::LineArt(LineArt::default())));
             }
+            5 => doc.layers.push(adjust_layer(Adjust::ChromaticAberration(ChromaticAberration::default()))),
+            6 => doc.layers.push(adjust_layer(Adjust::ColorBalance(ColorBalance::default()))),
+            7 => doc.layers.push(adjust_layer(Adjust::ChromaticAberration(ChromaticAberration {
+                strength: 98.0,
+                edge_sharpen: 34.0,
+                angle: 0.0,
+                corner_boost: 32.0,
+                dynamic_blur: 62.0,
+            }))),
             _ => {}
         }
         std::hint::black_box(doc.render_tile((0, 0)));
@@ -124,7 +150,10 @@ fn adjust_single_tile_speed() {
 fn stroke_with_adjust_speed() {
     // штрих на нижнем слое, коррекции сверху: сколько стоит один шаг штриха
     let (w, h) = (2048u32, 2048u32);
-    for (label, extra) in [("без коррекции", 0usize), ("CMYK", 1), ("Halftone", 2), ("Line Art", 3), ("все три", 4)] {
+    for (label, extra) in [
+        ("без коррекции", 0usize), ("CMYK", 1), ("Halftone", 2), ("Line Art", 3), ("все три", 4),
+        ("Chromatic", 5), ("Chromatic high", 7), ("Color balance", 6),
+    ] {
         let mut doc = painted(w, h, 4);
         match extra {
             1 => doc.layers.push(adjust_layer(Adjust::CmykScreenPrint(CmykScreen::default()))),
@@ -135,6 +164,15 @@ fn stroke_with_adjust_speed() {
                 doc.layers.push(adjust_layer(Adjust::Halftone(Halftone::default())));
                 doc.layers.push(adjust_layer(Adjust::LineArt(LineArt::default())));
             }
+            5 => doc.layers.push(adjust_layer(Adjust::ChromaticAberration(ChromaticAberration::default()))),
+            6 => doc.layers.push(adjust_layer(Adjust::ColorBalance(ColorBalance::default()))),
+            7 => doc.layers.push(adjust_layer(Adjust::ChromaticAberration(ChromaticAberration {
+                strength: 98.0,
+                edge_sharpen: 34.0,
+                angle: 0.0,
+                corner_boost: 32.0,
+                dynamic_blur: 62.0,
+            }))),
             _ => {}
         }
         // как в окне: холст уже показан, поля «линий» лежат в кэше до штриха
@@ -146,7 +184,7 @@ fn stroke_with_adjust_speed() {
         let mut params = paint_core::BrushParams::default();
         params.size = 60.0;
         let mut live = paint_core::LiveStroke::new(vec![0], Stroke::new(params), [30, 60, 200]);
-        let mut worst = 0.0f64;
+        let mut times: Vec<f64> = Vec::with_capacity(40);
         for i in 0..40 {
             let p = paint_core::InputPoint { x: 400.0 + i as f32 * 6.0, y: 500.0, pressure: 1.0 };
             live.stroke.add_point(p);
@@ -155,9 +193,15 @@ fn stroke_with_adjust_speed() {
             for k in keys {
                 std::hint::black_box(doc.render_tile(k));
             }
-            worst = worst.max(t.elapsed().as_secs_f64() * 1000.0);
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
         }
-        eprintln!("{label}: шаг штриха худший {worst:.2} мс");
+        times.sort_by(f64::total_cmp);
+        let med = times[times.len() / 2];
+        let p90 = times[(times.len() * 9 / 10).min(times.len() - 1)];
+        eprintln!(
+            "{label}: шаг штриха медиана {med:.2} мс, 90% {p90:.2} мс, худший {:.2} мс",
+            times[times.len() - 1]
+        );
     }
 }
 

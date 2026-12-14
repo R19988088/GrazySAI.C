@@ -52,6 +52,7 @@ pub enum Cmd {
     TogglePanel(usize),
     SeparatePanel(usize),
     History,
+    Presets,
     Hints,
     Library,
     SaveNumbered,
@@ -73,7 +74,6 @@ pub enum Cmd {
     LayerMask(u8),
     LayerColorize,
     LayerRasterize,
-    LayerOutline,
     LayerLuminance,
 }
 
@@ -287,7 +287,6 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(Cmd::LayerColorize),
             Entry::Sep,
             Entry::Cmd(Cmd::LayerRasterize),
-            Entry::Cmd(Cmd::LayerOutline),
             Entry::Cmd(Cmd::LayerLuminance),
         ],
         Menu::View => view_entries(),
@@ -333,6 +332,7 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Sub("Язык", i18n_langs()), // не перевод
             Entry::Sep,
             Entry::Cmd(Cmd::History),
+            Entry::Cmd(Cmd::Presets),
             Entry::Cmd(Cmd::Dark),
             Entry::Sub("Масштаб интерфейса", vec![
                 Entry::Cmd(Cmd::Scale(0)),
@@ -528,6 +528,7 @@ fn label(cmd: Cmd) -> String {
         Cmd::TogglePanel(i) => tr(crate::SHOW_NAMES.get(i).copied().unwrap_or("")).to_string(),
         Cmd::SeparatePanel(i) => tr(crate::SHOW_NAMES.get(i).copied().unwrap_or("")).to_string(),
         Cmd::History => tr("История").to_string(),
+        Cmd::Presets => tr("Пресеты").to_string(),
         Cmd::Hints => tr("Показывать быстрые клавиши").to_string(),
         Cmd::Library => tr("Библиотека кистей…").to_string(),
         Cmd::SaveNumbered => tr("Сохранить с номером").to_string(),
@@ -562,7 +563,6 @@ fn label(cmd: Cmd) -> String {
         Cmd::LayerMask(_) => tr("Удалить маску").to_string(),
         Cmd::LayerColorize => tr("Раскрасить по контуру").to_string(),
         Cmd::LayerRasterize => tr("Растеризовать слой").to_string(),
-        Cmd::LayerOutline => tr("Обводка…").to_string(),
         Cmd::LayerLuminance => tr("Яркость в прозрачность").to_string(),
     }
 }

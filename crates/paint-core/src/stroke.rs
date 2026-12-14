@@ -309,6 +309,7 @@ impl Shape {
 }
 use crate::mix::{Mixer, Sample};
 use crate::paper::PaperTexture;
+use crate::tip_gpu;
 use std::sync::Arc;
 use crate::pixel::{Px, ONE};
 use crate::tile::{index_of, key_of, ColorMap, Key, MaskMap, Tile, TILE};
@@ -490,6 +491,36 @@ impl Placed {
         }
     }
 
+    /// Отпечаток для видеокарты, если он чистый: картинка без текстуры/пятна и без своих
+    /// цветов. Маски формы у картинки нет, поэтому она сюда подходит.
+    fn gpu_dab(&self) -> Option<tip_gpu::TipDab> {
+        let Shape::Stamp(st, r, cos, sin, ratio) = &self.shape else { return None };
+        if st.color.is_some() {
+            return None;
+        }
+        if let Some(g) = &self.grain {
+            if g.blot.is_some() || g.tex.is_some() {
+                return None;
+            }
+        }
+        Some(tip_gpu::TipDab {
+            stamp: st.clone(),
+            x: self.p.x,
+            y: self.p.y,
+            r: *r,
+            cos: *cos,
+            sin: *sin,
+            ratio: *ratio,
+            opacity: self.opacity,
+            cap: self.cap,
+            density: 0.0,
+            x0: self.x0,
+            y0: self.y0,
+            x1: self.x1,
+            y1: self.y1,
+        })
+    }
+
     /// Накладывает отпечаток на одну плитку покрытия (создаёт её при первом попадании).
     /// Возвращает, было ли попадание.
     fn paint_tile(&self, key: Key, tile: &mut Option<Tile<u16>>, mask: Option<&Tile<u16>>) -> bool {
@@ -623,6 +654,42 @@ struct Pending {
     grain: Option<DabGrain>,
     /// Своя краска отпечатка (кисть-разброс с цветом у каждой формы), с предумножением.
     color: Option<[f64; 4]>,
+    /// Непрозрачность этого отпечатка в смешивающем штрихе. У `Sai` она уже в `Shape`, а у
+    /// картинки решается как у круглого отпечатка того же диаметра и шага — тогда шаг и диаметр
+    /// дают ту же плотность, что у круглой кисти, и отпечатки не липнут пачкой в одно пятно.
+    opacity: f32,
+}
+
+impl Pending {
+    /// Отпечаток для видеокарты — те же условия, что и у `Placed::gpu_dab`.
+    fn gpu_dab(&self) -> Option<tip_gpu::TipDab> {
+        let Shape::Stamp(st, r, cos, sin, ratio) = &self.shape else { return None };
+        if st.color.is_some() {
+            return None;
+        }
+        if let Some(g) = &self.grain {
+            if g.blot.is_some() || g.tex.is_some() {
+                return None;
+            }
+        }
+        let reach = self.shape.outer() + 1.0;
+        Some(tip_gpu::TipDab {
+            stamp: st.clone(),
+            x: self.x,
+            y: self.y,
+            r: *r,
+            cos: *cos,
+            sin: *sin,
+            ratio: *ratio,
+            opacity: self.opacity,
+            cap: ONE,
+            density: 0.0,
+            x0: (self.x - reach).floor() as i32,
+            y0: (self.y - reach).floor() as i32,
+            x1: (self.x + reach).ceil() as i32,
+            y1: (self.y + reach).ceil() as i32,
+        })
+    }
 }
 
 
@@ -646,6 +713,9 @@ pub struct Stroke {
     hairs: Option<Hairs>,
     /// Путь, пройденный после последнего отпечатка.
     carry: f32,
+    /// Диаметр последнего поставленного отпечатка после динамики: шаг следующих отпечатков
+    /// меряется по нему, а не по номинальному размеру кисти.
+    size_now: f32,
     pub dab_count: usize,
     /// Плитки, изменённые с прошлого вызова [`Stroke::take_touched`].
     touched: HashSet<Key>,
@@ -701,6 +771,7 @@ impl Stroke {
             bin_prev: None,
             hairs: None,
             carry: 0.0,
+            size_now: params.size.max(0.05),
             dab_count: 0,
             touched: HashSet::new(),
             pending: Vec::new(),
@@ -866,10 +937,6 @@ impl Stroke {
     }
 
     /// Отпечаток по модели образца (docs/13-thin-brushes.md).
-    fn sai_dab(&self, pressure: f32) -> Dab {
-        self.sai_dab_sized(pressure, self.params.diameter_at(pressure))
-    }
-
     fn sai_dab_sized(&self, pressure: f32, diameter: f32) -> Dab {
         self.sai_dab_with(pressure, diameter, None)
     }
@@ -899,14 +966,24 @@ impl Stroke {
         dab
     }
 
-    /// Шаг, по которому считается непрозрачность отпечатка.
-    fn step_at(&self, pressure: f32) -> f32 {
-        let d = self.params.diameter_at(pressure);
-        // «减少扁平画笔的波纹»: у плоского пера и щетины шаг мельче — гребни не так видны.
-        let flat = self.grain.as_ref().is_some_and(|g| {
-            g.bristle.is_some() || g.tip.as_ref().is_some_and(|t| t.ratio < 0.99)
-        });
-        let ripple = if self.params.flat_ripple && flat { 0.5 } else { 1.0 };
+    /// Шаг, по которому считается непрозрачность отпечатка. `diameter` — настоящий диаметр
+    /// отпечатка после динамики (не номинальный размер кисти): шаг всегда доля реальной величины,
+    /// иначе при «нажим/путь меняет размер» отпечатки шли бы с фиксированным шагом.
+    fn step_at(&self, pressure: f32, diameter: f32) -> f32 {
+        let d = diameter.max(0.05);
+        // «减少扁平画笔的波纹»: у плоского пера шаг — доля его настоящей толщины, а не
+        // фиксированные 0,5 диаметра: при толщине 20 % и 80 % гребни должны быть разными.
+        let tip_ratio = self.grain.as_ref().and_then(|g| g.tip.as_ref()).filter(|t| t.ratio < 0.99).map(|t| t.ratio.clamp(0.01, 1.0));
+        let bristle = self.grain.as_ref().is_some_and(|g| g.bristle.is_some());
+        let ripple = if self.params.flat_ripple {
+            match (tip_ratio, bristle) {
+                (Some(r), _) => r,
+                (None, true) => 0.5,
+                _ => 1.0,
+            }
+        } else {
+            1.0
+        };
         if self.params.binary {
             // точки двоичного пера ставятся на пересечения с сеткой — путь проходится мелко
             return 0.25 * ripple;
@@ -918,10 +995,13 @@ impl Stroke {
         let step = if self.params.spacing > 0.0 {
             (self.params.spacing * d.max(1.0)).max(0.05)
         } else if self.grain.as_ref().is_some_and(|g| g.tip.is_some()) {
-            // отпечаток-картинка без своего шага — десятая доля диаметра
-            (0.1 * d).max(0.5)
+            // отпечаток-картинка без своего шага — шаг как у круглой кисти того же диаметра:
+            // иначе при смешивании отпечатки ложатся реже круга, кисть хуже подхватывает краску
+            // с холста и мазок темнеет медленнее / рассыпается на отдельные фигуры.
+            let dab = self.sai_dab_sized(pressure, d);
+            (step_factor(dab.step_diameter, 1.0 - self.params.hardness.clamp(0.0, 1.0)) * dab.step_size).max(0.05)
         } else {
-            let dab = self.sai_dab(pressure);
+            let dab = self.sai_dab_sized(pressure, d);
             (step_factor(dab.step_diameter, 1.0 - self.params.hardness.clamp(0.0, 1.0)) * dab.step_size).max(0.05)
         };
         step * ripple
@@ -976,7 +1056,7 @@ impl Stroke {
         let mut pressure = prev.pressure;
         loop {
             // шаг мог уменьшиться (нажим упал) — тогда следующий отпечаток сразу
-            let need = (self.step_at(pressure) - self.carry).max(0.0);
+            let need = (self.step_at(pressure, self.size_now) - self.carry).max(0.0);
             if pos + need > end {
                 self.carry += end - pos;
                 break;
@@ -1090,19 +1170,19 @@ impl Stroke {
         let offsets = hairs.offsets.clone();
         // волоски у SAI рисуются своим жёстким отпечатком, мягкость кисти на них не влияет
         let hard = |s: &Self| s.sai_dab_with(p.pressure, hair_d, Some(0.0));
-        let o = hard(self).opacity(self.step_at(p.pressure));
+        let o = hard(self).opacity(self.step_at(p.pressure, hair_d));
         for (u, v) in offsets {
             let (ox, oy) = (u * radius, v * radius);
             let hp = InputPoint { x: p.x + ox * cs - oy * sn, y: p.y + ox * sn + oy * cs, ..p };
             let shape = Shape::Sai(hard(self), o);
             let with_grain = self.grain.as_ref().is_some_and(|g| g.texture.is_some());
-            self.emit(hp, shape, density, hair_d, with_grain, None);
+            self.emit(hp, shape, density, hair_d, with_grain, None, 1.0);
         }
     }
 
     /// Отпечаток — в маску штриха и в очередь; при симметрии — и его отражения (как один штрих,
     /// пересекающий сам себя: у оси покрытие не удваивается).
-    fn emit(&mut self, p: InputPoint, shape: Shape, density: f32, diameter: f32, with_grain: bool, color: Option<[f64; 4]>) {
+    fn emit(&mut self, p: InputPoint, shape: Shape, density: f32, diameter: f32, with_grain: bool, color: Option<[f64; 4]>, opacity: f32) {
         let masked = shape.mask().is_some();
         if masked {
             self.masked_dabs = true;
@@ -1131,7 +1211,7 @@ impl Stroke {
                 add_to_wet_cov(&mut self.wet_cov, &self.hard_mask, &placed);
             }
             if self.is_mixing() {
-                self.pending.push(Pending { x: q.x, y: q.y, pressure: q.pressure, shape: shape.clone(), grain, color });
+                self.pending.push(Pending { x: q.x, y: q.y, pressure: q.pressure, shape: shape.clone(), grain, color, opacity });
             } else {
                 self.queued.push(Placed::new(q, shape.clone(), density, grain));
             }
@@ -1159,7 +1239,27 @@ impl Stroke {
                 None => fx,
             }
         };
-        let diameter = self.params.diameter_at(p.pressure) * fx.size;
+        let diameter = {
+            // «Нажим меняет размер» выключен — давление не должно менять размер и через
+            // динамику «нажим → размер»: иначе переключатель P выглядит неработающим.
+            let mut size = fx.size;
+            if !self.params.size_by_pressure {
+                let mut by_pressure = 1.0f32;
+                for d in &self.dynamics {
+                    if d.input == crate::dynamics::DynInput::Pressure && d.output == crate::dynamics::DynOutput::Size {
+                        by_pressure *= d.value(p.pressure);
+                    }
+                }
+                if by_pressure > 1e-6 {
+                    size = (size / by_pressure).clamp(0.0, 32.0);
+                }
+            }
+            self.params.diameter_at(p.pressure) * size
+        };
+        // шаг до следующего отпечатка — по настоящему размеру этого, а не по номиналу кисти
+        if diameter > 0.05 {
+            self.size_now = diameter;
+        }
         let density = (self.params.density_at(p.pressure) * fx.density).min(1.0);
         if density <= 0.0 || diameter <= 0.05 {
             return;
@@ -1181,21 +1281,28 @@ impl Stroke {
             }
         }
         let tip = if self.params.binary { None } else { self.grain.as_ref().and_then(|g| g.tip.clone()) };
-        let (p, shape) = if self.params.binary {
+        let (p, shape, opacity) = if self.params.binary {
             let Some((cx, cy, r)) = self.binary_point(p.x as f64, p.y as f64, diameter) else { return };
-            (InputPoint { x: cx, y: cy, ..p }, Shape::Binary(r, 1.0))
+            (InputPoint { x: cx, y: cy, ..p }, Shape::Binary(r, 1.0), 1.0)
         } else if let Some(t) = tip {
             let angle = t.angle + fx.angle + if t.follow { self.heading.unwrap_or(0.0) } else { 0.0 };
-            (p, Shape::Stamp(t.pick(self.dab_count as u64), (diameter / 2.0).max(0.5), angle.cos(), angle.sin(), (t.ratio * fx.ratio).clamp(0.01, 1.0)))
+            // Та же непрозрачность, что у круглого отпечатка этого диаметра и шага: плотность
+            // мазка не зависит от того, картинка это или круг, и от величины шага.
+            let opacity = if self.is_mixing() {
+                self.sai_dab_sized(p.pressure, diameter).opacity(self.step_at(p.pressure, diameter))
+            } else {
+                1.0
+            };
+            (p, Shape::Stamp(t.pick(self.dab_count as u64), (diameter / 2.0).max(0.5), angle.cos(), angle.sin(), (t.ratio * fx.ratio).clamp(0.01, 1.0)), opacity)
         } else {
             let d = self.sai_dab_sized(p.pressure, diameter);
-            let o = d.opacity(self.step_at(p.pressure));
-            (p, Shape::Sai(d, o))
+            let o = d.opacity(self.step_at(p.pressure, diameter));
+            (p, Shape::Sai(d, o), 1.0)
         };
         // маска штриха — сразу: у образца её строят по окну отпечатков вокруг пачки, включая
         // следующие, так что все известные отпечатки уже в ней
         let with_grain = self.grain.is_some();
-        self.emit(p, shape, density, diameter, with_grain, None);
+        self.emit(p, shape, density, diameter, with_grain, None, opacity);
     }
 
     /// Кисть-разброс: несколько форм на шаг со своими сдвигом, размером, углом, толщиной и
@@ -1217,15 +1324,20 @@ impl Stroke {
                 (x, y) = (x.floor() + 0.5, y.floor() + 0.5);
             }
             let q = InputPoint { x, y, ..p };
-            let shape = match &tip {
+            let (shape, opacity) = match &tip {
                 Some(t) => {
                     let a = t.angle + f.angle + turn;
-                    Shape::Stamp(t.pick(self.dab_count as u64), (d / 2.0).max(0.5), a.cos(), a.sin(), (t.ratio * f.ratio).clamp(0.01, 1.0))
+                    let opacity = if self.is_mixing() {
+                        self.sai_dab_sized(p.pressure, d).opacity(self.step_at(p.pressure, d))
+                    } else {
+                        1.0
+                    };
+                    (Shape::Stamp(t.pick(self.dab_count as u64), (d / 2.0).max(0.5), a.cos(), a.sin(), (t.ratio * f.ratio).clamp(0.01, 1.0)), opacity)
                 }
                 None => {
                     let dab = self.sai_dab_sized(p.pressure, d);
-                    let o = dab.opacity(self.step_at(p.pressure));
-                    Shape::Sai(dab, o)
+                    let o = dab.opacity(self.step_at(p.pressure, d));
+                    (Shape::Sai(dab, o), 1.0)
                 }
             };
             let color = colors.map(|(fg, bg)| {
@@ -1233,7 +1345,7 @@ impl Stroke {
                 let k = density as f64;
                 [c[0] as f64 / 255.0 * k, c[1] as f64 / 255.0 * k, c[2] as f64 / 255.0 * k, k]
             });
-            self.emit(q, shape, density, d, with_grain, color);
+            self.emit(q, shape, density, d, with_grain, color, opacity);
         }
     }
 
@@ -1259,6 +1371,26 @@ impl Stroke {
         }
         let mut jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>)> =
             per_tile.into_iter().map(|(k, list)| (k, self.mask.tiles.remove(&k), list)).collect();
+        // Отпечатки-картинки — на видеокарту; всё остальное и любой сбой — на CPU.
+        if let Some(accel) = tip_gpu::get() {
+            if let Some(gpu_dabs) = dabs.iter().map(Placed::gpu_dab).collect::<Option<Vec<_>>>() {
+                let mut gpu_jobs: Vec<tip_gpu::MaskJob> = jobs
+                    .iter()
+                    .map(|(key, tile, list)| tip_gpu::MaskJob { key: *key, tile: tile.clone(), dabs: list.clone(), hit: false })
+                    .collect();
+                if accel.mask(&gpu_dabs, &mut gpu_jobs) {
+                    for (job, (key, _, _)) in gpu_jobs.into_iter().zip(jobs) {
+                        if let Some(t) = job.tile {
+                            self.mask.tiles.insert(key, t);
+                        }
+                        if job.hit {
+                            self.touched.insert(key);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         let hard_mask = &self.hard_mask;
         let run = |job: &mut (Key, Option<Tile<u16>>, Vec<usize>)| -> bool {
             let (key, tile, list) = job;
@@ -1306,7 +1438,7 @@ impl Stroke {
             // кисть-разброс с цветом у каждой формы: формы кладутся по очереди своей краской
             let batch = std::mem::take(&mut self.pending);
             let mut changed = HashSet::new();
-            lay_batch(pixels, &batch, &self.hard_mask, [0.0; 4], None, preserve_opacity, sel, originals, &mut changed);
+            lay_batch(pixels, &batch, &self.hard_mask, [0.0; 4], None, preserve_opacity, sel, originals, &mut changed, true);
             if finish {
                 self.wet_finish(pixels, originals, &mut changed, sel);
             }
@@ -1385,7 +1517,7 @@ impl Stroke {
             // (по сверке с живой SAI: мазки 0,5 и 0,3 сошлись с 12,9 и 8,9 до 2,1 и 1,4 уровня).
             let only_blur = mix.blur_only || (mix.blur && mix.blend_by_pressure && batch[0].pressure <= mix.blur_pressure + 1e-6);
             if !only_blur {
-                lay_batch(pixels, &batch, mask, paint, marker, preserve_opacity, sel, originals, &mut changed);
+                lay_batch(pixels, &batch, mask, paint, marker, preserve_opacity, sel, originals, &mut changed, false);
             }
             if mix.blur {
                 // изменённые плитки пересчитаются в копии при следующей пачке
@@ -1583,6 +1715,9 @@ fn lay_batch(
     sel: &crate::selection::Selection,
     originals: &mut HashMap<Key, Option<Tile<Px>>>,
     changed: &mut HashSet<Key>,
+    // Брать цвет из отпечатка-картинки (цветной кончик). У смешивающей кисти цвет даёт
+    // `paint`, иначе собственные цвета кончика полностью перекрывают смешивание с холстом.
+    tip_colour: bool,
 ) {
     // плитка → отпечатки, чей прямоугольник её задевает
     let mut per_tile: HashMap<Key, Vec<usize>> = HashMap::new();
@@ -1598,8 +1733,10 @@ fn lay_batch(
         }
         work += ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
     }
-    let mut jobs: Vec<(Key, Option<Tile<Px>>, Vec<usize>)> =
-        per_tile.into_iter().map(|(k, list)| (k, pixels.tiles.remove(&k), list)).collect();
+    let mut jobs: Vec<(Key, Option<Tile<Px>>, Vec<usize>)> = per_tile
+        .into_iter()
+        .map(|(k, list)| (k, pixels.tiles.remove(&k), list))
+        .collect();
     // основа для влажного края — вид плитки до мазка (для отмены она уже сохранена в
     // `originals`); у новой плитки это её текущее содержимое
     let base_tiles: Vec<Option<Tile<Px>>> = jobs
@@ -1609,6 +1746,36 @@ fn lay_batch(
             None => t.clone(),
         })
         .collect();
+    // Чистые отпечатки-картинки со смешивающей кистью — на видеокарту. Маркер, цветной кончик
+    // и текстуры остаются на CPU: там своя формула или свои данные.
+    if marker.is_none() && !tip_colour {
+        if let Some(accel) = tip_gpu::get() {
+            if let Some(gpu_dabs) = batch.iter().map(Pending::gpu_dab).collect::<Option<Vec<_>>>() {
+                let mut gpu_jobs: Vec<tip_gpu::LayJob> = jobs
+                    .iter()
+                    .map(|(key, tile, list)| tip_gpu::LayJob {
+                        key: *key,
+                        pixels: tile.clone(),
+                        cov: None,
+                        dabs: list.clone(),
+                        hit: false,
+                    })
+                    .collect();
+                if accel.lay(&gpu_dabs, &mut gpu_jobs, paint, preserve_opacity, sel) {
+                    for (((key, _, _), old), job) in jobs.into_iter().zip(base_tiles).zip(gpu_jobs) {
+                        if job.hit {
+                            originals.entry(key).or_insert(old);
+                            changed.insert(key);
+                        }
+                        if let Some(t) = job.pixels {
+                            pixels.tiles.insert(key, t);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
     // одна плитка: отпечатки по очереди, точки — как в `for_rows`, только в пределах плитки
     let run = |job: &mut (Key, Option<Tile<Px>>, Vec<usize>)| -> bool {
         let ((tx, ty), tile, list) = job;
@@ -1619,7 +1786,14 @@ fn lay_batch(
         let sel_tile = if sel_all { None } else { sel.mask.tiles.get(&(*tx, *ty)) };
         for &n in list.iter() {
             let d = &batch[n];
-            let opacity = d.shape.opacity() * if marker.is_some() { marker_dab_scale() } else { 1.0 };
+            // У `Sai` плотность и шаг уже в `Shape::opacity`; у картинки непрозрачность
+            // посчитана на отпечаток (`Pending::opacity`) по тому же шагу и диаметру, поэтому
+            // плотность мазка не зависит от того, картинка это или круг.
+            let opacity = if matches!(&d.shape, Shape::Stamp(..)) {
+                d.opacity
+            } else {
+                d.shape.opacity()
+            } * if marker.is_some() { marker_dab_scale() } else { 1.0 };
             for_rows(d, mask, ty0..ty0 + TILE, tx0..tx0 + TILE, |y, ra, rb, covs| {
                 if y < ty0 || y >= ty0 + TILE {
                     return;
@@ -1635,17 +1809,25 @@ fn lay_batch(
                         continue;
                     }
                     let cov = cov * s as f32 / ONE as f32;
+                    let a = (cov * opacity) as f64;
+                    if a <= 0.0 {
+                        continue;
+                    }
                     hit = true;
                     let t = tile.get_or_insert_with(|| Tile::filled([0; 4]));
-                    // цветной отпечаток: своя краска точки, плотность — в `d.color[3]`
-                    let own = d.shape.color_at(x as f32 + 0.5 - d.x, y as f32 + 0.5 - d.y).map(|c| {
-                        let k = d.color.map_or(1.0, |p| p[3]);
-                        [c[0] as f64 * k, c[1] as f64 * k, c[2] as f64 * k, k]
-                    });
-                    let a = (cov * opacity) as f64;
-                    let src = own.or(d.color).unwrap_or(paint);
+                    // цветной отпечаток: своя краска точки, плотность — в `d.color[3]`;
+                    // у смешивающей кисти собственный цвет кончика не используется
+                    let own = tip_colour
+                        .then(|| {
+                            d.shape.color_at(x as f32 + 0.5 - d.x, y as f32 + 0.5 - d.y).map(|c| {
+                                let k = d.color.map_or(1.0, |p| p[3]);
+                                [c[0] as f64 * k, c[1] as f64 * k, c[2] as f64 * k, k]
+                            })
+                        })
+                        .flatten();
+                    let src = if tip_colour { own.or(d.color).unwrap_or(paint) } else { paint };
                     t.0[i] = match marker {
-                        Some(brush) => lay_marker(t.0[i], paint, brush, (cov * opacity) as f64),
+                        Some(brush) => lay_marker(t.0[i], paint, brush, a),
                         None => lay(t.0[i], src, a, preserve_opacity),
                     };
                 }
@@ -2190,6 +2372,337 @@ mod wet_alpha_tests {
         assert_eq!(tile.as_ref().unwrap().0[i], (0.5 * ONE as f32 + 0.5) as u16);
     }
 }
+
+#[cfg(test)]
+mod spacing_tests {
+    use super::*;
+
+    fn stamp() -> Arc<Stamp> {
+        Arc::new(Stamp { width: 4, height: 4, alpha: vec![255; 16], color: None })
+    }
+
+    fn tip(ratio: f32) -> Grain {
+        Grain {
+            blot: None,
+            texture: None,
+            paper: false,
+            by_min_density: false,
+            blot_flip: false,
+            tex_flip: false,
+            bristle: None,
+            tip: Some(Tip { stamp: stamp(), angle: 0.0, ratio, follow: false, more: Vec::new(), random: false }),
+        }
+    }
+
+    /// Отпечатки на пути длиной `len` при постоянном нажиме; `dyn_size` — множитель размера
+    /// из своей динамики (как «нажим → размер», но без второго учёта нажима в `diameter_at`).
+    fn dabs(size: f32, spacing: f32, ratio: Option<f32>, dyn_size: Option<f32>, pressure: f32) -> usize {
+        let params = BrushParams {
+            size,
+            size_by_pressure: false,
+            density_by_pressure: false,
+            spacing,
+            ..BrushParams::default()
+        };
+        let mut st = Stroke::new(params);
+        if let Some(k) = dyn_size {
+            st.dyn_hook = Some(Box::new(move |_| crate::dynamics::DynEffect { size: k, ..Default::default() }));
+        }
+        if let Some(r) = ratio {
+            st.grain = Some(tip(r));
+        }
+        st.add_points(&[
+            InputPoint { x: 10.0, y: 50.0, pressure },
+            InputPoint { x: 410.0, y: 50.0, pressure },
+        ]);
+        st.dab_count
+    }
+
+    /// Шаг отпечатка-картинки — доля настоящего диаметра: при удвоении размера отпечатков вдвое
+    /// меньше (раньше шаг считался по номинальному размеру и не следовал за реальным).
+    #[test]
+    fn tip_spacing_is_proportional_to_size() {
+        let small = dabs(40.0, 0.25, Some(1.0), None, 1.0) as f32;
+        let mid = dabs(80.0, 0.25, Some(1.0), None, 1.0) as f32;
+        let big = dabs(160.0, 0.25, Some(1.0), None, 1.0) as f32;
+        assert!((small / mid - 2.0).abs() < 0.12, "40/80: {small} / {mid}");
+        assert!((mid / big - 2.0).abs() < 0.12, "80/160: {mid} / {big}");
+    }
+
+    /// «减少扁平画笔的波纹»: шаг — доля настоящей толщины пера, а не фиксированные 0,5 диаметра.
+    #[test]
+    fn flat_tip_spacing_uses_thickness_ratio() {
+        let full = dabs(80.0, 0.25, Some(1.0), None, 1.0) as f32;
+        let flat = dabs(80.0, 0.25, Some(0.25), None, 1.0) as f32;
+        assert!((flat / full - 4.0).abs() < 0.5, "толщина 0,25: {flat} против {full}");
+    }
+
+    /// Шаг следует за диаметром, который меняет динамика «нажим → размер», а не за номиналом.
+    #[test]
+    fn tip_spacing_follows_dynamic_diameter() {
+        let full = dabs(100.0, 0.25, Some(1.0), Some(1.0), 1.0) as f32;
+        let half = dabs(100.0, 0.25, Some(1.0), Some(0.5), 1.0) as f32;
+        assert!((half / full - 2.0).abs() < 0.2, "нажим 0,5: {half} против {full}");
+    }
+
+    /// `spacing = 0` у отпечатка-картинки — тот же шаг, что у круглой кисти того же диаметра:
+    /// иначе смешивающая кисть с картинкой реже подхватывает краску и темнеет не как круглая.
+    #[test]
+    fn tip_default_step_matches_round() {
+        let round = dabs(250.0, 0.0, None, None, 1.0) as f32;
+        let picture = dabs(250.0, 0.0, Some(1.0), None, 1.0) as f32;
+        assert!((picture / round - 1.0).abs() < 0.05, "картинка {picture}, круг {round}");
+    }
+}
+
+#[cfg(test)]
+mod stamp_density_tests {
+    use super::*;
+
+    fn stamp() -> Arc<Stamp> {
+        // 4×4, вся площадь — краска: центр отпечатка покрыт полностью
+        Arc::new(Stamp { width: 4, height: 4, alpha: vec![255; 16], color: None })
+    }
+
+    /// Один отпечаток-картинку смешивающей кистью — на белое; возвращает красный канал центра
+    /// (0 — чёрное, ONE — нетронутое белое).
+    fn run(density: f32, min_density: f32, by_pressure: bool, pressure: f32) -> u16 {
+        let params = BrushParams {
+            size: 40.0,
+            density,
+            min_density,
+            density_by_pressure: by_pressure,
+            spacing: 2.0,
+            // «混色 0»: краска не смешивается с холстом, но путь остаётся смешивающим.
+            // Смешивание от нажима выключено: проверяем именно плотность, а не его порог.
+            mix: Some(crate::mix::MixParams { blend_by_pressure: false, ..crate::mix::MixParams::new(0.0, 0.0, 0.5) }),
+            ..BrushParams::default()
+        };
+        let mut st = Stroke::new(params);
+        st.grain = Some(Grain {
+            blot: None,
+            texture: None,
+            paper: false,
+            by_min_density: false,
+            blot_flip: false,
+            tex_flip: false,
+            bristle: None,
+            tip: Some(Tip::new(stamp())),
+        });
+        st.dab(InputPoint { x: 64.0, y: 64.0, pressure });
+        let mut pixels = ColorMap::new();
+        let white = crate::pixel::from_rgba8([255, 255, 255, 255]);
+        pixels.write_rect(0, 0, 128, 128, &vec![white; 128 * 128]);
+        let mut originals = HashMap::new();
+        let sel = crate::selection::Selection::default();
+        let _ = st.paint_mixed(&mut pixels, [0, 0, 0], false, &sel, &mut originals, true, None);
+        pixels.get(64, 64)[0]
+    }
+
+    /// Концентрация кисти должна ограничивать отпечаток-картинку и в смешивающем пути: при
+    /// большом шаге (`spacing = 2`) один отпечаток решается почти в целевую плотность.
+    #[test]
+    fn stamp_density_caps_mixing_brush() {
+        let full = run(1.0, 0.0, false, 1.0);
+        let light = run(0.3, 0.0, false, 1.0);
+        assert!(full < 64, "плотность 1 — почти чёрное, а не {full}");
+        let want = (0.7 * ONE as f32) as i32;
+        assert!((light as i32 - want).abs() < 300, "плотность 0,3: центр {light}, ждали ~{want}");
+    }
+
+    /// «Минимальная концентрация» + нажим: слабый нажим даёт заметно менее плотный отпечаток.
+    #[test]
+    fn stamp_density_follows_pressure_in_mixing_brush() {
+        let full = run(1.0, 0.0, true, 1.0);
+        let low = run(1.0, 0.0, true, 0.3);
+        assert!(full < 64, "полный нажим — почти чёрное, а не {full}");
+        let darkness = 1.0 - low as f32 / ONE as f32;
+        assert!((darkness - 0.3).abs() < 0.06, "нажим 0,3: затемнение {darkness:.2}, ждали ~0,30");
+    }
+
+    /// Длинный мазок с плавным нажимом: плотность должна оставаться разной вдоль мазка, а не
+    /// «насыщаться» до одного цвета из-за наложения множества отпечатков.
+    #[test]
+    fn stamp_density_stays_apart_along_mixing_stroke() {
+        let params = BrushParams {
+            size: 80.0,
+            density: 1.0,
+            min_density: 0.0,
+            density_by_pressure: true,
+            size_by_pressure: false,
+            spacing: 0.02,
+            mix: Some(crate::mix::MixParams { blend_by_pressure: false, ..crate::mix::MixParams::new(0.0, 0.0, 0.5) }),
+            ..BrushParams::default()
+        };
+        let mut st = Stroke::new(params);
+        st.grain = Some(Grain {
+            blot: None,
+            texture: None,
+            paper: false,
+            by_min_density: false,
+            blot_flip: false,
+            tex_flip: false,
+            bristle: None,
+            tip: Some(Tip::new(stamp())),
+        });
+        let pts: Vec<InputPoint> = (0..=200)
+            .map(|i| {
+                let t = i as f32 / 200.0;
+                InputPoint { x: 20.0 + t * 460.0, y: 100.0, pressure: 0.1 + 0.9 * t }
+            })
+            .collect();
+        st.add_points(&pts);
+        let mut pixels = ColorMap::new();
+        let white = crate::pixel::from_rgba8([255, 255, 255, 255]);
+        pixels.write_rect(0, 0, 520, 200, &vec![white; 520 * 200]);
+        let mut originals = HashMap::new();
+        let sel = crate::selection::Selection::default();
+        let _ = st.paint_mixed(&mut pixels, [0, 0, 0], false, &sel, &mut originals, true, None);
+        let at = |x: i32| pixels.get(x, 100)[0] as f32 / ONE as f32;
+        let (low, high) = (at(40), at(500));
+        println!("нажим 0,1: {low:.3}; нажим 1,0: {high:.3}");
+        assert!(high < low - 0.15, "плотность должна расти с нажимом: {low:.3} -> {high:.3}");
+    }
+
+    /// Диагностика: отпечаток-картинка в смешивающем штрихе должен брать цвет холста.
+    /// Цветной кончик в смешивающей кисти не должен подменять краску своим цветом:
+    /// при смешивании 100 % на синем холсте мазок обязан стать синим, а не красным.
+    #[test]
+    fn stamp_mixing_picks_canvas_colour() {
+        for coloured in [false, true] {
+            let stamp = Arc::new(Stamp {
+                width: 4,
+                height: 4,
+                alpha: vec![255; 16],
+                color: coloured.then(|| vec![[255, 0, 0]; 16]),
+            });
+            let params = BrushParams {
+                size: 40.0,
+                density: 1.0,
+                spacing: 2.0,
+                mix: Some(crate::mix::MixParams { blend_by_pressure: false, ..crate::mix::MixParams::new(1.0, 0.0, 0.5) }),
+                ..BrushParams::default()
+            };
+            let mut st = Stroke::new(params);
+            st.grain = Some(Grain {
+                blot: None,
+                texture: None,
+                paper: false,
+                by_min_density: false,
+                blot_flip: false,
+                tex_flip: false,
+                bristle: None,
+                tip: Some(Tip::new(stamp)),
+            });
+            st.dab(InputPoint { x: 64.0, y: 64.0, pressure: 1.0 });
+            let mut pixels = ColorMap::new();
+            let blue = crate::pixel::from_rgba8([0, 0, 255, 255]);
+            pixels.write_rect(0, 0, 128, 128, &vec![blue; 128 * 128]);
+            let mut originals = HashMap::new();
+            let sel = crate::selection::Selection::default();
+            let _ = st.paint_mixed(&mut pixels, [0, 0, 0], false, &sel, &mut originals, true, None);
+            let c = pixels.get(64, 64);
+            println!("stamp mixing center (coloured={coloured}): {c:?}");
+            assert!(c[2] > 32000 && c[0] < 1000, "кончик должен взять синий холст, а не свой красный: {c:?}");
+        }
+    }
+
+    /// Цветной кончик без смешивания по-прежнему кладёт собственный цвет.
+    #[test]
+    fn coloured_stamp_keeps_own_colour_without_mixing() {
+        let stamp = Arc::new(Stamp { width: 4, height: 4, alpha: vec![255; 16], color: Some(vec![[255, 0, 0]; 16]) });
+        let params = BrushParams { size: 40.0, density: 1.0, spacing: 2.0, ..BrushParams::default() };
+        let mut st = Stroke::new(params);
+        st.grain = Some(Grain {
+            blot: None,
+            texture: None,
+            paper: false,
+            by_min_density: false,
+            blot_flip: false,
+            tex_flip: false,
+            bristle: None,
+            tip: Some(Tip::new(stamp)),
+        });
+        st.dab(InputPoint { x: 64.0, y: 64.0, pressure: 1.0 });
+        let mut pixels = ColorMap::new();
+        let blue = crate::pixel::from_rgba8([0, 0, 255, 255]);
+        pixels.write_rect(0, 0, 128, 128, &vec![blue; 128 * 128]);
+        let mut originals = HashMap::new();
+        let sel = crate::selection::Selection::default();
+        let _ = st.paint_mixed(&mut pixels, [0, 0, 0], false, &sel, &mut originals, true, None);
+        let c = pixels.get(64, 64);
+        assert!(c[0] > 32000 && c[2] < 1000, "без смешивания цвет кончика должен остаться красным: {c:?}");
+    }
+
+    /// Отпечаток-картинка с непрозрачностью на отпечаток: каждый следующий отпечаток
+    /// продолжает смешивать цвет с той же долей, а не прыгает сразу к полной непрозрачности.
+    #[test]
+    fn stamp_mix_blends_progressively() {
+        let d = Pending {
+            x: 64.0,
+            y: 64.0,
+            pressure: 1.0,
+            shape: Shape::Stamp(stamp(), 20.0, 1.0, 0.0, 1.0),
+            grain: None,
+            color: None,
+            opacity: 0.5,
+        };
+        let mut pixels = ColorMap::new();
+        let white = crate::pixel::from_rgba8([255, 255, 255, 255]);
+        pixels.write_rect(0, 0, 128, 128, &vec![white; 128 * 128]);
+        let mut originals = HashMap::new();
+        let mut changed = HashSet::new();
+        let sel = crate::selection::Selection::default();
+        let mut put = |paint: [f64; 4], pixels: &mut ColorMap| {
+            lay_batch(pixels, std::slice::from_ref(&d), &MaskMap::new(), paint, None, false, &sel, &mut originals, &mut changed, false);
+        };
+        put([1.0, 0.0, 0.0, 1.0], &mut pixels);
+        let a = pixels.get(64, 64);
+        put([0.0, 1.0, 0.0, 1.0], &mut pixels);
+        let b = pixels.get(64, 64);
+        assert_eq!((a[3], b[3]), (ONE as u16, ONE as u16), "непрозрачный холст должен остаться непрозрачным: {a:?} -> {b:?}");
+        assert!(b[1] > a[1] + 1000 && b[0] < a[0] - 1000, "цвет должен продолжать смешиваться: {a:?} -> {b:?}");
+    }
+
+    /// «Нажим меняет размер» выключен: связь «нажим → размер» не должна менять диаметр.
+    #[test]
+    fn pressure_size_dynamic_ignored_when_disabled() {
+        let width = |pressure: f32| -> usize {
+            let params = BrushParams {
+                size: 80.0,
+                density: 1.0,
+                size_by_pressure: false,
+                spacing: 2.0,
+                mix: Some(crate::mix::MixParams { blend_by_pressure: false, ..crate::mix::MixParams::new(0.0, 0.0, 0.5) }),
+                ..BrushParams::default()
+            };
+            let mut st = Stroke::new(params);
+            st.dynamics.push(crate::dynamics::Dynamic::new(crate::dynamics::DynInput::Pressure, crate::dynamics::DynOutput::Size));
+            st.grain = Some(Grain {
+                blot: None,
+                texture: None,
+                paper: false,
+                by_min_density: false,
+                blot_flip: false,
+                tex_flip: false,
+                bristle: None,
+                tip: Some(Tip::new(stamp())),
+            });
+            st.dab(InputPoint { x: 100.0, y: 100.0, pressure });
+            let mut pixels = ColorMap::new();
+            let white = crate::pixel::from_rgba8([255, 255, 255, 255]);
+            pixels.write_rect(0, 0, 200, 200, &vec![white; 200 * 200]);
+            let mut originals = HashMap::new();
+            let sel = crate::selection::Selection::default();
+            let _ = st.paint_mixed(&mut pixels, [0, 0, 0], false, &sel, &mut originals, true, None);
+            (0..200).filter(|&x| pixels.get(x, 100)[0] < ONE as u16).count()
+        };
+        let (full, low) = (width(1.0), width(0.2));
+        println!("ширина при нажиме 1,0: {full}; при 0,2: {low}");
+        assert!((full as i32 - low as i32).abs() <= 3, "размер не должен зависеть от нажима: {full} / {low}");
+    }
+}
+
 
 
 

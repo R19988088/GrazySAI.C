@@ -199,6 +199,11 @@ struct Record {
     section: u32,
     /// Маска слоя на весь холст (её канал — −2 в `channels`).
     mask: Option<[i32; 4]>,
+    /// Свои блоки GrazySAI: стили слоя и слой коррекции (текст, как в SAI2).
+    styles: Option<String>,
+    adjust: Option<String>,
+    /// Родной блок Photoshop `blnc` для «Цветового баланса».
+    balance: Option<Vec<u8>>,
 }
 
 fn records(layers: &[Layer], out: &mut Vec<Record>, big: bool, deep: bool, canvas: (usize, usize)) {
@@ -213,6 +218,21 @@ fn records(layers: &[Layer], out: &mut Vec<Record>, big: bool, deep: bool, canva
             name: l.name.clone(),
             section,
             mask: None,
+            styles: l.styles.as_deref().filter(|s| !s.is_empty()).map(|s| s.to_text()),
+            adjust: l.adjust.as_ref().filter(|a| !a.sssp_only()).map(|a| a.to_text()),
+            balance: match &l.adjust {
+                Some(paint_core::adjust::Adjust::ColorBalance(cb)) => {
+                    let mut data = Vec::with_capacity(19);
+                    for z in [cb.shadows, cb.midtones, cb.highlights] {
+                        for v in [z.cyan_red, z.magenta_green, z.yellow_blue] {
+                            data.extend((v.clamp(-100, 100) as i16).to_be_bytes());
+                        }
+                    }
+                    data.push(cb.preserve_luminosity as u8);
+                    Some(data)
+                }
+                _ => None,
+            },
         };
         let empty = || [-1i16, 0, 1, 2].iter().map(|&id| (id, 0u16.to_be_bytes().to_vec())).collect::<Vec<_>>();
         match &l.children {
@@ -439,6 +459,15 @@ pub(crate) fn layer_info(layers: &[Layer], big: bool, deep: bool, canvas: (usize
                 lsct.extend(r.key);
             }
             extra.extend(block(b"lsct", &lsct));
+        }
+        if let Some(data) = &r.balance {
+            extra.extend(block(b"blnc", data));
+        }
+        if let Some(text) = &r.styles {
+            extra.extend(block(b"gsst", text.as_bytes()));
+        }
+        if let Some(text) = &r.adjust {
+            extra.extend(block(b"gsad", text.as_bytes()));
         }
         info.extend((extra.len() as u32).to_be_bytes());
         info.extend(extra);
@@ -884,6 +913,9 @@ pub fn load_bytes(d: &[u8]) -> Res<Document> {
                 section: u32,
                 /// Маска слоя: прямоугольник, цвет за ним, выключена ли.
                 mask: Option<([i32; 4], u8, bool)>,
+                /// Свои блоки GrazySAI (стили слоя, слой коррекции).
+                styles: Option<String>,
+                adjust: Option<String>,
             }
             let mut recs = Vec::new();
             for _ in 0..count {
@@ -914,6 +946,8 @@ pub fn load_bytes(d: &[u8]) -> Res<Document> {
                 let pad = (4 - (nl + 1) % 4) % 4;
                 r.take(pad)?;
                 let mut section = 0;
+                let mut styles = None;
+                let mut adjust = None;
                 while r.p + 12 <= end {
                     let sig = r.take(4)?.to_vec();
                     if sig != b"8BIM" && sig != b"8B64" {
@@ -931,9 +965,34 @@ pub fn load_bytes(d: &[u8]) -> Res<Document> {
                     if (&k == b"lsct" || &k == b"lsdk") && data.len() >= 4 {
                         section = u32::from_be_bytes(data[..4].try_into()?);
                     }
+                    if &k == b"gsst" {
+                        styles = Some(String::from_utf8_lossy(&data).into_owned());
+                    }
+                    if &k == b"gsad" {
+                        adjust = Some(String::from_utf8_lossy(&data).into_owned());
+                    }
+                    if &k == b"blnc" && data.len() >= 19 && adjust.is_none() {
+                        let mut vals = [0i32; 9];
+                        for (i, v) in vals.iter_mut().enumerate() {
+                            *v = i16::from_be_bytes([data[i * 2], data[i * 2 + 1]]) as i32;
+                        }
+                        let zone = |i: usize| paint_core::adjust::ColorBalanceZone {
+                            cyan_red: vals[i].clamp(-100, 100),
+                            magenta_green: vals[i + 1].clamp(-100, 100),
+                            yellow_blue: vals[i + 2].clamp(-100, 100),
+                        };
+                        let cb = paint_core::adjust::ColorBalance {
+                            shadows: zone(0),
+                            midtones: zone(3),
+                            highlights: zone(6),
+                            preserve_luminosity: data[18] != 0,
+                            tolerance: 0,
+                        };
+                        adjust = Some(paint_core::adjust::Adjust::ColorBalance(cb).to_text());
+                    }
                 }
                 r.p = end;
-                recs.push(Rec { rect, chans, key, opacity, clipping, visible: flags & 2 == 0, name, section, mask });
+                recs.push(Rec { rect, chans, key, opacity, clipping, visible: flags & 2 == 0, name, section, mask, styles, adjust });
             }
             for rec in recs {
                 let [top, left, bottom, right] = rec.rect;
@@ -975,6 +1034,13 @@ pub fn load_bytes(d: &[u8]) -> Res<Document> {
                 layer.visible = rec.visible;
                 layer.clipping = rec.clipping;
                 layer.mode = mode_of(&rec.key);
+                if let Some(text) = &rec.styles {
+                    let styles = paint_core::style::Styles::from_text(text);
+                    layer.styles = (!styles.is_empty()).then(|| Box::new(styles));
+                }
+                if let Some(text) = &rec.adjust {
+                    layer.adjust = paint_core::adjust::Adjust::from_text(text);
+                }
                 if let (Some((mr, default, disabled)), Some(m)) = (rec.mask, &user_mask) {
                     if !disabled {
                         layer.mask = Some(paint_core::layer::LayerMask { hide: mask_hide(m, mr, default, w, h), flags: [1, 1, 1, 0] });
@@ -1136,5 +1202,45 @@ mod tests {
     fn packbits_round_trip() {
         let row: Vec<u8> = (0..300).map(|i| if i < 100 { 7 } else { (i * 13 % 251) as u8 }).collect();
         assert_eq!(unpackbits(&packbits(&row), row.len()).unwrap(), row);
+    }
+
+    #[test]
+    fn color_balance_and_stroke_survive_psd() {
+        let dir = std::env::temp_dir().join(format!("gs-psd-fx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fx.psd");
+        let mut doc = Document::new(48, 40);
+        doc.layers.clear();
+        let mut base = Layer::new("base");
+        base.pixels.write_rect(0, 0, 48, 40, &[paint_core::pixel::from_rgba8([90, 110, 130, 255]); 48 * 40]);
+        let mut bal = Layer::new("CB");
+        bal.adjust = Some(paint_core::adjust::Adjust::ColorBalance(paint_core::adjust::ColorBalance {
+            shadows: paint_core::adjust::ColorBalanceZone { cyan_red: 11, magenta_green: -5, yellow_blue: 2 },
+            midtones: paint_core::adjust::ColorBalanceZone { cyan_red: -3, magenta_green: 8, yellow_blue: 1 },
+            highlights: paint_core::adjust::ColorBalanceZone { cyan_red: 4, magenta_green: -1, yellow_blue: -7 },
+            preserve_luminosity: false,
+            tolerance: 9,
+        }));
+        let mut stroke = Layer::new("stroke-test");
+        stroke.styles = Some(Box::new(paint_core::style::Styles {
+            stroke: Some(paint_core::style::Stroke {
+                size: 6,
+                position: paint_core::style::StrokePos::Inside,
+                paint: paint_core::style::Paint { color: [12, 200, 80], opacity: 70 },
+            }),
+            ..Default::default()
+        }));
+        doc.layers.push(base);
+        doc.layers.push(bal);
+        doc.layers.push(stroke);
+        save(&doc, &path).expect("PSD saved");
+        let loaded = load(&path).expect("PSD loaded");
+        assert_eq!(loaded.layers.len(), 3);
+        assert!(matches!(loaded.layers[1].adjust, Some(paint_core::adjust::Adjust::ColorBalance(_))));
+        let got = loaded.layers[2].styles.as_deref().and_then(|s| s.stroke).expect("描边");
+        assert_eq!(got.size, 6);
+        assert_eq!(got.position, paint_core::style::StrokePos::Inside);
+        assert_eq!(got.paint.color, [12, 200, 80]);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -447,11 +447,14 @@ pub fn texture_of(kind: &str, name: &str) -> Option<Arc<PaperTexture>> {
     found
 }
 
+type TipStamps = HashMap<String, Arc<crate::stroke::Stamp>>;
+type TipSets = HashMap<String, Vec<Arc<crate::stroke::Stamp>>>;
+static TIP_CACHE: OnceLock<Mutex<TipStamps>> = OnceLock::new();
+static TIP_SETS: OnceLock<Mutex<TipSets>> = OnceLock::new();
+
 /// Отпечаток-картинка по имени: `tips/<имя>.png` в своей папке программы (или рядом с SAI).
 pub fn stamp_of(name: &str) -> Option<Arc<crate::stroke::Stamp>> {
-    type Stamps = HashMap<String, Arc<crate::stroke::Stamp>>;
-    static CACHE: OnceLock<Mutex<Stamps>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    let cache = TIP_CACHE.get_or_init(Default::default);
     if let Some(s) = cache.lock().unwrap().get(name) {
         return Some(s.clone());
     }
@@ -474,9 +477,7 @@ pub fn stamp_of(name: &str) -> Option<Arc<crate::stroke::Stamp>> {
 /// Все картинки отпечатка: `<имя>.png`, затем `<имя>.2.png`, `<имя>.3.png`… (набор, меняется по
 /// ходу мазка).
 pub fn stamps_of(name: &str) -> Vec<Arc<crate::stroke::Stamp>> {
-    type Sets = HashMap<String, Vec<Arc<crate::stroke::Stamp>>>;
-    static CACHE: OnceLock<Mutex<Sets>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    let cache = TIP_SETS.get_or_init(Default::default);
     if let Some(v) = cache.lock().unwrap().get(name) {
         return v.clone();
     }
@@ -491,6 +492,41 @@ pub fn stamps_of(name: &str) -> Vec<Arc<crate::stroke::Stamp>> {
         cache.lock().unwrap().insert(name.to_string(), out.clone());
     }
     out
+}
+
+/// Слепок папок `tips`: имена, размеры и время картинок. Пока не изменился, прочитанные
+/// отпечатки можно держать в памяти.
+pub fn tips_stamp() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for d in dirs("tips") {
+        d.hash(&mut h);
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let mut list: Vec<(String, u64, Option<std::time::SystemTime>)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")) {
+                    return None;
+                }
+                let m = e.metadata().ok()?;
+                Some((p.file_name()?.to_str()?.to_string(), m.len(), m.modified().ok()))
+            })
+            .collect();
+        list.sort();
+        list.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Забыть прочитанные отпечатки: файлы в `tips` заменили или убрали.
+pub fn forget_tips() {
+    if let Some(c) = TIP_CACHE.get() {
+        c.lock().unwrap().clear();
+    }
+    if let Some(c) = TIP_SETS.get() {
+        c.lock().unwrap().clear();
+    }
 }
 
 /// Имена отпечатков-картинок (`tips/*.png`), по алфавиту.
@@ -681,5 +717,49 @@ mod tests {
         assert!(light[0] > px[0] && light[0] <= light[3], "{light:?}");
         // прозрачное не трогается
         assert_eq!(apply_q14([0; 4], 0, 100), [0; 4]);
+    }
+
+    /// Отпечатки берутся из `tips` своей папки; замена файла меняет слепок, сброс кэша даёт новую
+    /// картинку (так «笔尖» обновляется без перезапуска).
+    #[test]
+    fn tips_refresh_from_the_user_folder() {
+        let dir = std::env::temp_dir().join(format!("gs-tips-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tips")).unwrap();
+        set_user_dir(Some(dir.clone()));
+        let ink = [0u8, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0];
+        crate::io::save_image(&dir.join("tips/проба.png"), 2, 2, &ink).unwrap();
+        assert!(tip_names().iter().any(|n| n == "проба"));
+        let before = tips_stamp();
+        assert_eq!(stamp_of("проба").unwrap().alpha, vec![255, 0, 255, 0]);
+        // картинку заменили: слепок другой, после сброса читается новое содержимое
+        let other = [0u8, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255];
+        crate::io::save_image(&dir.join("tips/проба.png"), 2, 2, &other).unwrap();
+        assert_ne!(before, tips_stamp());
+        forget_tips();
+        assert_eq!(stamp_of("проба").unwrap().alpha, vec![0, 255, 0, 255]);
+        // набор: «имя.2.png» — вторая картинка, а не отдельный отпечаток
+        std::fs::remove_file(dir.join("tips/проба.png")).unwrap();
+        std::fs::write(dir.join("tips/проба.2.png"), b"not a png").unwrap();
+        assert!(!tip_names().iter().any(|n| n == "проба.2"));
+        forget_tips();
+        std::fs::remove_dir_all(&dir).ok();
+        set_user_dir(None);
+    }
+
+    /// Проверка на настоящих отпечатках: `TIPS_DIR=папка_с_tips_рядом cargo test -p paint-core -- --ignored reads_local_tips`.
+    #[test]
+    #[ignore]
+    fn reads_local_tips() {
+        let Some(dir) = std::env::var_os("TIPS_DIR") else { return };
+        set_user_dir(Some(std::path::PathBuf::from(dir)));
+        let names = tip_names();
+        println!("отпечатков: {}", names.len());
+        assert!(names.len() >= 10, "{names:?}");
+        for n in &names {
+            let s = stamp_of(n).unwrap_or_else(|| panic!("«{n}» не прочитан"));
+            println!("  «{n}» {}x{} краски {}", s.width, s.height, s.alpha.iter().filter(|&&a| a > 0).count());
+            assert!(s.width > 0 && s.height > 0 && s.alpha.iter().any(|&a| a > 0));
+        }
+        set_user_dir(None);
     }
 }

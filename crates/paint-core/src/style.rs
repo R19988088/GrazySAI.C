@@ -6,7 +6,7 @@ use crate::layer::Layer;
 use crate::tile::{Key, TILE};
 
 /// Дальше стольких точек от рисунка стиль не достаёт.
-pub const MAX_REACH: i32 = 128;
+pub const MAX_REACH: i32 = 160;
 
 /// Цвет и непрозрачность (0–100).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -15,10 +15,44 @@ pub struct Paint {
     pub opacity: u8,
 }
 
+/// Положение обводки относительно края рисунка (как в C3/Photoshop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrokePos {
+    Inside,
+    Center,
+    Outside,
+}
+
+impl StrokePos {
+    pub fn from_index(i: u8) -> Self {
+        match i {
+            0 => Self::Inside,
+            1 => Self::Center,
+            _ => Self::Outside,
+        }
+    }
+
+    pub fn index(self) -> u8 {
+        match self {
+            Self::Inside => 0,
+            Self::Center => 1,
+            Self::Outside => 2,
+        }
+    }
+}
+
+/// Обводка: толщина 1–128, положение и цвет.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stroke {
+    pub size: u16,
+    pub position: StrokePos,
+    pub paint: Paint,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Styles {
-    /// Обводка снаружи: толщина 1–64.
-    pub stroke: Option<(u16, Paint)>,
+    /// Обводка снаружи/по центру/внутри: толщина 1–128.
+    pub stroke: Option<Stroke>,
     /// Тень: сдвиг, размытие 0–64.
     pub shadow: Option<(i16, i16, u16, Paint)>,
     /// Внешнее свечение: размер 1–64.
@@ -35,8 +69,8 @@ impl Styles {
     /// На сколько точек стиль выходит за рисунок.
     pub fn reach(&self) -> i32 {
         let mut r = 0;
-        if let Some((w, _)) = self.stroke {
-            r = r.max(w as i32 + 1);
+        if let Some(s) = &self.stroke {
+            r = r.max(s.size as i32 + 1);
         }
         if let Some((dx, dy, b, _)) = self.shadow {
             r = r.max((dx as i32).abs().max((dy as i32).abs()) + b as i32 + 1);
@@ -51,8 +85,8 @@ impl Styles {
     pub fn to_text(&self) -> String {
         let p = |p: &Paint| format!("{} {} {} {}", p.color[0], p.color[1], p.color[2], p.opacity);
         let mut s = String::new();
-        if let Some((w, c)) = &self.stroke {
-            s += &format!("stroke {w} {}\n", p(c));
+        if let Some(st) = &self.stroke {
+            s += &format!("stroke {} {} {}\n", st.size, st.position.index(), p(&st.paint));
         }
         if let Some((dx, dy, b, c)) = &self.shadow {
             s += &format!("shadow {dx} {dy} {b} {}\n", p(c));
@@ -73,9 +107,16 @@ impl Styles {
             let Some(kind) = it.next() else { continue };
             let n: Vec<i32> = it.filter_map(|v| v.parse().ok()).collect();
             let paint = |k: usize| -> Option<Paint> { Some(Paint { color: [n.get(k)?, n.get(k + 1)?, n.get(k + 2)?].map(|v| (*v).clamp(0, 255) as u8), opacity: (*n.get(k + 3)?).clamp(0, 100) as u8 }) };
-            let size = |k: usize| n.get(k).map(|v| (*v).clamp(1, 64) as u16);
+            let size = |k: usize| n.get(k).map(|v| (*v).clamp(1, 128) as u16);
             match kind {
-                "stroke" => out.stroke = size(0).zip(paint(1)),
+                // старый вид: stroke размер r g b непрозрачность — снаружи (ровно 5 чисел)
+                "stroke" if n.len() == 5 => {
+                    out.stroke = size(0).zip(paint(1)).map(|(size, paint)| Stroke { size, position: StrokePos::Outside, paint });
+                }
+                // новый: stroke размер положение r g b непрозрачность
+                "stroke" => {
+                    out.stroke = size(0).zip(paint(2)).map(|(size, paint)| Stroke { size, position: StrokePos::from_index(*n.get(1).unwrap_or(&2) as u8), paint });
+                }
                 "shadow" => {
                     out.shadow = (|| Some(((*n.first()?).clamp(-64, 64) as i16, (*n.get(1)?).clamp(-64, 64) as i16, (*n.get(2)?).clamp(0, 64) as u16, paint(3)?)))();
                 }
@@ -266,10 +307,53 @@ pub fn outer(layer: &Layer, key: Key, buf: &mut [[f32; 4]]) {
         let g = blur(&alpha, w, (s as usize).div_ceil(3));
         under.push((g.iter().map(|v| (v * 2.0).min(1.0)).collect(), p));
     }
-    if let Some((s, p)) = st.stroke {
+    // Обводка: снаружи — под рисунком, внутри — поверх, по центру — половина снаружи и половина
+    // внутри. Край резкий (1 px сглаживания), не «мягкая кайма» водяного края.
+    let mut over: Option<(Vec<f32>, Paint)> = None;
+    if let Some(Stroke { size, position, paint: p }) = st.stroke {
         let inside: Vec<bool> = alpha.iter().map(|&a| a >= 0.5).collect();
-        let d2 = distance2(&inside, w);
-        under.push((d2.iter().map(|&d| (s as f32 + 0.5 - d.sqrt()).clamp(0.0, 1.0)).collect(), p));
+        let s = size as f32;
+        match position {
+            StrokePos::Outside => {
+                let d2 = distance2(&inside, w);
+                under.push((
+                    d2.iter()
+                        .zip(&inside)
+                        .map(|(&d, &inp)| if inp { 0.0 } else { (s + 0.5 - d.sqrt()).clamp(0.0, 1.0) })
+                        .collect(),
+                    p,
+                ));
+            }
+            StrokePos::Inside => {
+                let outside: Vec<bool> = inside.iter().map(|&b| !b).collect();
+                let d2 = distance2(&outside, w);
+                let cov: Vec<f32> = d2
+                    .iter()
+                    .zip(&inside)
+                    .map(|(&d, &inp)| if inp { (s + 0.5 - d.sqrt()).clamp(0.0, 1.0) } else { 0.0 })
+                    .collect();
+                over = Some((cov, p));
+            }
+            StrokePos::Center => {
+                let r = s * 0.5;
+                let d2 = distance2(&inside, w);
+                under.push((
+                    d2.iter()
+                        .zip(&inside)
+                        .map(|(&d, &inp)| if inp { 0.0 } else { (r + 0.5 - d.sqrt()).clamp(0.0, 1.0) })
+                        .collect(),
+                    p,
+                ));
+                let outside: Vec<bool> = inside.iter().map(|&b| !b).collect();
+                let d2o = distance2(&outside, w);
+                let cov: Vec<f32> = d2o
+                    .iter()
+                    .zip(&inside)
+                    .map(|(&d, &inp)| if inp { (r + 0.5 - d.sqrt()).clamp(0.0, 1.0) } else { 0.0 })
+                    .collect();
+                over = Some((cov, p));
+            }
+        }
     }
     let off = r as usize;
     for y in 0..TILE as usize {
@@ -292,6 +376,16 @@ pub fn outer(layer: &Layer, key: Key, buf: &mut [[f32; 4]]) {
             for ch in 0..4 {
                 px[ch] += base[ch] * ka;
             }
+            if let Some((cov, p)) = &over {
+                let a = cov[i] * p.opacity.min(100) as f32 / 100.0;
+                if a > 0.0 {
+                    let c = p.color.map(|v| v as f32 / 255.0);
+                    for ch in 0..3 {
+                        px[ch] = c[ch] * a + px[ch] * (1.0 - a);
+                    }
+                    px[3] = a + px[3] * (1.0 - a);
+                }
+            }
         }
     }
 }
@@ -303,7 +397,7 @@ mod tests {
     #[test]
     fn text_round_trip() {
         let s = Styles {
-            stroke: Some((3, Paint { color: [255, 0, 0], opacity: 100 })),
+            stroke: Some(Stroke { size: 3, position: StrokePos::Outside, paint: Paint { color: [255, 0, 0], opacity: 100 } }),
             shadow: Some((4, -5, 6, Paint { color: [0, 0, 0], opacity: 50 })),
             glow: Some((8, Paint { color: [255, 255, 0], opacity: 70 })),
             overlay: Some(Paint { color: [0, 0, 255], opacity: 30 }),
