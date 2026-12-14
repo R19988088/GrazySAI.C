@@ -128,7 +128,12 @@ impl TabViewer for Viewer<'_> {
         let avail = ui.available_width();
         ui.set_min_width(if avail.is_finite() { need.min(avail) } else { need });
         if i >= 2 {
-            self.app.left_panel(ui, i == 2, i == 3);
+            // панель инструментов бывает выше вкладки: прокрутка и обрезка по её краю,
+            // иначе содержимое (сетка размеров) рисуется поверх нижней строки
+            egui::ScrollArea::vertical()
+                .id_salt(("dock_tools_scroll", i))
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.app.left_panel(ui, i == 2, i == 3));
         } else {
             self.app.right_panel(ui, i == 0, i == 1);
         }
