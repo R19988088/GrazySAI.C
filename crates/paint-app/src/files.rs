@@ -103,7 +103,7 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
         Ask::SaveBrush(_) => (tr("Сохранить кисть"), vec![(tr("Кисть GrazySAI").to_string(), vec!["gsbrush"])]),
         Ask::SaveBrushSet => (tr("Сохранить набор кистей"), vec![(tr("Набор кистей GrazySAI").to_string(), vec!["gsbrushes"])]),
         Ask::SavePlugin => (tr("Сохранить плагин"), vec![(tr("Плагины GrazySAI").to_string(), vec!["gsplugin"])]),
-        Ask::SavePreset => (tr("Поделиться пресетом…"), vec![(tr("Пресеты GrazySAI").to_string(), vec![crate::presets::EXT])]),
+        Ask::SavePreset => (tr("Экспорт всех пресетов в ZIP…"), vec![(tr("Архив ZIP").to_string(), vec!["zip"])]),
         Ask::ImportPreset => (tr("Импорт пресета…"), vec![(tr("Пресеты GrazySAI").to_string(), vec![crate::presets::EXT])]),
         Ask::OpenWasm => (tr("Модуль WebAssembly"), vec![("WebAssembly (.wasm)".to_string(), vec!["wasm"])]),
         Ask::Watermark => (tr("Водяной знак"), vec![(tr("Картинки").to_string(), vec!["png", "webp", "bmp", "tga", "tif", "tiff", "qoi", "jpg", "jpeg"])]),

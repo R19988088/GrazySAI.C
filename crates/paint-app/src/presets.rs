@@ -173,6 +173,30 @@ impl Store {
         }
     }
 
+    /// Выгрузить все свои пресеты одним архивом: общий `presets.json` со всеми настройками
+    /// текстом, рядом — `<NN>-<имя>.json` и образец `<NN>-<имя>.png` на каждый пресет.
+    pub fn export_all(&self, dest: &Path) -> Result<usize, String> {
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut all = Vec::new();
+        for (n, p) in self.items.iter().enumerate() {
+            let json = to_json(&p.name, &p.brush);
+            let stem = format!("{:02}-{}", n + 1, crate::safe_file_stem(&p.title()));
+            files.push((format!("{stem}.json"), serde_json::to_vec_pretty(&json).map_err(|e| e.to_string())?));
+            let (w, h) = PREVIEW;
+            if let Ok(png) = paint_core::io::encode_png(w, h, &p.brush.preview_layer_rgba(w, h)) {
+                files.push((format!("{stem}.png"), png));
+            }
+            all.push(json);
+        }
+        let all = serde_json::Value::Array(all);
+        files.push(("presets.json".to_string(), serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?));
+        if let Some(d) = dest.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        paint_formats::pack::write(dest, &files).map_err(|e| e.to_string())?;
+        Ok(self.items.len())
+    }
+
     /// Образец мазка для показа: RGBA и размер.
     pub fn preview(&self, p: &Preset) -> Option<(u32, u32, Vec<u8>)> {
         match &p.file {
@@ -277,6 +301,27 @@ mod tests {
         let d = std::env::temp_dir().join(format!("gs-presets-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn export_all_writes_every_preset_with_image() {
+        let dir = temp("allzip");
+        let mut store = Store::at(dir.clone());
+        let mut b = ToolKind::Brush.new_brush();
+        b.params.size = 21.0;
+        store.create("Первый", &b).unwrap();
+        b.params.size = 64.0;
+        store.create("Второй", &b).unwrap();
+        let zip = dir.join("all.zip");
+        assert_eq!(store.export_all(&zip).unwrap(), 2);
+        let files = paint_formats::pack::read(&zip).unwrap();
+        let names: Vec<String> = files.iter().map(|(n, _)| n.to_lowercase()).collect();
+        assert!(names.iter().any(|n| n == "presets.json"), "{names:?}");
+        assert_eq!(names.iter().filter(|n| n.ends_with(".json")).count(), 3, "{names:?}");
+        assert_eq!(names.iter().filter(|n| n.ends_with(".png")).count(), 2, "{names:?}");
+        let all: serde_json::Value = serde_json::from_slice(&files.iter().find(|(n, _)| n == "presets.json").unwrap().1).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
