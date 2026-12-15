@@ -682,11 +682,19 @@ impl Placed {
     /// Накладывает отпечаток на одну плитку покрытия (создаёт её при первом попадании).
     /// Возвращает `true`, если покрытие в плитке действительно изменилось.
     fn paint_tile(&self, key: Key, tile: &mut Option<Tile<u16>>, mask: Option<&Tile<u16>>) -> bool {
+        self.paint_tile_full(key, tile, mask).0
+    }
+
+    /// То же, но сообщает ещё и «плитка набрана до потолка целиком»: отпечаток накрыл её
+    /// полностью и ни одна точка не осталась ниже потолка — повторять по ней перебор незачем.
+    fn paint_tile_full(&self, key: Key, tile: &mut Option<Tile<u16>>, mask: Option<&Tile<u16>>) -> (bool, bool) {
         let masked = self.shape.mask().is_some();
         let p = self.p;
         let (tx, ty) = key;
         let (ya, yb) = ((ty * TILE).max(self.y0), (ty * TILE + TILE - 1).min(self.y1));
         let (xa, xb) = ((tx * TILE).max(self.x0), (tx * TILE + TILE - 1).min(self.x1));
+        // отпечаток накрывает плитку целиком — только тогда она может стать «набранной»
+        let mut full = ya == ty * TILE && yb == ty * TILE + TILE - 1 && xa == tx * TILE && xb == tx * TILE + TILE - 1;
         let mut changed = false;
         for y in ya..=yb {
             let cy = y as f32 + 0.5 - p.y;
@@ -694,11 +702,13 @@ impl Placed {
             if let Some(cr) = self.clip {
                 let w2 = cr * cr - cy * cy;
                 if w2 < 0.0 {
+                    full = false;
                     continue;
                 }
                 let w = w2.sqrt() + 1.0;
                 ra = ra.max((p.x - 0.5 - w).floor() as i32);
                 rb = rb.min((p.x - 0.5 + w).ceil() as i32);
+                full &= ra <= xa && rb >= xb;
             }
             let row = (y - ty * TILE) * TILE - tx * TILE;
             for x in ra..=rb {
@@ -712,6 +722,7 @@ impl Placed {
                 let d2 = cx * cx + cy * cy;
                 let a = if d2 < self.flat_r2 {
                     if self.flat_cov <= 0.0 {
+                        full = false;
                         continue;
                     }
                     self.flat_a
@@ -726,19 +737,23 @@ impl Placed {
                         cov = g.apply(cov, x, y);
                     }
                     if cov <= 0.0 {
+                        full = false;
                         continue;
                     }
                     (cov * self.opacity * ONE as f32 + 0.5) as u32
                 };
                 // Наложение «поверх», но не выше плотности этого отпечатка и не ниже уже набранного.
                 let sum = (old + ((ONE - old) * a + ONE / 2) / ONE).min(self.cap);
+                if sum < self.cap {
+                    full = false;
+                }
                 if sum > old {
                     tile.get_or_insert_with(|| Tile::filled(0)).0[i] = sum as u16;
                     changed = true;
                 }
             }
         }
-        changed
+        (changed, full)
     }
 
     /// Накладывает отпечаток на карту `stroke.a` по формуле C3 V1:
@@ -911,6 +926,10 @@ pub struct Stroke {
     level_cache: HashMap<(u32, Key), Box<[[f64; 4]]>>,
     /// Самая жёсткая ступень от 20 px: максимум «жёстких» форм отпечатков (0..=16384).
     hard_mask: MaskMap,
+    /// Плитки `mask`, набранные до потолка отпечатка целиком: следующий отпечаток их не изменит,
+    /// и перебирать 4096 точек на каждый отпечаток незачем (большая кисть задевает сотни плиток,
+    /// а внутренние набираются за первые отпечатки).
+    mask_full: HashMap<Key, u16>,
     /// Альфа краски смешивающих кистей (0..=16384): `stroke.a` из C3, считаем на `emit`, потому
     /// что `paint_mixed` кладёт краску мимо `Stroke::mask`.
     wet_cov: MaskMap,
@@ -944,6 +963,34 @@ pub struct Stroke {
     pub seed: u64,
     /// Кисть-разброс с цветом у каждой формы: основной и фоновый цвета.
     pub shape_colors: Option<([u8; 3], [u8; 3])>,
+    /// Большая пачка смешивающей кисти, разложенная на части с бюджетом кадра: укладка краски и
+    /// «влажный край» дорисовываются следующими вызовами `paint_mixed` (см. [`MixPartial`]).
+    mix_partial: Option<MixPartial>,
+    /// Покрытие `stroke.a` новых отпечатков, пока предыдущая пачка ещё дорисовывается. Пока перо
+    /// не поднято, кромка пачки считается по покрытию на момент её создания — иначе покрытие
+    /// «из будущего» сдвигало бы кромку задним числом.
+    cov_queue: Vec<Placed>,
+}
+
+/// Пачка смешивающей кисти, которую не успели дорисовать за бюджет кадра. Плитки внутри одной
+/// пачки независимы (краска каждой считается по своим отпечаткам), поэтому пауза между частями
+/// не меняет ни одного пикселя — меняется только распределение работы по кадрам.
+struct MixPartial {
+    batch: Vec<Pending>,
+    paint: [f64; 4],
+    marker: Option<[f64; 3]>,
+    /// Плитки пачки: после укладки их краска (без кромки) ложится в `pigment`.
+    keys: Vec<Key>,
+    /// Что ещё не уложено.
+    lay_todo: Vec<Key>,
+    /// Что ещё не получило кромку.
+    preview_todo: Vec<Key>,
+    /// Краска уложена (для пачки «только размытие» — сразу).
+    lay_done: bool,
+    /// Краска без кромки сохранена в `pigment`.
+    saved: bool,
+    /// Сколько плиток можно уложить/подкрасить за один вызов (`None` — пачка целиком).
+    slice: Option<usize>,
 }
 
 impl Stroke {
@@ -966,6 +1013,7 @@ impl Stroke {
             grain_cache: Default::default(),
             level_cache: HashMap::new(),
             hard_mask: MaskMap::new(),
+            mask_full: HashMap::new(),
             wet_cov: MaskMap::new(),
             wet_full: HashMap::new(),
             pigment: HashMap::new(),
@@ -981,6 +1029,8 @@ impl Stroke {
             mirror: Mirror::default(),
             seed: 0,
             shape_colors: None,
+            mix_partial: None,
+            cov_queue: Vec::new(),
         }
     }
 
@@ -1394,7 +1444,13 @@ impl Stroke {
             if self.wet_active() {
                 // C3 V1 `stroke.a`: отдельная карта с потолком плотности и потоком отпечатка.
                 let placed = Placed::new(q, shape.clone(), density, grain.clone());
-                add_to_wet_cov(&mut self.wet_cov, &self.hard_mask, &placed, &mut self.wet_full);
+                if self.mix_partial.is_some() {
+                    // прошлая пачка ещё дорисовывается — её кромка должна видеть покрытие на
+                    // момент её создания, поэтому новое копим и применим после
+                    self.cov_queue.push(placed);
+                } else {
+                    add_to_wet_cov(&mut self.wet_cov, &self.hard_mask, &placed, &mut self.wet_full);
+                }
             }
             if self.is_mixing() {
                 self.pending.push(Pending { x: q.x, y: q.y, pressure: q.pressure, shape: shape.clone(), grain, color, opacity });
@@ -1555,17 +1611,38 @@ impl Stroke {
             }
             work += ((d.x1 - d.x0 + 1) * (d.y1 - d.y0 + 1)) as usize;
         }
-        let jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>)> =
-            per_tile.into_iter().map(|(k, list)| (k, self.mask.tiles.remove(&k), list)).collect();
+        // Плитки, уже набранные до потолка всех своих отпечатков, перебирать незачем: у большой
+        // кисти внутренние плитки набираются первыми, а отпечатков по ним сотни.
+        let mut filled: Vec<(Key, u32)> = Vec::new();
+        let skip = mask_skip();
+        let mut skipped = 0usize;
+        let jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>)> = per_tile
+            .into_iter()
+            .filter_map(|(k, list)| {
+                let need = list.iter().map(|&n| dabs[n].cap).max().unwrap_or(0);
+                if skip && self.mask_full.get(&k).is_some_and(|&v| u32::from(v) >= need) {
+                    skipped += 1;
+                    return None;
+                }
+                Some((k, self.mask.tiles.remove(&k), list))
+            })
+            .collect();
+        let mut jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>, bool, bool, u32)> = jobs
+            .into_iter()
+            .map(|(k, t, l)| {
+                let need = l.iter().map(|&n| dabs[n].cap).max().unwrap_or(0);
+                (k, t, l, false, true, need)
+            })
+            .collect();
         // Отпечатки-картинки — на видеокарту; всё остальное и любой сбой — на CPU.
         if let Some(accel) = tip_gpu::get() {
             if let Some(gpu_dabs) = dabs.iter().map(Placed::gpu_dab).collect::<Option<Vec<_>>>() {
                 let mut gpu_jobs: Vec<tip_gpu::MaskJob> = jobs
                     .iter()
-                    .map(|(key, tile, list)| tip_gpu::MaskJob { key: *key, tile: tile.clone(), dabs: list.clone(), hit: false })
+                    .map(|(key, tile, list, _, _, _)| tip_gpu::MaskJob { key: *key, tile: tile.clone(), dabs: list.clone(), hit: false })
                     .collect();
                 if accel.mask(&gpu_dabs, &mut gpu_jobs) {
-                    for (job, (key, _, _)) in gpu_jobs.into_iter().zip(jobs) {
+                    for (job, (key, _, _, _, _, _)) in gpu_jobs.into_iter().zip(jobs) {
                         if let Some(t) = job.tile {
                             self.mask.tiles.insert(key, t);
                         }
@@ -1579,21 +1656,23 @@ impl Stroke {
         }
         let hard_mask = &self.hard_mask;
         // Плитки независимы: покрытие каждой считается своим потоком пула.
-        let mut jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>, bool)> =
-            jobs.into_iter().map(|(k, t, l)| (k, t, l, false)).collect();
-        let paint = |job: &mut (Key, Option<Tile<u16>>, Vec<usize>, bool)| {
-            let (key, tile, list, hit) = job;
+        let paint = |job: &mut (Key, Option<Tile<u16>>, Vec<usize>, bool, bool, u32)| {
+            let (key, tile, list, hit, full, _) = job;
             let mut h = false;
+            let mut f = true;
             for &n in list.iter() {
-                h |= dabs[n].paint_tile(*key, tile, hard_mask.tiles.get(key));
+                let (changed, tile_full) = dabs[n].paint_tile_full(*key, tile, hard_mask.tiles.get(key));
+                h |= changed;
+                f &= tile_full;
             }
             *hit = h;
+            *full = f;
         };
         let threads = crate::threads();
         let dbg = crate::debug_timing();
         let t0 = std::time::Instant::now();
         if dbg {
-            eprintln!("flush_dabs: dabs={} tiles={} work={} threads={}", dabs.len(), jobs.len(), work, threads);
+            eprintln!("flush_dabs: dabs={} tiles={} skipped={} work={} threads={}", dabs.len(), jobs.len(), skipped, work, threads);
         }
         if work < 200_000 || jobs.len() < 2 {
             jobs.iter_mut().for_each(paint);
@@ -1603,12 +1682,15 @@ impl Stroke {
         if dbg {
             eprintln!("flush_dabs: paint {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
         }
-        for (key, tile, _, hit) in jobs {
+        for (key, tile, _, hit, full, need) in jobs {
             if let Some(t) = tile {
                 self.mask.tiles.insert(key, t);
             }
             if hit {
                 self.touched.insert(key);
+            }
+            if full {
+                self.mask_full.insert(key, need.min(u32::from(u16::MAX)) as u16);
             }
         }
     }
@@ -1650,7 +1732,42 @@ impl Stroke {
         let softness = 1.0 - self.params.hardness.clamp(0.0, 1.0);
         let mixer = self.mixer.get_or_insert_with(|| Mixer::new(mix, rgb));
         let mut changed = HashSet::new();
+        let wet_now = self.params.wet.filter(|w| w.active());
         loop {
+            // 1) остаток прошлой пачки: укладка → краска без кромки → кромка
+            if let Some(mut part) = self.mix_partial.take() {
+                if !part.lay_done {
+                    lay_keys(pixels, &part.batch, &self.hard_mask, part.paint, part.marker, preserve_opacity, sel, originals, &mut changed, false, &mut part.lay_todo, part.slice);
+                    if !part.lay_todo.is_empty() {
+                        self.mix_partial = Some(part);
+                        break;
+                    }
+                    part.lay_done = true;
+                }
+                if !part.saved {
+                    for k in &part.keys {
+                        if let Some(t) = pixels.tiles.get(k) {
+                            self.pigment.insert(*k, t.clone());
+                        }
+                    }
+                    part.saved = true;
+                }
+                if let Some(w) = wet_now {
+                    preview_keys(pixels, &mut part.preview_todo, &self.wet_cov, &w, sel, originals, &mut changed, part.slice);
+                    if !part.preview_todo.is_empty() {
+                        self.mix_partial = Some(part);
+                        break;
+                    }
+                }
+                continue;
+            }
+            // покрытие отпечатков, накопившихся за время дорисовки прошлой пачки — в том же
+            // порядке, в каком они пришли
+            if !self.cov_queue.is_empty() {
+                for placed in std::mem::take(&mut self.cov_queue) {
+                    add_to_wet_cov(&mut self.wet_cov, &self.hard_mask, &placed, &mut self.wet_full);
+                }
+            }
             let want = crate::mix::batch_dabs(softness).min(mixer.batch + 2);
             if self.pending.is_empty() || (!finish && self.pending.len() < want) {
                 break;
@@ -1663,51 +1780,107 @@ impl Stroke {
             // Полосы строк — параллельно; сумма целая (точка — доли 2^-15), поэтому порядок
             // сложения не важен и итог тот же, что при обходе по очереди.
             let tiles = &*pixels;
-            let (_, parts) = Bands::run(&batch, false, |ya, yb, part: &mut [bool]| -> ([u64; 4], u32) {
-                let gw = part.len() / (yb - ya).max(1) as usize;
-                let gx0 = batch_bounds(&batch).0;
-                let (mut sum, mut count) = ([0u64; 4], 0u32);
-                for d in &batch {
-                    for_rows(d, mask, ya..yb, i32::MIN..i32::MAX, |y, ra, rb, covs| {
-                        let row = (y - ya) as usize * gw;
-                        let mut cached: (Key, Option<&Tile<Px>>) = ((i32::MIN, 0), None);
-                        for x in ra..=rb {
-                            if covs[(x - ra) as usize] <= 0.0 {
-                                continue;
+            // Размытие берёт из этой же полосы и вес (доля отпечатков в точке): раньше покрытие
+            // каждого отпечатка считалось дважды — для среднего цвета и для весов размытия.
+            let mut shared: Option<(Bands<(bool, f64)>, (i32, i32, i32, i32))> = None;
+            let sample = if mix.blur && blur_shared() {
+                let (grid, parts) = Bands::run(&batch, (false, -1.0f64), |ya, yb, part: &mut [(bool, f64)]| -> ([u64; 4], u32, (i32, i32, i32, i32)) {
+                    let gw = part.len() / (yb - ya).max(1) as usize;
+                    let gx0 = batch_bounds(&batch).0;
+                    let (mut sum, mut count) = ([0u64; 4], 0u32);
+                    let mut r = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                    for d in &batch {
+                        let o = d.shape.opacity();
+                        for_rows(d, mask, ya..yb, i32::MIN..i32::MAX, |y, ra, rb, covs| {
+                            let row = (y - ya) as usize * gw;
+                            let mut cached: (Key, Option<&Tile<Px>>) = ((i32::MIN, 0), None);
+                            for x in ra..=rb {
+                                let cov = covs[(x - ra) as usize];
+                                if cov <= 0.0 {
+                                    continue;
+                                }
+                                let cell = &mut part[row + (x - gx0) as usize];
+                                if !cell.0 {
+                                    cell.0 = true;
+                                    let key = key_of(x, y);
+                                    if cached.0 != key {
+                                        cached = (key, tiles.tiles.get(&key));
+                                    }
+                                    let px = cached.1.map_or([0; 4], |t| t.0[(y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize]);
+                                    for c in 0..4 {
+                                        sum[c] += px[c] as u64;
+                                    }
+                                    count += 1;
+                                }
+                                if cell.1 < 0.0 {
+                                    cell.1 = 0.0;
+                                }
+                                cell.1 += (1.0 - cell.1) * (cov * o) as f64;
+                                r = (r.0.min(x), r.1.min(y), r.2.max(x), r.3.max(y));
                             }
-                            let first = &mut part[row + (x - gx0) as usize];
-                            if *first {
-                                continue;
-                            }
-                            *first = true;
-                            let key = key_of(x, y);
-                            if cached.0 != key {
-                                cached = (key, tiles.tiles.get(&key));
-                            }
-                            let px = cached.1.map_or([0; 4], |t| t.0[(y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize]);
-                            for c in 0..4 {
-                                sum[c] += px[c] as u64;
-                            }
-                            count += 1;
-                        }
-                    });
+                        });
+                    }
+                    (sum, count, r)
+                });
+                let k = 1.0 / ONE as f64;
+                let mut sample = Sample::default();
+                let mut bounds = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                for (sum, count, r) in parts {
+                    for (acc, v) in sample.sum.iter_mut().zip(sum) {
+                        *acc += v as f64 * k;
+                    }
+                    sample.count += count;
+                    bounds = (bounds.0.min(r.0), bounds.1.min(r.1), bounds.2.max(r.2), bounds.3.max(r.3));
                 }
-                (sum, count)
-            });
-            let k = 1.0 / ONE as f64;
-            let mut sample = Sample::default();
-            for (sum, count) in parts {
-                for (acc, v) in sample.sum.iter_mut().zip(sum) {
-                    *acc += v as f64 * k;
+                shared = Some((grid, bounds));
+                sample
+            } else {
+                let (_, parts) = Bands::run(&batch, false, |ya, yb, part: &mut [bool]| -> ([u64; 4], u32) {
+                    let gw = part.len() / (yb - ya).max(1) as usize;
+                    let gx0 = batch_bounds(&batch).0;
+                    let (mut sum, mut count) = ([0u64; 4], 0u32);
+                    for d in &batch {
+                        for_rows(d, mask, ya..yb, i32::MIN..i32::MAX, |y, ra, rb, covs| {
+                            let row = (y - ya) as usize * gw;
+                            let mut cached: (Key, Option<&Tile<Px>>) = ((i32::MIN, 0), None);
+                            for x in ra..=rb {
+                                if covs[(x - ra) as usize] <= 0.0 {
+                                    continue;
+                                }
+                                let first = &mut part[row + (x - gx0) as usize];
+                                if *first {
+                                    continue;
+                                }
+                                *first = true;
+                                let key = key_of(x, y);
+                                if cached.0 != key {
+                                    cached = (key, tiles.tiles.get(&key));
+                                }
+                                let px = cached.1.map_or([0; 4], |t| t.0[(y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize]);
+                                for c in 0..4 {
+                                    sum[c] += px[c] as u64;
+                                }
+                                count += 1;
+                            }
+                        });
+                    }
+                    (sum, count)
+                });
+                let k = 1.0 / ONE as f64;
+                let mut sample = Sample::default();
+                for (sum, count) in parts {
+                    for (acc, v) in sample.sum.iter_mut().zip(sum) {
+                        *acc += v as f64 * k;
+                    }
+                    sample.count += count;
                 }
-                sample.count += count;
-            }
+                sample
+            };
             let paint = mixer.paint(sample, n, batch[0].pressure);
             let t_avg = t_batch.elapsed().as_secs_f64() * 1000.0;
             if crate::debug_timing() {
                 eprintln!("mix batch n={} avg {:.2} ms", n, t_avg);
             }
-            let wet_now = self.params.wet.filter(|w| w.active());
             let mut local: HashSet<Key> = HashSet::new();
             // Край считается от краски пачки, а не от прошлого кадра: возвращаем плитки к
             // состоянию «до края», иначе кромка темнела бы кадр за кадром.
@@ -1730,60 +1903,38 @@ impl Stroke {
                 // paint-brush/tests/blur_tool_live.rs); у Акварели — как было
                 let k = if mix.blur_only { (mix.blur_width / 0.5).clamp(0.02, 2.0) * 0.88 } else { 1.0 };
                 let size = self.params.diameter_at(batch[0].pressure) * k;
-                water_blur(pixels, &batch, mask, size, sel, originals, &mut local, &mut self.level_cache);
+                water_blur(pixels, &batch, mask, size, sel, originals, &mut local, &mut self.level_cache, shared.as_ref().map(|(g, b)| (g, *b)));
             }
             let marker = (mix.marker && !preserve_opacity).then(|| rgb.map(|c| c as f64 / 255.0));
             // Акварель при нажиме не выше порога размытия только размывает — краску не кладёт
             // (по сверке с живой SAI: мазки 0,5 и 0,3 сошлись с 12,9 и 8,9 до 2,1 и 1,4 уровня).
             let only_blur = mix.blur_only || (mix.blur && mix.blend_by_pressure && batch[0].pressure <= mix.blur_pressure + 1e-6);
-            if !only_blur {
-                let t_lay = std::time::Instant::now();
-                lay_batch(pixels, &batch, mask, paint, marker, preserve_opacity, sel, originals, &mut local, false);
-                if crate::debug_timing() {
-                    eprintln!("mix batch lay {:.2} ms", t_lay.elapsed().as_secs_f64() * 1000.0);
-                }
-            }
+            // снимок покрытия не нужен: новые отпечатки копятся в `cov_queue` до конца пачки
+            // большую пачку режем на части; размытие идёт целиком (кэш уровня — по плиткам)
+            let (_, _, bw, bh) = batch_bounds(&batch);
+            let slice = if finish || mix.blur { None } else { mix_slice(bw.saturating_mul(bh)) };
+            let part = MixPartial {
+                lay_todo: if only_blur { Vec::new() } else { batch_tiles(&batch) },
+                lay_done: only_blur,
+                preview_todo: if wet_now.is_some() { list.clone() } else { Vec::new() },
+                batch,
+                paint,
+                marker,
+                keys,
+                saved: false,
+                slice,
+            };
             if mix.blur {
                 // изменённые плитки пересчитаются в копии при следующей пачке
-                for key in &local {
+                for key in part.keys.iter().chain(local.iter()) {
                     for level in 0..=3 {
                         self.level_cache.remove(&(level, *key));
                     }
                 }
             }
-            // Живой «влажный край»: пока перо не поднято, кромка должна идти за кистью, а не
-            // появляться только на отпускании (как было: мазок ровный, край — в самом конце).
-            if let Some(w) = wet_now {
-                for k in &keys {
-                    if let Some(t) = pixels.tiles.get(k) {
-                        self.pigment.insert(*k, t.clone());
-                    }
-                }
-                let sel_all = sel.mask.tiles.is_empty();
-                let mut jobs: Vec<(Key, Option<Tile<Px>>, bool)> = list.into_iter().map(|k| (k, pixels.tiles.remove(&k), false)).collect();
-                let wc = &self.wet_cov;
-                let run = |job: &mut (Key, Option<Tile<Px>>, bool)| {
-                    let (key, tile, hit) = job;
-                    let Some(t) = tile else { return };
-                    let Some(orig) = originals.get(key) else { return };
-                    let sel_tile = if sel_all { None } else { sel.mask.tiles.get(key) };
-                    *hit = crate::layer::wet_preview_into(t, orig.as_ref(), *key, wc, &w, crate::wetedge::Phase::Preview, sel_tile);
-                };
-                if jobs.len() < 32 {
-                    jobs.iter_mut().for_each(run);
-                } else {
-                    crate::par::for_each(&mut jobs, run);
-                }
-                for (key, tile, hit) in jobs {
-                    if let Some(t) = tile {
-                        pixels.tiles.insert(key, t);
-                    }
-                    if hit {
-                        local.insert(key);
-                    }
-                }
-            }
             changed.extend(local.iter().copied());
+            // укладка и кромка этой пачки — общей частью (может продолжиться следующим вызовом)
+            self.mix_partial = Some(part);
         }
         if finish {
             self.wet_finish(pixels, originals, &mut changed, sel);
@@ -1812,6 +1963,10 @@ impl Stroke {
             return;
         }
         self.wet_done = true;
+        if crate::debug_timing() {
+            use std::sync::atomic::Ordering::Relaxed;
+            eprintln!("wet_cov: tiles={} full_skip={}", WET_TILES.swap(0, Relaxed), WET_SKIP.swap(0, Relaxed));
+        }
         // Живой предпросмотр уже подкрасил плитки краем; на отпускании край тот же, но
         // считается от чистой краски (иначе кромка накладывалась бы дважды).
         let back: Vec<(Key, Tile<Px>)> = self.pigment.drain().collect();
@@ -2011,7 +2166,6 @@ fn lay_batch(
     let t_build = std::time::Instant::now();
     // плитка → отпечатки, чей прямоугольник её задевает
     let mut per_tile: HashMap<Key, Vec<usize>> = HashMap::new();
-    let mut work = 0usize;
     for (n, d) in batch.iter().enumerate() {
         let reach = d.shape.outer() + 1.0;
         let (x0, x1) = ((d.x - reach).floor() as i32, (d.x + reach).ceil() as i32);
@@ -2021,7 +2175,6 @@ fn lay_batch(
                 per_tile.entry((tx, ty)).or_default().push(n);
             }
         }
-        work += ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
     }
     let jobs: Vec<(Key, Option<Tile<Px>>, Vec<usize>)> = per_tile
         .into_iter()
@@ -2067,109 +2220,306 @@ fn lay_batch(
         }
     }
     // одна плитка: отпечатки по очереди, точки — как в `for_rows`, только в пределах плитки
-    let run = |job: &mut (Key, Option<Tile<Px>>, Vec<usize>, bool)| {
-        let ((tx, ty), tile, list, hit) = job;
-        let (tx0, ty0) = (*tx * TILE, *ty * TILE);
-        let mut h = false;
-        // выделение — плиткой (как `sel.amount`, без поиска на каждую точку)
-        let sel_all = sel.mask.tiles.is_empty();
-        let sel_tile = if sel_all { None } else { sel.mask.tiles.get(&(*tx, *ty)) };
-        for &n in list.iter() {
-            let d = &batch[n];
-            // У `Sai` плотность и шаг уже в `Shape::opacity`; у картинки непрозрачность
-            // посчитана на отпечаток (`Pending::opacity`) по тому же шагу и диаметру, поэтому
-            // плотность мазка не зависит от того, картинка это или круг.
-            let opacity = if matches!(&d.shape, Shape::Stamp(..)) {
-                d.opacity
-            } else {
-                d.shape.opacity()
-            } * if marker.is_some() { marker_dab_scale() } else { 1.0 };
-            for_rows(d, mask, ty0..ty0 + TILE, tx0..tx0 + TILE, |y, ra, rb, covs| {
-                if y < ty0 || y >= ty0 + TILE {
-                    return;
-                }
-                for x in ra.max(tx0)..=rb.min(tx0 + TILE - 1) {
-                    let cov = covs[(x - ra) as usize];
-                    if cov <= 0.0 {
-                        continue;
-                    }
-                    let i = ((y - ty0) * TILE + x - tx0) as usize;
-                    let s = if sel_all { ONE } else { sel_tile.map_or(0, |t| t.0[i] as u32) };
-                    if s == 0 {
-                        continue;
-                    }
-                    let cov = cov * s as f32 / ONE as f32;
-                    let a = (cov * opacity) as f64;
-                    if a <= 0.0 {
-                        continue;
-                    }
-                    h = true;
-                    let t = tile.get_or_insert_with(|| Tile::filled([0; 4]));
-                    // цветной отпечаток: своя краска точки, плотность — в `d.color[3]`;
-                    // у смешивающей кисти собственный цвет кончика не используется
-                    let own = tip_colour
-                        .then(|| {
-                            d.shape.color_at(x as f32 + 0.5 - d.x, y as f32 + 0.5 - d.y).map(|c| {
-                                let k = d.color.map_or(1.0, |p| p[3]);
-                                [c[0] as f64 * k, c[1] as f64 * k, c[2] as f64 * k, k]
-                            })
-                        })
-                        .flatten();
-                    let src = if tip_colour { own.or(d.color).unwrap_or(paint) } else { paint };
-                    t.0[i] = match marker {
-                        Some(brush) => lay_marker(t.0[i], paint, brush, a),
-                        None => lay(t.0[i], src, a, preserve_opacity),
-                    };
-                }
-            });
-        }
-        *hit = h;
-    };
-    let mut jobs: Vec<(Key, Option<Tile<Px>>, Vec<usize>, bool)> =
+    // (сама укладка — `lay_one`, её же зовёт почастичная `lay_keys`)
+    let jobs: Vec<(Key, Option<Tile<Px>>, Vec<usize>, bool)> =
         jobs.into_iter().map(|(k, t, l)| (k, t, l, false)).collect();
     if dbg {
         eprintln!("lay_batch: build {:.2} ms, tiles {}, dabs {}, reach {:.1}", t_build.elapsed().as_secs_f64() * 1000.0, jobs.len(), batch.len(), batch.first().map_or(0.0, |d| d.shape.outer()));
     }
-    let t_paint = std::time::Instant::now();
-    if work < 150_000 || jobs.len() < 2 {
-        jobs.iter_mut().for_each(run);
-    } else {
-        crate::par::for_each(&mut jobs, run);
-    }
-    if dbg {
-        eprintln!("lay_batch: pixels {:.2} ms", t_paint.elapsed().as_secs_f64() * 1000.0);
-    }
-    for ((key, tile, _, hit), old) in jobs.into_iter().zip(base_tiles) {
-        if hit {
-            if let Some(old) = old {
-                originals.entry(key).or_insert(old);
-            }
-            changed.insert(key);
-        }
+    // Плитки возвращаем в карту: `lay_keys` берёт их по одной, чтобы пауза между частями пачки
+    // (бюджет кадра) не оставляла на холсте дыр из отсутствующих плиток.
+    let mut todo: Vec<Key> = jobs.iter().map(|(k, _, _, _)| *k).collect();
+    for (key, tile, _, _) in jobs {
         if let Some(t) = tile {
             pixels.tiles.insert(key, t);
         }
     }
+    lay_keys(pixels, batch, mask, paint, marker, preserve_opacity, sel, originals, changed, tip_colour, &mut todo, None);
 }
 
-/// Акварель: пиксели под пачкой сдвигаются к размытому слою на долю, набранную отпечатками.
+/// Уложить краску пачки в перечисленные плитки (остаток — в `todo`). Плитки независимы: краска
+/// каждой считается по своим отпечаткам, поэтому часть пачки можно отложить до следующего кадра
+/// без изменения результата.
 #[allow(clippy::too_many_arguments, reason = "внутренняя функция горячего цикла: параметры раздельно")]
-fn water_blur(
+fn lay_keys(
     pixels: &mut ColorMap,
     batch: &[Pending],
     mask: &MaskMap,
-    size: f32,
+    paint: [f64; 4],
+    marker: Option<[f64; 3]>,
+    preserve_opacity: bool,
     sel: &crate::selection::Selection,
     originals: &mut HashMap<Key, Option<Tile<Px>>>,
     changed: &mut HashSet<Key>,
-    cache: &mut HashMap<(u32, Key), Box<[[f64; 4]]>>,
+    tip_colour: bool,
+    todo: &mut Vec<Key>,
+    slice: Option<usize>,
 ) {
-    let (level, r1, r2) = crate::mix::water_blur_level(size);
-    let k = 1i32 << level;
-    // Доля размытия в каждом пикселе: отпечатки пачки накладываются «поверх».
-    // вес < 0 — точку не задел ни один отпечаток
+    if todo.is_empty() {
+        return;
+    }
+    // плитка → отпечатки, чей прямоугольник её задевает (только для оставшихся плиток)
+    let want: HashSet<Key> = todo.iter().copied().collect();
+    let mut per_tile: HashMap<Key, Vec<usize>> = HashMap::new();
+    for (n, d) in batch.iter().enumerate() {
+        let reach = d.shape.outer() + 1.0;
+        let (x0, x1) = ((d.x - reach).floor() as i32, (d.x + reach).ceil() as i32);
+        let (y0, y1) = ((d.y - reach).floor() as i32, (d.y + reach).ceil() as i32);
+        for ty in y0.div_euclid(TILE)..=y1.div_euclid(TILE) {
+            for tx in x0.div_euclid(TILE)..=x1.div_euclid(TILE) {
+                let key = (tx, ty);
+                if want.contains(&key) {
+                    per_tile.entry(key).or_default().push(n);
+                }
+            }
+        }
+    }
+    let sel_all = sel.mask.tiles.is_empty();
+    let mut done = 0usize;
+    let take = slice.unwrap_or(usize::MAX);
+    // Плитки — группами, внутри группы каждая считается своим потоком пула (как в `lay_batch`):
+    // последовательный обход по одной плитке стоил вдвое дороже на любой кисти.
+    while done < todo.len() && done < take {
+        let group_end = (done + 128).min(todo.len()).min(take);
+        let mut jobs: Vec<(Key, Option<Tile<Px>>, Option<Option<Tile<Px>>>, bool)> = Vec::new();
+        for key in &todo[done..group_end] {
+            if !per_tile.contains_key(key) {
+                continue;
+            }
+            // основа для отмены — вид плитки до этого куска пачки
+            let old = pixels.tiles.remove(key);
+            let base = if originals.contains_key(key) { None } else { Some(old.clone()) };
+            jobs.push((*key, old, base, false));
+        }
+        {
+            let per_tile = &per_tile;
+            crate::par::for_each(&mut jobs, |job| {
+                let (key, tile, _, hit) = job;
+                let list = &per_tile[key];
+                let sel_tile = if sel_all { None } else { sel.mask.tiles.get(key) };
+                *hit = lay_one(tile, *key, list, batch, mask, paint, marker, preserve_opacity, sel_all, sel_tile, tip_colour);
+            });
+        }
+        for (key, tile, base, hit) in jobs {
+            if hit {
+                if let Some(old) = base {
+                    originals.entry(key).or_insert(old);
+                }
+                changed.insert(key);
+            }
+            if let Some(t) = tile {
+                pixels.tiles.insert(key, t);
+            }
+        }
+        done = group_end;
+    }
+    todo.drain(..done);
+}
+
+/// Краска пачки в одну плитку: отпечатки по очереди, точки — как в `for_rows`, только в пределах
+/// плитки. Возвращает «плитка изменилась».
+#[allow(clippy::too_many_arguments, reason = "внутренняя функция горячего цикла: параметры раздельно")]
+fn lay_one(
+    tile: &mut Option<Tile<Px>>,
+    (tx, ty): Key,
+    list: &[usize],
+    batch: &[Pending],
+    mask: &MaskMap,
+    paint: [f64; 4],
+    marker: Option<[f64; 3]>,
+    preserve_opacity: bool,
+    sel_all: bool,
+    sel_tile: Option<&Tile<u16>>,
+    tip_colour: bool,
+) -> bool {
+    let (tx0, ty0) = (tx * TILE, ty * TILE);
+    let mut h = false;
+    for &n in list.iter() {
+        let d = &batch[n];
+        // У `Sai` плотность и шаг уже в `Shape::opacity`; у картинки непрозрачность
+        // посчитана на отпечаток (`Pending::opacity`) по тому же шагу и диаметру, поэтому
+        // плотность мазка не зависит от того, картинка это или круг.
+        let opacity = if matches!(&d.shape, Shape::Stamp(..)) {
+            d.opacity
+        } else {
+            d.shape.opacity()
+        } * if marker.is_some() { marker_dab_scale() } else { 1.0 };
+        for_rows(d, mask, ty0..ty0 + TILE, tx0..tx0 + TILE, |y, ra, rb, covs| {
+            if y < ty0 || y >= ty0 + TILE {
+                return;
+            }
+            for x in ra.max(tx0)..=rb.min(tx0 + TILE - 1) {
+                let cov = covs[(x - ra) as usize];
+                if cov <= 0.0 {
+                    continue;
+                }
+                let i = ((y - ty0) * TILE + x - tx0) as usize;
+                let s = if sel_all { ONE } else { sel_tile.map_or(0, |t| t.0[i] as u32) };
+                if s == 0 {
+                    continue;
+                }
+                let cov = cov * s as f32 / ONE as f32;
+                let a = (cov * opacity) as f64;
+                if a <= 0.0 {
+                    continue;
+                }
+                h = true;
+                let t = tile.get_or_insert_with(|| Tile::filled([0; 4]));
+                // цветной отпечаток: своя краска точки, плотность — в `d.color[3]`;
+                // у смешивающей кисти собственный цвет кончика не используется
+                let own = tip_colour
+                    .then(|| {
+                        d.shape.color_at(x as f32 + 0.5 - d.x, y as f32 + 0.5 - d.y).map(|c| {
+                            let k = d.color.map_or(1.0, |p| p[3]);
+                            [c[0] as f64 * k, c[1] as f64 * k, c[2] as f64 * k, k]
+                        })
+                    })
+                    .flatten();
+                let src = if tip_colour { own.or(d.color).unwrap_or(paint) } else { paint };
+                t.0[i] = match marker {
+                    Some(brush) => lay_marker(t.0[i], paint, brush, a),
+                    None => lay(t.0[i], src, a, preserve_opacity),
+                };
+            }
+        });
+    }
+    h
+}
+
+/// Дробление пачки на части (переход с 1.5.0). Включается только для больших пачек: у обычных
+    /// кистей путь прежний, и картинка совпадает бит в бит. Части режутся по числу плиток, а не по
+    /// времени: один и тот же штрих обязан давать один и тот же результат на любой машине.
+    const MIX_CHUNK_AREA: usize = 2_000_000;
+    const MIX_CHUNK_TILES: usize = 128;
+    static MIX_AREA_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MIX_CHUNK_AREA);
+    static MIX_TILES_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MIX_CHUNK_TILES);
+    static MIX_ATOMIC_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Общий проход «средний цвет + веса размытия» (можно выключить для замеров и сверки).
+    static BLUR_SHARE_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    static MIX_ENV: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    fn mix_env() {
+        MIX_ENV.get_or_init(|| {
+            use std::sync::atomic::Ordering::Relaxed;
+            if let Ok(v) = std::env::var("PAINT_MIX_CHUNK_AREA") {
+                if let Ok(n) = v.parse() {
+                    MIX_AREA_NOW.store(n, Relaxed);
+                }
+            }
+            if let Ok(v) = std::env::var("PAINT_MIX_CHUNK_TILES") {
+                if let Ok(n) = v.parse() {
+                    MIX_TILES_NOW.store(n, Relaxed);
+                }
+            }
+            if std::env::var("PAINT_MIX_ATOMIC").is_ok_and(|v| v != "0") {
+                MIX_ATOMIC_NOW.store(true, Relaxed);
+            }
+            if std::env::var("PAINT_BLUR_SHARE").is_ok_and(|v| v == "0") {
+                BLUR_SHARE_NOW.store(false, Relaxed);
+            }
+        });
+    }
+    /// Сколько плиток уложить/подкрасить за один вызов; `None` — пачка целиком.
+    fn mix_slice(area: usize) -> Option<usize> {
+        mix_env();
+        use std::sync::atomic::Ordering::Relaxed;
+        if MIX_ATOMIC_NOW.load(Relaxed) || area <= MIX_AREA_NOW.load(Relaxed) {
+            None
+        } else {
+            Some(MIX_TILES_NOW.load(Relaxed).max(1))
+        }
+    }
+    /// Крюк для тестов: порог площади пачки и число плиток в одной части.
+    pub fn set_mix_chunk_for_tests(area: usize, tiles: usize) {
+        mix_env();
+        use std::sync::atomic::Ordering::Relaxed;
+        MIX_AREA_NOW.store(area, Relaxed);
+        MIX_TILES_NOW.store(tiles, Relaxed);
+    }
+    /// Крюк для тестов: считать пачку целиком (как до дробления).
+    pub fn set_mix_atomic_for_tests(on: bool) {
+        mix_env();
+        MIX_ATOMIC_NOW.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Крюк для тестов: общий проход «средний цвет + веса размытия» вкл/выкл.
+    pub fn set_blur_share_for_tests(on: bool) {
+        mix_env();
+        BLUR_SHARE_NOW.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn blur_shared() -> bool {
+        mix_env();
+        BLUR_SHARE_NOW.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Живой «влажный край» порциями: плитки независимы (кромка каждой считается по её краске и
+    /// карте покрытия), поэтому часть можно отложить до следующего кадра. Плитка на время счёта
+    /// уходит из карты и сразу возвращается — дыр между кадрами не остаётся.
+    #[allow(clippy::too_many_arguments, reason = "внутренняя функция горячего цикла: параметры раздельно")]
+    fn preview_keys(
+        pixels: &mut ColorMap,
+        todo: &mut Vec<Key>,
+        cov: &MaskMap,
+        wet: &crate::wetedge::WetEdge,
+        sel: &crate::selection::Selection,
+        originals: &HashMap<Key, Option<Tile<Px>>>,
+        changed: &mut HashSet<Key>,
+        slice: Option<usize>,
+    ) {
+        const GROUP: usize = 64;
+        let sel_all = sel.mask.tiles.is_empty();
+        let mut done = 0usize;
+        while done < todo.len() {
+            let end = (done + GROUP).min(todo.len());
+            let mut jobs: Vec<(Key, Option<Tile<Px>>, bool)> = todo[done..end].iter().map(|k| (*k, pixels.tiles.remove(k), false)).collect();
+            let run = |job: &mut (Key, Option<Tile<Px>>, bool)| {
+                let (key, tile, hit) = job;
+                let Some(t) = tile else { return };
+                let Some(orig) = originals.get(key) else { return };
+                let sel_tile = if sel_all { None } else { sel.mask.tiles.get(key) };
+                *hit = crate::layer::wet_preview_into(t, orig.as_ref(), *key, cov, wet, crate::wetedge::Phase::Preview, sel_tile);
+            };
+            if jobs.len() < 32 {
+                jobs.iter_mut().for_each(run);
+            } else {
+                crate::par::for_each(&mut jobs, run);
+            }
+            for (key, tile, hit) in jobs {
+                if let Some(t) = tile {
+                    pixels.tiles.insert(key, t);
+                }
+                if hit {
+                    changed.insert(key);
+                }
+            }
+            done = end;
+            if slice.is_some_and(|n| done >= n) {
+                break;
+            }
+        }
+        todo.drain(..done);
+    }
+
+    /// Акварель: пиксели под пачкой сдвигаются к размытому слою на долю, набранную отпечатками.
+#[allow(clippy::too_many_arguments, reason = "внутренняя функция горячего цикла: параметры раздельно")]
+/// Веса размытия: либо своя сетка (отдельный проход), либо вторая половина общей полосы со
+/// средним цветом пачки.
+enum Weights<'a> {
+    Plain(&'a Bands<f64>),
+    Shared(&'a Bands<(bool, f64)>),
+}
+
+impl Weights<'_> {
+    #[inline]
+    fn at(&self, x: i32, y: i32) -> f64 {
+        match self {
+            Weights::Plain(b) => b.get(x, y),
+            Weights::Shared(b) => b.get(x, y).1,
+        }
+    }
+}
+
+/// Доля отпечатков пачки в каждой точке (вес размытия): полосы строк, параллельно.
+fn build_weight(batch: &[Pending], mask: &MaskMap) -> (Bands<f64>, (i32, i32, i32, i32)) {
     let (gx0, _, gw, _) = batch_bounds(batch);
-    let threads = crate::threads();
     let (weight, parts) = Bands::run(batch, -1.0f64, |ya, yb, part: &mut [f64]| -> (i32, i32, i32, i32) {
         let mut r = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
         for d in batch {
@@ -2196,9 +2546,37 @@ fn water_blur(
     for r in parts {
         (x0, y0, x1, y1) = (x0.min(r.0), y0.min(r.1), x1.max(r.2), y1.max(r.3));
     }
+    (weight, (x0, y0, x1, y1))
+}
+
+fn water_blur(
+    pixels: &mut ColorMap,
+    batch: &[Pending],
+    mask: &MaskMap,
+    size: f32,
+    sel: &crate::selection::Selection,
+    originals: &mut HashMap<Key, Option<Tile<Px>>>,
+    changed: &mut HashSet<Key>,
+    cache: &mut HashMap<(u32, Key), Box<[[f64; 4]]>>,
+    // Веса, уже набранные общим проходом со средним цветом пачки: покрытие отпечатков в точке
+    // нужно обоим, и второй проход по тем же отпечаткам был чистой потерей.
+    pre: Option<(&Bands<(bool, f64)>, (i32, i32, i32, i32))>,
+) {
+    let (level, r1, r2) = crate::mix::water_blur_level(size);
+    let k = 1i32 << level;
+    let built: (Bands<f64>, (i32, i32, i32, i32));
+    let (weight, (x0, y0, x1, y1)) = if let Some((grid, bounds)) = pre {
+        (Weights::Shared(grid), bounds)
+    } else {
+        // Доля размытия в каждом пикселе: отпечатки пачки накладываются «поверх».
+        // вес < 0 — точку не задел ни один отпечаток
+        built = build_weight(batch, mask);
+        (Weights::Plain(&built.0), built.1)
+    };
     if x0 > x1 {
         return;
     }
+    let threads = crate::threads();
     // Копия в точках уровня (точка копии — квадрат k×k слоя, сетка от начала холста) с запасом
     // на радиус размытия и на двулинейный возврат.
     let m = (r1 + r2) as i32 + 2;
@@ -2315,7 +2693,7 @@ fn water_blur(
         let sel_tile = if sel_all { None } else { sel.mask.tiles.get(&(*tx, *ty)) };
         for y in y0.max(ty0)..=y1.min(ty0 + TILE - 1) {
             for x in x0.max(tx0)..=x1.min(tx0 + TILE - 1) {
-                let a = weight.get(x, y);
+                let a = weight.at(x, y);
                 if a < 0.0 {
                     continue;
                 }
@@ -2358,8 +2736,15 @@ fn add_to_wet_cov(mask: &mut MaskMap, hard: &MaskMap, placed: &Placed, full: &mu
     let keys: Vec<Key> = (placed.y0.div_euclid(TILE)..=placed.y1.div_euclid(TILE))
         .flat_map(|ty| (placed.x0.div_euclid(TILE)..=placed.x1.div_euclid(TILE)).map(move |tx| (tx, ty)))
         // плитка уже набрана до этого потолка — отпечаток по ней ничего не изменит
-        .filter(|k| !full.get(k).is_some_and(|&v| u32::from(v) >= cap))
+        .filter(|k| {
+            let full = full.get(k).is_some_and(|&v| u32::from(v) >= cap);
+            if full {
+                WET_SKIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            !full
+        })
         .collect();
+    WET_TILES.fetch_add(keys.len() as u64, std::sync::atomic::Ordering::Relaxed);
     if keys.is_empty() {
         return;
     }
@@ -2574,6 +2959,17 @@ impl<T: Copy + Send + Sync + 'static> Bands<T> {
 }
 
 /// Прямоугольник пачки отпечатков: x0, y0, ширина, высота.
+/// Счётчики покрытия `stroke.a` для `PAINT_STROKE_DEBUG`: сколько плиток пробегается заново,
+/// а сколько уже набрано до потолка (набрать 4096 точек на отпечаток незачем).
+static WET_TILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WET_SKIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Перебирать ли плитки, уже набранные до потолка (`PAINT_MASK_SKIP=0` — для сверки).
+fn mask_skip() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PAINT_MASK_SKIP").map(|s| s != "0").unwrap_or(true))
+}
+
 fn batch_bounds(batch: &[Pending]) -> (i32, i32, usize, usize) {
     let mut b = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for d in batch {
