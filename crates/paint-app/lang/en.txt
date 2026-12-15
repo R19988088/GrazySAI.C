@@ -1217,6 +1217,8 @@ Zip с паролем = Password-protected zip
 Двоичные = Binary
 Новая группа = New Group
 Основные = Basic
+Свои = Custom
+Сохранение, импорт и выгрузка — только в категории «Свои» = Saving, import and export are available only in the "Custom" category
 Удалить группу = Delete Group
 
 Диапазон размера = Brush size range

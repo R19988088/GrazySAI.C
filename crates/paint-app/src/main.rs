@@ -1255,7 +1255,8 @@ struct PresetsUi {
     h: Option<f32>,
     /// Фактическая высота списка в прошлом кадре — от неё идёт отсчёт при перетаскивании.
     cur_h: f32,
-    /// Вкладка списка: 0 — обычные кисти, 1 — двоичные (画笔 / 二值笔).
+    /// Вкладка списка: 0 — обычные кисти, 1 — двоичные (画笔 / 二值笔),
+    /// 2 — свои пресеты (保存/导入/导出 только здесь).
     tab: u8,
 }
 
@@ -6245,9 +6246,6 @@ app.open_canvas_dialog(d == "resolution")
             });
         }
         }
-        if let Some(mix) = brush.mix.as_mut() {
-            ui.checkbox(&mut mix.blend_by_pressure, tr("Нажим на смешивание"));
-        }
             });
         // сколько занимает сам список — по нему окно подгоняет высоту, пока её не тянули
         self.bp_content_h = out.content_size.y;
@@ -6289,11 +6287,15 @@ app.open_canvas_dialog(d == "resolution")
         if self.tab_brush != self.brush {
             self.tab_brush = self.brush;
             if let Some(b) = self.brushes.get(self.brush) {
-                self.presets_ui.tab = b.params.binary as u8;
+                // «Свои» — общая категория для всех инструментов: выбранную вручную
+                // не сбрасываем при смене кисти.
+                if self.presets_ui.tab != 2 {
+                    self.presets_ui.tab = b.params.binary as u8;
+                }
             }
         }
-        // Вкладки «Основные / Двоичные» — как раньше над сеткой кистей; справа кнопка
-        // с ползунками открывает плавающее окно «Параметры кисти».
+        // Вкладки «Основные / Двоичные / Свои» — как раньше над сеткой кистей; справа
+        // кнопка с ползунками открывает плавающее окно «Параметры кисти».
         let mut pick_tab: Option<u8> = None;
         let mut toggle_params = false;
         // сверху втрое больше воздуха, чем было: вкладки не липнут к палитре цветов
@@ -6306,7 +6308,7 @@ app.open_canvas_dialog(d == "resolution")
             let gap = 4.0;
             let inset = 6.0;
             ui.spacing_mut().item_spacing.x = 0.0;
-            let tw = ((inner_w - b.x - gap * 2.0 - inset * 2.0) / 2.0).max(28.0);
+            let tw = ((inner_w - b.x - gap * 3.0 - inset * 2.0) / 3.0).max(24.0);
             ui.add_space(inset);
             if sai_ui::tab_button(ui, tr("Основные"), self.presets_ui.tab == 0, tw).clicked() {
                 pick_tab = Some(0);
@@ -6314,6 +6316,10 @@ app.open_canvas_dialog(d == "resolution")
             ui.add_space(gap);
             if sai_ui::tab_button(ui, tr("Двоичные"), self.presets_ui.tab == 1, tw).clicked() {
                 pick_tab = Some(1);
+            }
+            ui.add_space(gap);
+            if sai_ui::tab_button(ui, tr("Свои"), self.presets_ui.tab == 2, tw).clicked() {
+                pick_tab = Some(2);
             }
             ui.add_space(gap);
             if sai_ui::icon_button_dark_round(ui, b, false, true, tr("Параметры кисти"), |p, r, c| sai_ui::glyph(p, r, c, "params")).clicked() {
@@ -6330,6 +6336,9 @@ app.open_canvas_dialog(d == "resolution")
             ui.ctx().request_repaint();
         }
         let binary_tab = self.presets_ui.tab == 1;
+        // «Свои» — отдельная категория: там только файлы пользователя, и только она
+        // разрешает сохранять, импортировать и выгружать пресеты.
+        let custom_tab = self.presets_ui.tab == 2;
         let cell = inner_w / 4.0;
         let selected = self.presets_ui.sel.clone();
         let mut apply: Option<String> = None;
@@ -6340,20 +6349,20 @@ app.open_canvas_dialog(d == "resolution")
         let auto_h = list_cap.max(60.0);
         let mut measured = 0.0_f32;
         // только id, подписи и значки: сами кисти в кадре не копируются
-        let cards: Vec<(String, String, bool, &'static str)> = self
-            .presets_ui
-            .builtin
-            .iter()
-            .filter(|p| p.brush.params.binary == binary_tab)
-            .map(|p| (p.id.clone(), p.title(), true, p.brush.icon))
-            .chain(
-                self.presets
-                    .items
-                    .iter()
-                    .filter(|p| p.brush.params.binary == binary_tab)
-                    .map(|p| (p.id.clone(), p.title(), false, p.brush.icon)),
-            )
-            .collect();
+        let cards: Vec<(String, String, bool, &'static str)> = if custom_tab {
+            self.presets
+                .items
+                .iter()
+                .map(|p| (p.id.clone(), p.title(), false, p.brush.icon))
+                .collect()
+        } else {
+            self.presets_ui
+                .builtin
+                .iter()
+                .filter(|p| p.brush.params.binary == binary_tab)
+                .map(|p| (p.id.clone(), p.title(), true, p.brush.icon))
+                .collect()
+        };
         let names = self.presets_ui.names;
         if names {
             // Та же сетка, что у кистей: рамка, клетки 4 в ряд без промежутков, пустые
@@ -6464,20 +6473,32 @@ app.open_canvas_dialog(d == "resolution")
         let user_sel = selected.as_ref().is_some_and(|id| self.presets.items.iter().any(|p| &p.id == id));
         ui.horizontal(|ui| {
             let b = Vec2::splat(22.0);
-            if sai_ui::icon_button(ui, b, false, true, tr("Импорт пресета…"), |p, r, c| sai_ui::glyph(p, r, c, "preset_import")).clicked() {
+            // Сохранять, импортировать и выгружать можно только в категории «Свои»:
+            // встроенные списки остаются только для просмотра и применения.
+            let locked = tr("Сохранение, импорт и выгрузка — только в категории «Свои»");
+            let import_tip = if custom_tab { tr("Импорт пресета…") } else { locked };
+            if sai_ui::icon_button(ui, b, false, custom_tab, import_tip, |p, r, c| sai_ui::glyph(p, r, c, "preset_import")).clicked() {
                 import = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // «поделиться» — крайняя справа, после «нового» и «обновить»
-                if sai_ui::icon_button(ui, b, false, true, tr("Экспорт всех пресетов в ZIP…"), |p, r, c| sai_ui::glyph(p, r, c, "export")).clicked() {
+                let share_tip = if custom_tab { tr("Экспорт всех пресетов в ZIP…") } else { locked };
+                if sai_ui::icon_button(ui, b, false, custom_tab, share_tip, |p, r, c| sai_ui::glyph(p, r, c, "export")).clicked() {
                     share = true;
                 }
-                // «обновить» больше не гаснет: без своего пресета она сохранит новый (имя спросим)
-                let tip = if user_sel { tr("Обновить пресет") } else { tr("Сохранить как новый пресет…") };
-                if sai_ui::icon_button(ui, b, false, true, tip, |p, r, c| sai_ui::glyph(p, r, c, "save")).clicked() {
+                // «обновить»: без своего пресета она сохранит новый (имя спросим)
+                let tip = if !custom_tab {
+                    locked
+                } else if user_sel {
+                    tr("Обновить пресет")
+                } else {
+                    tr("Сохранить как новый пресет…")
+                };
+                if sai_ui::icon_button(ui, b, false, custom_tab, tip, |p, r, c| sai_ui::glyph(p, r, c, "save")).clicked() {
                     update = true;
                 }
-                if sai_ui::icon_button(ui, b, false, true, tr("Новый пресет"), |p, r, c| sai_ui::glyph(p, r, c, "plus")).clicked() {
+                let new_tip = if custom_tab { tr("Новый пресет") } else { locked };
+                if sai_ui::icon_button(ui, b, false, custom_tab, new_tip, |p, r, c| sai_ui::glyph(p, r, c, "plus")).clicked() {
                     create = true;
                 }
             });
@@ -6621,7 +6642,10 @@ app.open_canvas_dialog(d == "resolution")
         t.lib_id = None;
         self.tool = Tool::Brush;
         self.presets_ui.sel = Some(p.id.clone());
-        self.presets_ui.tab = binary as u8;
+        // из «Своих» не прыгаем на вкладку типа кисти — человек остаётся в своей категории
+        if self.presets_ui.tab != 2 {
+            self.presets_ui.tab = binary as u8;
+        }
         self.grain_names = None;
         self.status = format!("{} {}", tr("Пресет:"), p.title());
     }
@@ -6646,6 +6670,8 @@ app.open_canvas_dialog(d == "resolution")
         match self.presets.create(name, &b) {
             Ok(id) => {
                 self.presets_ui.sel = Some(id);
+                // сохранение живёт в «Своих»: после записи остаёмся в этой категории
+                self.presets_ui.tab = 2;
                 self.status = trf("Пресет сохранён: {0}", &[&name]);
             }
             Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&name, &e]),
@@ -6690,6 +6716,8 @@ app.open_canvas_dialog(d == "resolution")
             Ok(id) => {
                 let name = self.presets.get(&id).map(presets::Preset::title).unwrap_or_default();
                 self.presets_ui.sel = Some(id);
+                // импорт — тоже действие категории «Свои»: показываем его там
+                self.presets_ui.tab = 2;
                 self.status = trf("Пресет импортирован: {0}", &[&name]);
             }
             Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&path.display(), &e]),
@@ -11726,7 +11754,29 @@ app.open_canvas_dialog(d == "resolution")
             } else if mix.blur_only {
                 pct(ui, tr("Ширина размытия"), &mut mix.blur_width);
             } else {
-                pct(ui, tr("Смешивание"), &mut mix.blending);
+                // «Смешивание» с переключателем «p» у полосы: нажим на смешивание.
+                // Раньше это был флажок внизу окна «Параметры кисти» — теперь он здесь,
+                // как «p» у «Минимальный» и «Мин. Плотн.».
+                let mut blend_press = mix.blend_by_pressure;
+                sai_ui::row_two(
+                    ui,
+                    tr("Смешивание"),
+                    lw,
+                    16.0,
+                    w,
+                    true,
+                    |ui| {
+                        pen_toggle(ui, &mut blend_press, tr("Нажим на смешивание"));
+                    },
+                    |ui| {
+                        let mut t = mix.blending * 100.0;
+                        let text = format!("{:.0}", t);
+                        if sai_ui::bar(ui, &mut t, 0.0, 100.0, text, w, true).changed() {
+                            mix.blending = (t.round() / 100.0).clamp(0.0, 1.0);
+                        }
+                    },
+                );
+                mix.blend_by_pressure = blend_press;
                 pct(ui, tr("Разбавление"), &mut mix.dilution);
                 pct(ui, tr("Стойкость"), &mut mix.persistence);
             }

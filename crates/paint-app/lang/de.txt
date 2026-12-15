@@ -1212,6 +1212,8 @@ Zip с паролем = Zip mit Passwort
 Двоичные = Binär
 Новая группа = Neue Gruppe
 Основные = Basis
+Свои = Eigene
+Сохранение, импорт и выгрузка — только в категории «Свои» = Speichern, Import und Export nur in der Kategorie „Eigene"
 Удалить группу = Gruppe löschen
 
 Диапазон размера = Größenbereich
