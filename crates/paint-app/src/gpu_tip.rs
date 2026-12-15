@@ -677,7 +677,8 @@ impl Gpu {
         let job_data = Self::job_bytes(&job_list);
         let n = jobs.len();
         let px_bytes = (n * TILE_LEN * 8) as u64;
-        let cov_bytes = (n * TILE_LEN * 4) as u64;
+        let need_cov = jobs.iter().any(|j| j.cov.is_some());
+        let cov_bytes = if need_cov { (n * TILE_LEN * 4) as u64 } else { 4 };
         let hit_bytes = (n * 4) as u64;
         let sel_bytes = (n * TILE_LEN * 4) as u64;
         if !self.limits_ok(&[dab_data.len() as u64, job_data.len() as u64, px_bytes, cov_bytes, hit_bytes, sel_bytes.max(4)]) {
@@ -694,33 +695,44 @@ impl Gpu {
             contents: &job_data,
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let mut px = Vec::<u32>::with_capacity(n * TILE_LEN * 2);
-        let mut cov = Vec::<u32>::with_capacity(n * TILE_LEN);
+        // Пиксели плиток — сразу байтами: раскладка `[u16;4]` и есть пара u32, которую ждёт
+        // шейдер (`p0|p1<<16`, `p2|p3<<16`). Раньше здесь собирался Vec<u32> и второй раз
+        // переводился в байты — на 300+ плиток это два лишних прохода по 12 МБ.
+        let mut px_data: Vec<u8> = Vec::with_capacity(n * TILE_LEN * 8);
         for job in jobs.iter() {
             if let Some(t) = &job.pixels {
                 for p in t.0.iter() {
-                    px.push(u32::from(p[0]) | (u32::from(p[1]) << 16));
-                    px.push(u32::from(p[2]) | (u32::from(p[3]) << 16));
+                    px_data.extend_from_slice(&p[0].to_le_bytes());
+                    px_data.extend_from_slice(&p[1].to_le_bytes());
+                    px_data.extend_from_slice(&p[2].to_le_bytes());
+                    px_data.extend_from_slice(&p[3].to_le_bytes());
                 }
             } else {
-                px.resize(px.len() + TILE_LEN * 2, 0);
-            }
-            if let Some(t) = &job.cov {
-                cov.extend(t.0.iter().map(|v| *v as u32));
-            } else {
-                cov.resize(cov.len() + TILE_LEN, 0);
+                px_data.resize(px_data.len() + TILE_LEN * 8, 0);
             }
         }
-        let px_data: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let cov_data: Vec<u8> = cov.iter().flat_map(|v| v.to_le_bytes()).collect();
         let px_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("gpu_tip_lay_px"),
             contents: &px_data,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         });
+        // Карта потолка плотности смешивающему пути не нужна (`LayJob::cov` всегда `None`):
+        // держим пустышку на 4 байта вместо мегабайтов на плитку.
+        let mut cov_data: Vec<u8> = Vec::new();
+        if need_cov {
+            let mut cov = Vec::<u32>::with_capacity(n * TILE_LEN);
+            for job in jobs.iter() {
+                if let Some(t) = &job.cov {
+                    cov.extend(t.0.iter().map(|v| *v as u32));
+                } else {
+                    cov.resize(cov.len() + TILE_LEN, 0);
+                }
+            }
+            cov_data = cov.iter().flat_map(|v| v.to_le_bytes()).collect();
+        }
         let cov_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("gpu_tip_lay_cov"),
-            contents: &cov_data,
+            contents: if cov_data.is_empty() { &[0u8; 4] } else { &cov_data },
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         });
         let hit_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -801,20 +813,27 @@ impl Gpu {
             if !hit {
                 continue;
             }
-            let mut tile = job.pixels.clone().unwrap_or_else(|| Tile::filled([0; 4]));
+            // Пишем прямо в плитку: копия 32 КБ на каждую задетую плитку была чистой тратой.
+            let mut tile = job.pixels.take().unwrap_or_else(|| Tile::filled([0; 4]));
             for i in 0..TILE_LEN {
                 let o = j * TILE_LEN * 8 + i * 8;
-                let lo = u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
-                let hi = u32::from_le_bytes(data[o + 4..o + 8].try_into().unwrap());
-                tile.0[i] = [(lo & 0xFFFF) as u16, (lo >> 16) as u16, (hi & 0xFFFF) as u16, (hi >> 16) as u16];
+                let b = &data[o..o + 8];
+                tile.0[i] = [
+                    u16::from_le_bytes([b[0], b[1]]),
+                    u16::from_le_bytes([b[2], b[3]]),
+                    u16::from_le_bytes([b[4], b[5]]),
+                    u16::from_le_bytes([b[6], b[7]]),
+                ];
             }
             job.pixels = Some(tile);
-            let mut ct = job.cov.clone().unwrap_or_else(|| Tile::filled(0));
-            for i in 0..TILE_LEN {
-                let o = cov_at + j * TILE_LEN * 4 + i * 4;
-                ct.0[i] = u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) as u16;
+            if need_cov {
+                let mut ct = job.cov.take().unwrap_or_else(|| Tile::filled(0));
+                for i in 0..TILE_LEN {
+                    let o = cov_at + j * TILE_LEN * 4 + i * 4;
+                    ct.0[i] = u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) as u16;
+                }
+                job.cov = Some(ct);
             }
-            job.cov = Some(ct);
         }
         true
     }
