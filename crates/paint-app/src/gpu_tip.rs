@@ -536,18 +536,26 @@ impl Gpu {
             enc.copy_buffer_to_buffer(src, 0, &read, offset, *size);
             offset += *size;
         }
+        let dbg = std::env::var_os("PAINT_TIP_DEBUG").is_some();
+        let t0 = std::time::Instant::now();
         self.queue.submit(Some(enc.finish()));
+        let t_submit = t0.elapsed().as_secs_f64() * 1000.0;
         let slice = read.slice(..);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r.is_ok());
         });
+        let t1 = std::time::Instant::now();
         self.device.poll(wgpu::Maintain::Wait);
         if !rx.recv_timeout(Duration::from_millis(3000)).unwrap_or(false) {
             return None;
         }
+        let t_wait = t1.elapsed().as_secs_f64() * 1000.0;
         let data = slice.get_mapped_range().to_vec();
         read.unmap();
+        if dbg {
+            eprintln!("gpu_tip run: submit {t_submit:.2} ms, ждать {t_wait:.2} ms, всего {:.2} ms, {:.1} MB", t0.elapsed().as_secs_f64() * 1000.0, total as f64 / 1048576.0);
+        }
         Some(data)
     }
 
@@ -863,7 +871,7 @@ mod tests {
                 alpha[y * n + x] = (a * spoke * 255.0 + 0.5) as u8;
             }
         }
-        Arc::new(Stamp { width: n, height: n, alpha, color: None })
+        Arc::new(Stamp::new(n, n, alpha, None))
     }
 
     fn grain(stamp: Arc<Stamp>) -> Grain {
@@ -997,6 +1005,63 @@ mod tests {
             let cpu = time(false, mix);
             let gpu_ms = time(true, mix);
             eprintln!("笔尖 400 px mix={mix}: CPU {cpu:.1} ms, GPU {gpu_ms:.1} ms, вызовов {}", gpu.draws.load(Ordering::Relaxed));
+        }
+        paint_core::tip_gpu::set(None);
+    }
+
+    /// P0: сколько стоит одна отправка на видеокарту и сколько — сами отпечатки.
+    /// Если «одна отправка на 120 точек» в разы дешевле 120 отправок по одной, значит
+    /// почти всё время уходит на буферы и синхронное чтение, а не на счёт — и постоянное
+    /// жительство плиток в видеопамяти даст тот самый рывок.
+    #[test]
+    #[ignore = "замер"]
+    fn tip_resident_spike() {
+        let Some((d, q)) = device() else { return };
+        let sampler = tip_sampler(&d);
+        let gpu = Gpu {
+            device: d,
+            queue: q,
+            sampler,
+            mask_pipeline: Arc::default(),
+            lay_pipeline: Arc::default(),
+            draws: Arc::new(AtomicU32::new(0)),
+            stamp_cache: Arc::new(Mutex::new(None)),
+        };
+        let time = |gpu_on: bool, mix: bool, size: f32, per_update: usize| -> (f64, u32) {
+            paint_core::tip_gpu::set(if gpu_on { Some(Arc::new(gpu.clone())) } else { None });
+            let mut doc = Document::new(2400, 1200);
+            let mut p = params(mix);
+            p.size = size;
+            let mut stroke = Stroke::new(p);
+            stroke.set_grain(Some(grain(star(256))));
+            let mut live = LiveStroke::new(vec![0], stroke, [30, 60, 200]);
+            let before = gpu.draws.load(Ordering::Relaxed);
+            let total = 120;
+            let t = std::time::Instant::now();
+            let mut i = 0;
+            while i < total {
+                let n = per_update.min(total - i);
+                let batch: Vec<InputPoint> = (i..i + n)
+                    .map(|j| {
+                        let k = j as f32 / (total - 1) as f32;
+                        InputPoint { x: 200.0 + k * 2000.0, y: 600.0 + (k * 9.0).sin() * 300.0, pressure: 1.0 }
+                    })
+                    .collect();
+                live.stroke.add_points(&batch);
+                doc.live_update(&mut live);
+                i += n;
+            }
+            doc.live_finish(live);
+            (t.elapsed().as_secs_f64() * 1000.0, gpu.draws.load(Ordering::Relaxed) - before)
+        };
+        for mix in [false, true] {
+            for size in [400.0f32, 800.0] {
+                for per in [1usize, 8, 120] {
+                    let (cpu, _) = time(false, mix, size, per);
+                    let (gpu_ms, calls) = time(true, mix, size, per);
+                    eprintln!("mix={mix} size {size} по {per} точек: CPU {cpu:.1} ms, GPU {gpu_ms:.1} ms (отправок {calls})");
+                }
+            }
         }
         paint_core::tip_gpu::set(None);
     }

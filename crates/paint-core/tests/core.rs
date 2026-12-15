@@ -1340,7 +1340,7 @@ fn stamp_tip_paints_its_picture() {
     use paint_core::stroke::Grain;
     use std::sync::Arc;
     let (n, w) = (16usize, 64u32);
-    let stamp = Arc::new(paint_core::Stamp { color: None, width: n, height: n, alpha: (0..n * n).map(|i| if i % n < n / 2 { 255 } else { 0 }).collect() });
+    let stamp = Arc::new(paint_core::Stamp::new(n, n, (0..n * n).map(|i| if i % n < n / 2 { 255 } else { 0 }).collect(), None));
     let draw = |angle: f32| {
         let mut doc = Document::new(w, w);
         let mut s = Stroke::new(BrushParams { size: 40.0, size_by_pressure: false, ..Default::default() });
@@ -1364,7 +1364,7 @@ fn stamp_tip_paints_its_picture() {
 fn flat_tip_follows_the_stroke() {
     use paint_core::stroke::Grain;
     use std::sync::Arc;
-    let stamp = Arc::new(paint_core::Stamp { color: None, width: 8, height: 8, alpha: vec![255; 64] });
+    let stamp = Arc::new(paint_core::Stamp::new(8, 8, vec![255; 64], None));
     let w = 100u32;
     // ширина закрашенного поперёк мазка в точке (x, y): по вертикали или по горизонтали
     let draw = |from: (f32, f32), to: (f32, f32), follow: bool| {
@@ -1392,7 +1392,7 @@ fn flat_tip_follows_the_stroke() {
 fn tip_set_changes_along_the_stroke() {
     use paint_core::stroke::Grain;
     use std::sync::Arc;
-    let half = |left: bool| Arc::new(paint_core::Stamp { color: None, width: 8, height: 8, alpha: (0..64).map(|i| if (i % 8 < 4) == left { 255 } else { 0 }).collect() });
+    let half = |left: bool| Arc::new(paint_core::Stamp::new(8, 8, (0..64).map(|i| if (i % 8 < 4) == left { 255 } else { 0 }).collect(), None));
     let mut doc = Document::new(120, 40);
     let mut s = Stroke::new(BrushParams { size: 20.0, size_by_pressure: false, spacing: 3.0, ..Default::default() });
     s.set_grain(Some(Grain { blot: None, texture: None, paper: false, by_min_density: true, tip: Some(paint_core::Tip { more: vec![half(false)], ..paint_core::Tip::new(half(true)) }), bristle: None }));

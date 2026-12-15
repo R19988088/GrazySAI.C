@@ -105,9 +105,50 @@ enum Shape {
     /// Двоичное перо: круг радиуса `r` без сглаживания (точка закрашена, если её центр в круге),
     /// непрозрачность `o`.
     Binary(f32, f32),
-    /// Отпечаток-картинка: картинка, радиус (половина большей стороны в пикселях холста), косинус и
-    /// синус поворота, толщина (доля по второй оси, 1 — как есть).
-    Stamp(Arc<Stamp>, f32, f32, f32, f32),
+    /// Отпечаток-картинка с заранее посчитанными коэффициентами отображения.
+    Stamp(StampShape),
+}
+
+/// Картинка отпечатка и её отображение на холст: всё, что не зависит от точки, посчитано один раз
+/// на отпечаток (иначе на каждую точку приходилось бы по два деления).
+#[derive(Clone)]
+struct StampShape {
+    st: Arc<Stamp>,
+    /// Радиус (половина большей стороны в пикселях холста).
+    r: f32,
+    cos: f32,
+    sin: f32,
+    ratio: f32,
+    /// `u = (cx·cos + cy·sin)·k + hw`.
+    k: f32,
+    /// `v = (-cx·sin + cy·cos)·ky + hh`.
+    ky: f32,
+    hw: f32,
+    hh: f32,
+    /// Радиус на холсте, за которым покрытие строго нулевое (с запасом на билинейный охват).
+    clip_r: f32,
+}
+
+impl StampShape {
+    fn new(st: Arc<Stamp>, r: f32, cos: f32, sin: f32, ratio: f32) -> Self {
+        let r = r.max(0.5);
+        let k = st.width.max(st.height) as f32 / (2.0 * r.max(0.01));
+        let ky = k / ratio.max(0.01);
+        // Точка холста может задеть тексели в пределах `радиус содержимого + 1,5` текселя;
+        // переводим это в радиус холста по обеим осям (эллипс вписан в этот круг).
+        let texels = st.content_radius() + 1.5;
+        let clip_r = if k > 1e-9 && ky > 1e-9 { texels * (1.0 / k).hypot(1.0 / ky) + 1.0 } else { r * std::f32::consts::SQRT_2 + 1.0 };
+        let clip_r = clip_r.min(r * std::f32::consts::SQRT_2 + 1.0);
+        let (hw, hh) = (st.width as f32 / 2.0, st.height as f32 / 2.0);
+        Self { st, r, cos, sin, ratio, k, ky, hw, hh, clip_r }
+    }
+
+    #[inline]
+    fn uv(&self, cx: f32, cy: f32) -> (f32, f32) {
+        let u = (cx * self.cos + cy * self.sin) * self.k + self.hw;
+        let v = (-cx * self.sin + cy * self.cos) * self.ky + self.hh;
+        (u, v)
+    }
 }
 
 /// Отпечаток-картинка с его настройками.
@@ -157,49 +198,154 @@ pub struct Stamp {
     /// Цветной отпечаток (ресурс «Картинка слоя (ARGB)», цветные кисти GIMP): свой цвет каждой
     /// точки, без предумножения; такой отпечаток кладёт свои цвета, а не основной.
     pub color: Option<Vec<[u8; 3]>>,
+    /// Копия картинки с прозрачной рамкой в 1 тексель и цветом, упакованным в u32: выборка без
+    /// проверок границ (за краем рамка даёт ровно 0, как и прежняя ветка «вне картинки»).
+    pad: Arc<std::sync::OnceLock<StampPad>>,
+}
+
+/// Картинка отпечатка, подготовленная для горячего цикла.
+#[derive(Debug)]
+struct StampPad {
+    /// Ширина с рамкой.
+    w2: usize,
+    /// Альфа с рамкой в 1 тексель.
+    alpha: Vec<u8>,
+    /// Цвет с рамкой (0x00RRGGBB), если отпечаток цветной.
+    color: Option<Vec<u32>>,
+    /// Наибольшее расстояние непрозрачного текселя от центра картинки, в текселях.
+    radius: f32,
+}
+
+impl StampPad {
+    fn new(st: &Stamp) -> Self {
+        let (w, h) = (st.width, st.height);
+        if w == 0 || h == 0 || st.alpha.len() < w * h {
+            return Self { w2: w + 2, alpha: Vec::new(), color: None, radius: 0.0 };
+        }
+        let w2 = w + 2;
+        let mut alpha = vec![0u8; w2 * (h + 2)];
+        for y in 0..h {
+            alpha[(y + 1) * w2 + 1..(y + 1) * w2 + 1 + w].copy_from_slice(&st.alpha[y * w..(y + 1) * w]);
+        }
+        let color = st.color.as_ref().filter(|c| c.len() >= w * h).map(|c| {
+            let mut out = vec![0u32; w2 * (h + 2)];
+            for y in 0..h {
+                for x in 0..w {
+                    let v = c[y * w + x];
+                    out[(y + 1) * w2 + 1 + x] = ((v[0] as u32) << 16) | ((v[1] as u32) << 8) | v[2] as u32;
+                }
+            }
+            out
+        });
+        let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+        let mut radius = 0.0f32;
+        for y in 0..h {
+            for x in 0..w {
+                if st.alpha[y * w + x] != 0 {
+                    let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                    radius = radius.max(dx * dx + dy * dy);
+                }
+            }
+        }
+        Self { w2, alpha, color, radius: radius.sqrt() }
+    }
 }
 
 impl Stamp {
+    /// Отпечаток из готовых байтов: `alpha` (0..=255, построчно) и необязательный цвет точки.
+    pub fn new(width: usize, height: usize, alpha: Vec<u8>, color: Option<Vec<[u8; 3]>>) -> Self {
+        Self { width, height, alpha, color, pad: Arc::new(std::sync::OnceLock::new()) }
+    }
+
+    #[inline]
+    fn pad(&self) -> &StampPad {
+        self.pad.get_or_init(|| StampPad::new(self))
+    }
+
+    /// Радиус содержимого в текселях (для отсечения пустых углов квадрата).
+    fn content_radius(&self) -> f32 {
+        self.pad().radius
+    }
+
     /// Значение в точке (u, v) картинки (в её пикселях, центр пикселя — +0,5), билинейно; за
     /// краем — 0.
-    fn sample(&self, u: f32, v: f32) -> f32 {
+    #[inline]
+    fn sample(&self, p: &StampPad, u: f32, v: f32) -> f32 {
+        let (w, h) = (self.width as f32, self.height as f32);
         let (x, y) = (u - 0.5, v - 0.5);
+        if x < -1.0 || y < -1.0 || x >= w || y >= h || p.alpha.is_empty() {
+            return 0.0;
+        }
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
-        let at = |xi: f32, yi: f32| -> f32 {
-            if xi < 0.0 || yi < 0.0 || xi >= self.width as f32 || yi >= self.height as f32 {
-                0.0
-            } else {
-                self.alpha[yi as usize * self.width + xi as usize] as f32
-            }
-        };
-        let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1.0, y0) * fx;
-        let bottom = at(x0, y0 + 1.0) * (1.0 - fx) + at(x0 + 1.0, y0 + 1.0) * fx;
-        (top * (1.0 - fy) + bottom * fy) / 255.0
+        // рамка в 1 тексель: индексы всегда внутри буфера, за краем — нули
+        let i = ((y0 + 1.0) as usize * p.w2) + (x0 + 1.0) as usize;
+        let a00 = p.alpha[i] as f32;
+        let a10 = p.alpha[i + 1] as f32;
+        let a01 = p.alpha[i + p.w2] as f32;
+        let a11 = p.alpha[i + p.w2 + 1] as f32;
+        let top = a00 + (a10 - a00) * fx;
+        let bottom = a01 + (a11 - a01) * fx;
+        (top + (bottom - top) * fy) * (1.0 / 255.0)
     }
 
     /// Цвет в точке (u, v), 0..=1, билинейно с весом по прозрачности (тёмная кайма у края не
     /// появляется); белый, если отпечаток не цветной.
-    fn sample_color(&self, u: f32, v: f32) -> [f32; 3] {
-        let Some(col) = &self.color else { return [1.0; 3] };
+    #[inline]
+    fn sample_color(&self, p: &StampPad, u: f32, v: f32) -> [f32; 3] {
+        let Some(col) = &p.color else { return [1.0; 3] };
+        let (w, h) = (self.width as f32, self.height as f32);
+        if w <= 0.0 || h <= 0.0 {
+            return [1.0; 3];
+        }
         let (x, y) = (u - 0.5, v - 0.5);
+        let nearest = || {
+            let ix = x.clamp(0.0, w - 1.0) as usize;
+            let iy = y.clamp(0.0, h - 1.0) as usize;
+            self.color.as_ref().map_or([255; 3], |c| c[iy * self.width + ix])
+        };
+        if x < -1.0 || y < -1.0 || x >= w || y >= h {
+            let v = nearest();
+            return [v[0] as f32 / 255.0, v[1] as f32 / 255.0, v[2] as f32 / 255.0];
+        }
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
+        let i = ((y0 + 1.0) as usize * p.w2) + (x0 + 1.0) as usize;
+        // четыре текселя без цикла по массиву весов: тот же порядок слагаемых, что и раньше
+        let w00 = (1.0 - fx) * (1.0 - fy);
+        let w10 = fx * (1.0 - fy);
+        let w01 = (1.0 - fx) * fy;
+        let w11 = fx * fy;
+        let a00 = p.alpha[i] as f32 * w00;
+        let a10 = p.alpha[i + 1] as f32 * w10;
+        let a01 = p.alpha[i + p.w2] as f32 * w01;
+        let a11 = p.alpha[i + p.w2 + 1] as f32 * w11;
+        let c00 = col[i];
+        let c10 = col[i + 1];
+        let c01 = col[i + p.w2];
+        let c11 = col[i + p.w2 + 1];
         let mut acc = [0.0f32; 4];
-        for (dx, dy, w) in [(0.0, 0.0, (1.0 - fx) * (1.0 - fy)), (1.0, 0.0, fx * (1.0 - fy)), (0.0, 1.0, (1.0 - fx) * fy), (1.0, 1.0, fx * fy)] {
-            let (xi, yi) = ((x0 + dx).clamp(0.0, self.width as f32 - 1.0) as usize, (y0 + dy).clamp(0.0, self.height as f32 - 1.0) as usize);
-            let i = yi * self.width + xi;
-            let a = self.alpha[i] as f32 * w;
-            for c in 0..3 {
-                acc[c] += col[i][c] as f32 * a;
-            }
-            acc[3] += a;
-        }
+        acc[0] = ((c00 >> 16) & 0xff) as f32 * a00;
+        acc[1] = ((c00 >> 8) & 0xff) as f32 * a00;
+        acc[2] = (c00 & 0xff) as f32 * a00;
+        acc[3] = a00;
+        acc[0] += ((c10 >> 16) & 0xff) as f32 * a10;
+        acc[1] += ((c10 >> 8) & 0xff) as f32 * a10;
+        acc[2] += (c10 & 0xff) as f32 * a10;
+        acc[3] += a10;
+        acc[0] += ((c01 >> 16) & 0xff) as f32 * a01;
+        acc[1] += ((c01 >> 8) & 0xff) as f32 * a01;
+        acc[2] += (c01 & 0xff) as f32 * a01;
+        acc[3] += a01;
+        acc[0] += ((c11 >> 16) & 0xff) as f32 * a11;
+        acc[1] += ((c11 >> 8) & 0xff) as f32 * a11;
+        acc[2] += (c11 & 0xff) as f32 * a11;
+        acc[3] += a11;
         if acc[3] <= 0.0 {
-            let (xi, yi) = (x.round().clamp(0.0, self.width as f32 - 1.0) as usize, y.round().clamp(0.0, self.height as f32 - 1.0) as usize);
-            return col[yi * self.width + xi].map(|c| c as f32 / 255.0);
+            let v = nearest();
+            return [v[0] as f32 / 255.0, v[1] as f32 / 255.0, v[2] as f32 / 255.0];
         }
-        [acc[0] / acc[3] / 255.0, acc[1] / acc[3] / 255.0, acc[2] / acc[3] / 255.0]
+        [acc[0] / acc[3] * (1.0 / 255.0), acc[1] / acc[3] * (1.0 / 255.0), acc[2] / acc[3] * (1.0 / 255.0)]
     }
 
     /// Круг 128×128 с краем по жёсткости (1 — резкий, 0 — мягкий от центра): для сплюснутой
@@ -217,7 +363,7 @@ impl Stamp {
                 (t * t * (3.0 - 2.0 * t) * 255.0 + 0.5) as u8
             })
             .collect();
-        Self { width: n, height: n, alpha, color: None }
+        Self::new(n, n, alpha, None)
     }
 
     /// Отпечаток из RGBA: у картинки с прозрачностью краска — непрозрачное, у непрозрачной —
@@ -229,13 +375,18 @@ impl Stamp {
             .iter()
             .map(|p| if opaque { 255 - ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8 } else { p[3] })
             .collect();
-        Self { width: w, height: h, alpha, color: None }
+        Self::new(w, h, alpha, None)
     }
 
     /// Цветной отпечаток (ARGB) из RGBA: краска — прозрачность, цвет — свой у каждой точки.
     pub fn from_rgba_color(w: usize, h: usize, rgba: &[u8]) -> Self {
         let px = rgba.as_chunks::<4>().0;
-        Self { width: w, height: h, alpha: px.iter().map(|p| p[3]).collect(), color: Some(px.iter().map(|p| [p[0], p[1], p[2]]).collect()) }
+        Self::new(
+            w,
+            h,
+            px.iter().map(|p| p[3]).collect(),
+            Some(px.iter().map(|p| [p[0], p[1], p[2]]).collect()),
+        )
     }
 }
 
@@ -251,7 +402,7 @@ impl Shape {
             Shape::Sai(d, _) => d.outer(),
             Shape::Binary(r, _) => *r,
             // углы повёрнутого квадрата
-            Shape::Stamp(_, r, ..) => r * std::f32::consts::SQRT_2,
+            Shape::Stamp(s) => s.r * std::f32::consts::SQRT_2,
         }
     }
     /// Форма для маски штриха у самой жёсткой ступени от 20 px.
@@ -270,14 +421,24 @@ impl Shape {
         }
     }
 
+    /// Радиус на холсте, за которым покрытие строго нулевое (круг вписан в квадрат отпечатка);
+    /// `None` — отсекать нельзя (не доказано, что край нулевой).
+    fn clip_r(&self) -> Option<f32> {
+        match self {
+            Shape::Stamp(s) => Some(s.clip_r),
+            _ => {
+                let reach = self.outer() + 1.0;
+                (self.coverage(reach - 1.0) <= 0.0).then_some(reach)
+            }
+        }
+    }
+
     /// Покрытие точки со смещением (cx, cy) от центра отпечатка; `d2` — квадрат расстояния.
     fn coverage_at(&self, cx: f32, cy: f32, d2: f32) -> f32 {
         match self {
-            Shape::Stamp(st, r, cos, sin, ratio) => {
-                let k = st.width.max(st.height) as f32 / (2.0 * r.max(0.01));
-                let u = (cx * cos + cy * sin) * k + st.width as f32 / 2.0;
-                let v = (-cx * sin + cy * cos) * k / ratio.max(0.01) + st.height as f32 / 2.0;
-                st.sample(u, v)
+            Shape::Stamp(s) => {
+                let (u, v) = s.uv(cx, cy);
+                s.st.sample(s.st.pad(), u, v)
             }
             _ => self.coverage(d2.sqrt()),
         }
@@ -285,11 +446,9 @@ impl Shape {
     /// Цвет цветного отпечатка в точке со смещением (cx, cy) от центра; `None` — краска кисти.
     fn color_at(&self, cx: f32, cy: f32) -> Option<[f32; 3]> {
         match self {
-            Shape::Stamp(st, r, cos, sin, ratio) if st.color.is_some() => {
-                let k = st.width.max(st.height) as f32 / (2.0 * r.max(0.01));
-                let u = (cx * cos + cy * sin) * k + st.width as f32 / 2.0;
-                let v = (-cx * sin + cy * cos) * k / ratio.max(0.01) + st.height as f32 / 2.0;
-                Some(st.sample_color(u, v))
+            Shape::Stamp(s) if s.st.color.is_some() => {
+                let (u, v) = s.uv(cx, cy);
+                Some(s.st.sample_color(s.st.pad(), u, v))
             }
             _ => None,
         }
@@ -443,12 +602,12 @@ struct Placed {
     shape: Shape,
     opacity: f32,
     cap: u32,
-    reach: f32,
     x0: i32,
     x1: i32,
     y0: i32,
     y1: i32,
-    round: bool,
+    /// Радиус, за которым покрытие нулевое: строки обходятся только внутри этого круга.
+    clip: Option<f32>,
     flat_cov: f32,
     flat_r2: f32,
     flat_a: u32,
@@ -460,8 +619,8 @@ impl Placed {
         let opacity = shape.opacity();
         let cap = (density * ONE as f32 + 0.5) as u32;
         let reach = shape.outer() + 1.0;
-        // За пределами круга `reach` покрытие нулевое — строки обходятся только внутри круга.
-        let round = shape.coverage(reach - 1.0) <= 0.0;
+        // За пределами круга `clip` покрытие нулевое — строки обходятся только внутри круга.
+        let clip = shape.clip_r();
         let flat_cov = shape.coverage(0.0);
         // с формой или текстурой покрытие меняется от точки к точке
         let flat_r2 = match (&grain, shape.mask()) {
@@ -478,12 +637,11 @@ impl Placed {
             p,
             opacity,
             cap,
-            reach,
             x0: (p.x - reach).floor() as i32,
             x1: (p.x + reach).ceil() as i32,
             y0: (p.y - reach).floor() as i32,
             y1: (p.y + reach).ceil() as i32,
-            round,
+            clip,
             flat_cov,
             flat_r2,
             flat_a: (flat_cov * opacity * ONE as f32 + 0.5) as u32,
@@ -494,8 +652,8 @@ impl Placed {
     /// Отпечаток для видеокарты, если он чистый: картинка без текстуры/пятна и без своих
     /// цветов. Маски формы у картинки нет, поэтому она сюда подходит.
     fn gpu_dab(&self) -> Option<tip_gpu::TipDab> {
-        let Shape::Stamp(st, r, cos, sin, ratio) = &self.shape else { return None };
-        if st.color.is_some() {
+        let Shape::Stamp(s) = &self.shape else { return None };
+        if s.st.color.is_some() {
             return None;
         }
         if let Some(g) = &self.grain {
@@ -504,13 +662,13 @@ impl Placed {
             }
         }
         Some(tip_gpu::TipDab {
-            stamp: st.clone(),
+            stamp: s.st.clone(),
             x: self.p.x,
             y: self.p.y,
-            r: *r,
-            cos: *cos,
-            sin: *sin,
-            ratio: *ratio,
+            r: s.r,
+            cos: s.cos,
+            sin: s.sin,
+            ratio: s.ratio,
             opacity: self.opacity,
             cap: self.cap,
             density: 0.0,
@@ -522,19 +680,19 @@ impl Placed {
     }
 
     /// Накладывает отпечаток на одну плитку покрытия (создаёт её при первом попадании).
-    /// Возвращает, было ли попадание.
+    /// Возвращает `true`, если покрытие в плитке действительно изменилось.
     fn paint_tile(&self, key: Key, tile: &mut Option<Tile<u16>>, mask: Option<&Tile<u16>>) -> bool {
         let masked = self.shape.mask().is_some();
         let p = self.p;
         let (tx, ty) = key;
         let (ya, yb) = ((ty * TILE).max(self.y0), (ty * TILE + TILE - 1).min(self.y1));
         let (xa, xb) = ((tx * TILE).max(self.x0), (tx * TILE + TILE - 1).min(self.x1));
-        let mut hit = false;
+        let mut changed = false;
         for y in ya..=yb {
             let cy = y as f32 + 0.5 - p.y;
             let (mut ra, mut rb) = (xa, xb);
-            if self.round {
-                let w2 = self.reach * self.reach - cy * cy;
+            if let Some(cr) = self.clip {
+                let w2 = cr * cr - cy * cy;
                 if w2 < 0.0 {
                     continue;
                 }
@@ -572,14 +730,15 @@ impl Placed {
                     }
                     (cov * self.opacity * ONE as f32 + 0.5) as u32
                 };
-                hit = true;
-                let t = tile.get_or_insert_with(|| Tile::filled(0));
                 // Наложение «поверх», но не выше плотности этого отпечатка и не ниже уже набранного.
-                let sum = old + ((ONE - old) * a + ONE / 2) / ONE;
-                t.0[i] = sum.min(self.cap).max(old) as u16;
+                let sum = (old + ((ONE - old) * a + ONE / 2) / ONE).min(self.cap);
+                if sum > old {
+                    tile.get_or_insert_with(|| Tile::filled(0)).0[i] = sum as u16;
+                    changed = true;
+                }
             }
         }
-        hit
+        changed
     }
 
     /// Накладывает отпечаток на карту `stroke.a` по формуле C3 V1:
@@ -588,23 +747,33 @@ impl Placed {
     /// краски и поток отпечатка раздельные, поэтому при неполной плотности/нажиме альфа растёт
     /// плавнее и не перескакивает к 1.
     fn paint_wet_tile(&self, key: Key, tile: &mut Option<Tile<u16>>, mask: Option<&Tile<u16>>) -> bool {
+        self.paint_wet_tile_full(key, tile, mask).0
+    }
+
+    /// То же, но сообщает ещё и «плитка набрана до потолка»: если отпечаток накрыл её целиком
+    /// и ни одна точка не осталась ниже потолка, повторять по ней перебор больше не нужно.
+    fn paint_wet_tile_full(&self, key: Key, tile: &mut Option<Tile<u16>>, mask: Option<&Tile<u16>>) -> (bool, bool) {
         let masked = self.shape.mask().is_some();
         let p = self.p;
         let (tx, ty) = key;
         let (ya, yb) = ((ty * TILE).max(self.y0), (ty * TILE + TILE - 1).min(self.y1));
         let (xa, xb) = ((tx * TILE).max(self.x0), (tx * TILE + TILE - 1).min(self.x1));
-        let mut hit = false;
+        // отпечаток накрывает плитку целиком — только тогда она может стать «набранной»
+        let mut full = ya == ty * TILE && yb == ty * TILE + TILE - 1 && xa == tx * TILE && xb == tx * TILE + TILE - 1;
+        let mut changed = false;
         for y in ya..=yb {
             let cy = y as f32 + 0.5 - p.y;
             let (mut ra, mut rb) = (xa, xb);
-            if self.round {
-                let w2 = self.reach * self.reach - cy * cy;
+            if let Some(cr) = self.clip {
+                let w2 = cr * cr - cy * cy;
                 if w2 < 0.0 {
+                    full = false;
                     continue;
                 }
                 let w = w2.sqrt() + 1.0;
                 ra = ra.max((p.x - 0.5 - w).floor() as i32);
                 rb = rb.min((p.x - 0.5 + w).ceil() as i32);
+                full &= ra <= xa && rb >= xb;
             }
             let row = (y - ty * TILE) * TILE - tx * TILE;
             for x in ra..=rb {
@@ -617,6 +786,7 @@ impl Placed {
                 let d2 = cx * cx + cy * cy;
                 let a = if d2 < self.flat_r2 {
                     if self.flat_cov <= 0.0 {
+                        full = false;
                         continue;
                     }
                     ONE
@@ -630,18 +800,24 @@ impl Placed {
                         cov = g.apply(cov, x, y);
                     }
                     if cov <= 0.0 {
+                        full = false;
                         continue;
                     }
                     (cov * ONE as f32 + 0.5) as u32
                 };
-                hit = true;
-                let t = tile.get_or_insert_with(|| Tile::filled(0));
                 // C3: прирост только в оставшийся до потолка запас, а не (1 - old) на весь диапазон
                 let grow = (((self.cap - old) as u64 * a as u64 + ONE as u64 / 2) / ONE as u64) as u32;
-                t.0[i] = (old + grow).min(self.cap).max(old) as u16;
+                let nv = (old + grow).min(self.cap);
+                if nv > old {
+                    tile.get_or_insert_with(|| Tile::filled(0)).0[i] = nv as u16;
+                    changed = true;
+                }
+                if nv < self.cap {
+                    full = false;
+                }
             }
         }
-        hit
+        (changed, full)
     }
 }
 
@@ -663,8 +839,8 @@ struct Pending {
 impl Pending {
     /// Отпечаток для видеокарты — те же условия, что и у `Placed::gpu_dab`.
     fn gpu_dab(&self) -> Option<tip_gpu::TipDab> {
-        let Shape::Stamp(st, r, cos, sin, ratio) = &self.shape else { return None };
-        if st.color.is_some() {
+        let Shape::Stamp(s) = &self.shape else { return None };
+        if s.st.color.is_some() {
             return None;
         }
         if let Some(g) = &self.grain {
@@ -674,13 +850,13 @@ impl Pending {
         }
         let reach = self.shape.outer() + 1.0;
         Some(tip_gpu::TipDab {
-            stamp: st.clone(),
+            stamp: s.st.clone(),
             x: self.x,
             y: self.y,
-            r: *r,
-            cos: *cos,
-            sin: *sin,
-            ratio: *ratio,
+            r: s.r,
+            cos: s.cos,
+            sin: s.sin,
+            ratio: s.ratio,
             opacity: self.opacity,
             cap: ONE,
             density: 0.0,
@@ -738,6 +914,14 @@ pub struct Stroke {
     /// Альфа краски смешивающих кистей (0..=16384): `stroke.a` из C3, считаем на `emit`, потому
     /// что `paint_mixed` кладёт краску мимо `Stroke::mask`.
     wet_cov: MaskMap,
+    /// Плитки `wet_cov`, уже набранные до потолка этой плотности: отпечаток их не меняет, и
+    /// перебирать 4096 точек на каждый отпечаток незачем (большая кисть задевает сотни плиток,
+    /// а набираются они за первые два-три отпечатка).
+    wet_full: HashMap<Key, u16>,
+    /// Краска пачки до «влажного края»: живой предпросмотр нельзя накладывать на уже
+    /// подкрашенную плитку (край копился бы кадр за кадром), поэтому край каждый кадр
+    /// считается заново от этой копии.
+    pigment: HashMap<Key, Tile<Px>>,
     /// «Влажный край» уже пересобран на отпускании пера (повторно не трогаем).
     wet_done: bool,
     /// Направление последнего отрезка штриха, радианы (для отпечатка «по направлению»).
@@ -783,6 +967,8 @@ impl Stroke {
             level_cache: HashMap::new(),
             hard_mask: MaskMap::new(),
             wet_cov: MaskMap::new(),
+            wet_full: HashMap::new(),
+            pigment: HashMap::new(),
             wet_done: false,
             heading: None,
             dynamics: Vec::new(),
@@ -1208,7 +1394,7 @@ impl Stroke {
             if self.wet_active() {
                 // C3 V1 `stroke.a`: отдельная карта с потолком плотности и потоком отпечатка.
                 let placed = Placed::new(q, shape.clone(), density, grain.clone());
-                add_to_wet_cov(&mut self.wet_cov, &self.hard_mask, &placed);
+                add_to_wet_cov(&mut self.wet_cov, &self.hard_mask, &placed, &mut self.wet_full);
             }
             if self.is_mixing() {
                 self.pending.push(Pending { x: q.x, y: q.y, pressure: q.pressure, shape: shape.clone(), grain, color, opacity });
@@ -1293,7 +1479,7 @@ impl Stroke {
             } else {
                 1.0
             };
-            (p, Shape::Stamp(t.pick(self.dab_count as u64), (diameter / 2.0).max(0.5), angle.cos(), angle.sin(), (t.ratio * fx.ratio).clamp(0.01, 1.0)), opacity)
+            (p, Shape::Stamp(StampShape::new(t.pick(self.dab_count as u64), (diameter / 2.0).max(0.5), angle.cos(), angle.sin(), (t.ratio * fx.ratio).clamp(0.01, 1.0))), opacity)
         } else {
             let d = self.sai_dab_sized(p.pressure, diameter);
             let o = d.opacity(self.step_at(p.pressure, diameter));
@@ -1332,7 +1518,7 @@ impl Stroke {
                     } else {
                         1.0
                     };
-                    (Shape::Stamp(t.pick(self.dab_count as u64), (d / 2.0).max(0.5), a.cos(), a.sin(), (t.ratio * f.ratio).clamp(0.01, 1.0)), opacity)
+                    (Shape::Stamp(StampShape::new(t.pick(self.dab_count as u64), (d / 2.0).max(0.5), a.cos(), a.sin(), (t.ratio * f.ratio).clamp(0.01, 1.0))), opacity)
                 }
                 None => {
                     let dab = self.sai_dab_sized(p.pressure, d);
@@ -1369,7 +1555,7 @@ impl Stroke {
             }
             work += ((d.x1 - d.x0 + 1) * (d.y1 - d.y0 + 1)) as usize;
         }
-        let mut jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>)> =
+        let jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>)> =
             per_tile.into_iter().map(|(k, list)| (k, self.mask.tiles.remove(&k), list)).collect();
         // Отпечатки-картинки — на видеокарту; всё остальное и любой сбой — на CPU.
         if let Some(accel) = tip_gpu::get() {
@@ -1392,25 +1578,32 @@ impl Stroke {
             }
         }
         let hard_mask = &self.hard_mask;
-        let run = |job: &mut (Key, Option<Tile<u16>>, Vec<usize>)| -> bool {
-            let (key, tile, list) = job;
-            let mut hit = false;
+        // Плитки независимы: покрытие каждой считается своим потоком пула.
+        let mut jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>, bool)> =
+            jobs.into_iter().map(|(k, t, l)| (k, t, l, false)).collect();
+        let paint = |job: &mut (Key, Option<Tile<u16>>, Vec<usize>, bool)| {
+            let (key, tile, list, hit) = job;
+            let mut h = false;
             for &n in list.iter() {
-                hit |= dabs[n].paint_tile(*key, tile, hard_mask.tiles.get(key));
+                h |= dabs[n].paint_tile(*key, tile, hard_mask.tiles.get(key));
             }
-            hit
+            *hit = h;
         };
         let threads = crate::threads();
-        let hits: Vec<bool> = if work < 200_000 || threads < 2 || jobs.len() < 2 {
-            jobs.iter_mut().map(run).collect()
+        let dbg = crate::debug_timing();
+        let t0 = std::time::Instant::now();
+        if dbg {
+            eprintln!("flush_dabs: dabs={} tiles={} work={} threads={}", dabs.len(), jobs.len(), work, threads);
+        }
+        if work < 200_000 || jobs.len() < 2 {
+            jobs.iter_mut().for_each(paint);
         } else {
-            let chunk = jobs.len().div_ceil(threads);
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = jobs.chunks_mut(chunk).map(|c| scope.spawn(move || c.iter_mut().map(run).collect::<Vec<bool>>())).collect();
-                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-            })
-        };
-        for ((key, tile, _), hit) in jobs.into_iter().zip(hits) {
+            crate::par::for_each(&mut jobs, paint);
+        }
+        if dbg {
+            eprintln!("flush_dabs: paint {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        for (key, tile, _, hit) in jobs {
             if let Some(t) = tile {
                 self.mask.tiles.insert(key, t);
             }
@@ -1438,7 +1631,11 @@ impl Stroke {
             // кисть-разброс с цветом у каждой формы: формы кладутся по очереди своей краской
             let batch = std::mem::take(&mut self.pending);
             let mut changed = HashSet::new();
+            let t_lay = std::time::Instant::now();
             lay_batch(pixels, &batch, &self.hard_mask, [0.0; 4], None, preserve_opacity, sel, originals, &mut changed, true);
+            if crate::debug_timing() {
+                eprintln!("lay_batch(цветной) n={} {:.2} ms", batch.len(), t_lay.elapsed().as_secs_f64() * 1000.0);
+            }
             if finish {
                 self.wet_finish(pixels, originals, &mut changed, sel);
             }
@@ -1460,6 +1657,7 @@ impl Stroke {
             }
             let n = mixer.next_batch(softness).min(self.pending.len());
             let batch: Vec<Pending> = self.pending.drain(..n).collect();
+            let t_batch = std::time::Instant::now();
             let mask = &self.hard_mask;
             // Средний цвет холста под пачкой — по всем пикселям, которых она касается.
             // Полосы строк — параллельно; сумма целая (точка — доли 2^-15), поэтому порядок
@@ -1505,31 +1703,91 @@ impl Stroke {
                 sample.count += count;
             }
             let paint = mixer.paint(sample, n, batch[0].pressure);
+            let t_avg = t_batch.elapsed().as_secs_f64() * 1000.0;
+            if crate::debug_timing() {
+                eprintln!("mix batch n={} avg {:.2} ms", n, t_avg);
+            }
+            let wet_now = self.params.wet.filter(|w| w.active());
+            let mut local: HashSet<Key> = HashSet::new();
+            // Край считается от краски пачки, а не от прошлого кадра: возвращаем плитки к
+            // состоянию «до края», иначе кромка темнела бы кадр за кадром.
+            let keys: Vec<Key> = if wet_now.is_some() { batch_tiles(&batch) } else { Vec::new() };
+            // Кромка видит соседей на d пикселей — соседние плитки тоже пересобираются. Значит и
+            // возвращать к «краске без края» надо их же: иначе сосед терял бы краску от кадра к
+            // кадру (по швам 64 px появлялись бы всё более светлые полосы вплоть до белых).
+            let list: Vec<Key> = if wet_now.is_some() {
+                crate::wetedge::with_neighbours(keys.iter().copied().collect(), &self.wet_cov)
+            } else {
+                Vec::new()
+            };
+            for k in &list {
+                if let Some(p) = self.pigment.get(k) {
+                    pixels.tiles.insert(*k, p.clone());
+                }
+            }
             if mix.blur {
                 // «Размытие»: ширина 50 % — 0,88 размера отпечатка (сверено с живой SAI 2026,
                 // paint-brush/tests/blur_tool_live.rs); у Акварели — как было
                 let k = if mix.blur_only { (mix.blur_width / 0.5).clamp(0.02, 2.0) * 0.88 } else { 1.0 };
                 let size = self.params.diameter_at(batch[0].pressure) * k;
-                water_blur(pixels, &batch, mask, size, sel, originals, &mut changed, &mut self.level_cache);
+                water_blur(pixels, &batch, mask, size, sel, originals, &mut local, &mut self.level_cache);
             }
             let marker = (mix.marker && !preserve_opacity).then(|| rgb.map(|c| c as f64 / 255.0));
             // Акварель при нажиме не выше порога размытия только размывает — краску не кладёт
             // (по сверке с живой SAI: мазки 0,5 и 0,3 сошлись с 12,9 и 8,9 до 2,1 и 1,4 уровня).
             let only_blur = mix.blur_only || (mix.blur && mix.blend_by_pressure && batch[0].pressure <= mix.blur_pressure + 1e-6);
             if !only_blur {
-                lay_batch(pixels, &batch, mask, paint, marker, preserve_opacity, sel, originals, &mut changed, false);
+                let t_lay = std::time::Instant::now();
+                lay_batch(pixels, &batch, mask, paint, marker, preserve_opacity, sel, originals, &mut local, false);
+                if crate::debug_timing() {
+                    eprintln!("mix batch lay {:.2} ms", t_lay.elapsed().as_secs_f64() * 1000.0);
+                }
             }
             if mix.blur {
                 // изменённые плитки пересчитаются в копии при следующей пачке
-                for key in &changed {
+                for key in &local {
                     for level in 0..=3 {
                         self.level_cache.remove(&(level, *key));
                     }
                 }
             }
+            // Живой «влажный край»: пока перо не поднято, кромка должна идти за кистью, а не
+            // появляться только на отпускании (как было: мазок ровный, край — в самом конце).
+            if let Some(w) = wet_now {
+                for k in &keys {
+                    if let Some(t) = pixels.tiles.get(k) {
+                        self.pigment.insert(*k, t.clone());
+                    }
+                }
+                let sel_all = sel.mask.tiles.is_empty();
+                let mut jobs: Vec<(Key, Option<Tile<Px>>, bool)> = list.into_iter().map(|k| (k, pixels.tiles.remove(&k), false)).collect();
+                let wc = &self.wet_cov;
+                let run = |job: &mut (Key, Option<Tile<Px>>, bool)| {
+                    let (key, tile, hit) = job;
+                    let Some(t) = tile else { return };
+                    let Some(orig) = originals.get(key) else { return };
+                    let sel_tile = if sel_all { None } else { sel.mask.tiles.get(key) };
+                    *hit = crate::layer::wet_preview_into(t, orig.as_ref(), *key, wc, &w, crate::wetedge::Phase::Preview, sel_tile);
+                };
+                if jobs.len() < 32 {
+                    jobs.iter_mut().for_each(run);
+                } else {
+                    crate::par::for_each(&mut jobs, run);
+                }
+                for (key, tile, hit) in jobs {
+                    if let Some(t) = tile {
+                        pixels.tiles.insert(key, t);
+                    }
+                    if hit {
+                        local.insert(key);
+                    }
+                }
+            }
+            changed.extend(local.iter().copied());
         }
         if finish {
             self.wet_finish(pixels, originals, &mut changed, sel);
+            self.pigment.clear();
         }
         let keys: Vec<Key> = changed.into_iter().collect();
         self.touched.extend(keys.iter().copied());
@@ -1554,23 +1812,34 @@ impl Stroke {
             return;
         }
         self.wet_done = true;
+        // Живой предпросмотр уже подкрасил плитки краем; на отпускании край тот же, но
+        // считается от чистой краски (иначе кромка накладывалась бы дважды).
+        let back: Vec<(Key, Tile<Px>)> = self.pigment.drain().collect();
+        for (k, p) in back {
+            pixels.tiles.insert(k, p);
+        }
         let sel_all = sel.mask.tiles.is_empty();
         // плитки мазка — по карте `stroke.a`: `touched` к отпусканию пера уже забрали наружу
         let tiles: HashSet<Key> = self.wet_cov.tiles.keys().chain(changed.iter()).copied().collect();
-        for key in tiles {
-            let Some(orig) = originals.get(&key) else { continue };
-            let orig = orig.as_ref();
-            let sel_tile = if sel_all { None } else { sel.mask.tiles.get(&key) };
-            let Some(tile) = pixels.tiles.get_mut(&key) else { continue };
+        // плитки независимы: снимаем их из слоя, пересобираем (на месте, без копии) параллельно
+        let mut jobs: Vec<(Key, Option<Tile<Px>>, bool)> = tiles.into_iter().map(|k| (k, pixels.tiles.remove(&k), false)).collect();
+        let run = |job: &mut (Key, Option<Tile<Px>>, bool)| {
+            let (key, tile, hit) = job;
+            let Some(t) = tile else { return };
+            let Some(orig) = originals.get(key) else { return };
+            let sel_tile = if sel_all { None } else { sel.mask.tiles.get(key) };
             // отпускание пера — ветвь C3 `Phase::Commit`: край тот же, но альфа идёт по
             // `pooled_over`; поэтому в момент записи картинка меняется (как в эталоне)
-            let out = crate::layer::wet_preview_tile(tile, orig, key, &self.wet_cov, &w, crate::wetedge::Phase::Commit, sel_tile);
-            let mut hit = false;
-            for i in 0..tile.0.len() {
-                if out.0[i] != tile.0[i] {
-                    tile.0[i] = out.0[i];
-                    hit = true;
-                }
+            *hit = crate::layer::wet_preview_into(t, orig.as_ref(), *key, &self.wet_cov, &w, crate::wetedge::Phase::Commit, sel_tile);
+        };
+        if jobs.len() < 32 {
+            jobs.iter_mut().for_each(run);
+        } else {
+            crate::par::for_each(&mut jobs, run);
+        }
+        for (key, tile, hit) in jobs {
+            if let Some(t) = tile {
+                pixels.tiles.insert(key, t);
             }
             if hit {
                 changed.insert(key);
@@ -1705,6 +1974,25 @@ impl Stroke {
 /// Пачка отпечатков кладёт краску `paint`. Плитки независимы: каждая получает свои отпечатки в
 /// прежнем порядке, поэтому результат тот же, что при поштучном счёте; много работы — параллельно.
 #[allow(clippy::too_many_arguments, reason = "внутренняя функция горячего цикла: параметры раздельно")]
+/// Плитки, которые задевает пачка отпечатков (тот же прямоугольник, что и в `lay_batch`).
+fn batch_tiles(batch: &[Pending]) -> Vec<Key> {
+    let mut out: Vec<Key> = Vec::new();
+    let mut seen: HashSet<Key> = HashSet::new();
+    for d in batch {
+        let reach = d.shape.outer() + 1.0;
+        let (x0, x1) = ((d.x - reach).floor() as i32, (d.x + reach).ceil() as i32);
+        let (y0, y1) = ((d.y - reach).floor() as i32, (d.y + reach).ceil() as i32);
+        for ty in y0.div_euclid(TILE)..=y1.div_euclid(TILE) {
+            for tx in x0.div_euclid(TILE)..=x1.div_euclid(TILE) {
+                if seen.insert((tx, ty)) {
+                    out.push((tx, ty));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn lay_batch(
     pixels: &mut ColorMap,
     batch: &[Pending],
@@ -1719,6 +2007,8 @@ fn lay_batch(
     // `paint`, иначе собственные цвета кончика полностью перекрывают смешивание с холстом.
     tip_colour: bool,
 ) {
+    let dbg = crate::debug_timing();
+    let t_build = std::time::Instant::now();
     // плитка → отпечатки, чей прямоугольник её задевает
     let mut per_tile: HashMap<Key, Vec<usize>> = HashMap::new();
     let mut work = 0usize;
@@ -1733,18 +2023,16 @@ fn lay_batch(
         }
         work += ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
     }
-    let mut jobs: Vec<(Key, Option<Tile<Px>>, Vec<usize>)> = per_tile
+    let jobs: Vec<(Key, Option<Tile<Px>>, Vec<usize>)> = per_tile
         .into_iter()
         .map(|(k, list)| (k, pixels.tiles.remove(&k), list))
         .collect();
-    // основа для влажного края — вид плитки до мазка (для отмены она уже сохранена в
-    // `originals`); у новой плитки это её текущее содержимое
-    let base_tiles: Vec<Option<Tile<Px>>> = jobs
+    // основа для отмены: у плитки, которую штрих ещё не трогал, — её вид до мазка.
+    // Уже сохранённые в `originals` плитки не копируем: там копия не нужна (её и так
+    // вернут при отмене), а клон 32 КБ на плитку в каждой пачке — это мегабайты на кадр.
+    let base_tiles: Vec<Option<Option<Tile<Px>>>> = jobs
         .iter()
-        .map(|(k, t, _)| match originals.get(k) {
-            Some(o) => o.clone(),
-            None => t.clone(),
-        })
+        .map(|(k, t, _)| if originals.contains_key(k) { None } else { Some(t.clone()) })
         .collect();
     // Чистые отпечатки-картинки со смешивающей кистью — на видеокарту. Маркер, цветной кончик
     // и текстуры остаются на CPU: там своя формула или свои данные.
@@ -1764,7 +2052,9 @@ fn lay_batch(
                 if accel.lay(&gpu_dabs, &mut gpu_jobs, paint, preserve_opacity, sel) {
                     for (((key, _, _), old), job) in jobs.into_iter().zip(base_tiles).zip(gpu_jobs) {
                         if job.hit {
-                            originals.entry(key).or_insert(old);
+                            if let Some(old) = old {
+                                originals.entry(key).or_insert(old);
+                            }
                             changed.insert(key);
                         }
                         if let Some(t) = job.pixels {
@@ -1777,10 +2067,10 @@ fn lay_batch(
         }
     }
     // одна плитка: отпечатки по очереди, точки — как в `for_rows`, только в пределах плитки
-    let run = |job: &mut (Key, Option<Tile<Px>>, Vec<usize>)| -> bool {
-        let ((tx, ty), tile, list) = job;
+    let run = |job: &mut (Key, Option<Tile<Px>>, Vec<usize>, bool)| {
+        let ((tx, ty), tile, list, hit) = job;
         let (tx0, ty0) = (*tx * TILE, *ty * TILE);
-        let mut hit = false;
+        let mut h = false;
         // выделение — плиткой (как `sel.amount`, без поиска на каждую точку)
         let sel_all = sel.mask.tiles.is_empty();
         let sel_tile = if sel_all { None } else { sel.mask.tiles.get(&(*tx, *ty)) };
@@ -1813,7 +2103,7 @@ fn lay_batch(
                     if a <= 0.0 {
                         continue;
                     }
-                    hit = true;
+                    h = true;
                     let t = tile.get_or_insert_with(|| Tile::filled([0; 4]));
                     // цветной отпечаток: своя краска точки, плотность — в `d.color[3]`;
                     // у смешивающей кисти собственный цвет кончика не используется
@@ -1833,24 +2123,27 @@ fn lay_batch(
                 }
             });
         }
-        hit
+        *hit = h;
     };
-    let threads = crate::threads();
-    let hits: Vec<bool> = if work < 150_000 || threads < 2 || jobs.len() < 2 {
-        jobs.iter_mut().map(run).collect()
+    let mut jobs: Vec<(Key, Option<Tile<Px>>, Vec<usize>, bool)> =
+        jobs.into_iter().map(|(k, t, l)| (k, t, l, false)).collect();
+    if dbg {
+        eprintln!("lay_batch: build {:.2} ms, tiles {}, dabs {}, reach {:.1}", t_build.elapsed().as_secs_f64() * 1000.0, jobs.len(), batch.len(), batch.first().map_or(0.0, |d| d.shape.outer()));
+    }
+    let t_paint = std::time::Instant::now();
+    if work < 150_000 || jobs.len() < 2 {
+        jobs.iter_mut().for_each(run);
     } else {
-        let chunk = jobs.len().div_ceil(threads);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = jobs
-                .chunks_mut(chunk)
-                .map(|c| scope.spawn(move || c.iter_mut().map(run).collect::<Vec<bool>>()))
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        })
-    };
-    for (((key, tile, _), hit), old) in jobs.into_iter().zip(hits).zip(base_tiles) {
+        crate::par::for_each(&mut jobs, run);
+    }
+    if dbg {
+        eprintln!("lay_batch: pixels {:.2} ms", t_paint.elapsed().as_secs_f64() * 1000.0);
+    }
+    for ((key, tile, _, hit), old) in jobs.into_iter().zip(base_tiles) {
         if hit {
-            originals.entry(key).or_insert(old);
+            if let Some(old) = old {
+                originals.entry(key).or_insert(old);
+            }
             changed.insert(key);
         }
         if let Some(t) = tile {
@@ -2006,17 +2299,17 @@ fn water_blur(
     };
 
     // Пиксели сдвигаются к размытому на свою долю — по плиткам, плитки параллельно.
-    let mut jobs: Vec<(Key, Option<Tile<Px>>)> = Vec::new();
+    let mut jobs: Vec<(Key, Option<Tile<Px>>, bool)> = Vec::new();
     for ty in y0.div_euclid(TILE)..=y1.div_euclid(TILE) {
         for tx in x0.div_euclid(TILE)..=x1.div_euclid(TILE) {
-            jobs.push(((tx, ty), pixels.tiles.remove(&(tx, ty))));
+            jobs.push(((tx, ty), pixels.tiles.remove(&(tx, ty)), false));
         }
     }
     let (weight, at) = (&weight, &at);
-    let run = |job: &mut (Key, Option<Tile<Px>>)| -> bool {
-        let ((tx, ty), tile) = job;
+    let run = |job: &mut (Key, Option<Tile<Px>>, bool)| {
+        let ((tx, ty), tile, hit) = job;
         let (tx0, ty0) = (*tx * TILE, *ty * TILE);
-        let mut hit = false;
+        let mut h = false;
         // выделение — плиткой (как `sel.amount`, без поиска на каждую точку)
         let sel_all = sel.mask.tiles.is_empty();
         let sel_tile = if sel_all { None } else { sel.mask.tiles.get(&(*tx, *ty)) };
@@ -2032,25 +2325,21 @@ fn water_blur(
                 if a <= 0.0 {
                     continue;
                 }
-                hit = true;
+                h = true;
                 let t = tile.get_or_insert_with(|| Tile::filled([0; 4]));
                 t.0[i] = lay(t.0[i], at(x, y), a, false);
             }
         }
-        hit
+        *hit = h;
     };
-    let before: Vec<Option<Tile<Px>>> = jobs.iter().map(|(k, t)| if originals.contains_key(k) { None } else { t.clone() }).collect();
+    let before: Vec<Option<Tile<Px>>> = jobs.iter().map(|(k, t, _)| if originals.contains_key(k) { None } else { t.clone() }).collect();
     let area = ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
-    let hits: Vec<bool> = if area < 40_000 || threads < 2 || jobs.len() < 2 {
-        jobs.iter_mut().map(run).collect()
+    if area < 40_000 || jobs.len() < 2 {
+        jobs.iter_mut().for_each(run);
     } else {
-        let chunk = jobs.len().div_ceil(threads);
-        std::thread::scope(|scope| {
-            let hs: Vec<_> = jobs.chunks_mut(chunk).map(|c| scope.spawn(move || c.iter_mut().map(run).collect::<Vec<bool>>())).collect();
-            hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        })
-    };
-    for (((key, tile), hit), old) in jobs.into_iter().zip(hits).zip(before) {
+        crate::par::for_each(&mut jobs, run);
+    }
+    for ((key, tile, hit), old) in jobs.into_iter().zip(before) {
         if hit {
             originals.entry(key).or_insert(old);
             changed.insert(key);
@@ -2064,17 +2353,49 @@ fn water_blur(
 
 /// Альфа краски смешивающей кисти в плитках «влажного края» — тем же наложением, что и
 /// `Placed::paint_tile` (покрытие × opacity, потолок density), но в отдельную карту.
-fn add_to_wet_cov(mask: &mut MaskMap, hard: &MaskMap, placed: &Placed) {
-    for ty in placed.y0.div_euclid(TILE)..=placed.y1.div_euclid(TILE) {
-        for tx in placed.x0.div_euclid(TILE)..=placed.x1.div_euclid(TILE) {
-            let key = (tx, ty);
+fn add_to_wet_cov(mask: &mut MaskMap, hard: &MaskMap, placed: &Placed, full: &mut HashMap<Key, u16>) {
+    let cap = placed.cap;
+    let keys: Vec<Key> = (placed.y0.div_euclid(TILE)..=placed.y1.div_euclid(TILE))
+        .flat_map(|ty| (placed.x0.div_euclid(TILE)..=placed.x1.div_euclid(TILE)).map(move |tx| (tx, ty)))
+        // плитка уже набрана до этого потолка — отпечаток по ней ничего не изменит
+        .filter(|k| !full.get(k).is_some_and(|&v| u32::from(v) >= cap))
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let threads = crate::threads();
+    if keys.len() < 64 || threads < 2 {
+        for key in keys {
             let mut tile = mask.tiles.remove(&key);
-            let hit = placed.paint_wet_tile(key, &mut tile, hard.tiles.get(&key));
+            let (hit, filled) = placed.paint_wet_tile_full(key, &mut tile, hard.tiles.get(&key));
             if hit || tile.is_some() {
                 if let Some(t) = tile {
                     mask.tiles.insert(key, t);
                 }
             }
+            if filled {
+                full.insert(key, cap as u16);
+            }
+        }
+        return;
+    }
+    // большой отпечаток: плитки — параллельно (раньше это был последовательный обход)
+    let mut jobs: Vec<(Key, Option<Tile<u16>>, bool)> = keys.into_iter().map(|k| (k, mask.tiles.remove(&k), false)).collect();
+    if jobs.len() < 8 {
+        for (key, tile, filled) in jobs.iter_mut() {
+            *filled = placed.paint_wet_tile_full(*key, tile, hard.tiles.get(key)).1;
+        }
+    } else {
+        crate::par::for_each(&mut jobs, |(key, tile, filled)| {
+            *filled = placed.paint_wet_tile_full(*key, tile, hard.tiles.get(key)).1;
+        });
+    }
+    for (key, tile, filled) in jobs {
+        if let Some(t) = tile {
+            mask.tiles.insert(key, t);
+        }
+        if filled {
+            full.insert(key, cap as u16);
         }
     }
 }
@@ -2132,18 +2453,10 @@ fn add_to_hard_mask(mask: &mut MaskMap, px: f32, py: f32, shape: &Shape) {    le
     }
     // большой отпечаток: плитки — параллельно
     let mut jobs: Vec<(Key, Option<Tile<u16>>, bool)> = keys.into_iter().map(|k| { let t = mask.tiles.remove(&k); let had = t.is_some(); (k, t, had) }).collect();
-    let chunk = jobs.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        for part in jobs.chunks_mut(chunk) {
-            let paint = &paint;
-            scope.spawn(move || {
-                for (key, tile, keep) in part.iter_mut() {
-                    let t = tile.get_or_insert_with(|| Tile::filled(0));
-                    // оставить плитку: была раньше или отпечаток её задел
-                    *keep |= paint(*key, t);
-                }
-            });
-        }
+    crate::par::for_each(&mut jobs, |(key, tile, keep)| {
+        let t = tile.get_or_insert_with(|| Tile::filled(0));
+        // оставить плитку: была раньше или отпечаток её задел
+        *keep |= paint(*key, t);
     });
     for (key, tile, keep) in jobs {
         // новая плитка, которую отпечаток не задел, не нужна (как раньше)
@@ -2163,7 +2476,7 @@ fn for_rows(d: &Pending, mask: &MaskMap, rows: std::ops::Range<i32>, cols: std::
     let (y0, y1) = ((d.y - reach).floor() as i32, (d.y + reach).ceil() as i32);
     // только строки из `rows`: полосы потоков и плитки не перебирают чужие строки
     let (y0, y1) = (y0.max(rows.start), y1.min(rows.end - 1));
-    let round = d.shape.coverage(reach - 1.0) <= 0.0;
+    let clip = d.shape.clip_r();
     let flat_cov = d.shape.coverage(0.0);
     // внутри этого круга покрытие постоянно — без корня; маска и текстура — всё равно после
     let flat_r2 = d.shape.flat_r2();
@@ -2173,8 +2486,8 @@ fn for_rows(d: &Pending, mask: &MaskMap, rows: std::ops::Range<i32>, cols: std::
     for y in y0..=y1 {
         let cy = y as f32 + 0.5 - d.y;
         let (mut ra, mut rb) = (x0, x1);
-        if round {
-            let w2 = reach * reach - cy * cy;
+        if let Some(cr) = clip {
+            let w2 = cr * cr - cy * cy;
             if w2 < 0.0 {
                 continue;
             }
@@ -2230,9 +2543,9 @@ struct Bands<T> {
     parts: Vec<Vec<T>>,
 }
 
-impl<T: Copy + Send + Sync> Bands<T> {
+impl<T: Copy + Send + Sync + 'static> Bands<T> {
     /// `f(ya, yb, полоса)` для строк `ya..yb`; полоса — `(yb - ya) × w`, начало — `x0`.
-    fn run<R: Send>(batch: &[Pending], fill: T, f: impl Fn(i32, i32, &mut [T]) -> R + Sync) -> (Self, Vec<R>) {
+    fn run<R: Send + 'static>(batch: &[Pending], fill: T, f: impl Fn(i32, i32, &mut [T]) -> R + Sync) -> (Self, Vec<R>) {
         let (x0, y0, w, h) = batch_bounds(batch);
         let threads = crate::threads();
         let bands = if w * h < 40_000 || threads < 2 { 1 } else { threads };
@@ -2248,11 +2561,7 @@ impl<T: Copy + Send + Sync> Bands<T> {
         let out: Vec<(Vec<T>, R)> = if count <= 1 {
             (0..count).map(job).collect()
         } else {
-            std::thread::scope(|scope| {
-                let job = &job;
-                let hs: Vec<_> = (0..count).map(|n| scope.spawn(move || job(n))).collect();
-                hs.into_iter().map(|h| h.join().expect("полоса сетки")).collect()
-            })
+            crate::par::collect(count, job)
         };
         let (parts, res) = out.into_iter().unzip();
         (Bands { x0, y0, w, per, parts }, res)
@@ -2378,7 +2687,7 @@ mod spacing_tests {
     use super::*;
 
     fn stamp() -> Arc<Stamp> {
-        Arc::new(Stamp { width: 4, height: 4, alpha: vec![255; 16], color: None })
+        Arc::new(Stamp::new(4, 4, vec![255; 16], None))
     }
 
     fn tip(ratio: f32) -> Grain {
@@ -2461,7 +2770,7 @@ mod stamp_density_tests {
 
     fn stamp() -> Arc<Stamp> {
         // 4×4, вся площадь — краска: центр отпечатка покрыт полностью
-        Arc::new(Stamp { width: 4, height: 4, alpha: vec![255; 16], color: None })
+        Arc::new(Stamp::new(4, 4, vec![255; 16], None))
     }
 
     /// Один отпечаток-картинку смешивающей кистью — на белое; возвращает красный канал центра
@@ -2570,12 +2879,7 @@ mod stamp_density_tests {
     #[test]
     fn stamp_mixing_picks_canvas_colour() {
         for coloured in [false, true] {
-            let stamp = Arc::new(Stamp {
-                width: 4,
-                height: 4,
-                alpha: vec![255; 16],
-                color: coloured.then(|| vec![[255, 0, 0]; 16]),
-            });
+            let stamp = Arc::new(Stamp::new(4, 4, vec![255; 16], coloured.then(|| vec![[255, 0, 0]; 16])));
             let params = BrushParams {
                 size: 40.0,
                 density: 1.0,
@@ -2610,7 +2914,7 @@ mod stamp_density_tests {
     /// Цветной кончик без смешивания по-прежнему кладёт собственный цвет.
     #[test]
     fn coloured_stamp_keeps_own_colour_without_mixing() {
-        let stamp = Arc::new(Stamp { width: 4, height: 4, alpha: vec![255; 16], color: Some(vec![[255, 0, 0]; 16]) });
+        let stamp = Arc::new(Stamp::new(4, 4, vec![255; 16], Some(vec![[255, 0, 0]; 16])));
         let params = BrushParams { size: 40.0, density: 1.0, spacing: 2.0, ..BrushParams::default() };
         let mut st = Stroke::new(params);
         st.grain = Some(Grain {
@@ -2642,7 +2946,7 @@ mod stamp_density_tests {
             x: 64.0,
             y: 64.0,
             pressure: 1.0,
-            shape: Shape::Stamp(stamp(), 20.0, 1.0, 0.0, 1.0),
+            shape: Shape::Stamp(StampShape::new(stamp(), 20.0, 1.0, 0.0, 1.0)),
             grain: None,
             color: None,
             opacity: 0.5,
@@ -2702,6 +3006,8 @@ mod stamp_density_tests {
         assert!((full as i32 - low as i32).abs() <= 3, "размер не должен зависеть от нажима: {full} / {low}");
     }
 }
+
+
 
 
 

@@ -549,6 +549,8 @@ impl Document {
     }
 
     fn live_paint(&mut self, live: &mut LiveStroke, finish: bool) -> Vec<Key> {
+        let dbg = crate::debug_timing();
+        let t_all = std::time::Instant::now();
         // пока перо не поднято, плитки под ним пересчитываются каждый кадр — «линиям» выгоднее
         // держать прошлое поле, чем ждать восемь соседей
         if live.stroke.is_mixing() {
@@ -563,6 +565,9 @@ impl Document {
             let keys = live.stroke.paint_mixed(&mut layer.pixels, live.rgb, preserve, &sel, &mut live.originals, finish, bg);
             self.selection = sel;
             live.stroke.take_touched();
+            if dbg {
+                eprintln!("live_paint mix total {:.2} ms (keys {})", t_all.elapsed().as_secs_f64() * 1000.0, keys.len());
+            }
             return keys;
         }
         // C3 на отпускании пера прогоняет фильтр по **всему** мазку: ветвь `pooled_over`
@@ -582,43 +587,56 @@ impl Document {
             }
         };
         let sel: HashMap<Key, Option<Tile<u16>>> = touched.iter().map(|k| (*k, self.selection.tile(*k))).collect();
+        let t_clone = std::time::Instant::now();
         let Some(layer) = self.layer_mut(&live.path) else { return Vec::new() };
         // Плитку возвращаем к исходному виду и накладываем покрытие штриха заново целиком;
         // плитки независимы — у огромных кистей их тысячи, считаются параллельно.
-        let mut jobs: Vec<(Key, Option<Tile<Px>>)> = touched
+        let mut jobs: Vec<(Key, Option<Tile<Px>>, bool)> = touched
             .iter()
-            .map(|key| (*key, live.originals.entry(*key).or_insert_with(|| layer.pixels.tiles.get(key).cloned()).clone()))
+            .map(|key| (*key, live.originals.entry(*key).or_insert_with(|| layer.pixels.tiles.get(key).cloned()).clone(), false))
             .collect();
         let (erase, rgb, preserve, mask, effect) = (live.stroke.params.erase, live.rgb, layer.preserve_opacity, &live.stroke.mask, live.stroke.params.effect);
         // «Влажный край» V1 (C3): считаем по покрытию всего мазка — композитный проход, не по
         // отдельным отпечаткам (ластик и перо эффектов его не получают, как в C3).
         let wet = live.stroke.params.wet.filter(|w| w.active() && !erase && effect.is_none());
-        let run = |job: &mut (Key, Option<Tile<Px>>)| {
-            let Some(m) = mask.tiles.get(&job.0) else { return };
-            let t = job.1.get_or_insert_with(|| Tile::filled(Px::default()));
+        let run = |job: &mut (Key, Option<Tile<Px>>, bool)| {
+            let (key, tile, keep) = job;
+            // Плитки нет в карте штриха — оставляем в слое то, что уже нарисовано. Писать сюда
+            // исходник нельзя: на кадр появлялся бы «чистый» участок прямо посреди мазка.
+            let Some(m) = mask.tiles.get(key) else {
+                *keep = true;
+                return;
+            };
+            let t = tile.get_or_insert_with(|| Tile::filled(Px::default()));
             match wet {
                 // C3 различает ветви: пока перо не поднято — только приподнятая кромка,
                 // при отпускании — `pooled_over` (поэтому картинка меняется один раз)
                 Some(w) => {
                     let phase = if finish { crate::wetedge::Phase::Commit } else { crate::wetedge::Phase::Preview };
-                    crate::layer::mask_into_tile_wet(t, job.0, mask, rgb, preserve, sel[&job.0].as_ref(), &w, phase)
+                    crate::layer::mask_into_tile_wet(t, *key, mask, rgb, preserve, sel[key].as_ref(), &w, phase)
                 }
-                None => crate::layer::mask_into_tile(t, m, erase, rgb, preserve, sel[&job.0].as_ref(), effect),
+                None => crate::layer::mask_into_tile(t, m, erase, rgb, preserve, sel[key].as_ref(), effect),
             }
         };
-        let threads = crate::threads();
-        if jobs.len() < 32 || threads < 2 {
+        let t_paint = std::time::Instant::now();
+        if jobs.len() < 32 {
             jobs.iter_mut().for_each(run);
         } else {
-            let chunk = jobs.len().div_ceil(threads);
-            std::thread::scope(|scope| {
-                for part in jobs.chunks_mut(chunk) {
-                    let run = &run;
-                    scope.spawn(move || part.iter_mut().for_each(run));
-                }
-            });
+            crate::par::for_each(&mut jobs, run);
         }
-        for (key, tile) in jobs {
+        if dbg {
+            eprintln!(
+                "live_paint: tiles={} clone {:.2} ms, mask {:.2} ms, total {:.2} ms",
+                jobs.len(),
+                (t_paint - t_clone).as_secs_f64() * 1000.0,
+                t_paint.elapsed().as_secs_f64() * 1000.0,
+                t_all.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        for (key, tile, keep) in jobs {
+            if keep {
+                continue;
+            }
             match tile {
                 Some(t) => {
                     layer.pixels.tiles.insert(key, t);

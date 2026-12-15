@@ -291,25 +291,21 @@ pub fn coverage_pad(cov: &MaskMap, key: Key, r: i32) -> Vec<u16> {
     cov.read_rect(key.0 * TILE - r, key.1 * TILE - r, side, side)
 }
 
-/// Значение окна в локальных координатах плитки (`lx`, `ly` — от её левого верхнего угла).
+/// То же без проверок: `lx ± r` и `ly ± r` всегда внутри окна `TILE + 2r`
+/// (`lx, ly ∈ 0..TILE`, `r ≥ 0`).
 #[inline]
-fn pad_at(pad: &[u16], side: usize, r: i32, lx: i32, ly: i32) -> u16 {
-    let x = lx + r;
-    let y = ly + r;
-    if x < 0 || y < 0 || x >= side as i32 || y >= side as i32 {
-        return 0;
-    }
-    pad[y as usize * side + x as usize]
+fn pad_raw(pad: &[u16], side: usize, r: i32, lx: i32, ly: i32) -> u16 {
+    pad[(ly + r) as usize * side + (lx + r) as usize]
 }
 
 /// Край C3 V1 в точке локальной плитки: покрытие против среднего четырёх соседей на `r`.
 #[inline]
 fn pad_edge(pad: &[u16], side: usize, r: i32, lx: i32, ly: i32, a: f32, wet: &crate::wetedge::WetEdge, k: f32) -> f32 {
     let around = 0.25
-        * (pad_at(pad, side, r, lx + r, ly) as f32
-            + pad_at(pad, side, r, lx - r, ly) as f32
-            + pad_at(pad, side, r, lx, ly + r) as f32
-            + pad_at(pad, side, r, lx, ly - r) as f32)
+        * (pad_raw(pad, side, r, lx + r, ly) as f32
+            + pad_raw(pad, side, r, lx - r, ly) as f32
+            + pad_raw(pad, side, r, lx, ly + r) as f32
+            + pad_raw(pad, side, r, lx, ly - r) as f32)
         / k;
     wet.edge(a, around)
 }
@@ -326,7 +322,7 @@ pub fn mask_into_tile_wet(
     preserve: bool,
     sel: Option<&Tile<u16>>,
     wet: &crate::wetedge::WetEdge,
-    phase: crate::wetedge::Phase,
+    _phase: crate::wetedge::Phase,
 ) {
     let k = ONE as f32;
     let r = wet.edge_distance();
@@ -337,10 +333,11 @@ pub fn mask_into_tile_wet(
     for (i, px) in tile.0.iter_mut().enumerate() {
         let lx = (i % TILE as usize) as i32;
         let ly = (i / TILE as usize) as i32;
-        let a = pad_at(&pad, side, r, lx, ly) as f32 / k;
-        if a <= 0.0001 {
+        let a_q = pad_raw(&pad, side, r, lx, ly);
+        if a_q <= 3 {
             continue;
         }
+        let a = a_q as f32 / k;
         let s = sel.map_or(1.0, |t| t.0[i] as f32 / k);
         if s <= 0.0 {
             continue;
@@ -348,7 +345,7 @@ pub fn mask_into_tile_wet(
         let edge = pad_edge(&pad, side, r, lx, ly, a, wet, k);
         let dst = px.map(|c| c as f32 / k);
         // C3: цвет края берётся у слоя под мазком (`base`), не у фона холста
-        let out_a = wet.alpha(a, edge, phase) * s;
+        let out_a = wet.alpha_q(a_q, edge) * s;
         let color = wet.color(paint, dst, edge);
         if preserve {
             // непрозрачность прежняя: краска с альфой пикселя, как у обычного прохода
@@ -381,30 +378,44 @@ pub fn wet_preview_tile(
     sel: Option<&Tile<u16>>,
 ) -> Tile<Px> {
     let mut out = pigment.clone();
+    wet_preview_into(&mut out, base, key, cov, wet, phase, sel);
+    out
+}
+
+/// То же, но на месте: без копии плитки (32 КБ на плитку в каждом кадре). Возвращает `true`,
+/// если хоть одна точка изменилась.
+pub fn wet_preview_into(
+    tile: &mut Tile<Px>,
+    base: Option<&Tile<Px>>,
+    key: Key,
+    cov: &MaskMap,
+    wet: &crate::wetedge::WetEdge,
+    _phase: crate::wetedge::Phase,
+    sel: Option<&Tile<u16>>,
+) -> bool {
     let k = ONE as f32;
     let r = wet.edge_distance();
     let side = (TILE + 2 * r) as usize;
     let pad = coverage_pad(cov, key, r);
-    for i in 0..out.0.len() {
+    let mut changed = false;
+    for i in 0..tile.0.len() {
         if sel.is_some_and(|s| s.0[i] == 0) {
             continue;
         }
+        let px = tile.0[i];
         let lx = (i % TILE as usize) as i32;
         let ly = (i / TILE as usize) as i32;
         // C3 `stroke.a` — отдельная карта штриха: потолок плотности, нажим и поток уже в ней.
-        let a = pad_at(&pad, side, r, lx, ly) as f32 / k;
-        if a <= 0.0001 || pigment.0[i][3] == 0 {
+        let a_q = pad_raw(&pad, side, r, lx, ly);
+        if a_q <= 3 || px[3] == 0 {
             continue;
         }
-        let alpha = pigment.0[i][3] as f32 / k;
-        let paint = [
-            pigment.0[i][0] as f32 / k / alpha,
-            pigment.0[i][1] as f32 / k / alpha,
-            pigment.0[i][2] as f32 / k / alpha,
-        ];
+        let a = a_q as f32 / k;
+        let alpha = px[3] as f32 / k;
+        let paint = [px[0] as f32 / k / alpha, px[1] as f32 / k / alpha, px[2] as f32 / k / alpha];
         let b = base.map_or([0.0; 4], |t| t.0[i].map(|c| c as f32 / k));
         let edge = pad_edge(&pad, side, r, lx, ly, a, wet, k);
-        let out_a = wet.alpha(a, edge, phase);
+        let out_a = wet.alpha_q(a_q, edge);
         if (out_a - a).abs() < 0.002 && edge < 0.002 {
             continue;
         }
@@ -413,15 +424,19 @@ pub fn wet_preview_tile(
         let tinted = wet.color(paint, b, edge);
         let out_alpha = (out_a + b[3] * (1.0 - out_a)).clamp(0.0, 1.0);
         let alpha_q = ((out_alpha * k) + 0.5) as u16;
-        out.0[i] = [
+        let mut out = [
             ((tinted[0] * out_a + b[0] * (1.0 - out_a)).clamp(0.0, 1.0) * k + 0.5) as u16,
             ((tinted[1] * out_a + b[1] * (1.0 - out_a)).clamp(0.0, 1.0) * k + 0.5) as u16,
             ((tinted[2] * out_a + b[2] * (1.0 - out_a)).clamp(0.0, 1.0) * k + 0.5) as u16,
             alpha_q,
         ];
         for c in 0..3 {
-            out.0[i][c] = out.0[i][c].min(alpha_q);
+            out[c] = out[c].min(alpha_q);
+        }
+        if out != px {
+            tile.0[i] = out;
+            changed = true;
         }
     }
-    out
+    changed
 }

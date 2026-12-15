@@ -21,6 +21,7 @@ pub mod mix;
 pub mod history_disk;
 pub mod history_pack;
 pub mod paper;
+mod par;
 pub mod pixel;
 pub mod puppet;
 pub mod resample;
@@ -48,5 +49,19 @@ pub use stroke::{InputPoint, Mirror, Radial, Stamp, Stroke, Tip};
 /// а горячие места (каждое движение пера) спрашивают его постоянно.
 pub fn threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+    *N.get_or_init(|| {
+        // PAINT_THREADS — только для замеров: сравнить счёт в одном потоке с многопоточным.
+        if let Some(n) = std::env::var("PAINT_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            if n >= 1 {
+                return n;
+            }
+        }
+        std::thread::available_parallelism().map_or(4, |n| n.get())
+    })
+}
+
+/// Подробный разбор горячих путей в stderr (`PAINT_STROKE_DEBUG=1`). Только для замеров.
+pub fn debug_timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PAINT_STROKE_DEBUG").is_some())
 }

@@ -63,6 +63,21 @@ pub fn pooled_over(c: f32) -> f32 {
     }
 }
 
+/// Сетка `pooled_over` по 1/32768 — ровно та шкала, в которой приходят покрытия (`u16`).
+/// Без таблицы на каждый пиксель кромки приходился бы `sin`.
+const POOLED_GRID: usize = 32768;
+
+fn pooled_table() -> &'static [f32] {
+    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| (0..=POOLED_GRID).map(|i| pooled_over(i as f32 / POOLED_GRID as f32)).collect())
+}
+
+/// `pooled_over` для покрытия в шкале 1/32768.
+#[inline]
+pub fn pooled_at(a: u16) -> f32 {
+    pooled_table()[a as usize]
+}
+
 impl WetEdge {
     pub fn active(&self) -> bool {
         self.strength > 0.0001
@@ -95,6 +110,18 @@ impl WetEdge {
         let base = a * ((1.0 - wet) + wet * pooled_over(a));
         // подъём кромки в 5 раз сильнее прежнего: даже разреженные пиксели полосы
         // выходят на полную плотность, а не на +60 %
+        let rim = (a * (1.0 + 3.0 * wet)).min(1.0);
+        (base + e * (rim - base)).clamp(0.0, 1.0)
+    }
+
+    /// То же, но покрытие приходит в родной шкале `u16` (1/32768): `pooled_over` берётся из
+    /// таблицы, без `sin` на пиксель.
+    #[inline]
+    pub fn alpha_q(&self, a_q: u16, edge: f32) -> f32 {
+        let a = a_q as f32 * (1.0 / 32768.0);
+        let e = edge.clamp(0.0, 1.0);
+        let wet = self.wet01();
+        let base = a * ((1.0 - wet) + wet * pooled_at(a_q));
         let rim = (a * (1.0 + 3.0 * wet)).min(1.0);
         (base + e * (rim - base)).clamp(0.0, 1.0)
     }

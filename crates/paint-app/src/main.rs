@@ -2116,9 +2116,6 @@ struct PaintApp {
     /// Сколько точек сценария уже проиграно, и был ли промежуточный снимок (`PAINT_VIRTUAL_PEN_MIDSHOT`).
     virtual_moves: u32,
     virtual_mid: bool,
-    /// Слой и номер штриха, для которого видеокарта считает предпросмотр влажного края
-    /// (результат — следующим кадром).
-    wet_job: Option<(Vec<usize>, u64)>,
     /// Одноразовая сверка шейдера влажного края с процессором (`PAINT_WET_CHECK`).
     wet_checked: bool,
     /// Сводка по нажиму от пера за сеанс: (источник, мин., макс., число замеров) — для проверок.
@@ -2542,7 +2539,6 @@ impl PaintApp {
             virtual_done: 0,
             virtual_moves: 0,
             virtual_mid: false,
-            wet_job: None,
             wet_checked: false,
             pen_stats: HashMap::new(),
             started: Instant::now(),
@@ -5396,7 +5392,7 @@ app.open_canvas_dialog(d == "resolution")
                     let mut b = paint_brush::sai2_tool::scatter_brush(&text).ok_or_else(|| tr("Не форма россыпи SAI 2").to_string())?;
                     let bmp = std::fs::read(path.with_extension("bmp")).map_err(|e| e.to_string())?;
                     let tex = paint_core::paper::PaperTexture::from_bmp(&bmp).ok_or_else(|| tr("Картинка формы не прочитана").to_string())?;
-                    let st = paint_core::Stamp { color: None, width: tex.width, height: tex.height, alpha: tex.gray };
+                    let st = paint_core::Stamp::new(tex.width, tex.height, tex.gray, None);
                     let saved = paint_core::paper::save_tip(&format!("SAI 2 {set}"), &paint_formats::brush_tip::shrink(st, paint_formats::brush_tip::MAX_SIDE)).map_err(|e| e.to_string())?;
                     b.grain.tip = Some(saved);
                     b.custom = Some(set.clone());
@@ -7617,9 +7613,15 @@ app.open_canvas_dialog(d == "resolution")
     /// пересчёт лучше показывать по ходу, чем стоять).
     fn update_hold(&mut self) {
         let Some(t) = self.hold else { return };
-        // тащат мышью (ползунок, перенос) — правки идут без перерыва, держать нельзя
+        // тащат мышью (ползунок, перенос) — правки идут без перерыва, держать нельзя.
+        // Но штрих кистью — тоже «перетаскивание»: во время него держим кадр, иначе на
+        // переднем крае большой кисти мелькает ещё не сведённая (пустая) плитка.
         let dragging = self.ctx.as_ref().is_some_and(|c| c.input(|i| i.pointer.is_decidedly_dragging()));
-        if !self.visible_pending() || dragging || t.elapsed() > Duration::from_secs(2) {
+        let painting = self.live.is_some();
+        // Кисть держит кадр только на время сведения видимых плиток: если не успеваем,
+        // лучше показать недосведённое, чем отставать от пера (раньше ждали до 2 с).
+        let cap = if painting { Duration::from_millis(80) } else { Duration::from_secs(2) };
+        if !self.visible_pending() || (dragging && !painting) || t.elapsed() > cap {
             self.hold = None;
             // показать новое в следующем кадре, даже если очередь уже пуста
             if let Some(c) = &self.ctx {
@@ -7717,7 +7719,11 @@ app.open_canvas_dialog(d == "resolution")
         // а не волной по плиткам; штрих правит понемногу и виден сразу
         // (пока что-то тащат мышью — перенос, трансформация — показывать по ходу)
         let dragging = self.ctx.as_ref().is_some_and(|c| c.input(|i| i.pointer.is_decidedly_dragging()));
-        if fresh.len() > 64 && !self.display.is_empty() && !dragging {
+        // Кисть держать кадр не должна: штрих обязан идти за пером каждый кадр, иначе
+        // кажется, что программа тормозит, даже когда счёт успевает (кадры копятся в
+        // «пачки» по 80 мс). Плитки штриха никогда не бывают прозрачными: маска и краска
+        // ложатся в слой сразу, а новая экранная плитка сводится целиком (см. `render_pending`).
+        if fresh.len() > 64 && !self.display.is_empty() && !dragging && self.live.is_none() {
             self.hold = Some(self.hold.unwrap_or_else(Instant::now));
         }
         for k in fresh {
@@ -7803,9 +7809,58 @@ app.open_canvas_dialog(d == "resolution")
                 self.gpu_race.note_cpu(t_batch.elapsed().as_secs_f64() / batch.len() as f64);
             }
             let level = self.disp_level;
+            // Новая экранная плитка: на уровне 1:1 её сводим сразу целиком из холста.
+            // Иначе её куски, которых ещё нет в очереди, показывались бы прозрачными —
+            // на холсте это белая дыра посреди штриха (видно на переднем крае кисти).
+            // На уменьшенных уровнях свод одной экранной плитки — это сотни плиток холста,
+            // там по-прежнему ждём готовности (короткий hold, см. `update_hold`).
+            let mut prefilled = 0usize;
+            if level == 0 {
+                let mut seen: Vec<(i32, i32)> = Vec::new();
+                let mut fresh: Vec<((i32, i32), Vec<Color32>, HashSet<Key>)> = Vec::new();
+                for (key, _) in rendered.iter() {
+                    let dk = self.disp_key(*key);
+                    if self.display.contains_key(&dk) || seen.contains(&dk) {
+                        continue;
+                    }
+                    seen.push(dk);
+                    let span = DT << level;
+                    let mut pixels = vec![Color32::TRANSPARENT; (DT * DT) as usize];
+                    let mut shown = HashSet::new();
+                    for sy in 0..SUB {
+                        for sx in 0..SUB {
+                            let k = ((dk.0 * span + sx * TILE) / TILE, (dk.1 * span + sy * TILE) / TILE);
+                            if k.0 < 0 || k.1 < 0 || k.0 * TILE >= w || k.1 * TILE >= h {
+                                continue;
+                            }
+                            let bytes = doc.render_tile_with(k, &dr);
+                            let (ox, oy) = (sx * TILE, sy * TILE);
+                            for y in 0..TILE {
+                                let dst = ((oy + y) * DT + ox) as usize;
+                                let src = (y * TILE) as usize * 4;
+                                for x in 0..TILE as usize {
+                                    let i = src + x * 4;
+                                    pixels[dst + x] = Color32::from_rgb(bytes[i], bytes[i + 1], bytes[i + 2]);
+                                }
+                            }
+                            shown.insert(k);
+                        }
+                    }
+                    fresh.push((dk, pixels, shown));
+                }
+                prefilled = fresh.len();
+                for (dk, pixels, shown) in fresh {
+                    self.display.insert(dk, DisplayTile { pixels, texture: None, dirty: (1 << (SUB * SUB)) - 1, options: None, shown });
+                }
+            }
             for (key, rgba) in rendered {
                 let dkey = self.disp_key(key);
                 self.disp_evicted.remove(&dkey);
+                // Уменьшенный уровень: новая плитка показывается только целиком (её куски
+                // сводятся по ходу) — до готовности держим прежний кадр, но недолго.
+                if level > 0 && !self.display.contains_key(&dkey) {
+                    self.hold = Some(self.hold.unwrap_or_else(Instant::now));
+                }
                 let tile = self.display.entry(dkey).or_insert_with(|| DisplayTile {
                     pixels: vec![Color32::TRANSPARENT; (DT * DT) as usize],
                     texture: None,
@@ -8376,7 +8431,9 @@ app.open_canvas_dialog(d == "resolution")
                 break;
             }
         }
-        self.rebuild_wet_preview(&live, &keys);
+        // Влажный край уже посчитан в самой пачке (`Stroke::paint_mixed`, ветвь Preview):
+        // одна и та же плитка не должна пересобираться второй раз отдельным проходом —
+        // от этого край отставал на кадр и ложился поверх уже подкрашенной плитки.
         self.invalidate(keys);
         self.live = Some(live);
         if !self.pending_points.is_empty() {
@@ -8386,68 +8443,6 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
-    /// «Влажный край» смешивающей кисти — предпросмотр на видеокарте: слой хранит краску без
-    /// фильтра, а показываются плитки, пересобранные композитным проходом C3.
-    fn rebuild_wet_preview(&mut self, live: &LiveStroke, keys: &[Key]) {
-        if keys.is_empty() || !live.stroke.is_mixing() || !live.stroke.wet_active() {
-            return;
-        }
-        let Some(wet) = live.stroke.params.wet else { return };
-        let r = wet.edge_distance();
-        let cov_map = live.stroke.wet_cov();
-        // кромка видит соседей на d пикселей: пересчитываем и соседние плитки, иначе на шве
-        // 64 px остаётся устаревшая полоска от прошлого кадра
-        let keys = paint_core::wetedge::with_neighbours(keys.to_vec(), cov_map);
-        let sel_all = self.doc.selection.mask.tiles.is_empty();
-        let mut jobs: Vec<gpu_wet::Job> = Vec::new();
-        for &key in &keys {
-            let Some(pigment) = self.doc.layer_tile(&live.path, key) else { continue };
-            if live.stroke.wet_cov_tile(key).is_none() {
-                continue;
-            }
-            jobs.push(gpu_wet::Job {
-                key,
-                pigment: pigment.clone(),
-                base: live.original(key).cloned(),
-                cov: gpu_wet::coverage_window(cov_map, key, r),
-                sel: if sel_all { None } else { self.doc.selection.tile(key) },
-            });
-        }
-        if jobs.is_empty() {
-            return;
-        }
-        let t0 = Instant::now();
-        let from_cpu = |jobs: &[gpu_wet::Job]| -> Vec<paint_core::tile::Tile<paint_core::pixel::Px>> {
-            jobs.iter()
-                .map(|j| paint_core::layer::wet_preview_tile(&j.pigment, j.base.as_ref(), j.key, cov_map, &wet, paint_core::wetedge::Phase::Preview, j.sel.as_ref()))
-                .collect()
-        };
-        // видеокарта считает без ожидания: результат заберётся следующим кадром
-        if let Some(g) = gpu_wet::current() {
-            match g.submit(&jobs, &wet) {
-                gpu_wet::Submit::Submitted => {
-                    self.wet_job = Some((live.path.clone(), live.id));
-                    if let Ok(path) = std::env::var("PAINT_WET_LOG") {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                            let _ = writeln!(f, "gpu submit n={} {:.2} ms", jobs.len(), t0.elapsed().as_secs_f64() * 1000.0);
-                        }
-                    }
-                    return;
-                }
-                gpu_wet::Submit::Busy => return,
-                gpu_wet::Submit::Failed => {}
-            }
-        }
-        let tiles = from_cpu(&jobs);
-        if let Ok(path) = std::env::var("PAINT_WET_LOG") {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(f, "cpu n={} {:.2} ms", jobs.len(), t0.elapsed().as_secs_f64() * 1000.0);
-            }
-        }
-        self.doc.extend_live_over(&live.path, jobs.into_iter().zip(tiles).map(|(j, t)| (j.key, t)));
-    }
 
     /// Сверка шейдера влажного края с процессорным проходом на неподвижных плитках:
     /// `PAINT_WET_CHECK=файл.txt` — отчёт (максимальная разница по каналам, 0…32768).
@@ -13194,7 +13189,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         let size = self.brushes[self.brush].params.size;
         let g = &self.brushes[self.brush].grain;
-        let tip = g.tip.as_deref().and_then(paint_core::paper::stamp_of).or_else(|| (g.tip_ratio < 0.999).then(|| std::sync::Arc::new(paint_core::Stamp { color: None, width: 1, height: 1, alpha: vec![255] })));
+        let tip = g.tip.as_deref().and_then(paint_core::paper::stamp_of).or_else(|| (g.tip_ratio < 0.999).then(|| std::sync::Arc::new(paint_core::Stamp::new(1, 1, vec![255], None))));
         let mut drawn = false;
         if self.win.brush_circle {
             match tip {
@@ -16717,18 +16712,6 @@ impl eframe::App for PaintApp {
                 gpu_wet::set_current(&device, &queue);
                 gpu_tip::set_current(&device, &queue);
                 paint_gpu_lineart::set_current(&device, &queue);
-            }
-        }
-        // готовый предпросмотр влажного края с видеокарты (считался в прошлом кадре)
-        if let Some(g) = gpu_wet::current() {
-            if let Some(tiles) = g.take() {
-                if let Some((path, id)) = self.wet_job.take() {
-                    if self.live.as_ref().is_some_and(|l| l.id == id) {
-                        let keys: Vec<Key> = tiles.iter().map(|(k, _)| *k).collect();
-                        self.doc.extend_live_over(&path, tiles);
-                        self.invalidate(keys);
-                    }
-                }
             }
         }
         if !self.wet_checked {

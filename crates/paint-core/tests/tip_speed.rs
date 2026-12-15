@@ -20,7 +20,7 @@ fn star(size: usize) -> Arc<Stamp> {
             alpha[y * size + x] = (a * spoke * 255.0 + 0.5) as u8;
         }
     }
-    Arc::new(Stamp { width: size, height: size, alpha, color: None })
+    Arc::new(Stamp::new(size, size, alpha, None))
 }
 
 fn grain(stamp: Arc<Stamp>) -> Grain {
