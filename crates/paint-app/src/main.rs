@@ -6710,16 +6710,22 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
-    /// Взять файл пресета (из окна выбора или перетащенный) в свою папку.
+    /// Взять файл пресета или ZIP-архив (из окна выбора или перетащенный) в свою папку.
     fn import_preset_file(&mut self, path: &std::path::Path) {
-        match self.presets.import(path) {
-            Ok(id) => {
-                let name = self.presets.get(&id).map(presets::Preset::title).unwrap_or_default();
-                self.presets_ui.sel = Some(id);
+        match self.presets.import_any(path) {
+            Ok(ids) if !ids.is_empty() => {
+                let last = ids.last().cloned();
+                self.presets_ui.sel = last.clone();
                 // импорт — тоже действие категории «Свои»: показываем его там
                 self.presets_ui.tab = 2;
-                self.status = trf("Пресет импортирован: {0}", &[&name]);
+                if ids.len() == 1 {
+                    let name = last.and_then(|id| self.presets.get(&id)).map(presets::Preset::title).unwrap_or_default();
+                    self.status = trf("Пресет импортирован: {0}", &[&name]);
+                } else {
+                    self.status = trf("Импортировано пресетов: {0}", &[&ids.len().to_string()]);
+                }
             }
+            Ok(_) => {}
             Err(e) => self.status = trf("Не удалось открыть {0}: {1}", &[&path.display(), &e]),
         }
     }
@@ -16803,7 +16809,10 @@ impl eframe::App for PaintApp {
         }
         let all: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         // файлы пресетов — в свою папку, отдельно от кистей и картинок
-        let (preset_files, all): (Vec<PathBuf>, Vec<PathBuf>) = all.into_iter().partition(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(presets::EXT)));
+        let (preset_files, all): (Vec<PathBuf>, Vec<PathBuf>) = all.into_iter().partition(|p| {
+            p.is_file()
+                && (p.extension().is_some_and(|e| e.eq_ignore_ascii_case(presets::EXT)) || presets::Store::is_preset_archive(p))
+        });
         for p in preset_files {
             self.import_preset_file(&p);
         }

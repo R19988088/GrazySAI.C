@@ -1616,6 +1616,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paisagem)
 Пресет обновлён: {0} = Predefinição atualizada: {0}
 Пресет переименован = Predefinição renomeada
 Пресет импортирован: {0} = Predefinição importada: {0}
+Импортировано пресетов: {0} = Predefinições importadas: {0}
 Новый пресет = Nova predefinição
 Обновить пресет = Atualizar predefinição
 Импорт пресета… = Importar predefinição…

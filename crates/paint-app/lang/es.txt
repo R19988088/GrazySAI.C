@@ -1616,6 +1616,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (horizontal)
 Пресет обновлён: {0} = Ajuste actualizado: {0}
 Пресет переименован = Ajuste renombrado
 Пресет импортирован: {0} = Ajuste importado: {0}
+Импортировано пресетов: {0} = Ajustes importados: {0}
 Новый пресет = Nuevo ajuste
 Обновить пресет = Actualizar ajuste
 Импорт пресета… = Importar ajuste…

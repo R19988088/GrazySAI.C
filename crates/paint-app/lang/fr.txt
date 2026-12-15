@@ -1616,6 +1616,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paysage)
 Пресет обновлён: {0} = Préréglage mis à jour : {0}
 Пресет переименован = Préréglage renommé
 Пресет импортирован: {0} = Préréglage importé : {0}
+Импортировано пресетов: {0} = Préréglages importés : {0}
 Новый пресет = Nouveau préréglage
 Обновить пресет = Mettre à jour le préréglage
 Импорт пресета… = Importer un préréglage…

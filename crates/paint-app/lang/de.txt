@@ -1616,6 +1616,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (Querformat)
 Пресет обновлён: {0} = Preset aktualisiert: {0}
 Пресет переименован = Preset umbenannt
 Пресет импортирован: {0} = Preset importiert: {0}
+Импортировано пресетов: {0} = Presets importiert: {0}
 Новый пресет = Neues Preset
 Обновить пресет = Preset aktualisieren
 Импорт пресета… = Preset importieren…

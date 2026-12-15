@@ -114,13 +114,20 @@ impl Store {
 
     /// Новый пресет из настроек кисти; возвращает его id.
     pub fn create(&mut self, name: &str, b: &Brush) -> Result<String, String> {
+        let id = self.save_new(name, b)?;
+        self.reload();
+        Ok(id)
+    }
+
+    /// Записать новый файл без перечитывания папки (для пакетного импорта архива).
+    fn save_new(&mut self, name: &str, b: &Brush) -> Result<String, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let id = self.fresh_id();
         let path = self.dir.join(format!("{id}.{EXT}"));
         let mut brush = b.clone();
         brush.custom = Some(name.to_string());
         save_at(&path, name, &brush)?;
-        self.reload();
+        self.items.push(Preset { id: id.clone(), name: name.to_string(), brush, builtin: false, file: Some(path) });
         Ok(id)
     }
 
@@ -158,6 +165,60 @@ impl Store {
         std::fs::copy(path, &dest).map_err(|e| e.to_string())?;
         self.reload();
         Ok(id)
+    }
+
+    /// Импорт одного пресета или ZIP-архива, собранного `export_all`.
+    /// Возвращает id добавленных пресетов (у одиночного файла — один).
+    pub fn import_any(&mut self, path: &Path) -> Result<Vec<String>, String> {
+        if let Ok(files) = paint_formats::pack::read(path) {
+            // Общий список архива: `presets.json` (массив всех настроек).
+            let all = files.iter().find(|(n, _)| n.eq_ignore_ascii_case("presets.json")).map(|(_, raw)| raw.clone());
+            if let Some(raw) = all {
+                let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                let list = v.as_array().ok_or("bad preset")?;
+                let mut ids = Vec::new();
+                for item in list {
+                    if let Some((name, brush)) = from_json(item) {
+                        ids.push(self.save_new(&name, &brush)?);
+                    }
+                }
+                if ids.is_empty() {
+                    return Err("bad preset".to_string());
+                }
+                self.reload();
+                return Ok(ids);
+            }
+            // Архив без общего списка: берём отдельные `<NN>.json` рядом с картинками.
+            let mut ids = Vec::new();
+            for (n, raw) in &files {
+                let lower = n.to_ascii_lowercase();
+                if !lower.ends_with(".json") || lower == FILE_JSON || lower == "presets.json" {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) {
+                    if let Some((name, brush)) = from_json(&v) {
+                        ids.push(self.save_new(&name, &brush)?);
+                    }
+                }
+            }
+            if !ids.is_empty() {
+                self.reload();
+                return Ok(ids);
+            }
+        }
+        // Обычный одиночный `.gspreset` — копией файла.
+        let id = self.import(path)?;
+        Ok(vec![id])
+    }
+
+    /// Это ZIP-архив всех пресетов (для перетаскивания в окно)?
+    pub fn is_preset_archive(path: &Path) -> bool {
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+            return false;
+        }
+        paint_formats::pack::read(path)
+            .ok()
+            .is_some_and(|f| f.iter().any(|(n, _)| n.eq_ignore_ascii_case("presets.json")))
     }
 
     /// Сохранить пресет отдельным файлом для пересылки (встроенный тоже можно).
@@ -438,6 +499,32 @@ mod tests {
         let back = Store::at(dir.clone());
         assert!(back.get(&id2).unwrap().brush.params.mix.is_none());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn import_export_archive_round_trip() {
+        let dir = temp("zip-round");
+        let mut store = Store::at(dir.clone());
+        let mut b = ToolKind::Brush.new_brush();
+        b.params.size = 21.0;
+        store.create("Первый", &b).unwrap();
+        b.params.size = 64.0;
+        store.create("Второй", &b).unwrap();
+        let zip = dir.join("all.zip");
+        store.export_all(&zip).unwrap();
+        assert!(Store::is_preset_archive(&zip));
+
+        let mut other = Store::at(temp("zip-import"));
+        let ids = other.import_any(&zip).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(other.items.len(), 2);
+        let mut sizes: Vec<f32> = other.items.iter().map(|p| p.brush.params.size).collect();
+        sizes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(sizes, vec![21.0, 64.0]);
+        let names: Vec<&str> = other.items.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"Первый") && names.contains(&"Второй"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other.dir);
     }
 
     #[test]

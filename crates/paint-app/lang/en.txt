@@ -1618,6 +1618,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (landscape)
 Пресет обновлён: {0} = Preset updated: {0}
 Пресет переименован = Preset renamed
 Пресет импортирован: {0} = Preset imported: {0}
+Импортировано пресетов: {0} = Imported presets: {0}
 Новый пресет = New preset
 Обновить пресет = Update preset
 Импорт пресета… = Import preset…
