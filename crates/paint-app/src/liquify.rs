@@ -5,18 +5,17 @@ use crate::gpu_liquify;
 use crate::i18n::{tr, tr_any, trf};
 use eframe::egui::{self, Vec2};
 use crate::{PaintApp, Tool};
-use paint_core::tile::ColorMap;
 use paint_core::Layer;
 use paint_brush::ToolKind;
 
 /// Обычные растровые слои под «пластику»: текущий, группа или все видимые.
-fn collect_all(layers: &[Layer], prefix: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, ColorMap)>) {
+fn collect_all(layers: &[Layer], prefix: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
     for (i, layer) in layers.iter().enumerate() {
         prefix.push(i);
         match &layer.children {
             Some(children) => collect_all(children, prefix, out),
             None if layer.visible && layer.paintable() && layer.adjust.is_none() => {
-                out.push((prefix.clone(), layer.pixels.clone()));
+                out.push(prefix.clone());
             }
             _ => {}
         }
@@ -24,11 +23,11 @@ fn collect_all(layers: &[Layer], prefix: &mut Vec<usize>, out: &mut Vec<(Vec<usi
     }
 }
 
-fn collect_group(layers: &[Layer], prefix: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, ColorMap)>) {
+fn collect_group(layers: &[Layer], prefix: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
     collect_all(layers, prefix, out);
 }
 
-fn targets(doc: &paint_core::Document, selected: &[usize], target: u8) -> Result<Vec<(Vec<usize>, ColorMap)>, String> {
+fn targets(doc: &paint_core::Document, selected: &[usize], target: u8) -> Result<Vec<Vec<usize>>, String> {
     let mut out = Vec::new();
     match target {
         1 => {
@@ -58,7 +57,7 @@ fn targets(doc: &paint_core::Document, selected: &[usize], target: u8) -> Result
             if !layer.paintable() || layer.adjust.is_some() || layer.children.is_some() {
                 return Err("Пластика работает с обычным слоем без запрета рисования".into());
             }
-            out.push((selected.to_vec(), layer.pixels.clone()));
+            out.push(selected.to_vec());
         }
     }
     if out.is_empty() {
