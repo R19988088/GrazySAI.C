@@ -78,6 +78,11 @@ pub fn pooled_at(a: u16) -> f32 {
     pooled_table()[a as usize]
 }
 
+/// Вся таблица `pooled_at` (0..=32768) — для шейдера влажного края на видеокарте.
+pub fn pooled_values() -> &'static [f32] {
+    pooled_table()
+}
+
 impl WetEdge {
     pub fn active(&self) -> bool {
         self.strength > 0.0001

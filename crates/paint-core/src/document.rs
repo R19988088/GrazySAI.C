@@ -557,11 +557,13 @@ impl Document {
             // Смешивающая кисть рисует прямо в слой: краска зависит от того, что уже на холсте.
             let sel = std::mem::take(&mut self.selection);
             let bg = self.background;
+            let (dw, dh) = (self.width as i32, self.height as i32);
             let Some(layer) = self.layer_mut(&live.path) else {
                 self.selection = sel;
                 return Vec::new();
             };
             let preserve = layer.preserve_opacity;
+            live.stroke.set_bounds(dw, dh);
             let keys = live.stroke.paint_mixed(&mut layer.pixels, live.rgb, preserve, &sel, &mut live.originals, finish, bg);
             self.selection = sel;
             live.stroke.take_touched();
@@ -574,6 +576,19 @@ impl Document {
         // должна пройти по всем плиткам, даже если новых точек не было (иначе штрих
         // останется в предпросмотре и не потемнеет у края).
         let wet_on = live.stroke.params.wet.is_some_and(|w| w.active()) && !live.stroke.params.erase && live.stroke.params.effect.is_none();
+        if wet_on && self.selection.mask.tiles.is_empty() {
+            live.stroke.set_bounds(self.width as i32, self.height as i32);
+            if let Some(layer) = self.layer_mut(&live.path) {
+                let preserve = layer.preserve_opacity;
+                if let Some(keys) = live.stroke.paint_wet_vram(&mut layer.pixels, live.rgb, preserve, &mut live.originals, finish) {
+                    if dbg {
+                        eprintln!("live_paint wet-vram total {:.2} ms (keys {})", t_all.elapsed().as_secs_f64() * 1000.0, keys.len());
+                    }
+                    return keys;
+                }
+            }
+        }
+        live.stroke.materialize_cpu_wet();
         let touched: Vec<Key> = if finish && wet_on {
             let mut all: HashSet<Key> = live.stroke.mask.tiles.keys().copied().collect();
             all.extend(live.stroke.take_touched());

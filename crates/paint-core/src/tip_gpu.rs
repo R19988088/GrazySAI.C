@@ -61,12 +61,106 @@ pub struct LayJob {
     pub hit: bool,
 }
 
+/// Задание плитке в видеопамятном проходе смешивающей кисти.
+pub struct VramJob {
+    pub key: Key,
+    /// Номера отпечатков пачки, задевающих плитку, в порядке наложения.
+    pub dabs: Vec<usize>,
+    /// Был ли хоть один пиксель с вкладом (заполняет ускоритель).
+    pub hit: bool,
+}
+
+/// Параметры влажного края, приведённые к рабочей шкале шейдера.
+#[derive(Clone, Copy, Debug)]
+pub struct VramWet {
+    /// `WetEdge::edge_distance()` — расстояние до соседей в пикселях.
+    pub edge_d: i32,
+    pub wet01: f32,
+    pub darken: f32,
+    pub saturation: f32,
+}
+
+/// Задание накопления покрытия в плитке видеопамяти: `dabs` — индексы в общем списке `TipDab`.
+pub struct VramCovJob {
+    pub key: Key,
+    pub dabs: Vec<usize>,
+}
+
+/// Параметры смесителя, сведённые на процессоре для одного шага на видеокарте.
+#[derive(Clone, Copy, Debug)]
+pub struct VramMix {
+    pub blend: f32,
+    pub dilution: f32,
+    pub keep: f32,
+    pub brush: [f32; 4],
+}
+
 /// Ускоритель отпечатков-картинок. Реализация — `paint-app::gpu_tip` (wgpu).
 pub trait TipGpu: Send + Sync {
     /// Наложить отпечатки в покрытие. `false` — не смог, нужен путь на CPU.
     fn mask(&self, dabs: &[TipDab], jobs: &mut [MaskJob]) -> bool;
     /// Наложить отпечатки смешивающей кисти в пиксели слоя.
     fn lay(&self, dabs: &[TipDab], jobs: &mut [LayJob], paint: [f64; 4], preserve: bool, sel: &Selection) -> bool;
+
+    // ---- Видеопамять на время штриха (по умолчанию не поддерживается) ----
+    // Пока `vram_begin`..`vram_end`, ускоритель держит три сляба плиток одного слоя:
+    // чистую краску (`paint`), основу под мазком (`base`) и показываемое состояние
+    // с влажным краем (`view`), плюс карту покрытия штриха (`cov`).
+
+    /// Начать работу с видеопамятью на `cap` плиток.
+    fn vram_begin(&self, _cap: u32) -> bool {
+        false
+    }
+    /// Залить новые плитки: чистая краска и основа (слой до штриха). `None` — пустая плитка.
+    fn vram_put(&self, _keys: &[Key], _paint: &[Option<&Tile<Px>>], _base: &[Option<&Tile<Px>>]) -> bool {
+        false
+    }
+    /// Залить плитки карты покрытия штриха (`wet_cov`).
+    fn vram_put_cov(&self, _keys: &[Key], _cov: &[&Tile<u16>]) -> bool {
+        false
+    }
+    /// Накопить отпечатки в карту покрытия в видеопамяти без возврата на процессор.
+    /// `mode = 0` — карта `wet_cov` (формула C3 V1), `mode = 1` — карта штриха (`mask`).
+    fn vram_cov_add(&self, _dabs: &[TipDab], _jobs: &[VramCovJob], _mode: u32) -> bool {
+        false
+    }
+    /// Ключи уже накопленного покрытия, соседние (3×3) с данными.
+    fn vram_cov_neighbours(&self, _keys: &[Key]) -> Vec<Key> {
+        Vec::new()
+    }
+    /// Все ключи накопленного в видеопамяти покрытия.
+    fn vram_cov_keys(&self) -> Vec<Key> {
+        Vec::new()
+    }
+
+        /// Суммы пикселей под пачкой: на плитку 4 суммы u16-значений (u32, без переполнения)
+    /// и число точек. `view[i]` — читать показываемое состояние вместо чистой краски.
+    fn vram_sample(&self, _dabs: &[TipDab], _jobs: &[VramJob], _view: &[bool], _sums: &mut Vec<[u32; 4]>, _counts: &mut Vec<u32>) -> bool {
+        false
+    }
+    /// Наложить краску пачки в сляб чистой краски. `hit` у заданий заполняется.
+    fn vram_lay(&self, _dabs: &[TipDab], _jobs: &mut [VramJob], _paint: [f64; 4], _preserve: bool) -> bool {
+        false
+    }
+    /// Пересчитать показываемое состояние с влажным краем в сляб `view`. `hit` заполняется.
+    fn vram_preview(&self, _jobs: &mut [VramJob], _wet: VramWet) -> bool {
+        false
+    }
+    /// Выгрузить плитки на процессор: из `view` (где `view[i]`) или из чистой краски.
+    fn vram_flush(&self, _keys: &[Key], _view: &[bool], _target: &mut std::collections::HashMap<Key, Tile<Px>>) -> bool {
+        false
+    }
+    /// Несмешивающая кисть с влажным краем: покрытие уже в слое `cov`, основа — в `base`.
+    fn vram_wet_plain(&self, _keys: &[Key], _preserve: bool, _rgb: [u8; 3], _wet: VramWet) -> bool { false }
+    /// Забыть видеопамять штриха.
+    fn vram_end(&self) {}
+    /// Один шаг цепочки на видеокарте без ожидания: выборка цвета → смеситель → наложение →
+    /// (при влажном крае) предпросмотр. Возвращает `false`, если не смог.
+    fn vram_step(&self, _dabs: &[TipDab], _sample_jobs: &[VramJob], _jobs: &[VramJob], _pkeys: &[Key], _sample_view: &[bool], _mix: VramMix, _wet: Option<VramWet>, _preserve: bool) -> bool { false }
+    /// Дождаться всех шагов `vram_step` и получить отметки попаданий по пачкам.
+    fn vram_poll_hits(&self, _lay: &mut Vec<Vec<bool>>, _prev: &mut Vec<Vec<bool>>) -> bool { false }
+    /// Краска последней пачки, посчитанная на видеокарте (`None` — ещё не было).
+    fn vram_last_paint(&self) -> Option<[f64; 4]> { None }
 }
 
 static ACCEL: Mutex<Option<Arc<dyn TipGpu>>> = Mutex::new(None);

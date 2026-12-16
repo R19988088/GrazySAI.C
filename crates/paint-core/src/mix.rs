@@ -219,6 +219,7 @@ impl Sample {
 }
 
 /// Состояние краски на кисти в течение штриха.
+#[derive(Clone)]
 pub struct Mixer {
     blend: f64,
     dilution: f64,
@@ -253,6 +254,37 @@ impl Mixer {
     pub fn next_batch(&mut self, softness: f32) -> usize {
         self.batch = batch_dabs(softness).min(self.batch + 2).max(1);
         self.batch
+    }
+
+    /// Коэффициенты смесителя для пачки (`blend`, `dilution`, `keep`) — та же подготовка,
+    /// что делает `paint` до расчёта краски; нужна шагу смесителя на видеокарте.
+    pub fn gpu_stage(&self, n: usize, pressure: f32) -> [f32; 3] {
+        let (mut blend, mut dilution) = (self.blend, self.dilution);
+        if self.params.blend_by_pressure {
+            let t = self.params.blur_pressure.clamp(0.0, 1.0) as f64;
+            let p = pressure.clamp(0.0, 1.0) as f64;
+            let mut f = if t < 1.0 && p >= t { (p - t) / (1.0 - t) } else { 0.0 };
+            if p > 1e-6 {
+                f *= crate::brush::pressure_curve(pressure, self.params.pressure_blending) as f64 / p;
+            }
+            if self.persistence < 0.05 {
+                f *= self.persistence * 20.0;
+            }
+            blend *= f;
+            if !self.no_dilution {
+                dilution *= f;
+            }
+        }
+        let boost = |w: f64| w + (1.0 - w) * w * (n as f64 / 20.0) * 0.8;
+        [boost(blend) as f32, boost(dilution) as f32, boost(self.persistence) as f32]
+    }
+
+    pub fn brush_rgba(&self) -> [f32; 4] {
+        [self.brush[0] as f32, self.brush[1] as f32, self.brush[2] as f32, 1.0]
+    }
+
+    pub fn set_last(&mut self, last: Option<[f64; 4]>) {
+        self.last = last;
     }
 
     /// Краска для пачки из `n` отпечатков при нажиме `pressure`: предумноженная, 0..=1.

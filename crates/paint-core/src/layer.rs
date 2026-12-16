@@ -416,7 +416,7 @@ pub fn wet_preview_into(
         let b = base.map_or([0.0; 4], |t| t.0[i].map(|c| c as f32 / k));
         let edge = pad_edge(&pad, side, r, lx, ly, a, wet, k);
         let out_a = wet.alpha_q(a_q, edge);
-        if (out_a - a).abs() < 0.002 && edge < 0.002 {
+        if (out_a - a).abs() < 0.002 && edge < 0.002 && (alpha - a).abs() < 0.002 {
             continue;
         }
         // C3 `weFilterColor` берёт цвет **слоя под мазком**, а не фона холста: на прозрачном

@@ -23,6 +23,7 @@ pub mod history_pack;
 pub mod paper;
 mod par;
 pub mod pixel;
+pub mod prof;
 pub mod puppet;
 pub mod resample;
 pub mod scatter;

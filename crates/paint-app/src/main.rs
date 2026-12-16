@@ -7734,6 +7734,8 @@ app.open_canvas_dialog(d == "resolution")
     /// Пересчитывает часть ожидающих плиток, не дольше `budget`.
     fn render_pending(&mut self, budget: Duration) {
         let started = Instant::now();
+        let dbg_perf = paint_core::debug_timing();
+        let (mut dbg_batches, mut dbg_tiles) = (0usize, 0usize);
         let (w, h) = (self.doc.width as i32, self.doc.height as i32);
         let threads = paint_core::threads();
         loop {
@@ -7758,11 +7760,16 @@ app.open_canvas_dialog(d == "resolution")
                 batch.push(key);
             }
             if batch.is_empty() {
+                if dbg_perf {
+                    eprintln!("render_pending: batches={} tiles={} {:.2} ms", dbg_batches, dbg_tiles, started.elapsed().as_secs_f64() * 1000.0);
+                }
                 if let Some(t) = self.timing.take() {
                     eprintln!("timing: холст {}×{} показан целиком за {:.2} с", w, h, t.elapsed().as_secs_f32());
                 }
                 break;
             }
+            dbg_batches += 1;
+            dbg_tiles += batch.len();
             let doc = &self.doc;
             let dr = doc.display_render();
             let chunk = batch.len().div_ceil(threads);
@@ -8236,6 +8243,7 @@ app.open_canvas_dialog(d == "resolution")
         };
         self.last_point = Some(p);
         let rgb = self.stroke_color(&mut stroke);
+        stroke.set_bounds(self.doc.width as i32, self.doc.height as i32);
         if self.line_from.is_some() {
             self.live = Some(LiveStroke::new(self.selected.clone(), stroke, rgb));
             self.straight_to(p);
@@ -8272,6 +8280,7 @@ app.open_canvas_dialog(d == "resolution")
         let tool_index = if eraser { self.eraser_index() } else { self.brush };
         self.attach_dynamics(&mut stroke, tool_index);
         let rgb = self.stroke_color(&mut stroke);
+        stroke.set_bounds(self.doc.width as i32, self.doc.height as i32);
         let mut live = LiveStroke::new(self.selected.clone(), stroke, rgb);
         live.stroke.add_point(a);
         if (p.x - a.x).hypot(p.y - a.y) > 0.01 {
@@ -15581,7 +15590,9 @@ impl PaintApp {
                 }
                 let mut stroke = Stroke::new(params);
                 let rgb = self.stroke_color(&mut stroke);
-                self.scratch.live = Some(LiveStroke::new(vec![0], stroke, rgb));
+                let mut live = LiveStroke::new(vec![0], stroke, rgb);
+                live.stroke.set_bounds(self.scratch.doc.width as i32, self.scratch.doc.height as i32);
+                self.scratch.live = Some(live);
             }
             if self.scratch.live.is_some() {
                 // все движения пера за кадр, а не одно последнее — иначе мазок становится ломаной
@@ -16686,6 +16697,14 @@ impl eframe::App for PaintApp {
                 if let Ok(out) = std::env::var("PAINT_VIRTUAL_PEN_OUT") {
                     let r = paint_core::io::save_png(std::path::Path::new(&out), self.doc.width, self.doc.height, &self.doc.flatten());
                     eprintln!("virtual pen: {} -> {out}", if r.is_ok() { "saved" } else { "save failed" });
+                    if paint_core::prof::on() {
+                        let ms = paint_core::prof::ms();
+                        let calls = paint_core::prof::calls().max(1) as f64;
+                        eprintln!("prof: calls={} total={:.1} ms ({:.2}/call)", paint_core::prof::calls(), ms[0], ms[0] / calls);
+                        for i in 1..paint_core::prof::N {
+                            eprintln!("prof: {} {:.1} ms ({:.2}/call)", paint_core::prof::NAMES[i], ms[i], ms[i] / calls);
+                        }
+                    }
                     self.exit_ok = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
