@@ -7,6 +7,7 @@
 //! картинки на CPU.
 
 use eframe::wgpu;
+use paint_core::pixel::Px;
 use paint_core::selection::Selection;
 use paint_core::tile::{Key, Tile, TILE_LEN};
 use paint_core::tip_gpu::{LayJob, MaskJob, TipDab, TipGpu};
@@ -101,7 +102,7 @@ struct Dab {
     c: vec4<u32>, // x0, y0, x1, y1
     d: vec4<u32>, // layer, width, height, cap
 };
-struct Job { j: vec4<u32> };
+struct Job { j: vec4<u32>, k: vec4<u32> }; // j: tx, ty, первый отпечаток, сколько; k.x: слот в буфере пикселей
 struct Params { paint: vec4<f32>, flags: vec4<u32> };
 
 @group(0) @binding(0) var<storage, read> dabs: array<Dab>;
@@ -154,7 +155,7 @@ fn lay_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
     let gx = tx * 64 + lx;
     let gy = ty * 64 + ly;
     let p = u32(ly * 64 + lx);
-    let idx = wg.x * 4096u + p;
+    let idx = job.k.x * 4096u + p;
     let all = par.flags.y != 0u;
     var s = 32768u;
     if (!all) { s = sel[wg.x * 4096u + p]; }
@@ -204,6 +205,17 @@ struct StampCache {
     view: Arc<wgpu::TextureView>,
 }
 
+/// Плитки, живущие в видеопамяти во время штриха: один большой буфер-«сляб», место
+/// каждой плитки в нём (`slots`) и список изменённых с последней выгрузки (`dirty`).
+struct Resident {
+    slab: wgpu::Buffer,
+    cap: u32,
+    slots: HashMap<Key, u32>,
+    next: u32,
+    dirty: Vec<Key>,
+    dirty_set: std::collections::HashSet<Key>,
+}
+
 #[derive(Clone)]
 pub struct Gpu {
     device: Arc<wgpu::Device>,
@@ -216,6 +228,8 @@ pub struct Gpu {
     // текстуру и не заливаем её заново. Держим сам Stamp, чтобы указатель не
     // мог быть переиспользован другим отпечатком.
     stamp_cache: Arc<Mutex<Option<StampCache>>>,
+    // Плитки на видеопамяти: пока `Some`, смешивающий проход читает и пишет только сляб.
+    resident: Arc<Mutex<Option<Resident>>>,
 }
 
 static CURRENT: Mutex<Option<Gpu>> = Mutex::new(None);
@@ -264,6 +278,7 @@ pub fn set_current(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) {
             lay_pipeline: Arc::default(),
             draws: Arc::new(AtomicU32::new(0)),
             stamp_cache: Arc::new(Mutex::new(None)),
+            resident: Arc::new(Mutex::new(None)),
         };
         paint_core::tip_gpu::set(Some(Arc::new(gpu.clone())));
         *cur = Some(gpu);
@@ -505,6 +520,21 @@ impl Gpu {
         out
     }
 
+    /// Задание смешивающего прохода: к `tx, ty, первый отпечаток, сколько` добавлен слот
+    /// `k.x` — место плитки в буфере пикселей (у обычного пути это номер задания).
+    fn lay_job_bytes(jobs: &[(Key, Vec<usize>)], slots: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(jobs.len() * 32);
+        for (((tx, ty), list), slot) in jobs.iter().zip(slots) {
+            for v in [*tx as u32, *ty as u32, list[0] as u32, list.len() as u32] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [*slot, 0u32, 0u32, 0u32] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        out
+    }
+
     fn limits_ok(&self, bytes: &[u64]) -> bool {
         let max = self.device.limits().max_storage_buffer_binding_size as u64;
         bytes.iter().all(|b| *b <= max)
@@ -674,8 +704,10 @@ impl Gpu {
         let t1 = std::time::Instant::now();
         let dab_data = Self::dab_bytes(dabs, &layers);
         let job_list: Vec<(Key, Vec<usize>)> = jobs.iter().map(|j| (j.key, j.dabs.clone())).collect();
-        let job_data = Self::job_bytes(&job_list);
         let n = jobs.len();
+        // Обычный путь: каждая плитка пачки лежит в своём слоте `0..n` подряд.
+        let slots: Vec<u32> = (0..n as u32).collect();
+        let job_data = Self::lay_job_bytes(&job_list, &slots);
         let px_bytes = (n * TILE_LEN * 8) as u64;
         let need_cov = jobs.iter().any(|j| j.cov.is_some());
         let cov_bytes = if need_cov { (n * TILE_LEN * 4) as u64 } else { 4 };
@@ -837,6 +869,329 @@ impl Gpu {
         }
         true
     }
+
+    // ---- Плитки на видеопамяти (слой A): плитка лежит в слябе между вызовами ----
+    // Заливка идёт один раз (`resident_upload`), отпечатки только считаются
+    // (`resident_lay`, без выгрузки), а на процессор плитки возвращаются одной
+    // пачкой (`resident_flush`). Формулы те же, что у `lay_tiles`.
+
+    const RESIDENT_TILE_BYTES: u64 = (TILE_LEN * 8) as u64;
+
+    /// Создать сляб на `cap` плиток. `false` — видеокарта не даёт такой буфер.
+    pub fn resident_begin(&self, cap: u32) -> bool {
+        let size = cap as u64 * Self::RESIDENT_TILE_BYTES;
+        if cap == 0 || !self.limits_ok(&[size]) {
+            return false;
+        }
+        let slab = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_tip_resident"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(Resident {
+            slab,
+            cap,
+            slots: HashMap::new(),
+            next: 0,
+            dirty: Vec::new(),
+            dirty_set: Default::default(),
+        });
+        true
+    }
+
+    fn tile_bytes(t: &Tile<Px>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(TILE_LEN * 8);
+        for p in t.0.iter() {
+            for c in p {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Загрузить плитки в сляб (только те, которых там ещё нет). `false` — мест нет.
+    pub fn resident_upload(&self, tiles: &[(Key, &Tile<Px>)]) -> bool {
+        let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = guard.as_mut() else { return false };
+        let need = tiles.iter().filter(|(k, _)| !r.slots.contains_key(k)).count() as u32;
+        if r.next + need > r.cap {
+            return false;
+        }
+        for (k, t) in tiles {
+            let slot = match r.slots.get(k) {
+                Some(s) => *s,
+                None => {
+                    let s = r.next;
+                    r.next += 1;
+                    r.slots.insert(*k, s);
+                    s
+                }
+            };
+            let bytes = Self::tile_bytes(t);
+            self.queue
+                .write_buffer(&r.slab, slot as u64 * Self::RESIDENT_TILE_BYTES, &bytes);
+        }
+        true
+    }
+
+    /// Наложить отпечатки в плитки сляба, ничего не выгружая. `jobs` — (ключ плитки, номера
+    /// отпечатков); все ключи обязаны быть загружены. Плитки помечаются изменёнными.
+    pub fn resident_lay(
+        &self,
+        dabs: &[TipDab],
+        jobs: &[(Key, Vec<usize>)],
+        paint: [f64; 4],
+        preserve: bool,
+        sel: &Selection,
+    ) -> bool {
+        if jobs.is_empty() || dabs.is_empty() {
+            return true;
+        }
+        let debug = std::env::var_os("PAINT_TIP_DEBUG").is_some();
+        let t0 = std::time::Instant::now();
+        let (_texture, view, layers) = match self.upload_stamps(dabs) {
+            Some(v) => v,
+            None => return false,
+        };
+        let t1 = std::time::Instant::now();
+        let dab_data = Self::dab_bytes(dabs, &layers);
+        let n = jobs.len();
+        let job_data = {
+            let guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(r) = guard.as_ref() else { return false };
+            let mut slots = Vec::with_capacity(n);
+            for (k, _) in jobs {
+                match r.slots.get(k) {
+                    Some(s) => slots.push(*s),
+                    None => return false,
+                }
+            }
+            Self::lay_job_bytes(jobs, &slots)
+        };
+        let hit_bytes = (n * 4) as u64;
+        let sel_all = sel.mask.tiles.is_empty();
+        let sel_n = if sel_all { 1 } else { n * TILE_LEN };
+        if !self.limits_ok(&[
+            dab_data.len() as u64,
+            job_data.len() as u64,
+            hit_bytes,
+            (sel_n * 4) as u64,
+        ]) {
+            return false;
+        }
+        use wgpu::util::DeviceExt;
+        let dab_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gpu_tip_resident_dabs"),
+            contents: &dab_data,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let job_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gpu_tip_resident_jobs"),
+            contents: &job_data,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let cov_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gpu_tip_resident_cov"),
+            contents: &[0u8; 4],
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let hit_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_tip_resident_hits"),
+            size: hit_bytes.max(4),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let mut sel_data = vec![0u32; sel_n];
+        if !sel_all {
+            for (j, (k, _)) in jobs.iter().enumerate() {
+                if let Some(t) = sel.mask.tiles.get(k) {
+                    for i in 0..TILE_LEN {
+                        sel_data[j * TILE_LEN + i] = u32::from(t.0[i]);
+                    }
+                }
+            }
+        }
+        let sel_bytes: Vec<u8> = sel_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sel_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gpu_tip_resident_sel"),
+            contents: &sel_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let mut par = Vec::<u8>::with_capacity(32);
+        for v in paint.map(|v| v as f32) {
+            par.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [u32::from(preserve as u8), u32::from(sel_all as u8), 0, 0] {
+            par.extend_from_slice(&v.to_le_bytes());
+        }
+        let par_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gpu_tip_resident_par"),
+            contents: &par,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = guard.as_mut() else { return false };
+        let pipeline = self.lay_pipeline();
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_tip_resident_lay"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: dab_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: job_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: r.slab.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: cov_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: hit_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 6, resource: par_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: sel_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(n as u32, 8, 8);
+        }
+        let t2 = std::time::Instant::now();
+        self.queue.submit(Some(enc.finish()));
+        for (k, _) in jobs {
+            if r.dirty_set.insert(*k) {
+                r.dirty.push(*k);
+            }
+        }
+        if debug {
+            eprintln!(
+                "gpu_tip resident lay: dabs={} jobs={} upload+bufs={:.2} ms, submit={:.2} ms",
+                dabs.len(),
+                n,
+                (t1 - t0).as_secs_f64() * 1000.0,
+                t2.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        true
+    }
+
+    /// Выгрузить указанные плитки из сляба прямо в готовые плитки слоя (`targets`) — одна
+    /// отгрузка на кадр (или на конец штриха). Свои плитки не выделяются заново: иначе на
+    /// 1500 плиток уходит ~20 мс только на страницы новой памяти.
+    pub fn resident_flush_into(&self, keys: &[Key], targets: &mut HashMap<Key, Tile<Px>>) -> bool {
+        let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = guard.as_mut() else { return false };
+        let picked: Vec<(Key, u32)> = keys
+            .iter()
+            .filter_map(|k| r.slots.get(k).map(|s| (*k, *s)))
+            .collect();
+        if picked.is_empty() {
+            return true;
+        }
+        // Соседние по слоту плитки копируем одним куском: 1500 копий по 32 КБ
+        // заменяются одной большой (или несколькими) — меньше команд в очереди.
+        let mut order: Vec<(u32, Key)> = picked.iter().map(|(k, s)| (*s, *k)).collect();
+        order.sort_unstable();
+        let total = order.len() as u64 * Self::RESIDENT_TILE_BYTES;
+        let read = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_tip_resident_read"),
+            size: total,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut j = 0usize;
+        while j < order.len() {
+            let mut len = 1usize;
+            while j + len < order.len() && order[j + len].0 == order[j].0 + len as u32 {
+                len += 1;
+            }
+            enc.copy_buffer_to_buffer(
+                &r.slab,
+                order[j].0 as u64 * Self::RESIDENT_TILE_BYTES,
+                &read,
+                j as u64 * Self::RESIDENT_TILE_BYTES,
+                len as u64 * Self::RESIDENT_TILE_BYTES,
+            );
+            j += len;
+        }
+        self.queue.submit(Some(enc.finish()));
+        let t_submit = std::time::Instant::now();
+        let slice = read.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res.is_ok());
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        if !rx.recv_timeout(Duration::from_millis(3000)).unwrap_or(false) {
+            return false;
+        }
+        let t_map = std::time::Instant::now();
+        // Отображённая память видеокарты читается процессором медленно (кеш её не ускоряет):
+        // сначала одним куском копируем её в обычную память, потом разбираем на месте.
+        let raw: Vec<u8> = slice.get_mapped_range().to_vec();
+        read.unmap();
+        let t_raw = std::time::Instant::now();
+        for (j, (_slot, k)) in order.iter().enumerate() {
+            let src = &raw[j * TILE_LEN * 8..(j + 1) * TILE_LEN * 8];
+            let tile = targets
+                .entry(*k)
+                .or_insert_with(|| Tile::filled([0; 4]));
+            // Раскладка шейдера (`p0|p1<<16`, `p2|p3<<16`) — это ровно `[u16;4]` в порядке
+            // little-endian: читаем по 8 байт одним u64 вместо восьми `from_le_bytes`.
+            for (i, c) in src.chunks_exact(8).enumerate() {
+                let v = u64::from_le_bytes(c.try_into().unwrap());
+                tile.0[i] = [v as u16, (v >> 16) as u16, (v >> 32) as u16, (v >> 48) as u16];
+            }
+        }
+        if std::env::var_os("PAINT_TIP_DEBUG").is_some() {
+            eprintln!(
+                "gpu_tip resident flush: плиток={} ждать+копия {:.2} ms, снять с видеокарты {:.2} ms, разбор {:.2} ms",
+                order.len(),
+                t_map.duration_since(t_submit).as_secs_f64() * 1000.0,
+                t_raw.duration_since(t_map).as_secs_f64() * 1000.0,
+                t_raw.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        for (k, _) in &picked {
+            if r.dirty_set.remove(k) {
+                if let Some(pos) = r.dirty.iter().position(|x| x == k) {
+                    r.dirty.remove(pos);
+                }
+            }
+        }
+        true
+    }
+
+    /// То же, но результат — в новый словарь (для замеров и проверок).
+    pub fn resident_flush(&self, keys: &[Key]) -> Option<HashMap<Key, Tile<Px>>> {
+        let mut out = HashMap::new();
+        if !self.resident_flush_into(keys, &mut out) {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Ключи плиток, изменённых с последней выгрузки.
+    pub fn resident_dirty(&self) -> Vec<Key> {
+        self.resident
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|r| r.dirty.clone())
+            .unwrap_or_default()
+    }
+
+    /// Конец штриха: выгрузить всё изменённое и освободить сляб.
+    pub fn resident_end(&self) -> HashMap<Key, Tile<Px>> {
+        let keys = self.resident_dirty();
+        let out = self.resident_flush(&keys).unwrap_or_default();
+        let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        out
+    }
 }
 
 fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -960,6 +1315,7 @@ mod tests {
             lay_pipeline: Arc::default(),
             draws: Arc::new(AtomicU32::new(0)),
             stamp_cache: Arc::new(Mutex::new(None)),
+            resident: Arc::new(Mutex::new(None)),
         };
         paint_core::tip_gpu::set(Some(Arc::new(gpu.clone())));
         for mix in [false, true] {
@@ -980,6 +1336,87 @@ mod tests {
         paint_core::tip_gpu::set(None);
     }
 
+    /// Плитки в видеопамяти (сляб) дают тот же результат, что и обычный путь `lay`, бит в бит,
+    /// и умеют копить несколько проходов до одной выгрузки.
+    #[test]
+    fn resident_tiles_match() {
+        let Some((d, q)) = device() else { return };
+        let sampler = tip_sampler(&d);
+        let gpu = Gpu {
+            device: d,
+            queue: q,
+            sampler,
+            mask_pipeline: Arc::default(),
+            lay_pipeline: Arc::default(),
+            draws: Arc::new(AtomicU32::new(0)),
+            stamp_cache: Arc::new(Mutex::new(None)),
+            resident: Arc::new(Mutex::new(None)),
+        };
+        let keys: Vec<Key> = (0..3).flat_map(|y| (0..3).map(move |x| (x, y))).collect();
+        let start: Vec<Tile<Px>> = keys
+            .iter()
+            .enumerate()
+            .map(|(n, _)| {
+                let mut t = Tile::filled([0u16; 4]);
+                for p in t.0.iter_mut() {
+                    *p = [1000 + n as u16 * 100, 2000, 3000, 32768];
+                }
+                t
+            })
+            .collect();
+        let dabs = vec![TipDab {
+            stamp: star(96),
+            x: 96.0,
+            y: 96.0,
+            r: 110.0,
+            cos: 0.94,
+            sin: 0.34,
+            ratio: 1.0,
+            opacity: 0.6,
+            cap: 32768,
+            density: 0.0,
+            x0: 0,
+            y0: 0,
+            x1: 191,
+            y1: 191,
+        }];
+        let job_list: Vec<(Key, Vec<usize>)> = keys.iter().map(|k| (*k, vec![0usize])).collect();
+        let sel = Selection::default();
+        let paint = [0.3f64, 0.5, 0.7, 0.8];
+        // эталон: два прохода обычным путём
+        let mut first: Vec<LayJob> = keys
+            .iter()
+            .zip(start.iter())
+            .map(|(k, t)| LayJob { key: *k, pixels: Some(t.clone()), cov: None, dabs: vec![0], hit: false })
+            .collect();
+        assert!(gpu.lay(&dabs, &mut first, paint, false, &sel));
+        let mut second: Vec<LayJob> = keys
+            .iter()
+            .zip(first.iter())
+            .map(|(k, j)| LayJob { key: *k, pixels: j.pixels.clone(), cov: None, dabs: vec![0], hit: false })
+            .collect();
+        assert!(gpu.lay(&dabs, &mut second, paint, false, &sel));
+        // сляб: заливка один раз, два прохода, одна выгрузка
+        assert!(gpu.resident_begin(16));
+        let pairs: Vec<(Key, &Tile<Px>)> = keys.iter().zip(start.iter()).map(|(k, t)| (*k, t)).collect();
+        assert!(gpu.resident_upload(&pairs));
+        assert!(gpu.resident_lay(&dabs, &job_list, paint, false, &sel));
+        assert!(gpu.resident_lay(&dabs, &job_list, paint, false, &sel));
+        let mut got: HashMap<Key, Tile<Px>> = HashMap::new();
+        assert!(gpu.resident_flush_into(&keys, &mut got));
+        assert!(gpu.resident_dirty().is_empty());
+        for (j, k) in keys.iter().enumerate() {
+            let want = second[j].pixels.as_ref().expect("эталон без пикселей");
+            let got_t = got.get(k).expect("плитка не выгружена");
+            for i in 0..TILE_LEN {
+                for c in 0..4 {
+                    assert_eq!(got_t.0[i][c], want.0[i][c], "плитка {k:?}, пиксель {i}, канал {c}");
+                }
+            }
+        }
+        let _ = gpu.resident_end();
+    }
+
     /// Скорость: тот же мазок 400 px с отпечатком-картинкой на CPU и на видеокарте.
     #[test]
     #[ignore = "замер"]
@@ -994,6 +1431,7 @@ mod tests {
             lay_pipeline: Arc::default(),
             draws: Arc::new(AtomicU32::new(0)),
             stamp_cache: Arc::new(Mutex::new(None)),
+            resident: Arc::new(Mutex::new(None)),
         };
         let time = |gpu_on: bool, mix: bool| -> f64 {
             paint_core::tip_gpu::set(if gpu_on { Some(Arc::new(gpu.clone())) } else { None });
@@ -1045,6 +1483,7 @@ mod tests {
             lay_pipeline: Arc::default(),
             draws: Arc::new(AtomicU32::new(0)),
             stamp_cache: Arc::new(Mutex::new(None)),
+            resident: Arc::new(Mutex::new(None)),
         };
         let time = |gpu_on: bool, mix: bool, size: f32, per_update: usize| -> (f64, u32) {
             paint_core::tip_gpu::set(if gpu_on { Some(Arc::new(gpu.clone())) } else { None });
