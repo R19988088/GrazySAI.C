@@ -86,6 +86,23 @@ fn xiaop_zero_strength_paints_the_brush_colour() {
     }
 }
 
+/// Размывающая кисть (water, `blur`) «小p»: ниже порога размытия — только размытие, как в SAI
+/// (перенос запаса не стирает холст); выше порога цвет кисти перекрывает размытие.
+#[test]
+fn xiaop_water_blur_only_below_threshold_and_colour_above() {
+    let mix = MixParams { mode: paint_core::mix::MixMode::Xiaop, blur: true, blur_by_pressure: true, blur_pressure: 0.5, ..MixParams::new(0.5, 0.0, 0.5) };
+    let light = smear(mix, 0.3);
+    let l = at(&light, 50);
+    assert!(l[0] > 200 && l[2] < 80, "ниже порога — только размытие красной полосы, без синего и без стирания: {l:?}");
+    let heavy = smear(mix, 1.0);
+    let h = at(&heavy, 50);
+    assert!(h[2] > 200 && h[0] < 80, "выше порога цвет кисти перекрывает размытие: {h:?}");
+    // Верх порога (100 %): цвет не выходит ни при каком нажиме, только размытие.
+    let max = MixParams { blur_pressure: 1.0, ..mix };
+    let m = at(&smear(max, 1.0), 50);
+    assert!(m[0] > 200 && m[2] < 80, "порог 100 % — только размытие: {m:?}");
+}
+
 /// Лист для глаза: `MIX_SHEET=файл.png cargo test -p paint-core --test mixing -- sheet`.
 #[test]
 fn sheet() {

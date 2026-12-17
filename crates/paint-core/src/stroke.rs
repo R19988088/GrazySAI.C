@@ -3048,8 +3048,13 @@ impl Stroke {
                 changed.extend(local.iter().copied());
             }
             let paint: [f64; 4] = [rgb[0] as f64 / 255.0, rgb[1] as f64 / 255.0, rgb[2] as f64 / 255.0, 1.0];
-            for d in &batch {
-                self.xiaop_dab(d, &mix, pixels, paint, preserve_opacity, sel, originals, &mut changed);
+            // Как в режиме SAI: у размывающей кисти при нажиме не выше порога размытия —
+            // только размытие, без переноса запаса и цвета (иначе запас стирал бы размытое).
+            let only_blur = mix.blur && mix.blur_by_pressure && batch[0].pressure <= mix.blur_pressure + 1e-6;
+            if !only_blur {
+                for d in &batch {
+                    self.xiaop_dab(d, &mix, pixels, paint, preserve_opacity, sel, originals, &mut changed);
+                }
             }
             if let Some(w) = wet_now {
                 // чистая краска (без кромки) — в `pigment`, затем живой предпросмотр кромки
