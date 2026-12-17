@@ -1631,3 +1631,9 @@ A3, 300 dpi (альбом) = A3, 300 dpi (horizontal)
 Вид «Наконечник»: образцы мазков = Vista «Plumín»: muestras de trazo
 Вид «Форма»: имена и значки инструментов = Vista «Forma»: nombres e iconos de herramientas
 Сохранить как новый пресет… = Guardar como ajuste nuevo…
+
+# Mischung: режим и нажим размытия
+Режим смешивания = Modo de mezcla
+Нажим на размытие = La presión controla el desenfoque
+Режим смешивания SAI = Modo de mezcla SAI
+Режим смешивания 小p (PhotoCraft 混合 v1) = Modo de mezcla 小p (PhotoCraft mix v1)

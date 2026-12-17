@@ -311,7 +311,9 @@ impl Tool {
             dilution: self.ratio("dilution", 0.0),
             persistence: self.ratio("persist", 0.0),
             blend_by_pressure: self.preset.flag("blprsf").unwrap_or(false),
-            blur_pressure: 0.5,
+            blur_by_pressure: self.preset.flag("blprsf").unwrap_or(false),
+            blur_pressure: self.ratio("blurthres", 0.5),
+            mode: paint_core::mix::MixMode::Sai,
             pressure_blending: self.preset.number("blsens").map_or(1.0, |v| (v as f32 / 100.0).clamp(0.0, 2.0)),
             blur: engine == Engine::Water,
             marker: engine == Engine::Marker,
@@ -606,6 +608,22 @@ mod tests {
         library.links.insert(42, Link { category: 1, target: 41 });
         assert_eq!(library.resolve(42).map(Tool::name), Some("线条"));
         assert_eq!(library.resolve(41).map(Tool::subtitle), Some("平滑"));
+    }
+
+    /// «模糊笔压» (混色压力阈值) должна читаться из `blurthres` пресета SAI2, а не подменяться 50 %.
+    #[test]
+    fn blur_threshold_comes_from_blurthres() {
+        let tool = Tool {
+            id: 50,
+            preset: Preset::parse(
+                "name=U:Кисть\ntidstr=brush\ncursize=I:500\nblend=I:30\ndilution=I:30\npersist=I:50\n\
+                 blprsf=I:1\nblurthres=I:80\n--EOF--\n",
+            )
+            .unwrap(),
+        };
+        let mix = tool.paint_params().unwrap().mix.unwrap();
+        assert!((mix.blur_pressure - 0.8).abs() < 1e-6, "blur_pressure = {}", mix.blur_pressure);
+        assert!(mix.blend_by_pressure && mix.blur_by_pressure);
     }
 
     /// 本机装了 SAI2 才有意义；没装就跳过。

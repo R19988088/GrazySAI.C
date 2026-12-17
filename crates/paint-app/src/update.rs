@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-pub const REPO: &str = "https://github.com/grazyping/GrazySAI";
-const API: &str = "https://api.github.com/repos/grazyping/GrazySAI/releases/latest";
+pub const REPO: &str = "https://github.com/R19988088/GrazySAI.C";
+const API: &str = "https://api.github.com/repos/R19988088/GrazySAI.C/releases/latest";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -54,17 +54,21 @@ pub fn newer(candidate: &str, than: &str) -> bool {
     parse(candidate) > parse(than)
 }
 
-/// Конец имени архива своей сборки: Windows 10+, Windows 7/8 (цель `win7`), FreeBSD, Linux.
-fn suffix() -> &'static str {
+/// Хвосты имени архива своей сборки: старое имя и портативная сборка `win64-portable`.
+fn suffixes() -> &'static [&'static str] {
     if cfg!(target_vendor = "win7") {
-        "windows7-x86_64.zip"
+        &["windows7-x86_64.zip"]
     } else if cfg!(windows) {
-        "windows-x86_64.zip"
+        &["windows-x86_64.zip", "win64-portable.zip"]
     } else if cfg!(target_os = "freebsd") {
-        "freebsd-x86_64.tar.gz"
+        &["freebsd-x86_64.tar.gz"]
     } else {
-        "linux-x86_64.tar.gz"
+        &["linux-x86_64.tar.gz"]
     }
+}
+
+fn asset_matches(name: &str) -> bool {
+    name.starts_with("GrazySAI-") && suffixes().iter().any(|s| name.ends_with(s))
 }
 
 fn exe_name() -> &'static str {
@@ -160,13 +164,21 @@ pub fn parse_release(body: &str) -> Option<Release> {
     let version = tag.trim_start_matches('v').to_string();
     let page = json_str(body, "html_url", 0).map(|v| v.0).unwrap_or_else(|| format!("{REPO}/releases"));
     let notes = json_str(body, "body", 0).map(|v| v.0).unwrap_or_default();
-    let name = format!("GrazySAI-{version}-{}", suffix());
-    let asset = body.find(&format!("\"name\":\"{name}\"")).or_else(|| body.find(&format!("\"name\": \"{name}\""))).and_then(|at| {
-        let (url, end) = json_str(body, "browser_download_url", at)?;
-        let digest = json_str(&body[..end], "digest", at)
+    // Ищем архив своей системы по хвосту имени: в своём репозитории он может зваться и
+    // `GrazySAI-<версия>-win64-portable.zip`, и по-старому `…-windows-x86_64.zip`.
+    let mut asset = None;
+    let mut from = 0;
+    while let Some((name, end)) = json_str(body, "name", from) {
+        from = end;
+        if !asset_matches(&name) {
+            continue;
+        }
+        let Some((url, url_end)) = json_str(body, "browser_download_url", end) else { continue };
+        let digest = json_str(&body[..url_end], "digest", end)
             .and_then(|d| d.0.strip_prefix("sha256:").map(str::to_string));
-        Some((url, digest))
-    });
+        asset = Some((url, digest));
+        break;
+    }
     Some(Release { version, page, notes, asset })
 }
 
@@ -249,6 +261,38 @@ fn target_exe() -> Result<PathBuf, String> {
     Ok(exe.canonicalize().unwrap_or(exe))
 }
 
+/// Папка с программой внутри распакованного архива: либо сам корень (плоский портативный
+/// архив), либо одна вложенная папка (`GrazySAI-<версия>-…/GrazySAI.exe`).
+fn package_root(work: &Path, exe: &str) -> Option<PathBuf> {
+    if work.join(exe).is_file() {
+        return Some(work.to_path_buf());
+    }
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(work)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.into_iter().find(|d| d.join(exe).is_file())
+}
+
+/// Перенести содержимое портативного архива рядом с программой (с заменой совпавших файлов,
+/// но без удаления чужих). Исполняемый файл уже заменён отдельно через [`replace`].
+fn copy_portable(src: &Path, dst: &Path, skip: &Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+            copy_portable(&p, &target, skip)?;
+        } else if p != skip {
+            std::fs::copy(&p, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn download_and_replace(rel: &Release) -> Result<(), String> {
     let (url, digest) = rel.asset.clone().ok_or("no archive for this system")?;
     let exe = target_exe()?;
@@ -277,22 +321,13 @@ fn download_and_replace(rel: &Release) -> Result<(), String> {
         let mut c = tool("tar");
         c.arg(if cfg!(windows) { "-xf" } else { "-xzf" }).arg(&archive).arg("-C").arg(&work);
         run(c)?;
-        let folder = work.join(format!("GrazySAI-{}-{}", rel.version, suffix().split('.').next().unwrap_or("")));
+        let folder = package_root(&work, exe_name()).ok_or_else(|| format!("{} not in archive", exe_name()))?;
         let new_exe = folder.join(exe_name());
-        if !new_exe.is_file() {
-            return Err(format!("{} not in archive", exe_name()));
-        }
         replace(&new_exe, &exe)?;
-        // справка рядом с программой — тоже новая (только те файлы, что уже лежат рядом);
-        // мастерская GrazySAI Studio — всегда (с 1.0.31 она в архиве)
-        let studio = if cfg!(windows) { "GrazySAI-Studio.exe" } else { "GrazySAI-Studio" };
-        for entry in std::fs::read_dir(&folder).map_err(|e| e.to_string())?.flatten() {
-            let p = entry.path();
-            let name = entry.file_name();
-            if p != new_exe && (dir.join(&name).is_file() || name == studio) {
-                let _ = std::fs::copy(&p, dir.join(&name));
-            }
-        }
+        // Зелёная (портативная) сборка: все файлы из архива кладём рядом с программой, как в
+        // самом архиве — и с верхней папкой, и «плоским» списком. Файлы пользователя, которых нет
+        // в архиве, не трогаем.
+        copy_portable(&folder, &dir, &new_exe)?;
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&work);
@@ -412,7 +447,7 @@ mod tests {
 
     #[test]
     fn parses_github_answer() {
-        let n = format!("GrazySAI-0.9.0-{}", suffix());
+        let n = format!("GrazySAI-0.9.0-{}", suffixes()[0]);
         let body = format!(
             r#"{{"html_url":"https://github.com/grazyping/GrazySAI/releases/tag/v0.9.0","tag_name":"v0.9.0",
             "assets":[{{"name":"other.zip","digest":null,"browser_download_url":"https://x/other.zip"}},
@@ -425,6 +460,17 @@ mod tests {
         assert_eq!(r.asset, Some((format!("https://x/{n}"), Some("abc".into()))));
         assert_eq!(notes_for(&r.notes, "en"), "- \"New\" — thing");
         assert_eq!(notes_for(&r.notes, "ru"), "- Новое");
+    }
+
+    #[test]
+    fn matches_portable_asset_name() {
+        #[cfg(windows)]
+        {
+            assert!(asset_matches("GrazySAI-1.4.6-win64-portable.zip"));
+            assert!(!asset_matches("GrazySAI-1.4.6-macOS-arm64.zip"));
+            assert!(!asset_matches("other-1.4.6-win64-portable.zip"));
+        }
+        assert!(asset_matches(&format!("GrazySAI-1.4.6-{}", suffixes()[0])));
     }
 
     /// Настоящее обновление с GitHub во временный файл (сеть): адрес, SHA-256, распаковка, подмена.

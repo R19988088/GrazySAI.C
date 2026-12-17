@@ -2877,6 +2877,28 @@ app.open_canvas_dialog(d == "resolution")
                 self.brush = i;
             }
         }
+        // Последний выбранный пресет: свой — на вкладке «Свои», встроенный — на вкладке своего
+        // типа; карточка подсвечивается, как её оставили. Старые настройки без ключей — как раньше.
+        if std::env::var_os("PAINT_BRUSH").is_none() {
+            let saved_tab = s.f32("presets.tab").map(|v| v as u8).filter(|&t| t <= 2);
+            let mut sel = s.str("presets.sel").map(|v| v.to_string()).filter(|v| !v.is_empty());
+            if let Some(id) = &sel {
+                if self.presets.get(id).is_some() {
+                    // «Свои» — общая категория для всех своих пресетов
+                    self.presets_ui.tab = 2;
+                } else if let Some(b) = self.presets_ui.builtin.iter().find(|p| &p.id == id) {
+                    self.presets_ui.tab = b.brush.params.binary as u8;
+                } else {
+                    sel = None;
+                }
+            }
+            if sel.is_none() {
+                self.presets_ui.tab = saved_tab.unwrap_or(0);
+            }
+            self.presets_ui.sel = sel;
+            // первый кадр панели не должен сбросить восстановленную вкладку по номеру инструмента
+            self.tab_brush = self.brush;
+        }
         for c in 0..3 {
             s.read_f32(&format!("color.{c}"), &mut self.hsv[c]);
         }
@@ -3259,6 +3281,9 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         s.set("brush", self.brush);
+        // последний выбранный пресет и вкладка панели: при запуске подсвечивается он же
+        s.set("presets.tab", self.presets_ui.tab);
+        s.set("presets.sel", self.presets_ui.sel.as_deref().unwrap_or(""));
         s.set("tool_groups.count", self.tool_groups.len());
         for (g, n) in self.tool_groups.iter().enumerate() {
             s.set(&format!("tool_groups.{g}"), n);
@@ -5911,6 +5936,57 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         }
+        // «Смешивание»: режим смешивания (1 sai / 2 小p) и нажим размытия — в окне «Параметры кисти».
+        if let Some(mix) = brush.mix.as_mut() {
+            if !mix.smudge && !mix.blur_only {
+                let open = sai_ui::section_row_open(ui, "sec_mix_group", true, |ui| {
+                    ui.label(tr("Смешивание"));
+                });
+                if open {
+                    // «Режим смешивания»: 1 — SAI (как было), 2 — «小p» (PhotoCraft 混合 v1)
+                    sai_ui::row_two(ui, tr("Режим смешивания"), lw, 0.0, w, true, |_ui| {}, |ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        let bw = (w - 1.0) / 2.0;
+                        if sai_ui::tab_button(ui, "1 sai", mix.mode == paint_core::mix::MixMode::Sai, bw)
+                            .on_hover_text(tr("Режим смешивания SAI"))
+                            .clicked()
+                        {
+                            mix.mode = paint_core::mix::MixMode::Sai;
+                        }
+                        if sai_ui::tab_button(ui, "2 小p", mix.mode == paint_core::mix::MixMode::Xiaop, bw)
+                            .on_hover_text(tr("Режим смешивания 小p (PhotoCraft 混合 v1)"))
+                            .clicked()
+                        {
+                            mix.mode = paint_core::mix::MixMode::Xiaop;
+                        }
+                    });
+                    // «模糊笔压» с переключателем «p»: порог размытия зависит от нажима
+                    let blur_on = mix.blur_by_pressure;
+                    let mut blur_press = mix.blur_by_pressure;
+                    sai_ui::row_two(
+                        ui,
+                        tr("Порог размыт."),
+                        lw,
+                        16.0,
+                        w,
+                        true,
+                        |ui| {
+                            if sai_ui::toggle_box(ui, blur_press, true, tr("Нажим на размытие"), |p, r, c| sai_ui::glyph(p, r, c, "p")).clicked() {
+                                blur_press = !blur_press;
+                            }
+                        },
+                        |ui| {
+                            let mut t = mix.blur_pressure * 100.0;
+                            let text = format!("{:.0}%", t);
+                            if sai_ui::bar(ui, &mut t, 0.0, 100.0, text, w, blur_on).changed() {
+                                mix.blur_pressure = (t.round() / 100.0).clamp(0.0, 1.0);
+                            }
+                        },
+                    );
+                    mix.blur_by_pressure = blur_press;
+                }
+            }
+        }
         // проценты и масштаб 10–500 % — полоской, как в SAI
         let pct_bar = |ui: &mut egui::Ui, label: &str, v: &mut f32, on: bool| {
             // Строку не выключаем целиком: рамка полоски должна оставаться того же
@@ -6325,6 +6401,7 @@ app.open_canvas_dialog(d == "resolution")
         });
         if let Some(t) = pick_tab {
             self.presets_ui.tab = t;
+            self.save_settings();
         }
         if toggle_params {
             self.params_open = !self.params_open;
@@ -6644,6 +6721,8 @@ app.open_canvas_dialog(d == "resolution")
         }
         self.grain_names = None;
         self.status = format!("{} {}", tr("Пресет:"), p.title());
+        // запомнить выбор на будущий запуск (подсветка карточки и вкладка)
+        self.save_settings();
     }
 
     /// Записать текущие настройки в выбранный свой пресет.
@@ -6669,6 +6748,7 @@ app.open_canvas_dialog(d == "resolution")
                 // сохранение живёт в «Своих»: после записи остаёмся в этой категории
                 self.presets_ui.tab = 2;
                 self.status = trf("Пресет сохранён: {0}", &[&name]);
+                self.save_settings();
             }
             Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&name, &e]),
         }
@@ -6714,6 +6794,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.presets_ui.sel = last.clone();
                 // импорт — тоже действие категории «Свои»: показываем его там
                 self.presets_ui.tab = 2;
+                self.save_settings();
                 if ids.len() == 1 {
                     let name = last.and_then(|id| self.presets.get(&id)).map(presets::Preset::title).unwrap_or_default();
                     self.status = trf("Пресет импортирован: {0}", &[&name]);
@@ -11790,9 +11871,6 @@ app.open_canvas_dialog(d == "resolution")
                 pct(ui, tr("Разбавление"), &mut mix.dilution);
                 pct(ui, tr("Стойкость"), &mut mix.persistence);
             }
-            if mix.blend_by_pressure && !mix.blur_only && !mix.smudge {
-                pct(ui, tr("Порог размыт."), &mut mix.blur_pressure);
-            }
         }
         // Ниже — пусто: разделы «Россыпь / Влажный край / Форма / Текстура / Динамика /
         // Разное / давление» переехали в отдельное плавающее окно «Параметры кисти»
@@ -15501,7 +15579,7 @@ impl PaintApp {
                 ui.label(trf("GrazySAI {0} — редактор по образцу PaintTool SAI 2, личный проект.", &[&env!("CARGO_PKG_VERSION")]));
                 ui.horizontal(|ui| {
                     ui.label(tr("Исходный код:"));
-                    if ui.link("github.com/grazyping/GrazySAI").clicked() {
+                    if ui.link("github.com/R19988088/GrazySAI.C").clicked() {
                         update::open_url(update::REPO);
                     }
                 });

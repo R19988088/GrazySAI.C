@@ -1633,3 +1633,9 @@ A3, 300 dpi (альбом) = A3, 300 dpi (landscape)
 Вид «Наконечник»: образцы мазков = Nib view: brush stroke samples
 Вид «Форма»: имена и значки инструментов = Tile view: names and tool icons
 Сохранить как новый пресет… = Save as a new preset…
+
+# Mischung: режим и нажим размытия
+Режим смешивания = Mix mode
+Нажим на размытие = Pressure controls blur pressure
+Режим смешивания SAI = SAI mixing mode
+Режим смешивания 小p (PhotoCraft 混合 v1) = 小p mixing mode (PhotoCraft mix v1)

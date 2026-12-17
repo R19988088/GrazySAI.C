@@ -1631,3 +1631,9 @@ A3, 300 dpi (альбом) = A3, 300 dpi (Querformat)
 Вид «Наконечник»: образцы мазков = Ansicht „Nadel“: Pinselstrichproben
 Вид «Форма»: имена и значки инструментов = Ansicht „Form“: Namen und Werkzeugsymbole
 Сохранить как новый пресет… = Als neues Preset speichern…
+
+# Mischung: режим и нажим размытия
+Режим смешивания = Mischmodus
+Нажим на размытие = Druck steuert Unschärfe
+Режим смешивания SAI = SAI-Mischmodus
+Режим смешивания 小p (PhotoCraft 混合 v1) = 小p-Mischmodus (PhotoCraft Mix v1)

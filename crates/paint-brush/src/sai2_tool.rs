@@ -182,6 +182,8 @@ pub fn to_brush(t: &Sai2Tool) -> Result<Brush, String> {
         }
         if let Some(v) = flag("blprsf") {
             m.blend_by_pressure = v;
+            // раньше порог размытия зависел от того же флага
+            m.blur_by_pressure = v;
         }
         if let Some(v) = int("blsens") {
             m.pressure_blending = (v as f32 / 100.0).clamp(0.0, 2.0);

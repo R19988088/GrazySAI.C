@@ -48,7 +48,7 @@ fn mixing_tip_density_preview() {
     b.params.size = 58.0;
     b.params.spacing = 0.05;
     b.params.density_by_pressure = false;
-    b.params.mix = Some(paint_core::mix::MixParams { blend_by_pressure: false, ..paint_core::mix::MixParams::new(0.5, 0.0, 0.5) });
+    b.params.mix = Some(paint_core::mix::MixParams { blend_by_pressure: false, blur_by_pressure: false, ..paint_core::mix::MixParams::new(0.5, 0.0, 0.5) });
     b.grain.tip = Some("三角".to_string());
     let (w, h) = (600u32, 240u32);
     let mut doc = paint_core::Document::new(w, h);
@@ -144,7 +144,7 @@ fn mixing_tip_on_off_preview() {
         b.params.spacing = 0.8;
         b.params.density = 1.0;
         b.params.density_by_pressure = false;
-        b.params.mix = Some(paint_core::mix::MixParams { blend_by_pressure: false, ..paint_core::mix::MixParams::new(blending, 0.0, 0.0) });
+        b.params.mix = Some(paint_core::mix::MixParams { blend_by_pressure: false, blur_by_pressure: false, ..paint_core::mix::MixParams::new(blending, 0.0, 0.0) });
         b.grain.tip = Some("三角".to_string());
         let mut st = b.stroke(None);
         let y = 80.0 + i as f32 * 120.0;
@@ -178,7 +178,7 @@ fn mixing_tip_vs_round_preview() {
         b.params.spacing = 0.02;
         b.params.density = 1.0;
         b.params.density_by_pressure = false;
-        b.params.mix = Some(paint_core::mix::MixParams { blend_by_pressure: false, ..paint_core::mix::MixParams::new(1.0, 0.0, 0.0) });
+        b.params.mix = Some(paint_core::mix::MixParams { blend_by_pressure: false, blur_by_pressure: false, ..paint_core::mix::MixParams::new(1.0, 0.0, 0.0) });
         b.grain.tip = tip;
         let (w, h) = (600u32, 220u32);
         let mut doc = paint_core::Document::new(w, h);
@@ -234,7 +234,7 @@ fn mixing_tip_pressure_density_and_size() {
     b.params.density_by_pressure = true;
     b.params.size_by_pressure = false;
     b.params.mix = Some(paint_core::mix::MixParams {
-        blend_by_pressure: false,
+        blend_by_pressure: false, blur_by_pressure: false,
         ..paint_core::mix::MixParams::new(0.5, 0.0, 0.5)
     });
     b.grain.tip = Some("三角".to_string());

@@ -918,6 +918,8 @@ pub struct Stroke {
     mixer: Option<Mixer>,
     /// Растушёвка: запас под отпечатком (сторона `2r+1`, с предумножением) и прошлая точка.
     smudge: Option<SmudgeState>,
+    /// «小p» (PhotoCraft mix v1): запас переносимой краски и рабочие буферы.
+    xiaop: Option<XiaopState>,
     /// Форма «пятно» и текстура кисти.
     grain: Option<Grain>,
     /// Значения текстур по плиткам холста: пятно и текстура.
@@ -1059,6 +1061,7 @@ impl Stroke {
             queued: Vec::new(),
             mixer: None,
             smudge: None,
+            xiaop: None,
             grain: None,
             grain_cache: Default::default(),
             level_cache: HashMap::new(),
@@ -1245,7 +1248,7 @@ impl Stroke {
             amplify_by_pressure: self.params.mix.is_some_and(|m| m.blur),
             blot: self.blot_on(),
             taper: match self.params.mix {
-                Some(m) if m.blur && m.blend_by_pressure && m.blur_pressure > 0.0 => (1.0 - pressure / m.blur_pressure).max(0.0),
+                Some(m) if m.blur && m.blur_by_pressure && m.blur_pressure > 0.0 => (1.0 - pressure / m.blur_pressure).max(0.0),
                 _ => 0.0,
             },
         });
@@ -1864,6 +1867,9 @@ impl Stroke {
         if mix.smudge {
             return self.paint_smudge(pixels, rgb, preserve_opacity, sel, originals);
         }
+        if mix.mode == crate::mix::MixMode::Xiaop && !mix.blur_only {
+            return self.paint_mix_xiaop(pixels, rgb, preserve_opacity, sel, originals, finish);
+        }
         let softness = 1.0 - self.params.hardness.clamp(0.0, 1.0);
         let mut changed = HashSet::new();
         let wet_now = self.params.wet.filter(|w| w.active());
@@ -2102,7 +2108,7 @@ impl Stroke {
             let marker = (mix.marker && !preserve_opacity).then(|| rgb.map(|c| c as f64 / 255.0));
             // Акварель при нажиме не выше порога размытия только размывает — краску не кладёт
             // (по сверке с живой SAI: мазки 0,5 и 0,3 сошлись с 12,9 и 8,9 до 2,1 и 1,4 уровня).
-            let only_blur = mix.blur_only || (mix.blur && mix.blend_by_pressure && batch[0].pressure <= mix.blur_pressure + 1e-6);
+            let only_blur = mix.blur_only || (mix.blur && mix.blur_by_pressure && batch[0].pressure <= mix.blur_pressure + 1e-6);
             // снимок покрытия не нужен: новые отпечатки копятся в `cov_queue` до конца пачки
             // большую пачку режем на части; размытие идёт целиком (кэш уровня — по плиткам)
             let (_, _, bw, bh) = batch_bounds(&batch);
@@ -2151,7 +2157,7 @@ impl Stroke {
     /// Можно ли вести этот штрих целиком в видеопамяти (условия вне зависимости от пачек).
     fn vram_can_start(&self, sel: &crate::selection::Selection) -> bool {
         let Some(mix) = self.params.mix else { return false };
-        if mix.smudge || mix.blur || mix.marker {
+        if mix.smudge || mix.blur || mix.marker || mix.mode == crate::mix::MixMode::Xiaop {
             return false;
         }
         if self.params.erase || self.params.effect.is_some() {
@@ -2957,6 +2963,328 @@ impl Stroke {
         let keys: Vec<Key> = changed.into_iter().collect();
         self.touched.extend(keys.iter().copied());
         keys
+    }
+}
+
+/// «小p» (PhotoCraft 混合 v1, перенос краски): запас предумноженной краски окна `(2r+1)²`
+/// и плотные рабочие буферы пересечения отпечатка с окном.
+struct XiaopState {
+    r: i32,
+    /// Запас, предумноженный 0..=1, сторона `side`.
+    carry: Vec<[f32; 4]>,
+    /// Пиксели пересечения (строки × `cols`).
+    win: Vec<Px>,
+    /// Покрытие отпечатка в точке (с выделением и непрозрачностью), 0..=1.
+    cov: Vec<f32>,
+    /// Точка изменена подмешиванием запаса.
+    mark: Vec<u8>,
+}
+
+impl XiaopState {
+    fn new(r: i32, side: usize) -> Self {
+        let n = side * side;
+        Self { r, carry: vec![[0.0; 4]; n], win: vec![[0; 4]; n], cov: vec![0.0; n], mark: vec![0; n] }
+    }
+}
+
+/// Указатель для потоков пула, пишущих в непересекающиеся строки (см. `crate::par`).
+#[derive(Clone, Copy)]
+struct RowPtr<T>(*mut T);
+// SAFETY: строки не пересекаются, доступ к каждой — только у одной задачи; буфер жив, пока
+// идёт `for_each` (он ждёт все задачи до возврата).
+unsafe impl<T> Send for RowPtr<T> {}
+unsafe impl<T> Sync for RowPtr<T> {}
+
+impl Stroke {
+    /// «小p» (PhotoCraft 混合 v1 — перенос краски). Каждый отпечаток подхватывает краску в
+    /// окно `(2r+1)²`, подмешивает запас в холст с силой `blending × 10 × (1 − нажим)` и кладёт
+    /// поверх свой цвет с весом `нажим` (как в режиме SAI: слабый нажим тянет холст, сильный
+    /// выводит цвет кисти поверх смешивания). Размытие и «влажный край» — как у смешивающих кистей SAI.
+    fn paint_mix_xiaop(
+        &mut self,
+        pixels: &mut ColorMap,
+        rgb: [u8; 3],
+        preserve_opacity: bool,
+        sel: &crate::selection::Selection,
+        originals: &mut HashMap<Key, Option<Tile<Px>>>,
+        finish: bool,
+    ) -> Vec<Key> {
+        let Some(mix) = self.params.mix else { return Vec::new() };
+        let mut changed: HashSet<Key> = HashSet::new();
+        let wet_now = self.params.wet.filter(|w| w.active());
+        let _t_total = crate::prof::T::new(crate::prof::TOTAL);
+        crate::prof::bump_calls();
+        if self.vram.is_none() {
+            self.materialize_wet_cov_cpu();
+        }
+        if !self.cov_queue.is_empty() {
+            for placed in std::mem::take(&mut self.cov_queue) {
+                add_to_wet_cov(&mut self.wet_cov, &self.hard_mask, &placed, &mut self.wet_full, self.bounds);
+            }
+        }
+        let batch: Vec<Pending> = std::mem::take(&mut self.pending);
+        if !batch.is_empty() {
+            let keys: Vec<Key> = if wet_now.is_some() { batch_tiles(&batch) } else { Vec::new() };
+            let list: Vec<Key> = if wet_now.is_some() {
+                crate::wetedge::with_neighbours(keys.iter().copied().collect(), &self.wet_cov)
+            } else {
+                Vec::new()
+            };
+            for k in &list {
+                if let Some(p) = self.pigment.get(k) {
+                    pixels.tiles.insert(*k, p.clone());
+                }
+            }
+            let mut local: HashSet<Key> = HashSet::new();
+            if mix.blur {
+                let k = if mix.blur_only { (mix.blur_width / 0.5).clamp(0.02, 2.0) * 0.88 } else { 1.0 };
+                let size = self.params.diameter_at(batch[0].pressure) * k;
+                water_blur(pixels, &batch, &self.hard_mask, size, sel, originals, &mut local, &mut self.level_cache, None);
+                for key in keys.iter().chain(local.iter()) {
+                    for level in 0..=3 {
+                        self.level_cache.remove(&(level, *key));
+                    }
+                }
+                changed.extend(local.iter().copied());
+            }
+            let paint: [f64; 4] = [rgb[0] as f64 / 255.0, rgb[1] as f64 / 255.0, rgb[2] as f64 / 255.0, 1.0];
+            for d in &batch {
+                self.xiaop_dab(d, &mix, pixels, paint, preserve_opacity, sel, originals, &mut changed);
+            }
+            if let Some(w) = wet_now {
+                // чистая краска (без кромки) — в `pigment`, затем живой предпросмотр кромки
+                for k in changed.iter().chain(list.iter()) {
+                    if let Some(t) = pixels.tiles.get(k) {
+                        self.pigment.insert(*k, t.clone());
+                    }
+                }
+                let mut todo: Vec<Key> = list;
+                preview_keys(pixels, &mut todo, &self.wet_cov, &w, sel, originals, &mut changed, None);
+            }
+        }
+        if finish {
+            let _t = crate::prof::T::new(crate::prof::FINISH);
+            self.wet_finish(pixels, originals, &mut changed, sel);
+            self.pigment.clear();
+        }
+        let keys: Vec<Key> = changed.into_iter().collect();
+        self.touched.extend(keys.iter().copied());
+        keys
+    }
+
+    /// Один отпечаток «小p»: подхват/подмешивание запаса в окне и опускание цвета кисти.
+    #[allow(clippy::too_many_arguments, reason = "внутренняя функция горячего цикла: параметры раздельно")]
+    fn xiaop_dab(
+        &mut self,
+        d: &Pending,
+        mix: &crate::mix::MixParams,
+        pixels: &mut ColorMap,
+        paint: [f64; 4],
+        preserve_opacity: bool,
+        sel: &crate::selection::Selection,
+        originals: &mut HashMap<Key, Option<Tile<Px>>>,
+        changed: &mut HashSet<Key>,
+    ) {
+        // PhotoCraft: ползунок 100 % = 10 (MIX_STRENGTH_SCALE). Нажим — как в режиме SAI:
+        // слабый нажим тянет краску холста (перенос сильнее), сильный — гасит перенос
+        // и выводит цвет кисти поверх смешивания.
+        const SCALE: f32 = 10.0;
+        let one = ONE as f32;
+        let pressured = mix.blend_by_pressure || mix.blur_by_pressure;
+        let mut f = 1.0f32;
+        if pressured {
+            if mix.blur_by_pressure {
+                // Как в режиме SAI: порог размытия даёт величину, «нажим на смешивание»
+                // (кривая / p) — форму; при пороге 0 совпадает с одним нажимом на смешивание.
+                let t = mix.blur_pressure.clamp(0.0, 1.0);
+                let p = d.pressure.clamp(0.0, 1.0);
+                let mut g = if t < 1.0 && p >= t { (p - t) / (1.0 - t) } else { 0.0 };
+                if mix.blend_by_pressure {
+                    g *= if p > 1e-6 {
+                        crate::brush::pressure_curve(p, mix.pressure_blending) / p
+                    } else {
+                        0.0
+                    };
+                }
+                f = g;
+            } else if mix.blend_by_pressure {
+                f = crate::brush::pressure_curve(d.pressure, mix.pressure_blending);
+            }
+            f = f.clamp(0.0, 1.0);
+        }
+        let strength = (mix.blending * SCALE * if pressured { 1.0 - f } else { 1.0 }).max(0.0);
+        let colour = if pressured { f } else { 1.0 };
+        let (cx, cy) = (d.x.floor() as i32, d.y.floor() as i32);
+        let r = (self.params.size.max(1.0) * 0.5).ceil() as i32 + 2;
+        let side = (2 * r + 1) as usize;
+        let fresh = self.xiaop.as_ref().is_none_or(|s| s.r != r);
+        if fresh {
+            let mut st = XiaopState::new(r, side);
+            let raw = pixels.read_rect(cx - r, cy - r, side, side);
+            let k = 1.0 / one;
+            for (dst, p) in st.carry.iter_mut().zip(raw) {
+                *dst = [p[0] as f32 * k, p[1] as f32 * k, p[2] as f32 * k, p[3] as f32 * k];
+            }
+            self.xiaop = Some(st);
+        }
+        let mask = &self.hard_mask;
+        let Some(st) = self.xiaop.as_mut() else { return };
+        let (wx0, wy0) = (cx - r, cy - r);
+        let reach = d.shape.outer() + 1.0;
+        let (dx0, dx1) = ((d.x - reach).floor() as i32, (d.x + reach).ceil() as i32);
+        let (dy0, dy1) = ((d.y - reach).floor() as i32, (d.y + reach).ceil() as i32);
+        let sel_all = sel.mask.tiles.is_empty();
+        let op = if matches!(d.shape, Shape::Stamp(..)) { d.opacity } else { d.shape.opacity() };
+        // 1) подхват и подмешивание запаса в окне
+        let (ix0, ix1) = (dx0.max(wx0), dx1.min(wx0 + side as i32));
+        let (iy0, iy1) = (dy0.max(wy0), dy1.min(wy0 + side as i32));
+        if ix0 < ix1 && iy0 < iy1 && strength > 0.0001 {
+            let (cols, rows) = ((ix1 - ix0) as usize, (iy1 - iy0) as usize);
+            let need = cols * rows;
+            st.win.clear();
+            st.win.extend_from_slice(&pixels.read_rect(ix0, iy0, cols, rows));
+            st.cov.clear();
+            st.cov.resize(need, 0.0);
+            st.mark.clear();
+            st.mark.resize(need, 0);
+            let sel_win: Option<Vec<u16>> = (!sel_all).then(|| sel.mask.read_rect(ix0, iy0, cols, rows));
+            {
+                let cov = &mut st.cov;
+                let sel_all_f = sel_all;
+                for_rows(d, mask, iy0..iy1, ix0..ix1, |y, ra, rb, covs| {
+                    let row = (y - iy0) as usize * cols;
+                    for x in ra..=rb {
+                        let s = if sel_all_f { one } else { sel_win.as_ref().map_or(0.0, |m| m[row + (x - ix0) as usize] as f32) };
+                        let a = covs[(x - ra) as usize] * s / one * op;
+                        if a > 0.0 {
+                            cov[row + (x - ix0) as usize] = a;
+                        }
+                    }
+                });
+            }
+            let keep = strength.clamp(0.0, 1.0);
+            let win_p = RowPtr(st.win.as_mut_ptr());
+            let cov_p = RowPtr(st.cov.as_ptr() as *mut f32);
+            let carry_p = RowPtr(st.carry.as_mut_ptr());
+            let mark_p = RowPtr(st.mark.as_mut_ptr());
+            let carry_off = (iy0 - wy0) as usize * side + (ix0 - wx0) as usize;
+            let mut jobs: Vec<usize> = (0..rows).collect();
+            crate::par::for_each(&mut jobs, |j| {
+                let jj = *j;
+                let (win_p, cov_p, carry_p, mark_p) = (win_p, cov_p, carry_p, mark_p);
+                // SAFETY: строка jj — своя у каждой задачи; куски буферов не пересекаются,
+                // буферы живы до конца `for_each`.
+                unsafe {
+                    let win = std::slice::from_raw_parts_mut(win_p.0.add(jj * cols), cols);
+                    let cov = std::slice::from_raw_parts(cov_p.0.add(jj * cols), cols);
+                    let carry = std::slice::from_raw_parts_mut(carry_p.0.add(carry_off + jj * side), cols);
+                    let mark = std::slice::from_raw_parts_mut(mark_p.0.add(jj * cols), cols);
+                    for x in 0..cols {
+                        let k = (cov[x] * strength).clamp(0.0, 1.0);
+                        let old = win[x];
+                        let mut px = [old[0] as f32 / one, old[1] as f32 / one, old[2] as f32 / one, old[3] as f32 / one];
+                        let c = &mut carry[x];
+                        if k > 0.0 {
+                            for ch in 0..4 {
+                                px[ch] += (c[ch] - px[ch]) * k;
+                            }
+                            let mut out: Px = px.map(|v| (v.clamp(0.0, 1.0) * one).round() as u16);
+                            let a = out[3].max(out[0]).max(out[1]).max(out[2]);
+                            out[3] = a;
+                            if preserve_opacity {
+                                let oa = old[3] as f32;
+                                let na = (out[3] as f32).max(1.0);
+                                for v in out.iter_mut().take(3) {
+                                    *v = (*v as f32 * oa / na).round().clamp(0.0, oa) as u16;
+                                }
+                                out[3] = old[3];
+                            }
+                            if out != old {
+                                win[x] = out;
+                                mark[x] = 1;
+                            }
+                        }
+                        if keep < 1.0 {
+                            for ch in 0..4 {
+                                c[ch] = c[ch] * keep + px[ch] * (1.0 - keep);
+                            }
+                        }
+                    }
+                }
+            });
+            // запись изменённых точек окна обратно в плитки
+            let win = &st.win;
+            let mark = &st.mark;
+            for y in iy0..iy1 {
+                let row = (y - iy0) as usize * cols;
+                let mut x = ix0;
+                while x < ix1 {
+                    let end = ix1.min((x.div_euclid(TILE) + 1) * TILE);
+                    let lo = (x - ix0) as usize;
+                    let hi = (end - ix0) as usize;
+                    if mark[row + lo..row + hi].iter().any(|&m| m != 0) {
+                        let key = key_of(x, y);
+                        if changed.insert(key) {
+                            originals.entry(key).or_insert_with(|| pixels.tiles.get(&key).cloned());
+                        }
+                        let tile = pixels.tile_mut(key);
+                        for xx in x..end {
+                            let i = row + (xx - ix0) as usize;
+                            if mark[i] != 0 {
+                                tile.0[index_of(xx, y)] = win[i];
+                            }
+                        }
+                    }
+                    x = end;
+                }
+            }
+        }
+        // 2) свой цвет кисти поверх (over, как SAI-укладка)
+        let dw = (dx1 - dx0) as usize;
+        let dh = (dy1 - dy0) as usize;
+        if dw == 0 || dh == 0 {
+            return;
+        }
+        let sel_d: Option<Vec<u16>> = (!sel_all).then(|| sel.mask.read_rect(dx0, dy0, dw, dh));
+        for_rows(d, mask, dy0..dy1, dx0..dx1, |y, ra, rb, covs| {
+            let mut x = ra;
+            while x <= rb {
+                let end = rb.min((x.div_euclid(TILE) + 1) * TILE - 1);
+                let key = key_of(x, y);
+                let mut tile: Option<&mut Tile<Px>> = None;
+                for xx in x..=end {
+                    let cov = covs[(xx - ra) as usize];
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let s = if sel_all { ONE } else { sel_d.as_ref().map_or(0, |m| m[(y - dy0) as usize * dw + (xx - dx0) as usize]) as u32 };
+                    if s == 0 {
+                        continue;
+                    }
+                    let a = (cov * s as f32 / ONE as f32 * op * colour) as f64;
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    let t = match tile.as_mut() {
+                        Some(t) => t,
+                        None => {
+                            if changed.insert(key) {
+                                originals.entry(key).or_insert_with(|| pixels.tiles.get(&key).cloned());
+                            }
+                            tile = Some(pixels.tile_mut(key));
+                            tile.as_mut().unwrap()
+                        }
+                    };
+                    let idx = index_of(xx, y);
+                    let old = t.0[idx];
+                    let out = lay(old, paint, a, preserve_opacity);
+                    if out != old {
+                        t.0[idx] = out;
+                    }
+                }
+                x = end + 1;
+            }
+        });
     }
 }
 
@@ -4039,7 +4367,7 @@ mod stamp_density_tests {
             spacing: 2.0,
             // «混色 0»: краска не смешивается с холстом, но путь остаётся смешивающим.
             // Смешивание от нажима выключено: проверяем именно плотность, а не его порог.
-            mix: Some(crate::mix::MixParams { blend_by_pressure: false, ..crate::mix::MixParams::new(0.0, 0.0, 0.5) }),
+            mix: Some(crate::mix::MixParams { blend_by_pressure: false, blur_by_pressure: false, ..crate::mix::MixParams::new(0.0, 0.0, 0.5) }),
             ..BrushParams::default()
         };
         let mut st = Stroke::new(params);
@@ -4095,7 +4423,7 @@ mod stamp_density_tests {
             density_by_pressure: true,
             size_by_pressure: false,
             spacing: 0.02,
-            mix: Some(crate::mix::MixParams { blend_by_pressure: false, ..crate::mix::MixParams::new(0.0, 0.0, 0.5) }),
+            mix: Some(crate::mix::MixParams { blend_by_pressure: false, blur_by_pressure: false, ..crate::mix::MixParams::new(0.0, 0.0, 0.5) }),
             ..BrushParams::default()
         };
         let mut st = Stroke::new(params);
@@ -4139,7 +4467,7 @@ mod stamp_density_tests {
                 size: 40.0,
                 density: 1.0,
                 spacing: 2.0,
-                mix: Some(crate::mix::MixParams { blend_by_pressure: false, ..crate::mix::MixParams::new(1.0, 0.0, 0.5) }),
+                mix: Some(crate::mix::MixParams { blend_by_pressure: false, blur_by_pressure: false, ..crate::mix::MixParams::new(1.0, 0.0, 0.5) }),
                 ..BrushParams::default()
             };
             let mut st = Stroke::new(params);
@@ -4232,7 +4560,7 @@ mod stamp_density_tests {
                 density: 1.0,
                 size_by_pressure: false,
                 spacing: 2.0,
-                mix: Some(crate::mix::MixParams { blend_by_pressure: false, ..crate::mix::MixParams::new(0.0, 0.0, 0.5) }),
+                mix: Some(crate::mix::MixParams { blend_by_pressure: false, blur_by_pressure: false, ..crate::mix::MixParams::new(0.0, 0.0, 0.5) }),
                 ..BrushParams::default()
             };
             let mut st = Stroke::new(params);

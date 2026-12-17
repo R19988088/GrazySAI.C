@@ -136,7 +136,7 @@ fn speed_ops() {
     run("растушёвка 300 px", || {
         let mut doc = Document::new(W, H);
         doc.layers[0].pixels = pic.clone();
-        let mix = paint_core::mix::MixParams { smudge: true, blend_by_pressure: false, ..paint_core::mix::MixParams::new(0.0, 0.0, 0.5) };
+        let mix = paint_core::mix::MixParams { smudge: true, blend_by_pressure: false, blur_by_pressure: false, ..paint_core::mix::MixParams::new(0.0, 0.0, 0.5) };
         live_stroke(&mut doc, BrushParams { size: 300.0, mix: Some(mix), ..Default::default() });
         hash_map(&doc.layers[0].pixels)
     });

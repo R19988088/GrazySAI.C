@@ -13,6 +13,14 @@
 
 use crate::dab::approx_pow;
 
+/// Режим смешивания: 1 — SAI (как было), 2 — «小p» (PhotoCraft mix v1: перенос краски).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MixMode {
+    #[default]
+    Sai,
+    Xiaop,
+}
+
 /// Настройки смешивания из панели инструмента, доли 0..=1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MixParams {
@@ -24,8 +32,12 @@ pub struct MixParams {
     pub persistence: f32,
     /// Нажим на смешивание: при слабом нажиме кисть только размазывает.
     pub blend_by_pressure: bool,
-    /// Порог размытия: ниже этого нажима цвет кисти не добавляется (при `blend_by_pressure`).
+    /// «模糊笔压»: порог размытия действует только при включённом нажиме.
+    pub blur_by_pressure: bool,
+    /// Порог размытия: ниже этого нажима цвет кисти не добавляется (при нажиме).
     pub blur_pressure: f32,
+    /// Режим смешивания (1 — SAI, 2 — «小p»).
+    pub mode: MixMode,
     /// «笔压 硬⇔软 — 混色» 0..=2 (SAI 2: `blsens`, 100 — линейно; бывает 160).
     pub pressure_blending: f32,
     /// Акварель: слой под мазком размывается (`water_blur`).
@@ -50,7 +62,7 @@ impl MixParams {
     /// Значения нового инструмента в образце: Кисть и Маркер — 0/0/50, Акварель — 30/30/50;
     /// порог размытия 50, нажим на смешивание включён.
     pub fn new(blending: f32, dilution: f32, persistence: f32) -> Self {
-        Self { blending, dilution, persistence, blend_by_pressure: true, blur_pressure: 0.5, pressure_blending: 1.0, blur: false, marker: false, blur_only: false, blur_width: 0.5, smudge: false, smudge_color: 0.0, smudge_uncolor: 0.9 }
+        Self { blending, dilution, persistence, blend_by_pressure: true, blur_by_pressure: true, blur_pressure: 0.5, mode: MixMode::Sai, pressure_blending: 1.0, blur: false, marker: false, blur_only: false, blur_width: 0.5, smudge: false, smudge_color: 0.0, smudge_uncolor: 0.9 }
     }
 }
 
@@ -256,24 +268,40 @@ impl Mixer {
         self.batch
     }
 
-    /// Коэффициенты смесителя для пачки (`blend`, `dilution`, `keep`) — та же подготовка,
-    /// что делает `paint` до расчёта краски; нужна шагу смесителя на видеокарте.
-    pub fn gpu_stage(&self, n: usize, pressure: f32) -> [f32; 3] {
-        let (mut blend, mut dilution) = (self.blend, self.dilution);
-        if self.params.blend_by_pressure {
+    /// Множитель нажима для весов смешивания: «нажим на смешивание» даёт кривую нажима,
+    /// «模糊笔压» — порог размытия; оба включены — произведение (прежняя формула).
+    fn pressure_factor(&self, pressure: f32) -> f64 {
+        if !self.params.blend_by_pressure && !self.params.blur_by_pressure {
+            return 1.0;
+        }
+        let p = pressure.clamp(0.0, 1.0) as f64;
+        let mut f = 1.0f64;
+        if self.params.blur_by_pressure {
             let t = self.params.blur_pressure.clamp(0.0, 1.0) as f64;
-            let p = pressure.clamp(0.0, 1.0) as f64;
-            let mut f = if t < 1.0 && p >= t { (p - t) / (1.0 - t) } else { 0.0 };
+            f *= if t < 1.0 && p >= t { (p - t) / (1.0 - t) } else { 0.0 };
+        }
+        if self.params.blend_by_pressure {
+            // «笔压 硬⇔软 — 混色»: 100 — как раньше, 160 — мягче (смешивание раньше на слабом нажиме).
             if p > 1e-6 {
                 f *= crate::brush::pressure_curve(pressure, self.params.pressure_blending) as f64 / p;
+            } else {
+                f = 0.0;
             }
             if self.persistence < 0.05 {
                 f *= self.persistence * 20.0;
             }
-            blend *= f;
-            if !self.no_dilution {
-                dilution *= f;
-            }
+        }
+        f
+    }
+
+    /// Коэффициенты смесителя для пачки (`blend`, `dilution`, `keep`) — та же подготовка,
+    /// что делает `paint` до расчёта краски; нужна шагу смесителя на видеокарте.
+    pub fn gpu_stage(&self, n: usize, pressure: f32) -> [f32; 3] {
+        let (mut blend, mut dilution) = (self.blend, self.dilution);
+        let f = self.pressure_factor(pressure);
+        blend *= f;
+        if !self.no_dilution {
+            dilution *= f;
         }
         let boost = |w: f64| w + (1.0 - w) * w * (n as f64 / 20.0) * 0.8;
         [boost(blend) as f32, boost(dilution) as f32, boost(self.persistence) as f32]
@@ -290,21 +318,10 @@ impl Mixer {
     /// Краска для пачки из `n` отпечатков при нажиме `pressure`: предумноженная, 0..=1.
     pub fn paint(&mut self, canvas: Sample, n: usize, pressure: f32) -> [f64; 4] {
         let (mut blend, mut dilution) = (self.blend, self.dilution);
-        if self.params.blend_by_pressure {
-            let t = self.params.blur_pressure.clamp(0.0, 1.0) as f64;
-            let p = pressure.clamp(0.0, 1.0) as f64;
-            let mut f = if t < 1.0 && p >= t { (p - t) / (1.0 - t) } else { 0.0 };
-            // «笔压 硬⇔软 — 混色»: 100 — как раньше, 160 — мягче (смешивание раньше на слабом нажиме).
-            if p > 1e-6 {
-                f *= crate::brush::pressure_curve(pressure, self.params.pressure_blending) as f64 / p;
-            }
-            if self.persistence < 0.05 {
-                f *= self.persistence * 20.0;
-            }
-            blend *= f;
-            if !self.no_dilution {
-                dilution *= f;
-            }
+        let f = self.pressure_factor(pressure);
+        blend *= f;
+        if !self.no_dilution {
+            dilution *= f;
         }
         let boost = |w: f64| w + (1.0 - w) * w * (n as f64 / 20.0) * 0.8;
         let (blend, dilution, keep) = (boost(blend), boost(dilution), boost(self.persistence));
@@ -365,14 +382,14 @@ mod tests {
 
     #[test]
     fn zero_settings_paint_the_brush_colour() {
-        let mut m = Mixer::new(MixParams { blend_by_pressure: false, ..MixParams::new(0.0, 0.0, 0.0) }, [255, 0, 0]);
+        let mut m = Mixer::new(MixParams { blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.0, 0.0, 0.0) }, [255, 0, 0]);
         let p = m.paint(white(), 1, 1.0);
         assert!((p[0] - 1.0).abs() < 1e-6 && p[1].abs() < 1e-6 && (p[3] - 1.0).abs() < 1e-6, "{p:?}");
     }
 
     #[test]
     fn full_blending_takes_the_canvas_colour() {
-        let mut m = Mixer::new(MixParams { blend_by_pressure: false, ..MixParams::new(1.0, 0.0, 0.0) }, [255, 0, 0]);
+        let mut m = Mixer::new(MixParams { blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(1.0, 0.0, 0.0) }, [255, 0, 0]);
         let p = m.paint(white(), 1, 1.0);
         assert!(p.iter().all(|&v| (v - 1.0).abs() < 1e-6), "{p:?}");
     }
@@ -386,7 +403,7 @@ mod tests {
 
     #[test]
     fn dilution_picks_up_transparency() {
-        let mut m = Mixer::new(MixParams { blend_by_pressure: false, ..MixParams::new(0.0, 1.0, 0.0) }, [0, 0, 255]);
+        let mut m = Mixer::new(MixParams { blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.0, 1.0, 0.0) }, [0, 0, 255]);
         let p = m.paint(Sample::default(), 1, 1.0);
         assert!(p[3] < 1e-6, "краска на пустом слое при полном разбавлении прозрачна: {p:?}");
     }

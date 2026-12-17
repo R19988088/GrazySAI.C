@@ -1631,3 +1631,9 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paisagem)
 Вид «Наконечник»: образцы мазков = Vista «Ponta»: amostras de traço
 Вид «Форма»: имена и значки инструментов = Vista «Forma»: nomes e ícones de ferramentas
 Сохранить как новый пресет… = Salvar como nova predefinição…
+
+# Mischung: режим и нажим размытия
+Режим смешивания = Modo de mistura
+Нажим на размытие = Pressão controla o desfoque
+Режим смешивания SAI = Modo de mistura SAI
+Режим смешивания 小p (PhotoCraft 混合 v1) = Modo de mistura 小p (PhotoCraft mix v1)

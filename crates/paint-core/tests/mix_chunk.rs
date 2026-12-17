@@ -42,7 +42,7 @@ fn stroke_once(size: f32) -> (Vec<[u8; 4]>, Vec<u16>) {
         hardness: 0.55,
         size_by_pressure: false,
         wet: Some(WetEdge { width: 3.8, strength: 0.31, darken: 0.07, saturation: 0.18, ..WetEdge::default() }),
-        mix: Some(MixParams { blend_by_pressure: false, ..MixParams::new(0.36, 0.0, 0.5) }),
+        mix: Some(MixParams { blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.36, 0.0, 0.5) }),
         ..Default::default()
     };
     let mut live = LiveStroke::new(vec![0], Stroke::new(params), [30, 160, 220]);

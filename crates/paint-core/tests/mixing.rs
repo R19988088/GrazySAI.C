@@ -32,7 +32,7 @@ fn at(doc: &Document, x: i32) -> [u8; 4] {
 
 #[test]
 fn no_blending_paints_the_brush_colour() {
-    let doc = smear(MixParams { blend_by_pressure: false, ..MixParams::new(0.0, 0.0, 0.0) }, 1.0);
+    let doc = smear(MixParams { blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.0, 0.0, 0.0) }, 1.0);
     for x in [30, 50, 100, 170] {
         assert_eq!(at(&doc, x), [0, 0, 255, 255], "x = {x}");
     }
@@ -40,7 +40,7 @@ fn no_blending_paints_the_brush_colour() {
 
 #[test]
 fn blending_drags_the_stripe_colour_along_the_stroke() {
-    let doc = smear(MixParams { blend_by_pressure: false, ..MixParams::new(0.8, 0.0, 0.8) }, 1.0);
+    let doc = smear(MixParams { blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.8, 0.0, 0.8) }, 1.0);
     let after = at(&doc, 70);
     let far = at(&doc, 170);
     assert!(after[0] > 100 && after[0] > after[2] / 2, "сразу за полосой краска красноватая: {after:?}");
@@ -64,16 +64,38 @@ fn mixed_stroke_is_one_undo_step() {
     assert_eq!(at(&doc, 50), [255, 0, 0, 255]);
 }
 
+/// «小p» (PhotoCraft mix v1): перенос краски тянет красную полосу за мазком.
+#[test]
+fn xiaop_drags_the_stripe_colour_along_the_stroke() {
+    let mix = MixParams { mode: paint_core::mix::MixMode::Xiaop, blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.8, 0.0, 0.5) };
+    let doc = smear(mix, 1.0);
+    let after = at(&doc, 70);
+    let far = at(&doc, 170);
+    assert!(after[0] > 100 && after[0] > after[2] / 2, "сразу за полосой краска красноватая: {after:?}");
+    assert!(far[0] < after[0], "дальше красного меньше: {far:?} против {after:?}");
+    assert_eq!(at(&doc, 5), [255, 255, 255, 255], "вне мазка холст не тронут");
+}
+
+/// «小p» без смешивания (0 %) кладёт чистый цвет кисти, как SAI.
+#[test]
+fn xiaop_zero_strength_paints_the_brush_colour() {
+    let mix = MixParams { mode: paint_core::mix::MixMode::Xiaop, blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.0, 0.0, 0.5) };
+    let doc = smear(mix, 1.0);
+    for x in [30, 50, 100, 170] {
+        assert_eq!(at(&doc, x), [0, 0, 255, 255], "x = {x}");
+    }
+}
+
 /// Лист для глаза: `MIX_SHEET=файл.png cargo test -p paint-core --test mixing -- sheet`.
 #[test]
 fn sheet() {
     let Ok(out) = std::env::var("MIX_SHEET") else { return };
     let rows = [
-        MixParams { blend_by_pressure: false, ..MixParams::new(0.0, 0.0, 0.5) },
-        MixParams { blend_by_pressure: false, ..MixParams::new(0.5, 0.0, 0.5) },
-        MixParams { blend_by_pressure: false, ..MixParams::new(0.8, 0.0, 0.8) },
-        MixParams { blend_by_pressure: false, ..MixParams::new(0.3, 0.3, 0.5) },
-        MixParams { blend_by_pressure: false, ..MixParams::new(0.5, 0.8, 0.5) },
+        MixParams { blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.0, 0.0, 0.5) },
+        MixParams { blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.5, 0.0, 0.5) },
+        MixParams { blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.8, 0.0, 0.8) },
+        MixParams { blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.3, 0.3, 0.5) },
+        MixParams { blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.5, 0.8, 0.5) },
         MixParams::new(0.0, 0.0, 0.5),
     ];
     let mut img = vec![0u8; 200 * 60 * rows.len() * 4];
@@ -87,4 +109,62 @@ fn sheet() {
         }
     }
     paint_core::io::save_png(std::path::Path::new(&out), 200, 60 * rows.len() as u32, &img).unwrap();
+}
+
+/// Как в SAI: при «нажиме на смешивание» и пороге размытия 50 % сильный нажим
+/// выводит цвет кисти поверх смешивания (混色 50 % не удерживает холст),
+/// а слабый нажим ниже порога только тянет цвет холста.
+#[test]
+fn sai_heavy_pressure_colour_overrides_mixing() {
+    let mix = MixParams::new(0.5, 0.0, 0.5);
+    let heavy = smear(mix, 1.0);
+    let light = smear(mix, 0.3);
+    let h = at(&heavy, 100);
+    let l = at(&light, 100);
+    assert!(h[2] > 240 && h[0] < 140, "сильный нажим выводит цвет кисти: {h:?}");
+    assert!(l[0] > 240 && l[2] > 240, "слабый нажим — только размазывает, без синего: {l:?}");
+}
+
+/// «小p»: нажим как в SAI — сильный выводит цвет кисти поверх смешивания,
+/// слабый тянет цвет холста (перенос сильнее, своего цвета почти нет).
+#[test]
+fn xiaop_heavy_pressure_colour_overrides_mixing() {
+    let mix = MixParams { mode: paint_core::mix::MixMode::Xiaop, ..MixParams::new(0.5, 0.0, 0.5) };
+    let heavy = smear(mix, 1.0);
+    let light = smear(mix, 0.3);
+    let h = at(&heavy, 100);
+    let l = at(&light, 100);
+    assert!(h[2] > 240 && h[0] < 140, "сильный нажим выводит цвет кисти: {h:?}");
+    assert!(l[0] > 240 && l[2] > 240, "слабый нажим — только размазывает, без синего: {l:?}");
+}
+
+/// «小p»: включённый «模糊笔压» при пороге 0 % ведёт себя так же, как один «нажим на
+/// смешивание» (раньше порог и кривая перемножались, и нажим снова усиливал смешивание).
+#[test]
+fn xiaop_blur_pressure_zero_threshold_matches_mixing_pressure() {
+    let off = MixParams { mode: paint_core::mix::MixMode::Xiaop, blur_by_pressure: false, ..MixParams::new(0.5, 0.0, 0.5) };
+    let on = MixParams { mode: paint_core::mix::MixMode::Xiaop, blur_by_pressure: true, blur_pressure: 0.0, ..MixParams::new(0.5, 0.0, 0.5) };
+    for p in [0.4, 0.9, 1.0] {
+        let a = smear(off, p);
+        let b = smear(on, p);
+        for x in [30, 50, 70, 100, 170] {
+            assert_eq!(at(&a, x), at(&b, x), "p = {p}, x = {x}");
+        }
+    }
+    let light = smear(on, 0.3);
+    let l = at(&light, 100);
+    assert!(l[0] > 120, "при слабом нажиме цвет кисти едва виден: {l:?}");
+}
+
+/// «小p»: с порогом размытия 50 % сильный нажим выводит цвет кисти поверх смешивания,
+/// слабый (ниже порога) — только тянет холст.
+#[test]
+fn xiaop_blur_pressure_threshold_keeps_sai_falloff() {
+    let mix = MixParams { mode: paint_core::mix::MixMode::Xiaop, blur_by_pressure: true, blur_pressure: 0.5, ..MixParams::new(0.5, 0.0, 0.5) };
+    let heavy = smear(mix, 1.0);
+    let light = smear(mix, 0.3);
+    let h = at(&heavy, 100);
+    let l = at(&light, 100);
+    assert!(h[2] > 240 && h[0] < 140, "сильный нажим выводит цвет кисти: {h:?}");
+    assert!(l[0] > 240 && l[2] > 240, "слабый нажим — только размазывает, без синего: {l:?}");
 }

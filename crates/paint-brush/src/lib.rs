@@ -293,7 +293,7 @@ impl ToolKind {
             ToolKind::Smudge => (
                 "Растуш.",
                 "smudge",
-                BrushParams { min_size: 0.0, density_by_pressure: true, mix: Some(MixParams { smudge: true, blend_by_pressure: false, ..MixParams::new(0.0, 0.0, 0.5) }), ..b(50.0, 0.0, 0.9) },
+                BrushParams { min_size: 0.0, density_by_pressure: true, mix: Some(MixParams { smudge: true, blend_by_pressure: false, blur_by_pressure: false, ..MixParams::new(0.0, 0.0, 0.5) }), ..b(50.0, 0.0, 0.9) },
             ),
             // «Разброс» в SAI 2026: 50 px, мин. размер 50 %, жёсткость 100 %, шаг 25 %, форма —
             // простой круг; разбросы выключены, одна форма на шаг
@@ -451,6 +451,14 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
         s.read_f32(&k("persistence"), &mut m.persistence);
         s.read_f32(&k("blur_pressure"), &mut m.blur_pressure);
         s.read_bool(&k("blend_by_pressure"), &mut m.blend_by_pressure);
+        // старые данные без ключа вели себя как прежняя формула: порог зависел от того же флага
+        match s.f32(&k("blur_by_pressure")) {
+            Some(v) => m.blur_by_pressure = v != 0.0,
+            None => m.blur_by_pressure = m.blend_by_pressure,
+        }
+        if let Some(v) = s.f32(&k("mix_mode")) {
+            m.mode = if v as u8 == 1 { paint_core::mix::MixMode::Xiaop } else { paint_core::mix::MixMode::Sai };
+        }
         s.read_f32(&k("pressure_blending"), &mut m.pressure_blending);
         m.pressure_blending = m.pressure_blending.clamp(0.0, 2.0);
         s.read_f32(&k("blur_width"), &mut m.blur_width);
@@ -568,6 +576,8 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
         s.set(&k("persistence"), m.persistence);
         s.set(&k("blur_pressure"), m.blur_pressure);
         s.set(&k("blend_by_pressure"), m.blend_by_pressure as u8);
+        s.set(&k("blur_by_pressure"), m.blur_by_pressure as u8);
+        s.set(&k("mix_mode"), match m.mode { paint_core::mix::MixMode::Sai => 0u8, paint_core::mix::MixMode::Xiaop => 1u8 });
         s.set(&k("pressure_blending"), m.pressure_blending);
         if m.blur_only {
             s.set(&k("blur_width"), m.blur_width);
