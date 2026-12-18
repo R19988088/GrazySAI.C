@@ -130,7 +130,10 @@ struct StampShape {
 }
 
 impl StampShape {
-    fn new(st: Arc<Stamp>, r: f32, cos: f32, sin: f32, ratio: f32) -> Self {
+    fn new(st: Arc<Stamp>, hardness: f32, r: f32, cos: f32, sin: f32, ratio: f32) -> Self {
+        // У картинки-отпечатка жёсткость не заложена в саму картинку: смягчаем её один раз
+        // (с кэшем на отпечатке), дальше и CPU, и GPU видят одну и ту же готовую текстуру.
+        let st = st.softened(hardness);
         let r = r.max(0.5);
         let k = st.width.max(st.height) as f32 / (2.0 * r.max(0.01));
         let ky = k / ratio.max(0.01);
@@ -201,6 +204,10 @@ pub struct Stamp {
     /// Копия картинки с прозрачной рамкой в 1 тексель и цветом, упакованным в u32: выборка без
     /// проверок границ (за краем рамка даёт ровно 0, как и прежняя ветка «вне картинки»).
     pad: Arc<std::sync::OnceLock<StampPad>>,
+    /// Последняя смягчённая копия (ключ — жёсткость в тысячных) для нынешнего штриха.
+    soft: Arc<std::sync::Mutex<Option<(u16, Arc<Stamp>)>>>,
+    /// Можно ли смягчать картинку жёсткостью: у `Stamp::disc` жёсткость уже в самом круге.
+    softenable: bool,
 }
 
 /// Картинка отпечатка, подготовленная для горячего цикла.
@@ -254,12 +261,136 @@ impl StampPad {
 impl Stamp {
     /// Отпечаток из готовых байтов: `alpha` (0..=255, построчно) и необязательный цвет точки.
     pub fn new(width: usize, height: usize, alpha: Vec<u8>, color: Option<Vec<[u8; 3]>>) -> Self {
-        Self { width, height, alpha, color, pad: Arc::new(std::sync::OnceLock::new()) }
+        Self {
+            width,
+            height,
+            alpha,
+            color,
+            pad: Arc::new(std::sync::OnceLock::new()),
+            soft: Arc::new(std::sync::Mutex::new(None)),
+            softenable: true,
+        }
     }
 
     #[inline]
     fn pad(&self) -> &StampPad {
         self.pad.get_or_init(|| StampPad::new(self))
+    }
+
+    /// Смягчённая жёсткостью копия картинки: 1.0 — сама картинка без изменений, 0 — самый
+    /// мягкий край. Формула повторяет `c3_sampled_mask` из PhotoCraft: размытие с радиусом
+    /// `0.6 + boost·6.4` текселя, спад к краю квадрата и степень `2.2 − 1.2·жёсткость`.
+    /// Готовится один раз на пару «отпечаток + жёсткость» и дальше одинаково выбирается CPU и GPU.
+    pub fn softened(self: &Arc<Self>, hardness: f32) -> Arc<Stamp> {
+        let h = hardness.clamp(0.0, 1.0);
+        if !self.softenable || h >= 0.999 {
+            return self.clone();
+        }
+        let key = (h * 1000.0).round() as u16;
+        {
+            let cache = self.soft.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((k, s)) = cache.as_ref() {
+                if *k == key {
+                    return s.clone();
+                }
+            }
+        }
+        let made = Arc::new(self.soften(h));
+        *self.soft.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, made.clone()));
+        made
+    }
+
+    fn soften(&self, hardness: f32) -> Stamp {
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 || self.alpha.len() < w * h {
+            return Stamp::new(w, h, self.alpha.clone(), self.color.clone());
+        }
+        let hrd = hardness.clamp(0.0, 0.999);
+        let boost = ((1.0 - hrd) * 5.0).clamp(0.0, 1.0);
+        let reach = 0.6 + boost * 6.4;
+        let dx = reach.min(0.125 * w as f32);
+        let dy = reach.min(0.125 * h as f32);
+        let power = 2.2 - 1.2 * hrd;
+        let tail = (-2.5f32).exp();
+        let inv_tail = 1.0 / (1.0 - tail);
+        let table = |n: usize, off: f32| -> Vec<(usize, usize, f32)> {
+            let last = n as f32 - 1.0;
+            (0..n)
+                .map(|i| {
+                    let p = (i as f32 + off).clamp(0.0, last);
+                    let i0 = p.floor() as usize;
+                    (i0, (i0 + 1).min(n - 1), p - i0 as f32)
+                })
+                .collect()
+        };
+        let minus_x = table(w, -dx);
+        let plus_x = table(w, dx);
+        let minus_y = table(h, -dy);
+        let plus_y = table(h, dy);
+        // Горизонтальные сдвиги -dx/+dx и середины строк: 2 выборки на точку вместо 9.
+        let mut mid = vec![0.0f32; w * h];
+        let mut left = vec![0.0f32; w * h];
+        let mut right = vec![0.0f32; w * h];
+        let a = &self.alpha;
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let src = &a[row..row + w];
+                let (l0, l1, lf) = minus_x[x];
+                let (r0, r1, rf) = plus_x[x];
+                mid[row + x] = src[x] as f32;
+                left[row + x] = src[l0] as f32 + (src[l1] as f32 - src[l0] as f32) * lf;
+                right[row + x] = src[r0] as f32 + (src[r1] as f32 - src[r0] as f32) * rf;
+            }
+        }
+        // Спад к краю зависит от max(|2u−1|, |2v−1|) и убывает с расстоянием — берём минимум
+        // из двух одномерных таблиц, без exp на каждую точку.
+        let falloff = |d: f32| -> f32 {
+            let t = ((d - hrd) / (1.0 - hrd)).clamp(0.0, 1.0);
+            ((-2.5 * t * t).exp() - tail) * inv_tail
+        };
+        let fx_fall: Vec<f32> = (0..w).map(|x| falloff(((2.0 * (x as f32 + 0.5) / w as f32 - 1.0).abs()))).collect();
+        let fy_fall: Vec<f32> = (0..h).map(|y| falloff(((2.0 * (y as f32 + 0.5) / h as f32 - 1.0).abs()))).collect();
+        // Степень по таблице на 4096 долей (линейная доводка между узлами): ошибка порядка 1e-6,
+        // заведомо меньше шага 1/255, а powf на каждую точку 512×512 заметно тормозил старт мазка.
+        const POW_N: usize = 4096;
+        let pow_lut: Vec<f32> = (0..=POW_N + 1)
+            .map(|k| (k.min(POW_N) as f32 / POW_N as f32).powf(power))
+            .collect();
+        let inv255 = 1.0 / 255.0;
+        let mut out = vec![0u8; w * h];
+        for y in 0..h {
+            let (m0, m1, mf) = minus_y[y];
+            let (p0, p1, pf) = plus_y[y];
+            let (r0, r1, r2, r3) = (m0 * w, m1 * w, p0 * w, p1 * w);
+            let row = y * w;
+            let fall_y = fy_fall[y];
+            for x in 0..w {
+                let i = row + x;
+                let base = mid[i] * inv255;
+                let lerp = |a0: f32, a1: f32, t: f32| a0 + (a1 - a0) * t;
+                let up_m = lerp(mid[r0 + x], mid[r1 + x], mf);
+                let dn_m = lerp(mid[r2 + x], mid[r3 + x], pf);
+                let up_l = lerp(left[r0 + x], left[r1 + x], mf);
+                let up_r = lerp(right[r0 + x], right[r1 + x], mf);
+                let dn_l = lerp(left[r2 + x], left[r3 + x], pf);
+                let dn_r = lerp(right[r2 + x], right[r3 + x], pf);
+                let sum = 0.28 * mid[i]
+                    + 0.11 * (left[i] + right[i] + up_m + dn_m)
+                    + 0.07 * (up_l + up_r + dn_l + dn_r);
+                let blur = sum * inv255;
+                let clamped = base + (blur - base) * boost;
+                let clamped = clamped.min(base).clamp(0.0, 1.0);
+                let pv = clamped * POW_N as f32;
+                let pi = pv as usize;
+                let p0 = pow_lut[pi];
+                let p1 = pow_lut[(pi + 1).min(POW_N)];
+                let powered = p0 + (p1 - p0) * (pv - pi as f32);
+                let val = powered * fx_fall[x].min(fall_y);
+                out[i] = (val.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+        Stamp::new(w, h, out, self.color.clone())
     }
 
     /// Радиус содержимого в текселях (для отсечения пустых углов квадрата).
@@ -363,7 +494,16 @@ impl Stamp {
                 (t * t * (3.0 - 2.0 * t) * 255.0 + 0.5) as u8
             })
             .collect();
-        Self::new(n, n, alpha, None)
+        Self {
+            width: n,
+            height: n,
+            alpha,
+            color: None,
+            pad: Arc::new(std::sync::OnceLock::new()),
+            soft: Arc::new(std::sync::Mutex::new(None)),
+            // край круга уже задан жёсткостью в альфе — второй раз не смягчаем
+            softenable: false,
+        }
     }
 
     /// Отпечаток из RGBA: у картинки с прозрачностью краска — непрозрачное, у непрозрачной —
@@ -494,6 +634,9 @@ pub struct Grain {
     pub bristle: Option<Bristle>,
     /// Отпечаток-картинка; вместо круглого отпечатка.
     pub tip: Option<Tip>,
+    /// Процедурное зерно C3 (颗粒): поле шума в координатах холста, работает со всеми
+    /// формами отпечатка. `None` — зерно выключено.
+    pub proc: Option<crate::grain::ProcGrain>,
 }
 
 /// Щетина, как форма вида 3 в SAI 2017: каждый
@@ -563,6 +706,26 @@ impl GrainTiles {
     }
 }
 
+/// Выпеченное поле зерна C3 на плитках, которые задевает отпечаток.
+#[derive(Clone)]
+struct ProcTiles {
+    tx0: i32,
+    ty0: i32,
+    nx: i32,
+    tiles: Vec<Arc<[u32]>>,
+}
+
+impl ProcTiles {
+    /// Два `u32` выпеченного пикселя `(x, y)`: `lo = base | dn<<16`, `hi = cell`.
+    #[inline]
+    fn at(&self, x: i32, y: i32) -> [u32; 2] {
+        let (tx, ty) = (x.div_euclid(TILE) - self.tx0, y.div_euclid(TILE) - self.ty0);
+        let t = &self.tiles[(ty * self.nx + tx) as usize];
+        let o = ((y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize) * 2;
+        [t[o], t[o + 1]]
+    }
+}
+
 /// Форма и текстура одного отпечатка.
 #[derive(Clone)]
 struct DabGrain {
@@ -570,6 +733,8 @@ struct DabGrain {
     blot: Option<(GrainTiles, [f32; 3])>,
     /// Текстура: значения и сила в 1/256 (как `dab_make_node`: `(int)(сила·256)`).
     tex: Option<(GrainTiles, u32)>,
+    /// Процедурное зерно C3: развёрнутые параметры отпечатка и выпеченное поле.
+    proc: Option<(crate::grain::ResolvedGrain, ProcTiles)>,
     /// Инвертировать значения формы/текстуры («翻转浓淡» в SAI 2).
     blot_flip: bool,
     tex_flip: bool,
@@ -579,6 +744,9 @@ impl DabGrain {
     /// Покрытие точки (x, y) по покрытию края `cov` (у «пятна» — до порога).
     fn apply(&self, cov: f32, x: i32, y: i32) -> f32 {
         let mut cov = cov;
+        if let Some((r, t)) = &self.proc {
+            cov = crate::grain::apply_grain(cov, t.at(x, y), r);
+        }
         if let Some((t, [a, b, c])) = &self.blot {
             let g = if self.blot_flip { 255 - t.at(x, y) } else { t.at(x, y) };
             cov = (cov * b - g as f32 * a - c).clamp(0.0, 1.0);
@@ -657,10 +825,12 @@ impl Placed {
         if s.st.color.is_some() {
             return None;
         }
+        let mut proc = None;
         if let Some(g) = &self.grain {
             if g.blot.is_some() || g.tex.is_some() {
                 return None;
             }
+            proc = g.proc.as_ref().map(|(r, _)| *r);
         }
         Some(tip_gpu::TipDab {
             stamp: s.st.clone(),
@@ -677,6 +847,7 @@ impl Placed {
             y0: self.y0,
             x1: self.x1,
             y1: self.y1,
+            grain: proc,
         })
     }
 
@@ -859,10 +1030,12 @@ impl Pending {
         if s.st.color.is_some() {
             return None;
         }
+        let mut proc = None;
         if let Some(g) = &self.grain {
             if g.blot.is_some() || g.tex.is_some() {
                 return None;
             }
+            proc = g.proc.as_ref().map(|(r, _)| *r);
         }
         let reach = self.shape.outer() + 1.0;
         Some(tip_gpu::TipDab {
@@ -880,6 +1053,7 @@ impl Pending {
             y0: (self.y - reach).floor() as i32,
             x1: (self.x + reach).ceil() as i32,
             y1: (self.y + reach).ceil() as i32,
+            grain: proc,
         })
     }
 }
@@ -924,6 +1098,8 @@ pub struct Stroke {
     grain: Option<Grain>,
     /// Значения текстур по плиткам холста: пятно и текстура.
     grain_cache: [HashMap<Key, Arc<[u8]>>; 2],
+    /// Выпеченное поле зерна C3 по плиткам холста: ключ — `(масштаб, амплитуда искажения, tx, ty)`.
+    proc_cache: HashMap<(u32, u32, i32, i32), Arc<[u32]>>,
     /// Акварель: уменьшенная копия слоя по плиткам ((уровень, плитка) → её точки уровня), пока
     /// плитка не изменилась. Уровень — в ключе: размер кисти меняется с нажимом, а с ним и уровень.
     level_cache: HashMap<(u32, Key), Box<[[f64; 4]]>>,
@@ -1071,6 +1247,7 @@ impl Stroke {
             xiaop: None,
             grain: None,
             grain_cache: Default::default(),
+            proc_cache: HashMap::new(),
             level_cache: HashMap::new(),
             hard_mask: MaskMap::new(),
             mask_full: HashMap::new(),
@@ -1097,9 +1274,12 @@ impl Stroke {
 
     /// Форма «пятно» и текстура кисти для этого штриха.
     pub fn set_grain(&mut self, grain: Option<Grain>) {
-        self.grain = grain.filter(|g| g.blot.is_some() || g.texture.is_some() || g.bristle.is_some() || g.tip.is_some());
+        self.grain = grain.filter(|g| {
+            g.blot.is_some() || g.texture.is_some() || g.bristle.is_some() || g.tip.is_some() || g.proc.is_some()
+        });
         self.hairs = None;
         self.grain_cache = Default::default();
+        self.proc_cache = HashMap::new();
     }
 
     fn blot_on(&self) -> bool {
@@ -1143,6 +1323,40 @@ impl Stroke {
         Some(GrainTiles { tx0, ty0, nx: tx1 - tx0 + 1, tiles })
     }
 
+    /// Выпеченное поле зерна C3 под прямоугольником отпечатка: недостающие плитки
+/// выпекаются сразу (параллельно, если их несколько) и остаются в кэше штриха.
+    fn proc_tiles(&mut self, r: &crate::grain::ResolvedGrain, x0: i32, y0: i32, x1: i32, y1: i32) -> ProcTiles {
+        let (fk0, fk1) = r.field_key();
+        let (tx0, ty0, tx1, ty1) = (x0.div_euclid(TILE), y0.div_euclid(TILE), x1.div_euclid(TILE), y1.div_euclid(TILE));
+        let mut missing = Vec::new();
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                if !self.proc_cache.contains_key(&(fk0, fk1, tx, ty)) {
+                    missing.push((tx, ty));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let (scale, warp) = (r.noise_scale, r.warp_amplitude);
+            let made = crate::par::collect(missing.len(), |i| {
+                let (tx, ty) = missing[i];
+                let v = crate::grain::bake_tile(tx, ty, scale, warp);
+                (tx, ty, Arc::<[u32]>::from(v))
+            });
+            for (tx, ty, v) in made {
+                self.proc_cache.insert((fk0, fk1, tx, ty), v);
+            }
+        }
+        let nx = tx1 - tx0 + 1;
+        let mut tiles = Vec::with_capacity((nx * (ty1 - ty0 + 1)) as usize);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                tiles.push(self.proc_cache[&(fk0, fk1, tx, ty)].clone());
+            }
+        }
+        ProcTiles { tx0, ty0, nx, tiles }
+    }
+
     /// Форма и текстура отпечатка в точке `p` диаметром `diameter`.
     fn dab_grain(&mut self, p: InputPoint, diameter: f32, reach: f32) -> Option<DabGrain> {
         let g = self.grain.clone()?;
@@ -1171,7 +1385,21 @@ impl Stroke {
             }
             None => None,
         };
-        Some(DabGrain { blot, tex, blot_flip: g.blot_flip, tex_flip: g.tex_flip })
+        let proc = if let Some(pg) = &g.proc {
+            // Разброс потока — по номеру отпечатка; у одного отпечатка все его отражения
+            // получают свой номер (`dab_count` уже увеличен в `emit`) и свой случай.
+            let unit = crate::dynamics::hash01(self.dab_count as u64 * 4 + 3);
+            let r = pg.resolve(p.pressure, self.heading.unwrap_or(0.0), self.pen, unit);
+            if r.active() {
+                let tiles = self.proc_tiles(&r, x0, y0, x1, y1);
+                Some((r, tiles))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some(DabGrain { blot, tex, proc, blot_flip: g.blot_flip, tex_flip: g.tex_flip })
     }
 
     /// Краска смешивается с холстом: штрих рисуется прямо в слой ([`Stroke::paint_mixed`]).
@@ -1478,7 +1706,7 @@ impl Stroke {
             let (ox, oy) = (u * radius, v * radius);
             let hp = InputPoint { x: p.x + ox * cs - oy * sn, y: p.y + ox * sn + oy * cs, ..p };
             let shape = Shape::Sai(hard(self), o);
-            let with_grain = self.grain.as_ref().is_some_and(|g| g.texture.is_some());
+            let with_grain = self.grain.as_ref().is_some_and(|g| g.texture.is_some() || g.proc.is_some());
             self.emit(hp, shape, density, hair_d, with_grain, None, 1.0);
         }
     }
@@ -1625,7 +1853,7 @@ impl Stroke {
             } else {
                 1.0
             };
-            (p, Shape::Stamp(StampShape::new(t.pick(self.dab_count as u64), (diameter / 2.0).max(0.5), angle.cos(), angle.sin(), (t.ratio * fx.ratio).clamp(0.01, 1.0))), opacity)
+            (p, Shape::Stamp(StampShape::new(t.pick(self.dab_count as u64), self.params.hardness, (diameter / 2.0).max(0.5), angle.cos(), angle.sin(), (t.ratio * fx.ratio).clamp(0.01, 1.0))), opacity)
         } else {
             let d = self.sai_dab_sized(p.pressure, diameter);
             let o = d.opacity(self.step_at(p.pressure, diameter));
@@ -1645,7 +1873,7 @@ impl Stroke {
         let shapes = sc.shapes(self.seed, self.dab_count as u64, base, heading);
         let colors = if self.jitter_shapes() { self.shape_colors } else { None };
         let tip = self.grain.as_ref().and_then(|g| g.tip.clone());
-        let with_grain = self.grain.as_ref().is_some_and(|g| g.texture.is_some() || g.blot.is_some());
+        let with_grain = self.grain.as_ref().is_some_and(|g| g.texture.is_some() || g.blot.is_some() || g.proc.is_some());
         for f in shapes {
             let d = base * sc.scaling.clamp(0.01, 10.0) * f.size;
             if d <= 0.05 {
@@ -1664,7 +1892,7 @@ impl Stroke {
                     } else {
                         1.0
                     };
-                    (Shape::Stamp(StampShape::new(t.pick(self.dab_count as u64), (d / 2.0).max(0.5), a.cos(), a.sin(), (t.ratio * f.ratio).clamp(0.01, 1.0))), opacity)
+                    (Shape::Stamp(StampShape::new(t.pick(self.dab_count as u64), self.params.hardness, (d / 2.0).max(0.5), a.cos(), a.sin(), (t.ratio * f.ratio).clamp(0.01, 1.0))), opacity)
                 }
                 None => {
                     let dab = self.sai_dab_sized(p.pressure, d);
@@ -4848,6 +5076,94 @@ mod radial_tests {
 }
 
 #[cfg(test)]
+mod hardness_tests {
+    use super::*;
+
+    fn square_tip(n: usize) -> Arc<Stamp> {
+        Arc::new(Stamp::new(n, n, vec![255; n * n], None))
+    }
+
+    /// Картинка-отпечаток смягчается жёсткостью: 100 % — та же картинка, ниже — край мягче
+    /// (формула PhotoCraft), а круг `Stamp::disc` повторно не смягчается — в нём жёсткость уже есть.
+    #[test]
+    fn image_tip_softens_with_hardness() {
+        let st = square_tip(64);
+        let hard = st.softened(1.0);
+        assert!(Arc::ptr_eq(&hard, &st), "100 % должно возвращать исходную картинку");
+        let mid = st.softened(0.5);
+        assert!(!Arc::ptr_eq(&mid, &st));
+        assert!(Arc::ptr_eq(&mid, &st.softened(0.5)), "кэш одной жёсткости должен возвращать ту же копию");
+        let soft = st.softened(0.0);
+        assert_eq!(hard.alpha[32 * 64 + 32], 255);
+        assert_eq!(mid.alpha[32 * 64 + 32], 255, "центр остаётся непрозрачным");
+        assert!(mid.alpha[0] < 20 && soft.alpha[0] < 8, "угол к краю гаснет: {} / {}", mid.alpha[0], soft.alpha[0]);
+        let sum = |s: &Stamp| s.alpha.iter().map(|&a| a as u64).sum::<u64>();
+        assert!(sum(&soft) * 10 < sum(&mid) * 9, "0 % заметно мягче 50 %: {} против {}", sum(&soft), sum(&mid));
+        assert!(sum(&mid) * 10 < sum(&hard) * 9, "50 % должна убирать край заметно: {} против {}", sum(&mid), sum(&hard));
+
+        let disc = Arc::new(Stamp::disc(0.5));
+        assert!(Arc::ptr_eq(&disc.softened(0.0), &disc), "круг с готовой жёсткостью не смягчается второй раз");
+
+        let colored = Arc::new(Stamp::new(8, 8, vec![255; 64], Some(vec![[10, 20, 30]; 64])));
+        assert_eq!(colored.softened(0.5).color.as_ref().unwrap()[0], [10, 20, 30], "цвет отпечатка сохраняется");
+    }
+
+    /// Замер стоимости подготовки смягчённой копии 512×512 (один раз на жёсткость).
+    #[test]
+    #[ignore]
+    fn hardness_soften_cost() {
+        let n = 512;
+        let st = Arc::new(Stamp::new(n, n, vec![128; n * n], None));
+        let t = std::time::Instant::now();
+        let s = st.softened(0.5);
+        eprintln!("soften 512x512: {:.2} ms (alpha[0]={})", t.elapsed().as_secs_f64() * 1000.0, s.alpha[0]);
+    }
+
+    /// Жёсткость доходит до настоящего штриха картинкой: при 50 % суммарное покрытие одного
+    /// отпечатка меньше, чем при 100 %, и это видно уже на одном отпечатке.
+    #[test]
+    fn stroke_tip_uses_hardness() {
+        let coverage = |hardness: f32| -> f32 {
+            let mut params = BrushParams::default();
+            params.size = 40.0;
+            params.hardness = hardness;
+            params.spacing = 1.0;
+            params.size_by_pressure = false;
+            params.density_by_pressure = false;
+            let mut st = Stroke::new(params);
+            st.set_grain(Some(Grain {
+                blot: None,
+                texture: None,
+                paper: false,
+                by_min_density: false,
+                blot_flip: false,
+                tex_flip: false,
+                bristle: None,
+                tip: Some(Tip::new(square_tip(32))),
+                proc: None,
+            }));
+            st.dab(InputPoint { x: 50.0, y: 50.0, pressure: 1.0 });
+            let q = st.queued.last().expect("отпечаток не поставлен");
+            let mut sum = 0.0f32;
+            for y in q.y0..=q.y1 {
+                for x in q.x0..=q.x1 {
+                    let cx = x as f32 + 0.5 - q.p.x;
+                    let cy = y as f32 + 0.5 - q.p.y;
+                    sum += q.shape.coverage_at(cx, cy, cx * cx + cy * cy);
+                }
+            }
+            sum
+        };
+        let hard = coverage(1.0);
+        let mid = coverage(0.5);
+        let soft = coverage(0.0);
+        assert!(hard > 100.0, "жёсткий отпечаток должен покрывать площадь: {hard}");
+        assert!(mid < hard * 0.9, "50 % должно заметно уменьшать покрытие: {mid} против {hard}");
+        assert!(soft < mid * 0.8, "0 % должно быть ещё мягче: {soft} против {mid}");
+    }
+}
+
+#[cfg(test)]
 mod wet_alpha_tests {
     use super::*;
 
@@ -4885,6 +5201,7 @@ mod spacing_tests {
             tex_flip: false,
             bristle: None,
             tip: Some(Tip { stamp: stamp(), angle: 0.0, ratio, follow: false, more: Vec::new(), random: false }),
+            proc: None,
         }
     }
 
@@ -4982,6 +5299,7 @@ mod stamp_density_tests {
             tex_flip: false,
             bristle: None,
             tip: Some(Tip::new(stamp())),
+            proc: None,
         });
         st.dab(InputPoint { x: 64.0, y: 64.0, pressure });
         let mut pixels = ColorMap::new();
@@ -5038,6 +5356,7 @@ mod stamp_density_tests {
             tex_flip: false,
             bristle: None,
             tip: Some(Tip::new(stamp())),
+            proc: None,
         });
         let pts: Vec<InputPoint> = (0..=200)
             .map(|i| {
@@ -5082,6 +5401,7 @@ mod stamp_density_tests {
                 tex_flip: false,
                 bristle: None,
                 tip: Some(Tip::new(stamp)),
+                proc: None,
             });
             st.dab(InputPoint { x: 64.0, y: 64.0, pressure: 1.0 });
             let mut pixels = ColorMap::new();
@@ -5111,6 +5431,7 @@ mod stamp_density_tests {
             tex_flip: false,
             bristle: None,
             tip: Some(Tip::new(stamp)),
+            proc: None,
         });
         st.dab(InputPoint { x: 64.0, y: 64.0, pressure: 1.0 });
         let mut pixels = ColorMap::new();
@@ -5131,7 +5452,7 @@ mod stamp_density_tests {
             x: 64.0,
             y: 64.0,
             pressure: 1.0,
-            shape: Shape::Stamp(StampShape::new(stamp(), 20.0, 1.0, 0.0, 1.0)),
+            shape: Shape::Stamp(StampShape::new(stamp(), 1.0, 20.0, 1.0, 0.0, 1.0)),
             grain: None,
             color: None,
             opacity: 0.5,
@@ -5176,6 +5497,7 @@ mod stamp_density_tests {
                 tex_flip: false,
                 bristle: None,
                 tip: Some(Tip::new(stamp())),
+                proc: None,
             });
             st.dab(InputPoint { x: 100.0, y: 100.0, pressure });
             let mut pixels = ColorMap::new();

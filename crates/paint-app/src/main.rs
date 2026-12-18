@@ -6078,6 +6078,19 @@ app.open_canvas_dialog(d == "resolution")
             });
             pct_bar(ui, tr("Толщина"), &mut grain.tip_ratio, true);
             grain.tip_ratio = grain.tip_ratio.max(0.01);
+            // «Жесткость»: 0–100 %, как в PhotoCraft; та же полоса с «− / +», что у шага.
+            // Двойной щелчок по полосе возвращает максимальную жесткость (1.0).
+            sai_ui::row_two(ui, tr("Жесткость"), lw, 0.0, w, true, |_ui| {}, |ui| {
+                let mut x = brush.hardness * 100.0;
+                let text = format!("{:.0}", x);
+                let r = sai_ui::stepper_bar(ui, &mut x, 0.0, 100.0, text, w, true);
+                if r.changed {
+                    brush.hardness = (x.round() / 100.0).clamp(0.0, 1.0);
+                }
+                if r.reset {
+                    brush.hardness = 1.0;
+                }
+            });
             // «间距»: шаг отпечатков в долях диаметра. 0 — как в SAI (по образцу);
             // по бокам полосы — «−1» и «+1» (как в SAI), двойной щелчок по полосе — 0.
             // У щетины шаг свой (по толщине волоска) — полоса неактивна.
@@ -6121,6 +6134,53 @@ app.open_canvas_dialog(d == "resolution")
                         }
                     });
                 });
+            }
+        }
+        // «Зерно» (颗粒): процедурное зерно C3 — плотность, размер, разбросы и управление;
+        // раздел стоит над «Динамикой» и работает с любой формой кончика.
+        let grain_open = sai_ui::section_row_open(ui, "sec_grain_sai2", true, |ui| {
+            let mut on = grain.proc.is_some();
+            if ui.checkbox(&mut on, tr("Зерно")).changed() {
+                grain.proc = on.then(paint_core::grain::ProcGrain::default);
+            }
+        });
+        if grain_open {
+            if let Some(pg) = grain.proc.as_mut() {
+                use paint_core::grain::GrainControl;
+                let grain_bar = |ui: &mut egui::Ui, label: &'static str, v: &mut f32, lo: f32, hi: f32| {
+                    sai_ui::row(ui, tr(label), lw, true, |ui| {
+                        let mut x = *v;
+                        let text = format!("{:.0}%", x);
+                        if sai_ui::bar(ui, &mut x, lo, hi, text, w, true).changed() {
+                            *v = x.round().clamp(lo, hi);
+                        }
+                    });
+                };
+                let control_name = |c: GrainControl| match c {
+                    GrainControl::Off => tr("Нет"),
+                    GrainControl::Pressure => tr("Нажим"),
+                    GrainControl::Direction => tr("Направление"),
+                    GrainControl::Tilt => tr("Наклон пера"),
+                    GrainControl::Rotation => tr("Поворот пера"),
+                };
+                let grain_ctl = |ui: &mut egui::Ui, label: &'static str, id: &'static str, c: &mut GrainControl| {
+                    sai_ui::row(ui, tr(label), lw, true, |ui| {
+                        egui::ComboBox::from_id_salt(id).selected_text(control_name(*c)).width(w).show_ui(ui, |ui| {
+                            for opt in GrainControl::ALL {
+                                ui.selectable_value(c, opt, control_name(opt));
+                            }
+                        });
+                    });
+                };
+                grain_bar(ui, "Плотность зерна", &mut pg.density, 0.0, 100.0);
+                grain_bar(ui, "Размер зерна", &mut pg.size, 1.0, 300.0);
+                grain_bar(ui, "Разброс размера", &mut pg.size_jitter, 0.0, 100.0);
+                grain_bar(ui, "Разброс плотности", &mut pg.density_jitter, 0.0, 100.0);
+                grain_bar(ui, "Разброс яркости", &mut pg.brightness_jitter, 0.0, 100.0);
+                grain_bar(ui, "Разброс потока", &mut pg.flow_jitter, 0.0, 100.0);
+                grain_ctl(ui, "Контроль плотности", "grain_ctl", &mut pg.control);
+                grain_ctl(ui, "Контроль яркости", "grain_bctl", &mut pg.brightness_control);
+                grain_ctl(ui, "Контроль потока", "grain_fctl", &mut pg.flow_control);
             }
         }
         if sai_ui::section(ui, "sec_dyn", tr("Динамика")) {

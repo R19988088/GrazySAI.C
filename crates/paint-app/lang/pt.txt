@@ -1637,3 +1637,13 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paisagem)
 Нажим на размытие = Pressão controla o desfoque
 Режим смешивания SAI = Modo de mistura SAI
 Режим смешивания 小p (PhotoCraft 混合 v1) = Modo de mistura 小p (PhotoCraft mix v1)
+
+# Зерно (颗粒)
+Зерно = Grão
+Плотность зерна = Densidade do grão
+Размер зерна = Tamanho do grão
+Разброс плотности = Variação de densidade
+Разброс потока = Variação de fluxo
+Контроль плотности = Controle de densidade
+Контроль яркости = Controle de brilho
+Контроль потока = Controle de fluxo

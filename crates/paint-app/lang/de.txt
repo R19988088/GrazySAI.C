@@ -1637,3 +1637,13 @@ A3, 300 dpi (альбом) = A3, 300 dpi (Querformat)
 Нажим на размытие = Druck steuert Unschärfe
 Режим смешивания SAI = SAI-Mischmodus
 Режим смешивания 小p (PhotoCraft 混合 v1) = 小p-Mischmodus (PhotoCraft Mix v1)
+
+# Зерно (颗粒)
+Зерно = Körnung
+Плотность зерна = Korn-Dichte
+Размер зерна = Korn-Größe
+Разброс плотности = Dichtestreuung
+Разброс потока = Flussstreuung
+Контроль плотности = Dichte-Kontrolle
+Контроль яркости = Helligkeits-Kontrolle
+Контроль потока = Fluss-Kontrolle

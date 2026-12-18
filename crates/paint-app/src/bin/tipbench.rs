@@ -38,7 +38,7 @@ fn cloud(size: usize) -> Arc<Stamp> {
 }
 
 fn grain(tip: Option<Arc<Stamp>>) -> Grain {
-    Grain { blot: None, texture: None, paper: false, by_min_density: false, blot_flip: false, tex_flip: false, bristle: None, tip: tip.map(Tip::new) }
+    Grain { blot: None, texture: None, paper: false, by_min_density: false, blot_flip: false, tex_flip: false, bristle: None, tip: tip.map(Tip::new), proc: None }
 }
 
 /// Штрих как в `tile_grain_probe`: та же кисть, те же точки, тот же кончик.
@@ -149,6 +149,7 @@ fn resident_bench(tip: &Arc<Stamp>, side: i32) {
         y0: (cy - r).floor() as i32,
         x1: (cx + r).ceil() as i32,
         y1: (cy + r).ceil() as i32,
+        grain: None,
     }];
     let job_list: Vec<(Key, Vec<usize>)> = keys.iter().map(|k| (*k, vec![0usize])).collect();
     let sel = Selection::default();

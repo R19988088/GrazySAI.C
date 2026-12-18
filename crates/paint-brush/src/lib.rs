@@ -377,6 +377,8 @@ pub struct GrainSettings {
     pub tip_follow: bool,
     /// У набора картинок — смена вразнобой (иначе по порядку).
     pub tip_random: bool,
+    /// Процедурное зерно C3 (颗粒); `None` — выключено.
+    pub proc: Option<paint_core::grain::ProcGrain>,
 }
 
 impl Default for GrainSettings {
@@ -406,6 +408,7 @@ impl Default for GrainSettings {
             tip_ratio: 1.0,
             tip_follow: false,
             tip_random: false,
+            proc: None,
         }
     }
 }
@@ -541,6 +544,23 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
     s.read_f32(&k("tex_rotate"), &mut g.tex_rotate);
     g.tex_rotate = g.tex_rotate.clamp(0.0, 360.0);
     s.read_bool(&k("tex_min_density"), &mut g.by_min_density);
+    // Процедурное зерно C3 (颗粒)
+    let mut on = g.proc.is_some();
+    s.read_bool(&k("grain_on"), &mut on);
+    if on {
+        let pg = g.proc.get_or_insert_with(Default::default);
+        if let Some(v) = s.f32(&k("grain_density")) { pg.density = v.clamp(0.0, 100.0); }
+        if let Some(v) = s.f32(&k("grain_size")) { pg.size = v.clamp(1.0, 300.0); }
+        if let Some(v) = s.f32(&k("grain_size_jitter")) { pg.size_jitter = v.clamp(0.0, 100.0); }
+        if let Some(v) = s.f32(&k("grain_density_jitter")) { pg.density_jitter = v.clamp(0.0, 100.0); }
+        if let Some(v) = s.f32(&k("grain_brightness_jitter")) { pg.brightness_jitter = v.clamp(0.0, 100.0); }
+        if let Some(v) = s.f32(&k("grain_flow_jitter")) { pg.flow_jitter = v.clamp(0.0, 100.0); }
+        if let Some(v) = s.f32(&k("grain_control")) { pg.control = paint_core::grain::GrainControl::from_code(v.round() as u8); }
+        if let Some(v) = s.f32(&k("grain_brightness_control")) { pg.brightness_control = paint_core::grain::GrainControl::from_code(v.round() as u8); }
+        if let Some(v) = s.f32(&k("grain_flow_control")) { pg.flow_control = paint_core::grain::GrainControl::from_code(v.round() as u8); }
+    } else {
+        g.proc = None;
+    }
 }
 
 /// Параметры инструмента сетки в настройки (обратное к [`read`]).
@@ -634,6 +654,19 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
     s.set(&k("tex_scale"), g.tex_scale);
     s.set(&k("tex_rotate"), g.tex_rotate);
     s.set(&k("tex_min_density"), g.by_min_density as u8);
+    // Процедурное зерно C3 (颗粒)
+    s.set(&k("grain_on"), g.proc.is_some() as u8);
+    if let Some(pg) = &g.proc {
+        s.set(&k("grain_density"), pg.density);
+        s.set(&k("grain_size"), pg.size);
+        s.set(&k("grain_size_jitter"), pg.size_jitter);
+        s.set(&k("grain_density_jitter"), pg.density_jitter);
+        s.set(&k("grain_brightness_jitter"), pg.brightness_jitter);
+        s.set(&k("grain_flow_jitter"), pg.flow_jitter);
+        s.set(&k("grain_control"), pg.control.code() as u32);
+        s.set(&k("grain_brightness_control"), pg.brightness_control.code() as u32);
+        s.set(&k("grain_flow_control"), pg.flow_control.code() as u32);
+    }
 }
 
 /// Настройки разброса (ключи `sc_…`); значения обрезаются до пределов SAI.
@@ -791,7 +824,8 @@ impl Brush {
             let stamp = cells.remove(0);
             paint_core::Tip { stamp, angle: g.tip_angle.to_radians(), ratio: g.tip_ratio.clamp(0.01, 1.0), follow: g.tip_follow, more: cells, random: g.tip_random }
         });
-        (blot.is_some() || texture.is_some() || bristle.is_some() || tip.is_some()).then(|| paint_core::stroke::Grain {
+        let proc = g.proc.clone().filter(|p| p.density > 0.0);
+        (blot.is_some() || texture.is_some() || bristle.is_some() || tip.is_some() || proc.is_some()).then(|| paint_core::stroke::Grain {
             blot,
             texture,
             paper: g.tex == TexChoice::Paper,
@@ -800,6 +834,7 @@ impl Brush {
             tex_flip: g.tex_flip_density,
             bristle,
             tip,
+            proc,
         })
     }
 
@@ -997,6 +1032,62 @@ mod tests {
         assert_eq!((g.tip.as_deref(), g.tip_angle, g.tip_ratio, g.tip_follow, g.tex_scale), (Some("Звезда"), 20.0, 0.4, true, 150));
         assert!(g.tex == TexChoice::File("Бумага".into()));
         assert_eq!(back.dynamics.len(), 1);
+    }
+
+    /// Все параметры раздела «Текстура» и «Зерно» переживают запись в KV и чтение обратно.
+    #[test]
+    fn texture_and_grain_round_trip() {
+        use paint_core::grain::{GrainControl, ProcGrain};
+        let mut t = ToolKind::Brush.new_brush();
+        t.grain.tex = TexChoice::File("画布".into());
+        t.grain.tex_strength = 0.63;
+        t.grain.tex_quality = 0.37;
+        t.grain.tex_flip_density = true;
+        t.grain.tex_flip_alpha = false;
+        t.grain.tex_scale = 175;
+        t.grain.tex_rotate = 123.5;
+        t.grain.by_min_density = false;
+        t.grain.proc = Some(ProcGrain {
+            density: 72.0,
+            size: 140.0,
+            size_jitter: 35.0,
+            density_jitter: 45.0,
+            brightness_jitter: 55.0,
+            flow_jitter: 65.0,
+            control: GrainControl::Direction,
+            brightness_control: GrainControl::Tilt,
+            flow_control: GrainControl::Rotation,
+        });
+        let mut s = Kv::default();
+        write(&t, &mut s, "");
+        let back_text = Kv::from_text(&s.to_text());
+        let mut b = ToolKind::Brush.new_brush();
+        read(&mut b, &back_text, "");
+        let g = &b.grain;
+        assert!(g.tex == TexChoice::File("画布".into()));
+        assert_eq!(
+            (g.tex_strength, g.tex_quality, g.tex_flip_density, g.tex_flip_alpha, g.tex_scale, g.tex_rotate, g.by_min_density),
+            (0.63, 0.37, true, false, 175, 123.5, false)
+        );
+        assert_eq!(g.proc.as_ref(), t.grain.proc.as_ref());
+        // выключенное зерно не должно оставаться включённым после чтения
+        let mut off = ToolKind::Brush.new_brush();
+        off.grain.proc = None;
+        let mut s = Kv::default();
+        write(&off, &mut s, "");
+        let mut back = t.clone();
+        read(&mut back, &Kv::from_text(&s.to_text()), "");
+        assert!(back.grain.proc.is_none());
+        // особые виды текстуры: нет / бумага слоя / холст
+        for tex in [TexChoice::None, TexChoice::Paper, TexChoice::Canvas] {
+            let mut x = ToolKind::Brush.new_brush();
+            x.grain.tex = tex.clone();
+            let mut s = Kv::default();
+            write(&x, &mut s, "");
+            let mut y = ToolKind::Brush.new_brush();
+            read(&mut y, &Kv::from_text(&s.to_text()), "");
+            assert!(y.grain.tex == tex);
+        }
     }
 
     /// JSON-пресеты хранят логические ключи числом (`1.0`): такие значения должны читаться как «да».

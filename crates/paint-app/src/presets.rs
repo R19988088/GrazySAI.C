@@ -386,6 +386,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Параметры «Текстура» и «Зерно» читаются/пишутся в файл пресета (JSON внутри zip).
+    #[test]
+    fn texture_and_grain_survive_preset_file() {
+        use paint_core::grain::{GrainControl, ProcGrain};
+        use paint_brush::TexChoice;
+        let dir = temp("texgrain");
+        let mut store = Store::at(dir.clone());
+        let mut b = ToolKind::Brush.new_brush();
+        b.grain.tex = TexChoice::File("图画纸".into());
+        b.grain.tex_strength = 0.42;
+        b.grain.tex_quality = 0.77;
+        b.grain.tex_flip_density = true;
+        b.grain.tex_flip_alpha = false;
+        b.grain.tex_scale = 220;
+        b.grain.tex_rotate = 31.5;
+        b.grain.by_min_density = false;
+        b.grain.proc = Some(ProcGrain {
+            density: 64.0,
+            size: 95.0,
+            size_jitter: 20.0,
+            density_jitter: 30.0,
+            brightness_jitter: 40.0,
+            flow_jitter: 50.0,
+            control: GrainControl::Tilt,
+            brightness_control: GrainControl::Rotation,
+            flow_control: GrainControl::Pressure,
+        });
+        let id = store.create("Текстура и зерно", &b).unwrap();
+        assert!(dir.join(format!("{id}.{EXT}")).exists());
+        let back = Store::at(dir.clone());
+        let g = &back.items[0].brush.grain;
+        assert!(g.tex == TexChoice::File("图画纸".into()), "файл текстуры потерян");
+        assert_eq!(
+            (g.tex_strength, g.tex_quality, g.tex_flip_density, g.tex_flip_alpha, g.tex_scale, g.tex_rotate, g.by_min_density),
+            (0.42, 0.77, true, false, 220, 31.5, false),
+            "параметры текстуры потеряны"
+        );
+        assert_eq!(g.proc.as_ref(), b.grain.proc.as_ref(), "параметры зерна потеряны");
+        // правка пресета и выгрузка всех тоже сохраняют разделы
+        let mut b2 = b.clone();
+        b2.grain.tex = TexChoice::Canvas;
+        b2.grain.tex_rotate = 90.0;
+        b2.grain.proc.as_mut().unwrap().density = 33.0;
+        store.update(&id, &b2).unwrap();
+        let zip = dir.join("all.zip");
+        store.export_all(&zip).unwrap();
+        let files = paint_formats::pack::read(&zip).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&files.iter().find(|(n, _)| n == "presets.json").unwrap().1).unwrap();
+        let (_, re) = from_json(&json[0]).unwrap();
+        let g = &re.grain;
+        assert!(g.tex == TexChoice::Canvas);
+        assert_eq!(g.tex_rotate, 90.0);
+        assert_eq!(g.proc.as_ref().unwrap().density, 33.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn create_reload_rename_update_export_import() {
         let dir = temp("round");
