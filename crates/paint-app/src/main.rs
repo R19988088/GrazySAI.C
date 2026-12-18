@@ -12026,20 +12026,39 @@ app.open_canvas_dialog(d == "resolution")
         }
         let mut new_range = None;
         let menu_w = (w * 1.75).max(180.0);
-        sai_ui::row_two(ui, tr("Размер"), lw, 16.0, w, true, |ui| {
-            // Как в образце: отдельная маленькая стрелка без рамки, а не второй ComboBox.
-            ui.spacing_mut().button_padding = Vec2::new(0.0, 0.0);
-            let visuals = &mut ui.style_mut().visuals.widgets;
-            for wv in [
-                &mut visuals.inactive,
-                &mut visuals.hovered,
-                &mut visuals.active,
-            ] {
-                wv.weak_bg_fill = Color32::TRANSPARENT;
-                wv.bg_fill = Color32::TRANSPARENT;
-                wv.bg_stroke = egui::Stroke::NONE;
+        let (name, lo, hi) = ranges[size_range];
+        let scale = name.strip_prefix('×').unwrap_or(name);
+        let step = if hi <= 10.0 { 0.1 } else if hi <= 100.0 { 0.5 } else { 1.0 };
+        // Блок стрелки вплотную по содержимому: 16 px до числа + ширина множителя + 1 px запаса.
+        // Раньше было фиксированных 40 px, и у коротких диапазонов («5») между числом и «−»
+        // оставалась пустая полоса. Теперь блок прижат к степперу с общим зазором SIDE_GAP.
+        let side_w = (16.0 + sai_ui::text_w(ui.painter(), scale, 12.0) + 1.0).ceil();
+        sai_ui::row_two(ui, tr("Размер"), lw, side_w, w, true, |ui| {
+            // Как в образце: стрелка диапазона и множитель слева снаружи, без рамки.
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(side_w, sai_ui::CTRL_H), egui::Sense::click());
+            let popup = ui.make_persistent_id("size_range_popup");
+            if resp.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(popup));
             }
-            let menu = ui.menu_button("", |ui| {
+            let c = egui::pos2(rect.left() + 6.0, rect.center().y + 0.5);
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x - 5.0, c.y - 3.0),
+                    egui::pos2(c.x + 5.0, c.y - 3.0),
+                    egui::pos2(c.x, c.y + 4.0),
+                ],
+                sai_ui::ink(),
+                egui::Stroke::NONE,
+            ));
+            ui.painter().text(
+                egui::pos2(rect.left() + 16.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                scale,
+                egui::FontId::proportional(12.0),
+                sai_ui::ink(),
+            );
+            let _ = resp.clone().on_hover_text(tr("Диапазон размера"));
+            egui::popup_below_widget(ui, popup, &resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
                 ui.set_min_width(menu_w);
                 ui.set_max_width(menu_w);
                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.5);
@@ -12083,25 +12102,15 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 }
             });
-            let c = menu.response.rect.center();
-            ui.painter().add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(c.x - 5.0, c.y - 3.0),
-                    egui::pos2(c.x + 5.0, c.y - 3.0),
-                    egui::pos2(c.x, c.y + 4.0),
-                ],
-                sai_ui::ink(),
-                egui::Stroke::NONE,
-            ));
-            menu.response.on_hover_text(tr("Диапазон размера"));
         }, |ui| {
-            let (name, lo, hi) = ranges[size_range];
-            let scale = if name == "×1" { "×1.0" } else { name };
-            let text = format!("{:.1}", brush.size);
             let mut v = brush.size;
-            let r = sai_ui::size_bar(ui, &mut v, lo, hi, scale, text, w);
+            let text = if step >= 1.0 || (v - v.round()).abs() < 1e-3 {
+                format!("{:.0}", v)
+            } else {
+                format!("{:.1}", v)
+            };
+            let r = sai_ui::size_stepper(ui, &mut v, lo, hi, step, text, w);
             if r.changed() {
-                let step = if hi <= 10.0 { 0.1 } else if hi <= 100.0 { 0.5 } else { 1.0 };
                 brush.size = ((v / step).round() * step).clamp(lo, hi);
             }
             if r.changed() || r.is_pointer_button_down_on() {
@@ -18385,9 +18394,17 @@ fn imported_brush(b: &paint_formats::brush_tip::ImportedBrush, from: &str, set: 
 fn size_grid(ui: &mut egui::Ui, current: f32, numbers: bool, top: bool) -> Option<f32> {
     let rows = (SIZES.len() + 4) / 5;
     let cell_h = if numbers { 24.0 } else { 40.0 };
-    let visible_rows = if top { if numbers { 4 } else { 3 } } else { rows };
+    // Ряды без кружка (120 тоже с кружком; дальше только числа) — вдвое ниже ряда с кружком.
+    let row_h = |row: &[f32]| -> f32 {
+        if numbers || row.iter().any(|&s| s <= 120.0) { cell_h } else { cell_h * 0.5 }
+    };
+    let visible_rows = if top { 2 } else { rows };
     // Явная внешняя рамка: 2 px воздуха внутри и замкнутый контур со всех четырёх сторон.
-    let outer_h = cell_h * visible_rows as f32 + 4.0;
+    let outer_h = if top {
+        cell_h * visible_rows as f32 + 4.0
+    } else {
+        SIZES.chunks(5).map(row_h).sum::<f32>() + 4.0
+    };
     let (outer, _) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), outer_h),
         egui::Sense::hover(),
@@ -18412,17 +18429,19 @@ fn size_grid(ui: &mut egui::Ui, current: f32, numbers: bool, top: bool) -> Optio
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let cw = (ui.available_width() / 5.0).floor();
             for row in SIZES.chunks(5) {
+                let rh = row_h(row);
                 ui.horizontal(|ui| {
                     for &size in row {
                         let sel = (current - size).abs() < 0.01;
                         let r = sai_ui::icon_button(
                             ui,
-                            Vec2::new(cw, cell_h),
+                            Vec2::new(cw, rh),
                             sel,
                             true,
                             "",
                             |p, r, c| {
-                                if !numbers {
+                                let with_circle = !numbers && size <= 120.0;
+                                if with_circle {
                                     let d = (size.sqrt() * 2.6).clamp(1.0, 22.0);
                                     p.circle_filled(
                                         r.center_top() + Vec2::new(0.0, 13.0),
@@ -18436,10 +18455,10 @@ fn size_grid(ui: &mut egui::Ui, current: f32, numbers: bool, top: bool) -> Optio
                                     format!("{size:.0}")
                                 };
                                 p.text(
-                                    if numbers { r.center() } else { r.center_bottom() },
-                                    if numbers { egui::Align2::CENTER_CENTER } else { egui::Align2::CENTER_BOTTOM },
+                                    if with_circle { r.center_bottom() } else { r.center() },
+                                    if with_circle { egui::Align2::CENTER_BOTTOM } else { egui::Align2::CENTER_CENTER },
                                     text,
-                                    egui::FontId::proportional(if numbers { 12.0 } else { 10.0 }),
+                                    egui::FontId::proportional(if with_circle { 10.0 } else { 12.0 }),
                                     c,
                                 );
                             },

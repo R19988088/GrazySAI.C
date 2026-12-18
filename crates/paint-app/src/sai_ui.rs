@@ -302,56 +302,105 @@ fn bar_in_rect(
     response
 }
 
-/// Полоса размера кисти как в SAI 2: слева множитель (`×1.0`), справа значение,
-/// целиком серая, без отдельного ComboBox. Тянуть мышью/колесом.
-pub fn size_bar(
+/// Поле размера кисти как в SAI 2: `[−] [значение] [+]`. Тянуть по числу —
+/// менять значение шагами влево/вправо, без привязки к положению курсора.
+pub fn size_stepper(
     ui: &mut Ui,
     value: &mut f32,
     min: f32,
     max: f32,
-    scale: &str,
+    step: f32,
     text: String,
     width: f32,
 ) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(
-        Vec2::new(width, CTRL_H),
-        Sense::click_and_drag(),
+    let gap = 6.0;
+    let avail = ui.available_width();
+    let width = if avail.is_finite() { width.min(avail) } else { width }
+        .max(CTRL_H * 2.0 + gap * 2.0 + 8.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, CTRL_H), Sense::hover());
+    let btn = rect.height();
+    let minus_rect = Rect::from_min_size(rect.min, Vec2::splat(btn));
+    let plus_rect = Rect::from_min_size(egui::pos2(rect.right() - btn, rect.top()), Vec2::splat(btn));
+    let field_rect = Rect::from_min_max(
+        egui::pos2(minus_rect.right() + gap, rect.top()),
+        egui::pos2(plus_rect.left() - gap, rect.bottom()),
     );
-    if let Some(pos) = response.interact_pointer_pos() {
-        let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-        let new = min + t * (max - min);
-        if (new - *value).abs() > f32::EPSILON {
-            *value = new;
-            response.mark_changed();
+    let step = step.max(0.000_1);
+    let snap = |v: f32| -> f32 { ((v / step).round() * step).clamp(min, max) };
+    let mut changed = false;
+    for (r, sign, name) in [(minus_rect, -1.0_f32, "minus"), (plus_rect, 1.0_f32, "plus")] {
+        let response = ui.interact(
+            r,
+            ui.id().with(("size_step", name, r.left() as i32, r.top() as i32)),
+            Sense::click(),
+        );
+        let p = ui.painter();
+        // Как тёмные кнопки навигатора: серая плашка, белый знак.
+        let (bg, edge, fg) = if response.hovered() {
+            (gray(138), gray(90), gray(255))
+        } else if response.is_pointer_button_down_on() {
+            (gray(128), gray(90), gray(255))
+        } else {
+            (gray(150), gray(100), gray(255))
+        };
+        p.rect_filled(r, 3.0, bg);
+        p.rect_stroke(r.shrink(0.5), 3.0, Stroke::new(1.0_f32, edge));
+        glyph(p, r.shrink(2.0), fg, name);
+        if response.clicked() {
+            let next = snap(*value + sign * step);
+            if (next - *value).abs() > 1e-5 {
+                *value = next;
+                changed = true;
+            }
         }
     }
-    if response.hovered() {
+    let field_id = ui.id().with(("size_step", "field", field_rect.left() as i32, field_rect.top() as i32));
+    let mut field_response = ui.interact(field_rect, field_id, Sense::click_and_drag());
+    let acc_id = field_id.with("drag_acc");
+    if field_response.drag_started() {
+        ui.ctx().data_mut(|d| d.insert_temp(acc_id, 0.0_f32));
+    }
+    if field_response.dragged() {
+        let dx = field_response.drag_delta().x;
+        let prev = ui.ctx().data(|d| d.get_temp::<f32>(acc_id)).unwrap_or(0.0);
+        let acc = prev + dx;
+        // Горизонтальное перетаскивание меняет значение по шагам; позиция курсора
+        // внутри поля ничего не задаёт (в отличие от полосы с пропорциональной шкалой).
+        const PX_PER_STEP: f32 = 2.5;
+        let steps = (acc / PX_PER_STEP).trunc();
+        if steps != 0.0 {
+            let next = snap(*value + steps * step);
+            if (next - *value).abs() > 1e-5 {
+                *value = next;
+                changed = true;
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(acc_id, acc - steps * PX_PER_STEP));
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(acc_id, acc));
+        }
+    }
+    if field_response.drag_stopped() {
+        ui.ctx().data_mut(|d| d.remove::<f32>(acc_id));
+    }
+    if field_response.hovered() {
         let scroll = ui.input(|i| i.raw_scroll_delta.y);
         if scroll != 0.0 {
-            *value = (*value + scroll.signum() * (max - min) / 100.0).clamp(min, max);
-            response.mark_changed();
+            let next = snap(*value + scroll.signum() * step);
+            if (next - *value).abs() > 1e-5 {
+                *value = next;
+                changed = true;
+            }
         }
     }
     let p = ui.painter();
-    p.rect_filled(rect, RADIUS, gray(255));
-    let inner = rect.shrink(2.0);
-    p.rect_filled(inner, 1.0, if response.hovered() { gray(200) } else { gray(192) });
-    p.rect_stroke(rect, RADIUS, Stroke::new(1.0_f32, outline()));
-    p.text(
-        inner.left_center() + Vec2::new(6.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        scale,
-        egui::FontId::proportional(12.0),
-        ink(),
-    );
-    p.text(
-        inner.right_center() - Vec2::new(6.0, 0.0),
-        egui::Align2::RIGHT_CENTER,
-        text,
-        egui::FontId::proportional(12.0),
-        ink(),
-    );
-    response
+    let field_bg = if field_response.hovered() || field_response.dragged() { gray(250) } else { gray(255) };
+    p.rect_filled(field_rect, RADIUS, field_bg);
+    p.rect_stroke(field_rect, RADIUS, Stroke::new(1.0_f32, outline()));
+    p.text(field_rect.center(), Align2::CENTER_CENTER, text, egui::FontId::proportional(12.0), ink());
+    if changed {
+        field_response.mark_changed();
+    }
+    field_response
 }
 
 /// Флажок SAI 2: белая клетка с тонкой серой рамкой, а не серая кнопка темы.
@@ -845,7 +894,7 @@ pub fn label_w(ui: &Ui, min: f32, labels: &[&str]) -> f32 {
     (widest + 8.0).max(min).min((ui.available_width() * 0.45).max(min)).ceil()
 }
 
-fn text_w(p: &Painter, text: &str, size: f32) -> f32 {
+pub fn text_w(p: &Painter, text: &str, size: f32) -> f32 {
     p.layout_no_wrap(text.to_string(), egui::FontId::proportional(size), ink()).size().x
 }
 
