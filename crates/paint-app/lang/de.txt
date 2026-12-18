@@ -1647,3 +1647,6 @@ A3, 300 dpi (альбом) = A3, 300 dpi (Querformat)
 Контроль плотности = Dichte-Kontrolle
 Контроль яркости = Helligkeits-Kontrolle
 Контроль потока = Fluss-Kontrolle
+Базовые параметры = Basisparameter
+Управление формой = Formsteuerung
+Для этого инструмента нет параметров = Für dieses Werkzeug gibt es keine Parameter

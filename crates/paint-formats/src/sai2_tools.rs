@@ -307,6 +307,7 @@ impl Tool {
     fn mix_params(&self, engine: Engine) -> Option<MixParams> {
         let present = ["blend", "dilution", "persist"].iter().any(|k| self.preset.get(k).is_some());
         present.then(|| MixParams {
+            on: true,
             blending: self.ratio("blend", 0.0),
             dilution: self.ratio("dilution", 0.0),
             persistence: self.ratio("persist", 0.0),

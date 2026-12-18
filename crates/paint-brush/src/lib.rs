@@ -352,6 +352,9 @@ pub struct GrainSettings {
     /// «锐化» формы (SAI: `blotsharpf`).
     pub form_sharpen: bool,
     pub tex: TexChoice,
+    /// Раздел «Текстура» включён переключателем; при выключенном выбранная текстура и её
+    /// параметры сохраняются, но в штрихе не участвуют.
+    pub tex_on: bool,
     pub tex_strength: f32,
     /// «质感强度» текстуры (SAI 2 «图画纸»).
     pub tex_quality: f32,
@@ -391,6 +394,7 @@ impl Default for GrainSettings {
             form_flip_alpha: true,
             form_sharpen: false,
             tex: TexChoice::None,
+            tex_on: true,
             tex_strength: 1.0,
             tex_quality: 0.5,
             tex_flip_density: false,
@@ -449,6 +453,10 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
     s.read_bool(&k("density_by_pressure"), &mut p.density_by_pressure);
     s.read_bool(&k("ver1_density"), &mut p.ver1_density);
     if let Some(m) = p.mix.as_mut() {
+        // переключатель «Смешивание»: старые файлы без ключа — раздел включён
+        if let Some(v) = s.bool(&k("mix_on")) {
+            m.on = v;
+        }
         s.read_f32(&k("blending"), &mut m.blending);
         s.read_f32(&k("dilution"), &mut m.dilution);
         s.read_f32(&k("persistence"), &mut m.persistence);
@@ -476,12 +484,21 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
             *e = paint_core::blend::BlendMode::ALL.get(i as usize).copied().unwrap_or(paint_core::blend::BlendMode::Normal);
         }
     }
+    // «Россыпь»: ключи `sc_*` есть и у кисти, где раздел только выключен переключателем.
+    // У нового инструмента раздела ещё нет — заводим его по ключам файла.
+    if p.scatter.is_none() && (s.str(&k("sc_count")).is_some() || s.str(&k("sc_on")).is_some()) {
+        p.scatter = Some(paint_core::scatter::ScatterParams::default());
+    }
     if let Some(sc) = p.scatter.as_mut() {
         read_scatter(sc, s, prefix);
     }
-    // «Влажный край» (湿边 V1 из C3)
+    // «Влажный край» (湿边 V1 из C3): ключ `wet` — положение переключателя, значения
+    // читаются и у выключенного раздела, чтобы они сохранялись
     if let Some(on) = s.bool(&k("wet")) {
-        p.wet = on.then(paint_core::wetedge::WetEdge::default);
+        match p.wet.as_mut() {
+            Some(w) => w.on = on,
+            None => p.wet = Some(paint_core::wetedge::WetEdge { on, ..Default::default() }),
+        }
     }
     if let Some(w) = p.wet.as_mut() {
         s.read_f32(&k("wet_width"), &mut w.width);
@@ -544,11 +561,14 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
     s.read_f32(&k("tex_rotate"), &mut g.tex_rotate);
     g.tex_rotate = g.tex_rotate.clamp(0.0, 360.0);
     s.read_bool(&k("tex_min_density"), &mut g.by_min_density);
-    // Процедурное зерно C3 (颗粒)
-    let mut on = g.proc.is_some();
+    s.read_bool(&k("tex_on"), &mut g.tex_on);
+    // Процедурное зерно C3 (颗粒): `grain_on` — положение переключателя; значения пишутся и
+    // у выключенного раздела, поэтому по ключу плотности видно, что раздел настроен
+    let mut on = g.proc.as_ref().is_some_and(|p| p.on);
     s.read_bool(&k("grain_on"), &mut on);
-    if on {
+    if on || s.str(&k("grain_density")).is_some() {
         let pg = g.proc.get_or_insert_with(Default::default);
+        pg.on = on;
         if let Some(v) = s.f32(&k("grain_density")) { pg.density = v.clamp(0.0, 100.0); }
         if let Some(v) = s.f32(&k("grain_size")) { pg.size = v.clamp(1.0, 300.0); }
         if let Some(v) = s.f32(&k("grain_size_jitter")) { pg.size_jitter = v.clamp(0.0, 100.0); }
@@ -591,6 +611,7 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
     s.set(&k("density_by_pressure"), p.density_by_pressure as u8);
     s.set(&k("ver1_density"), p.ver1_density as u8);
     if let Some(m) = &p.mix {
+        s.set(&k("mix_on"), m.on as u8);
         s.set(&k("blending"), m.blending);
         s.set(&k("dilution"), m.dilution);
         s.set(&k("persistence"), m.persistence);
@@ -613,8 +634,9 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
     if let Some(sc) = &p.scatter {
         write_scatter(sc, s, prefix);
     }
-    // «Влажный край» (湿边 V1 из C3)
-    s.set(&k("wet"), p.wet.is_some() as u8);
+    // «Влажный край» (湿边 V1 из C3): ключ `wet` — переключатель раздела, значения
+    // пишутся всегда, чтобы выключение их не стирало
+    s.set(&k("wet"), p.wet.as_ref().is_some_and(|w| w.on) as u8);
     if let Some(w) = p.wet {
         s.set(&k("wet_width"), w.width);
         s.set(&k("wet_strength"), w.strength);
@@ -647,6 +669,7 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
         TexChoice::File(n) => format!("file:{n}"),
     };
     s.set(&k("texture"), tex);
+    s.set(&k("tex_on"), g.tex_on as u8);
     s.set(&k("tex_strength"), g.tex_strength);
     s.set(&k("tex_quality"), g.tex_quality);
     s.set(&k("tex_flip_density"), g.tex_flip_density as u8);
@@ -654,8 +677,8 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
     s.set(&k("tex_scale"), g.tex_scale);
     s.set(&k("tex_rotate"), g.tex_rotate);
     s.set(&k("tex_min_density"), g.by_min_density as u8);
-    // Процедурное зерно C3 (颗粒)
-    s.set(&k("grain_on"), g.proc.is_some() as u8);
+    // Процедурное зерно C3 (颗粒): `grain_on` — переключатель, значения пишутся всегда
+    s.set(&k("grain_on"), g.proc.as_ref().is_some_and(|p| p.on) as u8);
     if let Some(pg) = &g.proc {
         s.set(&k("grain_density"), pg.density);
         s.set(&k("grain_size"), pg.size);
@@ -673,6 +696,9 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
 fn read_scatter(sc: &mut paint_core::scatter::ScatterParams, s: &Kv, prefix: &str) {
     use paint_core::scatter::AngleControl;
     let k = |name: &str| format!("{prefix}sc_{name}");
+    // переключатели разделов «Россыпь» и «Цвет» (в старых файлах ключей нет — включены)
+    s.read_bool(&k("on"), &mut sc.on);
+    s.read_bool(&k("color_on"), &mut sc.color_on);
     if let Some(v) = s.f32(&k("angle_control")) {
         sc.angle_control = match v as u8 {
             0 => AngleControl::None,
@@ -714,6 +740,8 @@ fn read_scatter(sc: &mut paint_core::scatter::ScatterParams, s: &Kv, prefix: &st
 fn write_scatter(sc: &paint_core::scatter::ScatterParams, s: &mut Kv, prefix: &str) {
     use paint_core::scatter::AngleControl;
     let k = |name: &str| format!("{prefix}sc_{name}");
+    s.set(&k("on"), sc.on as u8);
+    s.set(&k("color_on"), sc.color_on as u8);
     s.set(&k("angle_control"), match sc.angle_control {
         AngleControl::None => 0,
         AngleControl::Auto => 1,
@@ -798,12 +826,17 @@ impl Brush {
     pub fn stroke_grain(&self, paper: Option<(Arc<paint_core::paper::PaperTexture>, u16)>) -> Option<paint_core::stroke::Grain> {
         let g = &self.grain;
         let blot = g.form.as_deref().and_then(|n| paint_core::paper::texture_of("blotmap", n)).map(|t| (t, g.form_strength, g.form_scale));
-        let texture = match &g.tex {
-            TexChoice::None => None,
-            TexChoice::Canvas => paint_core::paper::texture_of("papertex", "画布")
-                .map(|t| (t, g.tex_strength, g.tex_scale, g.tex_rotate)),
-            TexChoice::Paper => paper.map(|(t, scale)| (t, g.tex_strength, scale, 0.0)),
-            TexChoice::File(n) => paint_core::paper::texture_of("brushtex", n).map(|t| (t, g.tex_strength, g.tex_scale, g.tex_rotate)),
+        // выключенный раздел «Текстура» не участвует в штрихе, выбор и параметры остаются
+        let texture = if g.tex_on {
+            match &g.tex {
+                TexChoice::None => None,
+                TexChoice::Canvas => paint_core::paper::texture_of("papertex", "画布")
+                    .map(|t| (t, g.tex_strength, g.tex_scale, g.tex_rotate)),
+                TexChoice::Paper => paper.map(|(t, scale)| (t, g.tex_strength, scale, 0.0)),
+                TexChoice::File(n) => paint_core::paper::texture_of("brushtex", n).map(|t| (t, g.tex_strength, g.tex_scale, g.tex_rotate)),
+            }
+        } else {
+            None
         };
         let bristle = g.bristle.as_deref().and_then(paint_core::paper::bristle_of).map(|hairs| paint_core::stroke::Bristle {
             hairs,
@@ -817,18 +850,18 @@ impl Brush {
         let mut cells = g.tip.as_deref().map(paint_core::paper::stamps_of).unwrap_or_default();
         let dyn_tip = self.dynamics.iter().any(|d| d.output.needs_tip());
         // у разброса формы поворачиваются и сжимаются — тоже кругом-картинкой
-        if cells.is_empty() && (g.tip_ratio < 0.999 || g.tip_follow || dyn_tip || self.params.scatter.is_some()) {
+        if cells.is_empty() && (g.tip_ratio < 0.999 || g.tip_follow || dyn_tip || self.params.scatter.is_some_and(|s| s.on)) {
             cells.push(Arc::new(paint_core::Stamp::disc(self.params.hardness)));
         }
         let tip = (!cells.is_empty()).then(|| {
             let stamp = cells.remove(0);
             paint_core::Tip { stamp, angle: g.tip_angle.to_radians(), ratio: g.tip_ratio.clamp(0.01, 1.0), follow: g.tip_follow, more: cells, random: g.tip_random }
         });
-        let proc = g.proc.clone().filter(|p| p.density > 0.0);
+        let proc = g.proc.clone().filter(|p| p.on && p.density > 0.0);
         (blot.is_some() || texture.is_some() || bristle.is_some() || tip.is_some() || proc.is_some()).then(|| paint_core::stroke::Grain {
             blot,
             texture,
-            paper: g.tex == TexChoice::Paper,
+            paper: g.tex_on && g.tex == TexChoice::Paper,
             by_min_density: g.by_min_density,
             blot_flip: g.form_flip_density,
             tex_flip: g.tex_flip_density,
@@ -1048,6 +1081,7 @@ mod tests {
         t.grain.tex_rotate = 123.5;
         t.grain.by_min_density = false;
         t.grain.proc = Some(ProcGrain {
+            on: true,
             density: 72.0,
             size: 140.0,
             size_jitter: 35.0,
@@ -1070,13 +1104,23 @@ mod tests {
             (0.63, 0.37, true, false, 175, 123.5, false)
         );
         assert_eq!(g.proc.as_ref(), t.grain.proc.as_ref());
-        // выключенное зерно не должно оставаться включённым после чтения
-        let mut off = ToolKind::Brush.new_brush();
-        off.grain.proc = None;
+        // выключенный переключателем раздел сохраняет значения, но помечен выключенным
+        let mut off = t.clone();
+        off.grain.proc.as_mut().unwrap().on = false;
+        off.grain.tex_on = false;
         let mut s = Kv::default();
         write(&off, &mut s, "");
-        let mut back = t.clone();
+        let mut back = ToolKind::Brush.new_brush();
         read(&mut back, &Kv::from_text(&s.to_text()), "");
+        let pg = back.grain.proc.as_ref().expect("выключенное зерно потеряно");
+        assert!(!pg.on);
+        assert_eq!(pg.density, 72.0);
+        assert!(back.grain.tex == TexChoice::File("画布".into()) && !back.grain.tex_on);
+        // старый файл без значений зерна и с grain_on=0 — зерна нет
+        let mut old = Kv::default();
+        old.set("grain_on", "0");
+        let mut back = t.clone();
+        read(&mut back, &old, "");
         assert!(back.grain.proc.is_none());
         // особые виды текстуры: нет / бумага слоя / холст
         for tex in [TexChoice::None, TexChoice::Paper, TexChoice::Canvas] {
@@ -1088,6 +1132,48 @@ mod tests {
             read(&mut y, &Kv::from_text(&s.to_text()), "");
             assert!(y.grain.tex == tex);
         }
+    }
+
+    /// Переключатели разделов: выключенный раздел не стирает значения и не попадает в штрих.
+    #[test]
+    fn section_switches_keep_values() {
+        use paint_core::scatter::ScatterParams;
+        let mut t = ToolKind::Brush.new_brush();
+        let sc = ScatterParams { on: false, color_on: false, scattering: 1.25, count: 5, hue_jitter: 0.5, ..Default::default() };
+        t.params.scatter = Some(sc);
+        t.params.wet = Some(paint_core::wetedge::WetEdge { on: false, width: 2.5, strength: 1.4, ..Default::default() });
+        t.params.mix.as_mut().unwrap().on = false;
+        t.params.mix.as_mut().unwrap().blending = 0.42;
+        let mut s = Kv::default();
+        write(&t, &mut s, "");
+        let mut back = ToolKind::Brush.new_brush();
+        read(&mut back, &Kv::from_text(&s.to_text()), "");
+        let sc = back.params.scatter.expect("россыпь потеряна");
+        assert!(!sc.on && !sc.color_on);
+        assert_eq!((sc.scattering, sc.count, sc.hue_jitter), (1.25, 5, 0.5));
+        let w = back.params.wet.expect("влажный край потерян");
+        assert!(!w.on);
+        assert_eq!((w.width, w.strength), (2.5, 1.4));
+        let m = back.params.mix.unwrap();
+        assert!(!m.on);
+        assert!((m.blending - 0.42).abs() < 1e-6);
+        // штрих выключенные разделы не получает
+        let st = back.stroke(None);
+        assert!(st.params.scatter.is_none() && st.params.wet.is_none() && st.params.mix.is_none());
+        // включённые — получает
+        back.params.scatter.as_mut().unwrap().on = true;
+        back.params.wet.as_mut().unwrap().on = true;
+        back.params.mix.as_mut().unwrap().on = true;
+        let st = back.stroke(None);
+        assert!(st.params.scatter.is_some() && st.params.wet.is_some() && st.params.mix.is_some());
+        // старый файл без sc_on: раздел россыпи считался включённым
+        let mut old = Kv::default();
+        old.set("sc_count", "4");
+        old.set("sc_scattering", "0.5");
+        let mut b = ToolKind::Brush.new_brush();
+        read(&mut b, &old, "");
+        let sc = b.params.scatter.expect("старая россыпь не прочиталась");
+        assert!(sc.on && sc.color_on && sc.count == 4);
     }
 
     /// JSON-пресеты хранят логические ключи числом (`1.0`): такие значения должны читаться как «да».

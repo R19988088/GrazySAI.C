@@ -23,6 +23,10 @@ pub enum AngleControl {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScatterParams {
+    /// Раздел «Россыпь» включён переключателем; при выключенном значения сохраняются.
+    pub on: bool,
+    /// Раздел «Цвет» (цветовые разбросы россыпи) включён переключателем.
+    pub color_on: bool,
     pub angle_control: AngleControl,
     /// Угол, радианы.
     pub angle: f32,
@@ -57,6 +61,8 @@ pub struct ScatterParams {
 impl Default for ScatterParams {
     fn default() -> Self {
         Self {
+            on: true,
+            color_on: true,
             angle_control: AngleControl::Auto,
             angle: 0.0,
             angle_jitter: 0.0,
@@ -94,7 +100,7 @@ pub struct Shape {
 
 impl ScatterParams {
     pub fn has_color_jitter(&self) -> bool {
-        self.fg_bg_jitter > 0.0 || self.hue_jitter > 0.0 || self.sat_jitter > 0.0 || self.bri_jitter > 0.0
+        self.color_on && (self.fg_bg_jitter > 0.0 || self.hue_jitter > 0.0 || self.sat_jitter > 0.0 || self.bri_jitter > 0.0)
     }
 
     /// Формы шага номер `n` мазка с зерном `seed`: размер кисти `diameter`, направление `heading`.

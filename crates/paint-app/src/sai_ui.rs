@@ -30,7 +30,7 @@ pub fn gray(g: u8) -> Color32 {
     }
 }
 
-fn pick(light: Color32, dark: Color32) -> Color32 {
+pub fn pick(light: Color32, dark: Color32) -> Color32 {
     if is_dark() { dark } else { light }
 }
 
@@ -359,9 +359,25 @@ pub fn check(ui: &mut Ui, checked: &mut bool, text: &str) -> Response {
     check_enabled(ui, true, checked, text)
 }
 
+/// Клетка с галочкой в едином стиле (как у переключателей в колонке категорий):
+/// скруглённый квадрат, рамка 1.2, галочка 1.8 при стороне 18 pt.
+/// Используется всеми флажками панелей, чтобы «对号» везде выглядел одинаково.
+pub fn draw_check(p: &egui::Painter, rect: Rect, on: bool, fill: Color32, edge: Color32, tick: Color32) {
+    p.rect_filled(rect, 3.0, fill);
+    p.rect_stroke(rect, 3.0, Stroke::new(1.2_f32, edge));
+    if on {
+        let s = Stroke::new((rect.width() * 0.1).clamp(1.4, 1.8), tick);
+        let w = rect.width();
+        let at = |fx: f32, fy: f32| rect.left_top() + Vec2::new(w * fx, w * fy);
+        p.line_segment([at(0.23, 0.52), at(0.42, 0.72)], s);
+        p.line_segment([at(0.42, 0.72), at(0.77, 0.30)], s);
+    }
+}
+
 pub fn check_enabled(ui: &mut Ui, enabled: bool, checked: &mut bool, text: &str) -> Response {
+    // размер клетки — как у кнопки «p» в панели инструментов (CTRL_H)
     let box_sz = CTRL_H;
-    let gap = 4.0;
+    let gap = 5.0;
     let text_w = text_w(ui.painter(), text, 12.0);
     let (rect, mut response) = ui.allocate_exact_size(
         Vec2::new(box_sz + gap + text_w, box_sz),
@@ -369,25 +385,14 @@ pub fn check_enabled(ui: &mut Ui, enabled: bool, checked: &mut bool, text: &str)
     );
     let box_rect = Rect::from_min_size(rect.min, Vec2::splat(box_sz));
     let p = ui.painter();
-    p.rect_filled(box_rect, 0.0, gray(255));
-    p.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, outline()));
-    if *checked {
-        let s = Stroke::new(1.6_f32, if enabled { ink() } else { dim() });
-        p.line_segment(
-            [
-                box_rect.left_top() + Vec2::new(4.5, 10.0),
-                box_rect.left_top() + Vec2::new(8.5, 15.0),
-            ],
-            s,
-        );
-        p.line_segment(
-            [
-                box_rect.left_top() + Vec2::new(8.5, 15.0),
-                box_rect.right_top() + Vec2::new(-4.0, 4.5),
-            ],
-            s,
-        );
-    }
+    draw_check(
+        p,
+        box_rect,
+        *checked,
+        gray(255),
+        outline(),
+        if enabled { ink() } else { dim() },
+    );
     fit_text(
         p,
         egui::pos2(box_rect.right() + gap, rect.center().y),
@@ -1161,6 +1166,77 @@ pub fn tab_button(ui: &mut Ui, text: &str, selected: bool, width: f32) -> Respon
     response
 }
 
+/// Кнопка бокового списка категорий в окне «Параметры кисти» (как в C3): выбранная —
+/// светлая плашка с тонкой сиреневой рамкой, остальные — подпись на панели, при наведении
+/// слегка подсвечивается. Подписи выровнены по левому краю; у однорежимных категорий
+/// переключатель включения (`toggle`) нарисован внутри кнопки слева от подписи.
+/// Возвращает ответ кнопки и новое состояние переключателя, если щёлкнули именно по нему.
+pub fn side_tab_button(
+    ui: &mut Ui,
+    text: &str,
+    selected: bool,
+    width: f32,
+    toggle: Option<bool>,
+) -> (Response, Option<bool>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(1.0), 24.0), Sense::hover());
+    side_tab_button_rect(ui, rect, text, selected, toggle)
+}
+
+/// То же, но прямоугольник строки задаётся снаружи: так левая колонка может стоять
+/// ровно в 3 pt от края панели, не наследуя отступ окна.
+pub fn side_tab_button_rect(
+    ui: &mut Ui,
+    rect: Rect,
+    text: &str,
+    selected: bool,
+    toggle: Option<bool>,
+) -> (Response, Option<bool>) {
+    let response = ui.interact(rect, ui.make_persistent_id(("side_tab", text)), Sense::click());
+    let toggle_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 6.0, rect.center().y - 8.0),
+        Vec2::splat(16.0),
+    );
+    let over_toggle = toggle.is_some()
+        && ui.input(|i| i.pointer.latest_pos().is_some_and(|p| toggle_rect.expand(2.0).contains(p)));
+    let new_toggle = if toggle.is_some()
+        && response.clicked()
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|p| toggle_rect.expand(2.0).contains(p))
+    {
+        toggle.map(|v| !v)
+    } else {
+        None
+    };
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 5.0, pick(Color32::from_rgb(252, 252, 255), gray(54)));
+        p.rect_stroke(rect.shrink(0.5), 5.0, Stroke::new(1.5_f32, select_edge()));
+    }
+    p.text(
+        egui::pos2(rect.left() + 28.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(12.0),
+        ink(),
+    );
+    if let Some(on) = toggle {
+        // включённый переключатель — в цвете темы (сиреневая заливка и белая галочка),
+        // выключенный — белая клетка, как обычный флажок SAI; рисунок общий с панелями
+        let fill = if on {
+            select_edge()
+        } else if over_toggle {
+            gray(236)
+        } else {
+            gray(255)
+        };
+        let edge = if on { select_edge() } else { gray(32) };
+        let tick = if on { Color32::WHITE } else { gray(30) };
+        draw_check(p, toggle_rect, on, fill, edge, tick);
+    }
+    (response, new_toggle)
+}
+
 /// Маленький квадратный переключатель (`p`) с постоянной рамкой 80 % чёрного.
 pub fn toggle_box(
     ui: &mut Ui,
@@ -1410,6 +1486,19 @@ pub fn glyph_or_bmp(p: &Painter, r: Rect, c: Color32, name: &str) {
     glyph(p, r, c, name);
 }
 
+/// Тоновая палитра значков панели цвета — та же, что у цветового круга (PR #127).
+fn hue_palette() -> [Color32; 7] {
+    [
+        Color32::from_rgb(235, 80, 80),
+        Color32::from_rgb(235, 210, 70),
+        Color32::from_rgb(90, 210, 100),
+        Color32::from_rgb(70, 210, 220),
+        Color32::from_rgb(90, 140, 255),
+        Color32::from_rgb(220, 90, 220),
+        Color32::from_rgb(235, 80, 80),
+    ]
+}
+
 pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
     let s = Stroke::new(1.05_f32, c);
     let ctr = r.center();
@@ -1419,24 +1508,89 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
         // в `left_panel`; вынесены сюда, чтобы их можно было заменить файлом из
         // `assets/sai2_icons` — как остальные значки.
         "view_wheel" => {
-            p.circle_stroke(ctr, r.width() / 2.0, Stroke::new(2.0_f32, Color32::from_rgb(200, 80, 160)));
+            // Как у цветового круга: красный слева вверху, тон растёт по часовой (PR #127).
+            let hue_stops = hue_palette();
+            let center = r.center();
+            // Ноль тона — тот же, что у кольца цветового круга: красный слева вверху.
+            let start = HUE0;
+            let color_at = move |t: f32| -> Color32 {
+                let f = t.rem_euclid(1.0) * (hue_stops.len() - 1) as f32;
+                let k = (f.floor() as usize).min(hue_stops.len() - 1);
+                let f = f - k as f32;
+                let c0 = hue_stops[k];
+                let c1 = hue_stops[(k + 1).min(hue_stops.len() - 1)];
+                Color32::from_rgb(
+                    (c0.r() as f32 + (c1.r() as f32 - c0.r() as f32) * f).round() as u8,
+                    (c0.g() as f32 + (c1.g() as f32 - c0.g() as f32) * f).round() as u8,
+                    (c0.b() as f32 + (c1.b() as f32 - c0.b() as f32) * f).round() as u8,
+                )
+            };
+            let stroke = egui::epaint::PathStroke::new_uv(2.0_f32, move |_, pos| {
+                let t = ((pos - center).angle() - start) / TAU;
+                color_at(t)
+            });
+            let n = 96;
+            let points: Vec<Pos2> = (0..n)
+                .map(|i| {
+                    let a = start + TAU * i as f32 / n as f32;
+                    center + Vec2::new(a.cos(), a.sin()) * (r.width() / 2.0)
+                })
+                .collect();
+            p.add(egui::Shape::Path(egui::epaint::PathShape::closed_line(points, stroke)));
         }
-        "view_rgb" | "view_hsv" => {
-            for i in 0..3 {
+        // RGB и HSV — разные значки: у RGB три цветные линии каналов, у HSV три полосы
+        // (тон, насыщенность, яркость). Раньше были одинаковыми (PR #127).
+        "view_rgb" => {
+            let colors = [
+                Color32::from_rgb(235, 80, 80),
+                Color32::from_rgb(90, 205, 100),
+                Color32::from_rgb(90, 150, 255),
+            ];
+            for (i, color) in colors.into_iter().enumerate() {
                 let y = r.top() + 2.0 + i as f32 * 4.0;
-                p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], Stroke::new(1.5_f32, c));
+                p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], Stroke::new(1.5_f32, color));
             }
         }
+        "view_hsv" => {
+            let gradient = |p: &Painter, y: f32, colors: &[Color32]| {
+                let mut mesh = egui::Mesh::default();
+                let last = (colors.len() - 1) as f32;
+                for (i, color) in colors.iter().enumerate() {
+                    let x = r.left() + r.width() * i as f32 / last;
+                    mesh.colored_vertex(Pos2::new(x, y - 0.75), *color);
+                    mesh.colored_vertex(Pos2::new(x, y + 0.75), *color);
+                    if i > 0 {
+                        let v = (i * 2) as u32;
+                        mesh.add_triangle(v - 2, v - 1, v);
+                        mesh.add_triangle(v - 1, v + 1, v);
+                    }
+                }
+                p.add(egui::Shape::mesh(mesh));
+            };
+            gradient(p, r.top() + 2.0, &hue_palette());
+            gradient(p, r.top() + 6.0, &[Color32::WHITE, Color32::from_rgb(235, 80, 80)]);
+            gradient(p, r.top() + 10.0, &[Color32::BLACK, Color32::from_rgb(235, 80, 80)]);
+        }
         "view_mix" => {
+            // Четыре линии по центру кнопки, а не от верха (PR #127).
+            let step = 3.5;
+            let y0 = r.center().y - step * 1.5;
             for i in 0..4 {
-                let y = r.top() + 2.0 + i as f32 * 3.5;
+                let y = y0 + i as f32 * step;
                 p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], Stroke::new(1.5_f32, c));
             }
         }
         "view_swatch" => {
+            // Сетка 3×3 ровно по ширине значка: ячейка и зазор считаются от `r` (PR #127).
+            let gap = 1.0;
+            let cell = (r.width() - 2.0 * gap) / 3.0;
+            let step = cell + gap;
             for i in 0..3 {
                 for j in 0..3 {
-                    let q = Rect::from_min_size(r.min + Vec2::new(j as f32 * 6.0, i as f32 * 6.0), Vec2::splat(4.5));
+                    let q = Rect::from_min_size(
+                        r.min + Vec2::new(j as f32 * step, i as f32 * step),
+                        Vec2::splat(cell),
+                    );
                     p.rect_filled(q, 0.0, c);
                 }
             }

@@ -1975,6 +1975,9 @@ struct PaintApp {
     bp_cur: f32,
     /// Высота содержимого окна «Параметры кисти» с прошлого кадра (окно жмётся по ней).
     bp_content_h: f32,
+    /// Выбранная категория в окне «Параметры кисти»: 0 — базовые, 1 — управление формой,
+    /// 2 — россыпь, 3 — цвет, 4 — зерно, 5 — текстура, 6 — влажный край, 7 — смешивание.
+    bp_tab: u8,
     brush: usize,
     /// Основной цвет в HSV (тон хранится и у серых), фоновый — RGB.
     hsv: [f32; 3],
@@ -2444,6 +2447,7 @@ impl PaintApp {
             bp_h: None,
             bp_cur: 320.0,
             bp_content_h: 620.0,
+            bp_tab: 0,
             // PAINT_BRUSH — номер кисти в сетке при запуске (для проверок виртуальным пером)
             brush: std::env::var("PAINT_BRUSH").ok().and_then(|v| v.parse().ok()).filter(|&i: &usize| i != 5 && i < 8).unwrap_or(0),
             hsv: [0.0, 0.0, 0.08],
@@ -3019,6 +3023,13 @@ app.open_canvas_dialog(d == "resolution")
         s.read_bool("lib.on_top", &mut self.lib_win.on_top);
         s.read_bool("presets.open", &mut self.presets_ui.open);
         s.read_bool("params.open", &mut self.params_open);
+        if let Some(v) = s.f32("params.tab") {
+            self.bp_tab = (v as u8).min(7);
+        }
+        // высота окна «Параметры кисти», выставленная тягой за нижнюю полоску
+        if let Some(v) = s.f32("params.h") {
+            self.bp_h = Some(v.clamp(160.0, 4000.0));
+        }
         s.read_bool("size_list_top", &mut self.win.size_list_top);
         if let Some(v) = s.f32("hsv_mode") {
             self.win.hsv_mode = (v as u8).min(2);
@@ -3351,6 +3362,8 @@ app.open_canvas_dialog(d == "resolution")
         s.set("lib.on_top", self.lib_win.on_top as u8);
         s.set("presets.open", self.presets_ui.open as u8);
         s.set("params.open", self.params_open as u8);
+        s.set("params.tab", self.bp_tab);
+        s.set("params.h", self.bp_h.unwrap_or(Self::BP_H_DEFAULT));
         s.set("size_list_top", w.size_list_top as u8);
         s.set("hsv_mode", w.hsv_mode);
         s.set("swatch_size", w.swatch_size);
@@ -5773,8 +5786,20 @@ app.open_canvas_dialog(d == "resolution")
     /// Содержимое окна пресетов: карточки (плитки с именами и значками вида или полосы
     /// образцов мазка), внизу «импорт» слева и «новый», «обновить», «поделиться» справа.
     /// Щелчок по карточке применяет пресет, двойной щелчок по имени — переименование.
+    /// Ширина колонки категорий в окне «Параметры кисти» и зазор до правой колонки.
+    const BP_SIDEBAR_W: f32 = 104.0;
+    const BP_SIDEBAR_GAP: f32 = 6.0;
+    /// Ширина кнопки категории в левой колонке: вся строка с отступами 6 pt по краям.
+    const BP_SIDEBAR_BTN_W: f32 = 92.0;
+    /// Высота окна по умолчанию: дальше её меняет только тяга за нижнюю полоску.
+    const BP_H_DEFAULT: f32 = 420.0;
+    /// Левый отступ тела окна: колонка категорий стоит ровно в 3 pt от края панели,
+    /// поэтому плашка выбранной категории не обрезается рамкой окна.
+    const BP_SIDE_PAD: f32 = 3.0;
+
     /// Плавающее окно «Параметры кисти»: рамка, ширина и тяга высоты снизу — как у окна
-    /// пресетов. Внутри — разделы, которые раньше шли в левой панели ниже «Смешивания».
+    /// пресетов. Внутри — колонка категорий (как в C3: базовые / форма / смешивание)
+    /// и справа разделы выбранной категории.
     fn brush_params_window(&mut self, ctx: &egui::Context) {
         if self.startup_new || !self.params_open {
             return;
@@ -5789,14 +5814,20 @@ app.open_canvas_dialog(d == "resolution")
             }
             space = Vec2::new(space.x.min(m.x), space.y.min(m.y));
         }
-        let w_margin = ctx.style().spacing.window_margin.left + ctx.style().spacing.window_margin.right;
-        let w = (sai_ui::TOOLS_PANEL_W - w_margin).max(120.0);
+        let w_margin = Self::BP_SIDE_PAD + ctx.style().spacing.window_margin.right;
+        let w = (sai_ui::TOOLS_PANEL_W - w_margin + Self::BP_SIDEBAR_W + Self::BP_SIDEBAR_GAP).max(120.0);
         let list_cap = (space.y - 190.0).max(200.0);
-        let h = (space.y - 170.0).max(260.0);
-        // та же рамка без черты под заголовком, что у окна пресетов
+        // окно должно быть ровно по содержимому: фиксированная высота панели + полоска тяги,
+        // иначе под содержимым остаётся пустой белый «хвост» до default_height
+        let body_h = self.bp_h.unwrap_or(Self::BP_H_DEFAULT).clamp(160.0, list_cap) + 14.0;
+        // та же рамка без черты под заголовком, что у окна пресетов; слева 3 pt вместо
+        // штатных 8 — плашка категории доходит до края панели целиком, а цветную полосу
+        // заголовка оставляем прежней (её берёт из стиля само окно)
         let mut sty = (*ctx.style()).clone();
         let saved_stroke = sty.visuals.widgets.noninteractive.bg_stroke;
+        let saved_margin = sty.spacing.window_margin;
         sty.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+        sty.spacing.window_margin.left = Self::BP_SIDE_PAD;
         ctx.set_style(sty);
         // встаём справа от окна пресетов, если оно уже показано; иначе — у левого края холста
         let beside = ctx
@@ -5818,13 +5849,16 @@ app.open_canvas_dialog(d == "resolution")
         let mut win = egui::Window::new(tr("Параметры кисти"))
             .id(area_id)
             .movable(false)
+            // панель параметров больше не сворачивается: треугольник в заголовке убран
+            .collapsible(false)
             .default_pos(beside);
         if known || dragging {
             win = win.current_pos(pos);
         }
         win
             .default_width(w)
-            .default_height(h)
+            // окно ровно по содержимому: фиксированная панель + полоска тяги
+            .default_height(body_h)
             .min_width(w)
             .max_width(w)
             .resizable(false)
@@ -5834,159 +5868,161 @@ app.open_canvas_dialog(d == "resolution")
         }
         let mut back = (*ctx.style()).clone();
         back.visuals.widgets.noninteractive.bg_stroke = saved_stroke;
+        back.spacing.window_margin = saved_margin;
         ctx.set_style(back);
     }
 
-    /// Содержимое окна «Параметры кисти»: те же строки и та же ширина колонок, что были
-    /// в левой панели; высоту тянут за полоску внизу окна.
+    /// Содержимое окна «Параметры кисти»: слева категории (как в C3), справа строки
+    /// выбранной категории с прежней шириной колонок; высоту тянут за полоску внизу окна.
+    /// «Базовые параметры» — форма и отпечаток кисти (как «基本参数» в C3), «Управление формой» —
+    /// угол, динамика и отклик на нажим, «Россыпь» — россыпь, «Цвет» — цветовые разбросы россыпи,
+    /// «Зерно» — процедурное зерно, «Текстура» — текстура кисти, «Влажный край» — влажный край,
+    /// «Смешивание» — смешивание. У однорежимных категорий (Россыпь, Зерно, Влажный край)
+    /// переключатель включения вынесен в левую колонку к кнопке.
     fn brush_params_panel(&mut self, ui: &mut egui::Ui, list_cap: f32) {
         let inner_w = ui.available_width().max(120.0);
         ui.set_min_width(inner_w);
-        let panel_w = ui.max_rect().width();
-        let right_w = (panel_w * 0.50).max(80.0);
-        let lw = (panel_w - right_w - 8.0).max(64.0);
-        let w = right_w;
-        let section_strength_w = ((panel_w - 30.0) * 0.30).max(56.0);
-        let button_w = (section_strength_w * 0.50).max(30.0);
+        let full_w = ui.max_rect().width();
+        // правая колонка сохраняет прежнюю ширину панели кистей — строки не едут
+        let content_w = (full_w - Self::BP_SIDEBAR_W - Self::BP_SIDEBAR_GAP).max(120.0);
         let (blot_names, tex_names, bristle_names, tip_names) = self.grain_names.clone().unwrap_or_default();
         let plugin_dyns: Vec<(String, String)> = self.plugins.iter().flat_map(|p| p.plugin.dynamics.iter().map(move |(n, _)| (format!("{}/{n}", p.plugin.id), format!("{} — {n}", p.plugin.name)))).collect();
         let mut add_tip = false;
         let mut misc_act: Option<GridAction> = None;
-        let tool = &mut self.brushes[self.brush].brush;
-        let kind = tool.kind;
-        let (brush, grain, dyns, dyn_plugin, anti_hook) = (&mut tool.params, &mut tool.grain, &mut tool.dynamics, &mut tool.dyn_plugin, &mut tool.anti_hook);
+        let kind = self.brushes[self.brush].brush.kind;
         let simple_tip = matches!(kind, ToolKind::Binary | ToolKind::PixelPen | ToolKind::BinEraser | ToolKind::BinSelPen | ToolKind::BinSelErs);
         let selection_tip = matches!(kind, ToolKind::SelPen | ToolKind::SelErs | ToolKind::BinSelPen | ToolKind::BinSelErs);
         let show_form_tex = !simple_tip && !selection_tip;
         let show_scatter = matches!(kind, ToolKind::AirBrush | ToolKind::Brush | ToolKind::EffectPen | ToolKind::Scatter);
         let show_wet = matches!(kind, ToolKind::Brush | ToolKind::Water);
         let show_misc = !simple_tip && !selection_tip;
-        // высота — по содержимому с прошлого кадра; тянули снизу — ровно столько, сколько выставили
-        let auto_h = self.bp_content_h.clamp(160.0, list_cap);
-        let manual = self.bp_h.map(|v| v.clamp(160.0, list_cap));
-        let h = manual.unwrap_or(auto_h);
-        let out = egui::ScrollArea::vertical()
-            .id_salt("brush_params_scroll")
-            .auto_shrink([false, false])
-            .max_height(h)
-            .show(ui, |ui| {
-        // «散布» — только у инструментов с россыпью (кисть, аэрограф, ластик, эффект,散布)
-        if show_scatter {
-        let scat_open = sai_ui::section_row_open(ui, "sec_scatter_sai2", true, |ui| {
-            let mut on = brush.scatter.is_some();
-            if ui
-                .checkbox(&mut on, tr("Россыпь"))
-                .on_hover_text(tr("Разброс отпечатков: число, шаг, разлёт, масштаб и дрожание"))
-                .changed()
-            {
-                brush.scatter = on.then(paint_core::scatter::ScatterParams::default);
-            }
-        });
-        if scat_open {
-            if let Some(sc) = brush.scatter.as_mut() {
-                scatter_panel(ui, sc, lw, w);
-            }
-        }
-        }
-        // «Влажный край» (湿边): свой раздел только у Кисти и Акварели.
-        if show_wet {
-        let wet_open = sai_ui::section_row(ui, "sec_wet", |ui| {
-            let mut on = brush.wet.is_some();
-            if sai_ui::check(ui, &mut on, tr("Влажный край")).changed() {
-                brush.wet = on.then(paint_core::wetedge::WetEdge::default);
-            }
-            if on {
-                ui.label(egui::RichText::new("湿边 1.2").small().weak());
-            }
-        });
-        if wet_open {
-            if let Some(wet) = brush.wet.as_mut() {
-                // ProCraft-пул + полоса кромки: ширина задаёт её толщину (0 → 3 px, 500 % → 10 px)
-                sai_ui::row(ui, tr("Ширина"), lw, true, |ui| {
-                    let mut x = wet.width * 100.0;
-                    let text = format!("{:.0}%", x);
-                    if sai_ui::bar(ui, &mut x, 0.0, 500.0, text, w, true).changed() {
-                        wet.width = (x.round() / 100.0).clamp(0.0, 5.0);
-                    }
-                });
-                // сила пула (0…200 %, 100 % = полный пул ProCraft)
-                sai_ui::row(ui, tr("Сила"), lw, true, |ui| {
-                    let mut x = wet.strength * 100.0;
-                    let text = format!("{:.0}%", x);
-                    if sai_ui::bar(ui, &mut x, 0.0, 200.0, text, w, true).changed() {
-                        wet.strength = (x.round() / 100.0).clamp(0.0, 2.0);
-                    }
-                });
-                // «Затемнение»: кромка темнее тона краски (C3 weFilterColor)
-                sai_ui::row(ui, tr("Затемнение"), lw, true, |ui| {
-                    let mut x = wet.darken * 100.0;
-                    let text = format!("{:.0}%", x);
-                    if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
-                        wet.darken = (x.round() / 100.0).clamp(0.0, 1.0);
-                    }
-                });
-                // «Насыщенность +»: кромка насыщеннее тона краски
-                sai_ui::row(ui, tr("Насыщенность:"), lw, true, |ui| {
-                    let mut x = wet.saturation * 100.0;
-                    let text = format!("{:.0}%", x);
-                    if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
-                        wet.saturation = (x.round() / 100.0).clamp(0.0, 1.0);
-                    }
-                });
-            }
-        }
-        }
-        // «Смешивание»: режим смешивания (1 sai / 2 小p) и нажим размытия — в окне «Параметры кисти».
-        if let Some(mix) = brush.mix.as_mut() {
-            if !mix.smudge && !mix.blur_only {
-                let open = sai_ui::section_row_open(ui, "sec_mix_group", true, |ui| {
-                    ui.label(tr("Смешивание"));
-                });
-                if open {
-                    // «Режим смешивания»: 1 — SAI (как было), 2 — «小p» (PhotoCraft 混合 v1)
-                    sai_ui::row_two(ui, tr("Режим смешивания"), lw, 0.0, w, true, |_ui| {}, |ui| {
-                        ui.spacing_mut().item_spacing.x = 1.0;
-                        let bw = (w - 1.0) / 2.0;
-                        if sai_ui::tab_button(ui, "1 sai", mix.mode == paint_core::mix::MixMode::Sai, bw)
-                            .on_hover_text(tr("Режим смешивания SAI"))
-                            .clicked()
-                        {
-                            mix.mode = paint_core::mix::MixMode::Sai;
-                        }
-                        if sai_ui::tab_button(ui, "2 小p", mix.mode == paint_core::mix::MixMode::Xiaop, bw)
-                            .on_hover_text(tr("Режим смешивания 小p (PhotoCraft 混合 v1)"))
-                            .clicked()
-                        {
-                            mix.mode = paint_core::mix::MixMode::Xiaop;
-                        }
-                    });
-                    // «模糊笔压» с переключателем «p»: порог размытия зависит от нажима
-                    let blur_on = mix.blur_by_pressure;
-                    let mut blur_press = mix.blur_by_pressure;
-                    sai_ui::row_two(
-                        ui,
-                        tr("Порог размыт."),
-                        lw,
-                        16.0,
-                        w,
-                        true,
-                        |ui| {
-                            if sai_ui::toggle_box(ui, blur_press, true, tr("Нажим на размытие"), |p, r, c| sai_ui::glyph(p, r, c, "p")).clicked() {
-                                blur_press = !blur_press;
+        // высота окна фиксированная: её задаёт только пользователь, потянув за полоску снизу.
+        // По содержимому вкладки она больше не подгоняется — иначе окно прыгало по высоте
+        // при переключении категорий.
+        let h = self.bp_h.unwrap_or(Self::BP_H_DEFAULT).clamp(160.0, list_cap);
+        let mut divider_x = 0.0_f32;
+        // верх разделителя — самый верх белого тела окна, сразу под полосой заголовка;
+        // контент окна отступает от края ровно на window_margin.top
+        let spacing = ui.ctx().style().spacing.clone();
+        let divider_top = ui.cursor().top() - spacing.window_margin.top;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            // категории: базовые параметры / управление формой / россыпь / цвет / зерно /
+            // текстура / влажный край / смешивание; у однорежимных категорий переключатель
+            // включения вложен в саму кнопку слева от подписи, подписи выровнены по левому краю.
+            let side = ui.allocate_ui_with_layout(
+                Vec2::new(Self::BP_SIDEBAR_W, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(Self::BP_SIDEBAR_W);
+                    // строки ставим вручную от самого левого края содержимого (3 pt от края
+                    // панели — это левый отступ рамки). Зазор между строками тоже 3 pt,
+                    // высота плашки выбранной категории — 24 pt, как было.
+                    let gap = 3.0_f32;
+                    let row_w = Self::BP_SIDEBAR_W;
+                    let x0 = ui.max_rect().left();
+                    let mut y = ui.max_rect().top();
+                    let mut tab = self.bp_tab.min(7);
+                    for (i, name) in [tr("Базовые параметры"), tr("Управление формой"), tr("Россыпь"), tr("Цвет"), tr("Зерно"), tr("Текстура"), tr("Влажный край"), tr("Смешивание")].iter().enumerate() {
+                        let rect = egui::Rect::from_min_size(egui::pos2(x0, y), Vec2::new(row_w, 24.0));
+                        let tool = &self.brushes[self.brush].brush;
+                        // У всех однорежимных разделов (россыпь, цвет, зерно, текстура, влажный
+                        // край, смешивание) — свой переключатель в строке категории. Выключенный
+                        // переключатель раздел не применяет, но его значения остаются.
+                        let mix_switch = tool.params.mix.as_ref().is_some_and(|m| !m.smudge && !m.blur_only);
+                        let toggle = match i {
+                            2 if show_scatter => Some(tool.params.scatter.as_ref().is_some_and(|s| s.on)),
+                            3 if show_scatter => Some(tool.params.scatter.as_ref().is_some_and(|s| s.color_on)),
+                            4 if show_misc => Some(tool.grain.proc.as_ref().is_some_and(|p| p.on)),
+                            5 if show_misc => Some(tool.grain.tex_on && tool.grain.tex != TexChoice::None),
+                            6 if show_wet => Some(tool.params.wet.as_ref().is_some_and(|w| w.on)),
+                            7 if mix_switch => Some(tool.params.mix.as_ref().is_some_and(|m| m.on)),
+                            _ => None,
+                        };
+                        let (resp, new_toggle) = sai_ui::side_tab_button_rect(ui, rect, name, tab == i as u8, toggle);
+                        if let Some(on) = new_toggle {
+                            let tool = &mut self.brushes[self.brush].brush;
+                            match i {
+                                2 => match tool.params.scatter.as_mut() {
+                                    Some(sc) => sc.on = on,
+                                    None if on => tool.params.scatter = Some(paint_core::scatter::ScatterParams::default()),
+                                    None => {}
+                                },
+                                // «Цвет» — цветовые разбросы россыпи: без включённой россыпи они
+                                // не работают, поэтому включение цвета включает и россыпь
+                                3 => match tool.params.scatter.as_mut() {
+                                    Some(sc) => {
+                                        sc.color_on = on;
+                                        if on {
+                                            sc.on = true;
+                                        }
+                                    }
+                                    None if on => tool.params.scatter = Some(paint_core::scatter::ScatterParams::default()),
+                                    None => {}
+                                },
+                                4 => match tool.grain.proc.as_mut() {
+                                    Some(pg) => pg.on = on,
+                                    None if on => tool.grain.proc = Some(paint_core::grain::ProcGrain::default()),
+                                    None => {}
+                                },
+                                5 => {
+                                    if on {
+                                        tool.grain.tex_on = true;
+                                        // текстура ещё не выбрана — берём «холст», чтобы переключатель
+                                        // сразу давал видимый результат
+                                        if tool.grain.tex == TexChoice::None {
+                                            tool.grain.tex = TexChoice::Canvas;
+                                        }
+                                    } else {
+                                        tool.grain.tex_on = false;
+                                    }
+                                }
+                                6 => match tool.params.wet.as_mut() {
+                                    Some(w) => w.on = on,
+                                    None if on => tool.params.wet = Some(paint_core::wetedge::WetEdge::default()),
+                                    None => {}
+                                },
+                                7 => {
+                                    if let Some(m) = tool.params.mix.as_mut() {
+                                        m.on = on;
+                                    }
+                                }
+                                _ => {}
                             }
-                        },
-                        |ui| {
-                            let mut t = mix.blur_pressure * 100.0;
-                            let text = format!("{:.0}%", t);
-                            if sai_ui::bar(ui, &mut t, 0.0, 100.0, text, w, blur_on).changed() {
-                                mix.blur_pressure = (t.round() / 100.0).clamp(0.0, 1.0);
-                            }
-                        },
-                    );
-                    mix.blur_by_pressure = blur_press;
-                }
-            }
-        }
+                        } else if resp.clicked() {
+                            tab = i as u8;
+                        }
+                        y += 24.0 + gap;
+                    }
+                    self.bp_tab = tab;
+                    ui.advance_cursor_after_rect(egui::Rect::from_min_size(
+                        egui::pos2(x0, ui.max_rect().top()),
+                        Vec2::new(row_w, y - gap - ui.max_rect().top()),
+                    ));
+                },
+            );
+            let side_right = side.response.rect.right();
+            // разделитель рисуем после раскладки — на всю высоту окна (см. ниже)
+            divider_x = side_right + Self::BP_SIDEBAR_GAP * 0.5;
+            ui.add_space(Self::BP_SIDEBAR_GAP);
+            let tab = self.bp_tab;
+            ui.allocate_ui_with_layout(
+                Vec2::new(content_w, h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+        // возвращаем обычные отступы строк: сброс выше нужен был только колонке категорий
+        // по вертикали держим не меньше 5 pt — иначе подписи и поля слипаются
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 5.0);
+        ui.set_min_width(content_w);
+        ui.set_max_width(content_w);
+        let panel_w = content_w;
+        let right_w = (panel_w * 0.50).max(80.0);
+        let lw = (panel_w - right_w - 8.0).max(64.0);
+        let w = right_w;
+        let section_strength_w = ((panel_w - 30.0) * 0.30).max(56.0);
+        let button_w = (section_strength_w * 0.50).max(30.0);
+        let tool = &mut self.brushes[self.brush].brush;
+        let (brush, grain, dyns, dyn_plugin, anti_hook) = (&mut tool.params, &mut tool.grain, &mut tool.dynamics, &mut tool.dyn_plugin, &mut tool.anti_hook);
         // проценты и масштаб 10–500 % — полоской, как в SAI
         let pct_bar = |ui: &mut egui::Ui, label: &str, v: &mut f32, on: bool| {
             // Строку не выключаем целиком: рамка полоски должна оставаться того же
@@ -6007,7 +6043,14 @@ app.open_canvas_dialog(d == "resolution")
                 *v = x.round().clamp(10.0, 500.0) as u16;
             }
         };
-        // форма и текстура — главное поле видно всегда, подробности — под треугольником (SAI 2)
+        let out = egui::ScrollArea::vertical()
+            .id_salt(("brush_params_scroll", tab))
+            .auto_shrink([false, false])
+            .max_height(h)
+            .show(ui, |ui| {
+        match tab {
+        // «Базовые параметры» (基础参数): форма и отпечаток кисти — как «基本参数» в C3.
+        0 => {
         if show_form_tex {
         let circle = tr("简单圆形");
         // Слева — выбор формы/текстуры, справа — «强度»; 7:3, как в образце.
@@ -6136,53 +6179,55 @@ app.open_canvas_dialog(d == "resolution")
                 });
             }
         }
-        // «Зерно» (颗粒): процедурное зерно C3 — плотность, размер, разбросы и управление;
-        // раздел стоит над «Динамикой» и работает с любой формой кончика.
-        let grain_open = sai_ui::section_row_open(ui, "sec_grain_sai2", true, |ui| {
-            let mut on = grain.proc.is_some();
-            if ui.checkbox(&mut on, tr("Зерно")).changed() {
-                grain.proc = on.then(paint_core::grain::ProcGrain::default);
-            }
-        });
-        if grain_open {
-            if let Some(pg) = grain.proc.as_mut() {
-                use paint_core::grain::GrainControl;
-                let grain_bar = |ui: &mut egui::Ui, label: &'static str, v: &mut f32, lo: f32, hi: f32| {
-                    sai_ui::row(ui, tr(label), lw, true, |ui| {
-                        let mut x = *v;
-                        let text = format!("{:.0}%", x);
-                        if sai_ui::bar(ui, &mut x, lo, hi, text, w, true).changed() {
-                            *v = x.round().clamp(lo, hi);
+        } else {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(tr("Для этого инструмента нет параметров")).size(12.0).color(sai_ui::dim()));
+        }
+        }
+        // «Управление формой» (形态控制): угол, россыпь, динамика и отклик на нажим.
+        1 => {
+        // «Угол» (角度): отдельная малая группа — поворот отпечатка (тот же, что в «Базовых
+        // параметрах») и углы россыпи, вынесенные из «Россыпи».
+        if show_misc {
+        if sai_ui::section_open(ui, "sec_angle_sai2", tr("Угол")) {
+            sai_ui::row_two(ui, tr("Поворот"), lw, 72.0, button_w, true, |ui| {
+                // копия строки «旋转» из «基础参数»: та же пара grain.tip_follow / grain.tip_angle
+                sai_ui::check(ui, &mut grain.tip_follow, tr("随笔画")).on_hover_text(tr("Отпечаток поворачивается по направлению мазка"));
+            }, |ui| {
+                sai_ui::num(ui, true, |ui| ui.add_sized(
+                    Vec2::new(button_w, sai_ui::CTRL_H),
+                    egui::DragValue::new(&mut grain.tip_angle).range(-180.0..=180.0).suffix("°").speed(1.0),
+                ));
+            });
+            if let Some(sc) = brush.scatter.as_mut() {
+                use paint_core::scatter::AngleControl;
+                sai_ui::row(ui, tr("Угол по"), lw, true, |ui| {
+                    let names = [(AngleControl::None, tr("Нет")), (AngleControl::Auto, tr("Авто")), (AngleControl::Direction, tr("Направление пера"))];
+                    let shown = names.iter().find(|(a, _)| *a == sc.angle_control).map_or("", |(_, n)| n);
+                    egui::ComboBox::from_id_salt("scat_angle_ctl").selected_text(shown).width(w).show_ui(ui, |ui| {
+                        for (a, n) in names {
+                            ui.selectable_value(&mut sc.angle_control, a, n);
                         }
                     });
-                };
-                let control_name = |c: GrainControl| match c {
-                    GrainControl::Off => tr("Нет"),
-                    GrainControl::Pressure => tr("Нажим"),
-                    GrainControl::Direction => tr("Направление"),
-                    GrainControl::Tilt => tr("Наклон пера"),
-                    GrainControl::Rotation => tr("Поворот пера"),
-                };
-                let grain_ctl = |ui: &mut egui::Ui, label: &'static str, id: &'static str, c: &mut GrainControl| {
-                    sai_ui::row(ui, tr(label), lw, true, |ui| {
-                        egui::ComboBox::from_id_salt(id).selected_text(control_name(*c)).width(w).show_ui(ui, |ui| {
-                            for opt in GrainControl::ALL {
-                                ui.selectable_value(c, opt, control_name(opt));
-                            }
-                        });
-                    });
-                };
-                grain_bar(ui, "Плотность зерна", &mut pg.density, 0.0, 100.0);
-                grain_bar(ui, "Размер зерна", &mut pg.size, 1.0, 300.0);
-                grain_bar(ui, "Разброс размера", &mut pg.size_jitter, 0.0, 100.0);
-                grain_bar(ui, "Разброс плотности", &mut pg.density_jitter, 0.0, 100.0);
-                grain_bar(ui, "Разброс яркости", &mut pg.brightness_jitter, 0.0, 100.0);
-                grain_bar(ui, "Разброс потока", &mut pg.flow_jitter, 0.0, 100.0);
-                grain_ctl(ui, "Контроль плотности", "grain_ctl", &mut pg.control);
-                grain_ctl(ui, "Контроль яркости", "grain_bctl", &mut pg.brightness_control);
-                grain_ctl(ui, "Контроль потока", "grain_fctl", &mut pg.flow_control);
+                });
+                sai_ui::row(ui, tr("Угол"), lw, true, |ui| {
+                    let mut d = sc.angle.to_degrees();
+                    let text = format!("{:+.0}°", d);
+                    if sai_ui::bar(ui, &mut d, -180.0, 180.0, text, w, true).changed() {
+                        sc.angle = d.round().to_radians();
+                    }
+                });
+                sai_ui::row(ui, tr("Разброс угла"), lw, true, |ui| {
+                    let mut x = sc.angle_jitter * 100.0;
+                    let text = format!("{:.0}%", x);
+                    if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
+                        sc.angle_jitter = (x.round() / 100.0).clamp(0.0, 1.0);
+                    }
+                });
             }
         }
+        }
+        if show_misc {
         if sai_ui::section(ui, "sec_dyn", tr("Динамика")) {
             use paint_core::dynamics::{DynInput, DynOutput, Dynamic};
             let input_name = |i: DynInput| match i {
@@ -6256,8 +6301,168 @@ app.open_canvas_dialog(d == "resolution")
                 });
             }
         }
+        // «Разное»: справа — вернуть запомненные и запомнить настройки (значки, как в SAI 2)
+        if show_misc {
+        let misc_open = sai_ui::section_row_open(ui, "sec_misc_sai2", true, |ui| {
+            ui.label(egui::RichText::new(tr("Разное")).size(12.0).color(sai_ui::header()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if sai_ui::icon_button(ui, Vec2::splat(18.0), false, true, tr("Запомнить настройки"), |p, r, c| sai_ui::glyph(p, r, c, "save")).clicked() {
+                    misc_act = Some(GridAction::Reserve);
+                }
+                if sai_ui::icon_button(ui, Vec2::splat(18.0), false, true, tr("Вернуть запомненные"), |p, r, c| sai_ui::glyph(p, r, c, "undo")).clicked() {
+                    misc_act = Some(GridAction::Restore);
+                }
+            });
+        });
+        if misc_open {
+            // Порядок как в SAI 2: «其他» — Sharpness, Amplify, две галочки, затем три полосы
+            // «笔压 硬~软» (100 — линейно, больше 100 — мягче; у SAI бывает 160).
+            sai_ui::row(ui, tr("   锐化"), lw, true, |ui| {
+                let mut v = brush.sharpness * 100.0;
+                let text = format!("{:.0}", v);
+                if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w, true).changed() {
+                    brush.sharpness = (v.round() / 100.0).clamp(0.0, 1.0);
+                }
+            });
+            sai_ui::row(ui, tr("   浓度增幅"), lw, true, |ui| {
+                let mut v = brush.amplify * 100.0;
+                let text = format!("{:.0}", v);
+                if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w, true).changed() {
+                    brush.amplify = (v.round() / 100.0).clamp(0.0, 1.0);
+                }
+            });
+            sai_ui::check(ui, &mut brush.density_fix_off, tr("禁用浓度调节修正"));
+            let flat = grain.tip_ratio < 0.99 || grain.bristle.is_some();
+            sai_ui::check_enabled(ui, flat, &mut brush.flat_ripple, tr("减少扁平画笔的波纹"));
+            ui.separator();
+            for (label, field) in [(tr("笔压 硬~软 - 画笔大小"), &mut brush.pressure_size), (tr("笔压 硬~软 - 画笔浓度"), &mut brush.pressure_density)] {
+                let mut v = *field * 100.0;
+                let text = format!("{:.0}", v);
+                if sai_ui::nav_slider(ui, label, &mut v, 0.0, 200.0, text, ui.available_width()).changed() {
+                    *field = (v.round() / 100.0).clamp(0.0, 2.0);
+                }
+            }
+            if let Some(mix) = brush.mix.as_mut() {
+                let label = tr("笔压 硬~软 - 混色");
+                let mut v = mix.pressure_blending * 100.0;
+                let text = format!("{:.0}", v);
+                if sai_ui::nav_slider(ui, label, &mut v, 0.0, 200.0, text, ui.available_width()).changed() {
+                    mix.pressure_blending = (v.round() / 100.0).clamp(0.0, 2.0);
+                }
+            }
+            ui.checkbox(&mut brush.ver1_density, tr("Нажим на плотность как в версии 1"));
+            sai_ui::row(ui, tr("   Срезать крючки"), lw, true, |ui| {
+                let mut v = *anti_hook;
+                let text = if v > 0.0 { format!("{v:.0} px") } else { tr("нет").to_string() };
+                if sai_ui::bar(ui, &mut v, 0.0, 30.0, text, w, true).on_hover_text(tr("Длина загибов на концах мазка, которые срезаются (точки экрана)")).changed() {
+                    *anti_hook = v.round().clamp(0.0, 30.0);
+                }
+            });
         }
-        if show_form_tex {
+        }
+        } else if !show_misc {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(tr("Для этого инструмента нет параметров")).size(12.0).color(sai_ui::dim()));
+        }
+        }
+        // «Россыпь» (散布): отдельная категория — параметры россыпи; переключатель
+        // включения вынесен в левую колонку к кнопке категории.
+        2 => {
+        if show_scatter {
+            if let Some(sc) = brush.scatter.as_mut() {
+                scatter_panel(ui, sc, lw, w);
+            } else {
+                // выключена — показываем значения по умолчанию; правка сама включает россыпь
+                let mut tmp = paint_core::scatter::ScatterParams::default();
+                let before = tmp;
+                scatter_panel(ui, &mut tmp, lw, w);
+                if tmp != before {
+                    brush.scatter = Some(tmp);
+                }
+            }
+        } else {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(tr("Для этого инструмента нет параметров")).size(12.0).color(sai_ui::dim()));
+        }
+        }
+        // «Цвет» (颜色): цветовые разбросы россыпи.
+        3 => {
+        if show_scatter {
+            if let Some(sc) = brush.scatter.as_mut() {
+                scatter_color_panel(ui, sc, lw, w);
+            } else {
+                // панель не пустая и без включённой россыпи; правка сама включает россыпь
+                let mut tmp = paint_core::scatter::ScatterParams::default();
+                let before = tmp;
+                scatter_color_panel(ui, &mut tmp, lw, w);
+                if tmp != before {
+                    brush.scatter = Some(tmp);
+                }
+            }
+        } else {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(tr("Для этого инструмента нет параметров")).size(12.0).color(sai_ui::dim()));
+        }
+        }
+        // «Зерно» (颗粒): отдельная категория; переключатель включения вынесен в левую
+        // колонку к кнопке категории, здесь — только параметры зерна.
+        4 => {
+        if show_misc {
+            let had = grain.proc.is_some();
+            let mut tmp = grain.proc.clone().unwrap_or_default();
+            let before = tmp.clone();
+            {
+                let pg = &mut tmp;
+                use paint_core::grain::GrainControl;
+                let grain_bar = |ui: &mut egui::Ui, label: &'static str, v: &mut f32, lo: f32, hi: f32| {
+                    sai_ui::row(ui, tr(label), lw, true, |ui| {
+                        let mut x = *v;
+                        let text = format!("{:.0}%", x);
+                        if sai_ui::bar(ui, &mut x, lo, hi, text, w, true).changed() {
+                            *v = x.round().clamp(lo, hi);
+                        }
+                    });
+                };
+                let control_name = |c: GrainControl| match c {
+                    GrainControl::Off => tr("Нет"),
+                    GrainControl::Pressure => tr("Нажим"),
+                    GrainControl::Direction => tr("Направление"),
+                    GrainControl::Tilt => tr("Наклон пера"),
+                    GrainControl::Rotation => tr("Поворот пера"),
+                };
+                let grain_ctl = |ui: &mut egui::Ui, label: &'static str, id: &'static str, c: &mut GrainControl| {
+                    sai_ui::row(ui, tr(label), lw, true, |ui| {
+                        egui::ComboBox::from_id_salt(id).selected_text(control_name(*c)).width(w).show_ui(ui, |ui| {
+                            for opt in GrainControl::ALL {
+                                ui.selectable_value(c, opt, control_name(opt));
+                            }
+                        });
+                    });
+                };
+                grain_bar(ui, "Плотность зерна", &mut pg.density, 0.0, 100.0);
+                grain_bar(ui, "Размер зерна", &mut pg.size, 1.0, 300.0);
+                grain_bar(ui, "Разброс размера", &mut pg.size_jitter, 0.0, 100.0);
+                grain_bar(ui, "Разброс плотности", &mut pg.density_jitter, 0.0, 100.0);
+                grain_bar(ui, "Разброс яркости", &mut pg.brightness_jitter, 0.0, 100.0);
+                grain_bar(ui, "Разброс потока", &mut pg.flow_jitter, 0.0, 100.0);
+                grain_ctl(ui, "Контроль плотности", "grain_ctl", &mut pg.control);
+                grain_ctl(ui, "Контроль яркости", "grain_bctl", &mut pg.brightness_control);
+                grain_ctl(ui, "Контроль потока", "grain_fctl", &mut pg.flow_control);
+            }
+            // при выключенном зерне правка любого параметра сама включает его
+            if had || tmp != before {
+                grain.proc = Some(tmp);
+            }
+        } else {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(tr("Для этого инструмента нет параметров")).size(12.0).color(sai_ui::dim()));
+        }
+        }
+        // «Текстура» (纹理): отдельная категория — выбор текстуры, сила, масштаб,
+// качество, поворот и флаги (поля хранятся в grain: tex, tex_strength, tex_scale, ...).
+        5 => {
+        if show_misc {
         let (none, canvas, paper) = (tr("无纹理"), tr("画布"), tr("[ Бумага слоя ]"));
         let tex_open = sai_ui::section_row_open(ui, "sec_tex_sai2", true, |ui| {
             let shown = match &grain.tex {
@@ -6317,85 +6522,167 @@ app.open_canvas_dialog(d == "resolution")
                 }
             });
         }
+        } else {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(tr("Для этого инструмента нет параметров")).size(12.0).color(sai_ui::dim()));
         }
-        // «Разное»: справа — вернуть запомненные и запомнить настройки (значки, как в SAI 2)
-        if show_misc {
-        let misc_open = sai_ui::section_row_open(ui, "sec_misc_sai2", true, |ui| {
-            ui.label(egui::RichText::new(tr("Разное")).size(12.0).color(sai_ui::header()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if sai_ui::icon_button(ui, Vec2::splat(18.0), false, true, tr("Запомнить настройки"), |p, r, c| sai_ui::glyph(p, r, c, "save")).clicked() {
-                    misc_act = Some(GridAction::Reserve);
-                }
-                if sai_ui::icon_button(ui, Vec2::splat(18.0), false, true, tr("Вернуть запомненные"), |p, r, c| sai_ui::glyph(p, r, c, "undo")).clicked() {
-                    misc_act = Some(GridAction::Restore);
-                }
-            });
-        });
-        if misc_open {
-            // Порядок как в SAI 2: «其他» — Sharpness, Amplify, две галочки, затем три полосы
-            // «笔压 硬⇔软» (100 — линейно, больше 100 — мягче; у SAI бывает 160).
-            sai_ui::row(ui, tr("   锐化"), lw, true, |ui| {
-                let mut v = brush.sharpness * 100.0;
-                let text = format!("{:.0}", v);
-                if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w, true).changed() {
-                    brush.sharpness = (v.round() / 100.0).clamp(0.0, 1.0);
-                }
-            });
-            sai_ui::row(ui, tr("   浓度增幅"), lw, true, |ui| {
-                let mut v = brush.amplify * 100.0;
-                let text = format!("{:.0}", v);
-                if sai_ui::bar(ui, &mut v, 0.0, 100.0, text, w, true).changed() {
-                    brush.amplify = (v.round() / 100.0).clamp(0.0, 1.0);
-                }
-            });
-            sai_ui::check(ui, &mut brush.density_fix_off, tr("禁用浓度调节修正"));
-            let flat = grain.tip_ratio < 0.99 || grain.bristle.is_some();
-            sai_ui::check_enabled(ui, flat, &mut brush.flat_ripple, tr("减少扁平画笔的波纹"));
-            ui.separator();
-            for (label, field) in [(tr("笔压 硬⇔软 - 画笔大小"), &mut brush.pressure_size), (tr("笔压 硬⇔软 - 画笔浓度"), &mut brush.pressure_density)] {
-                let mut v = *field * 100.0;
-                let text = format!("{:.0}", v);
-                if sai_ui::nav_slider(ui, label, &mut v, 0.0, 200.0, text, ui.available_width()).changed() {
-                    *field = (v.round() / 100.0).clamp(0.0, 2.0);
+        }
+        // «Влажный край» (湿边): отдельная категория; переключатель включения — в левой
+        // колонке у кнопки категории, здесь — только параметры края.
+        6 => {
+        if show_wet {
+            let had = brush.wet.is_some();
+            let mut tmp = brush.wet.unwrap_or_default();
+            let before = tmp;
+            {
+                let wet = &mut tmp;
+                // ProCraft-пул + полоса кромки: ширина задаёт её толщину (0 → 3 px, 500 % → 10 px)
+                sai_ui::row(ui, tr("Ширина"), lw, true, |ui| {
+                    let mut x = wet.width * 100.0;
+                    let text = format!("{:.0}%", x);
+                    if sai_ui::bar(ui, &mut x, 0.0, 500.0, text, w, true).changed() {
+                        wet.width = (x.round() / 100.0).clamp(0.0, 5.0);
+                    }
+                });
+                // сила пула (0…200 %, 100 % = полный пул ProCraft)
+                sai_ui::row(ui, tr("Сила"), lw, true, |ui| {
+                    let mut x = wet.strength * 100.0;
+                    let text = format!("{:.0}%", x);
+                    if sai_ui::bar(ui, &mut x, 0.0, 200.0, text, w, true).changed() {
+                        wet.strength = (x.round() / 100.0).clamp(0.0, 2.0);
+                    }
+                });
+                // «Затемнение»: кромка темнее тона краски (C3 weFilterColor)
+                sai_ui::row(ui, tr("Затемнение"), lw, true, |ui| {
+                    let mut x = wet.darken * 100.0;
+                    let text = format!("{:.0}%", x);
+                    if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
+                        wet.darken = (x.round() / 100.0).clamp(0.0, 1.0);
+                    }
+                });
+                // «Насыщенность +»: кромка насыщеннее тона краски
+                sai_ui::row(ui, tr("Насыщенность:"), lw, true, |ui| {
+                    let mut x = wet.saturation * 100.0;
+                    let text = format!("{:.0}%", x);
+                    if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
+                        wet.saturation = (x.round() / 100.0).clamp(0.0, 1.0);
+                    }
+                });
+            }
+            // при выключенном влажном крае правка любого параметра сама включает его
+            if had || tmp != before {
+                brush.wet = Some(tmp);
+            }
+        } else {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(tr("Для этого инструмента нет параметров")).size(12.0).color(sai_ui::dim()));
+        }
+        }
+        // «Смешивание» (混色): режим смешивания и нажим размытия.
+        _ => {
+        let mut any = false;
+        if let Some(mix) = brush.mix.as_mut() {
+            if !mix.smudge && !mix.blur_only {
+                any = true;
+                let open = sai_ui::section_row_open(ui, "sec_mix_group", true, |ui| {
+                    ui.label(tr("Смешивание"));
+                });
+                if open {
+                    // «Режим смешивания»: 1 — SAI (как было), 2 — «小p» (PhotoCraft 混合 v1)
+                    sai_ui::row_two(ui, tr("Режим смешивания"), lw, 0.0, w, true, |_ui| {}, |ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        let bw = (w - 1.0) / 2.0;
+                        if sai_ui::tab_button(ui, "1 sai", mix.mode == paint_core::mix::MixMode::Sai, bw)
+                            .on_hover_text(tr("Режим смешивания SAI"))
+                            .clicked()
+                        {
+                            mix.mode = paint_core::mix::MixMode::Sai;
+                        }
+                        if sai_ui::tab_button(ui, "2 小p", mix.mode == paint_core::mix::MixMode::Xiaop, bw)
+                            .on_hover_text(tr("Режим смешивания 小p (PhotoCraft 混合 v1)"))
+                            .clicked()
+                        {
+                            mix.mode = paint_core::mix::MixMode::Xiaop;
+                        }
+                    });
+                    // «模糊笔压» с переключателем «p»: порог размытия зависит от нажима
+                    let blur_on = mix.blur_by_pressure;
+                    let mut blur_press = mix.blur_by_pressure;
+                    sai_ui::row_two(
+                        ui,
+                        tr("Порог размыт."),
+                        lw,
+                        16.0,
+                        w,
+                        true,
+                        |ui| {
+                            if sai_ui::toggle_box(ui, blur_press, true, tr("Нажим на размытие"), |p, r, c| sai_ui::glyph(p, r, c, "p")).clicked() {
+                                blur_press = !blur_press;
+                            }
+                        },
+                        |ui| {
+                            let mut t = mix.blur_pressure * 100.0;
+                            let text = format!("{:.0}%", t);
+                            if sai_ui::bar(ui, &mut t, 0.0, 100.0, text, w, blur_on).changed() {
+                                mix.blur_pressure = (t.round() / 100.0).clamp(0.0, 1.0);
+                            }
+                        },
+                    );
+                    mix.blur_by_pressure = blur_press;
                 }
             }
-            if let Some(mix) = brush.mix.as_mut() {
-                let label = tr("笔压 硬⇔软 - 混色");
-                let mut v = mix.pressure_blending * 100.0;
-                let text = format!("{:.0}", v);
-                if sai_ui::nav_slider(ui, label, &mut v, 0.0, 200.0, text, ui.available_width()).changed() {
-                    mix.pressure_blending = (v.round() / 100.0).clamp(0.0, 2.0);
-                }
-            }
-            ui.checkbox(&mut brush.ver1_density, tr("Нажим на плотность как в версии 1"));
-            sai_ui::row(ui, tr("   Срезать крючки"), lw, true, |ui| {
-                let mut v = *anti_hook;
-                let text = if v > 0.0 { format!("{v:.0} px") } else { tr("нет").to_string() };
-                if sai_ui::bar(ui, &mut v, 0.0, 30.0, text, w, true).on_hover_text(tr("Длина загибов на концах мазка, которые срезаются (точки экрана)")).changed() {
-                    *anti_hook = v.round().clamp(0.0, 30.0);
-                }
-            });
+        }
+        if !any {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(tr("Для этого инструмента нет параметров")).size(12.0).color(sai_ui::dim()));
+        }
         }
         }
             });
         // сколько занимает сам список — по нему окно подгоняет высоту, пока её не тянули
         self.bp_content_h = out.content_size.y;
+                },
+            );
+        });
         self.bp_cur = h;
         // тяга высоты: тянем вниз-вверх за полоску под содержимым, как за нижнюю кромку
         let mut drag_dy = 0.0_f32;
+        let mut height_done = false;
         ui.horizontal(|ui| {
             let (_, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(8.0), 8.0), egui::Sense::drag());
             let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
             if resp.dragged() {
                 drag_dy += resp.drag_delta().y;
             }
+            if resp.drag_stopped() {
+                height_done = true;
+            }
         });
         if drag_dy != 0.0 {
-            let base = self.bp_h.unwrap_or(self.bp_cur).max(160.0);
+            // отсчёт от фактической высоты этого кадра: если сохранённое значение
+            // упиралось в предел по размеру экрана, тяга не будет «мёртвой»
+            let base = self.bp_cur.max(160.0);
             self.bp_h = Some((base + drag_dy).clamp(160.0, list_cap));
             ui.ctx().request_repaint();
         }
+        if height_done {
+            self.save_settings();
+        }
+        // разделитель колонок — на всю высоту окна, сверху донизу, ровно 1 физический пиксель
+        let divider_bottom = ui.cursor().top() + spacing.item_spacing.y;
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let x_px = (divider_x * ppp).floor();
+        let top_px = (divider_top * ppp).round();
+        let bottom_px = (divider_bottom * ppp).round();
+        let line_rect = egui::Rect::from_min_max(
+            egui::pos2(x_px / ppp, top_px / ppp),
+            egui::pos2((x_px + 1.0) / ppp, bottom_px / ppp),
+        );
+        // рисуем отдельным painter'ом слоя окна: обычный ui.painter() обрезается
+        // верхней границей прокручиваемой области и не доходит до верха белого тела
+        ui.ctx()
+            .layer_painter(ui.layer_id())
+            .rect_filled(line_rect, 0.0, sai_ui::gray(222));
         if let Some(a) = misc_act {
             self.grid_action(self.brush, a);
         }
@@ -6406,7 +6693,6 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
     }
-
     fn presets_panel(&mut self, ui: &mut egui::Ui, list_cap: f32) {
         // ширина содержимого фиксируется явно: клетки считаются от постоянной ширины панели
         // кистей, поэтому и окно выходит ровно такой же ширины, независимо от прошлых кадров
@@ -8599,7 +8885,7 @@ app.open_canvas_dialog(d == "resolution")
     fn wet_check(&mut self, path: &str) {
         use paint_core::pixel::from_rgba8;
         let Some(g) = gpu_wet::current() else { return };
-        let wet = paint_core::wetedge::WetEdge { width: 1.2, strength: 1.0, softness: 0.3, darken: 0.4, saturation: 0.2, solid: false };
+        let wet = paint_core::wetedge::WetEdge { on: true, width: 1.2, strength: 1.0, softness: 0.3, darken: 0.4, saturation: 0.2, solid: false };
         let r = wet.edge_distance();
         let make = |seed: i32| {
             let mut pig = paint_core::tile::Tile::filled([0u16; 4]);
@@ -18182,7 +18468,6 @@ fn size_grid(ui: &mut egui::Ui, current: f32, numbers: bool, top: bool) -> Optio
 
 /// Параметры «Россыпи» (видны, когда раздел раскрыт в настройках кисти).
 fn scatter_panel(ui: &mut egui::Ui, sc: &mut paint_core::scatter::ScatterParams, lw: f32, w: f32) {
-    use paint_core::scatter::AngleControl;
     // подписи раздела длиннее общих — своя ширина колонки (в немецком и французском иначе режутся)
     let total = lw + w;
     let lw = sai_ui::label_w(
@@ -18201,23 +18486,6 @@ fn scatter_panel(ui: &mut egui::Ui, sc: &mut paint_core::scatter::ScatterParams,
             }
         });
     };
-    sai_ui::row(ui, tr("   Угол по"), lw, true, |ui| {
-        let names = [(AngleControl::None, tr("Нет")), (AngleControl::Auto, tr("Авто")), (AngleControl::Direction, tr("Направление пера"))];
-        let shown = names.iter().find(|(a, _)| *a == sc.angle_control).map_or("", |(_, n)| n);
-        egui::ComboBox::from_id_salt("scat_angle").selected_text(shown).width(w).show_ui(ui, |ui| {
-            for (a, n) in names {
-                ui.selectable_value(&mut sc.angle_control, a, n);
-            }
-        });
-    });
-    sai_ui::row(ui, tr("   Угол"), lw, true, |ui| {
-        let mut d = sc.angle.to_degrees();
-        let text = format!("{:+.0}°", d);
-        if sai_ui::bar(ui, &mut d, -180.0, 180.0, text, w, true).changed() {
-            sc.angle = d.round().to_radians();
-        }
-    });
-    pct(ui, tr("   Разброс угла"), &mut sc.angle_jitter, 1.0);
     pct(ui, tr("   Масштаб формы"), &mut sc.scaling, 2.0);
     pct(ui, tr("   Разброс размера"), &mut sc.size_jitter, 1.0);
     pct(ui, tr("   Разлёт"), &mut sc.scattering, 2.0);
@@ -18243,7 +18511,27 @@ fn scatter_panel(ui: &mut egui::Ui, sc: &mut paint_core::scatter::ScatterParams,
         ui.checkbox(&mut sc.absolute_size, tr("Размер без нажима")).on_hover_text(tr("Размер форм не зависит от нажима пера"));
         ui.checkbox(&mut sc.int_position, tr("В целых точках"));
     });
-    ui.label(tr("   Цвет:"));
+}
+
+/// Цветовые разбросы россыпи — отдельная категория «Цвет» в окне параметров кисти.
+fn scatter_color_panel(ui: &mut egui::Ui, sc: &mut paint_core::scatter::ScatterParams, lw: f32, w: f32) {
+    let total = lw + w;
+    let lw = sai_ui::label_w(
+        ui,
+        lw,
+        &[tr("   Основной → фоновый"), tr("   Разброс оттенка"), tr("   Разброс насыщенности"), tr("   Разброс яркости")],
+    )
+    .min(total * 0.62);
+    let w = total - lw;
+    let pct = |ui: &mut egui::Ui, label: &str, v: &mut f32, max: f32| {
+        sai_ui::row(ui, label, lw, true, |ui| {
+            let mut x = *v * 100.0;
+            let text = format!("{:.0}%", x);
+            if sai_ui::bar(ui, &mut x, 0.0, max * 100.0, text, w, true).changed() {
+                *v = (x.round() / 100.0).clamp(0.0, max);
+            }
+        });
+    };
     pct(ui, tr("   Основной → фоновый"), &mut sc.fg_bg_jitter, 1.0);
     pct(ui, tr("   Разброс оттенка"), &mut sc.hue_jitter, 1.0);
     pct(ui, tr("   Разброс насыщенности"), &mut sc.sat_jitter, 1.0);

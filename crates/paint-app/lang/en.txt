@@ -1649,3 +1649,6 @@ A3, 300 dpi (альбом) = A3, 300 dpi (landscape)
 Контроль плотности = Density control
 Контроль яркости = Brightness control
 Контроль потока = Flow control
+Базовые параметры = Basic parameters
+Управление формой = Shape control
+Для этого инструмента нет параметров = No parameters for this tool

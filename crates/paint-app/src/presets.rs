@@ -328,7 +328,7 @@ fn from_json(v: &serde_json::Value) -> Option<(String, Brush)> {
     } else {
         b.params.mix = None;
     }
-    b.params.scatter = has("sc_count").then(paint_core::scatter::ScatterParams::default);
+    b.params.scatter = (has("sc_count") || has("sc_on")).then(paint_core::scatter::ScatterParams::default);
     b.params.effect = has("effect").then_some(paint_core::blend::BlendMode::Normal);
     paint_brush::read(&mut b, &kv, "");
     let name: String = v.get("name").and_then(|n| n.as_str()).unwrap_or("").trim().chars().take(64).collect();
@@ -403,6 +403,7 @@ mod tests {
         b.grain.tex_rotate = 31.5;
         b.grain.by_min_density = false;
         b.grain.proc = Some(ProcGrain {
+            on: true,
             density: 64.0,
             size: 95.0,
             size_jitter: 20.0,
@@ -554,6 +555,58 @@ mod tests {
         let id2 = store.create("Без смешивания", &plain).unwrap();
         let back = Store::at(dir.clone());
         assert!(back.get(&id2).unwrap().brush.params.mix.is_none());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Выключенные переключатели разделов (россыпь, цвет, зерно, текстура, влажный край,
+    /// смешивание) сохраняются в пресете вместе со значениями и не попадают в штрих.
+    #[test]
+    fn switched_off_sections_keep_values_in_preset() {
+        use paint_brush::TexChoice;
+        use paint_core::grain::ProcGrain;
+        use paint_core::scatter::ScatterParams;
+        use paint_core::wetedge::WetEdge;
+        let dir = temp("switches");
+        let mut store = Store::at(dir.clone());
+        let mut b = ToolKind::Brush.new_brush();
+        b.params.scatter = Some(ScatterParams { on: false, color_on: false, scattering: 0.6, count: 4, hue_jitter: 0.5, ..Default::default() });
+        b.params.wet = Some(WetEdge { on: false, width: 3.0, strength: 0.8, ..Default::default() });
+        b.params.mix.as_mut().unwrap().on = false;
+        b.params.mix.as_mut().unwrap().blending = 0.55;
+        b.grain.proc = Some(ProcGrain { on: false, density: 40.0, ..Default::default() });
+        b.grain.tex = TexChoice::Paper;
+        b.grain.tex_on = false;
+        let id = store.create("Выключено", &b).unwrap();
+        let back = Store::at(dir.clone());
+        let r = &back.get(&id).unwrap().brush;
+        let sc = r.params.scatter.as_ref().expect("россыпь потерялась");
+        assert!(!sc.on && !sc.color_on);
+        assert_eq!((sc.count, sc.scattering, sc.hue_jitter), (4, 0.6, 0.5));
+        let w = r.params.wet.as_ref().expect("влажный край потерялся");
+        assert!(!w.on);
+        assert_eq!((w.width, w.strength), (3.0, 0.8));
+        let m = r.params.mix.as_ref().expect("смешивание потерялось");
+        assert!(!m.on);
+        assert!((m.blending - 0.55).abs() < 1e-6);
+        let pg = r.grain.proc.as_ref().expect("зерно потерялось");
+        assert!(!pg.on && pg.density == 40.0);
+        assert!(r.grain.tex == TexChoice::Paper);
+        assert!(!r.grain.tex_on);
+        // выключенные разделы не попадают в штрих
+        let paper = std::sync::Arc::new(paint_core::paper::PaperTexture { width: 2, height: 2, gray: vec![128, 128, 128, 128] });
+        let paper_of = || Some((paper.clone(), 100u16));
+        let st = r.stroke(None);
+        assert!(st.params.scatter.is_none() && st.params.wet.is_none() && st.params.mix.is_none());
+        let g = r.stroke_grain(paper_of());
+        assert!(g.as_ref().is_none_or(|g| g.texture.is_none() && g.proc.is_none()));
+        // включённые — попадают
+        let mut on = r.clone();
+        on.params.scatter.as_mut().unwrap().on = true;
+        on.grain.tex_on = true;
+        let g = on.stroke_grain(paper_of()).expect("текстура не вернулась");
+        assert!(g.texture.is_some());
+        let st = on.stroke(None);
+        assert!(st.params.scatter.is_some());
         std::fs::remove_dir_all(dir).ok();
     }
 

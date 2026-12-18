@@ -30,6 +30,8 @@ pub enum Phase {
 /// Параметры влажного края в шкале панели (сила 0…2, как у SAI; 100 % = полный пул ProCraft).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WetEdge {
+    /// Раздел «Влажный край» включён переключателем; при выключенном значения сохраняются.
+    pub on: bool,
     /// Ширина панели (0…5) — ProCraft V1 её не использует: расстояние до соседей фиксировано.
     pub width: f32,
     /// Сила (0…2): в ProCraft это `wet` 0…1, здесь берётся `clamp01(сила)`.
@@ -46,7 +48,7 @@ pub struct WetEdge {
 
 impl Default for WetEdge {
     fn default() -> Self {
-        Self { width: 1.0, strength: 1.0, softness: 0.0, darken: 0.4, saturation: 0.35, solid: false }
+        Self { on: true, width: 1.0, strength: 1.0, softness: 0.0, darken: 0.4, saturation: 0.35, solid: false }
     }
 }
 
@@ -85,7 +87,7 @@ pub fn pooled_values() -> &'static [f32] {
 
 impl WetEdge {
     pub fn active(&self) -> bool {
-        self.strength > 0.0001
+        self.on && self.strength > 0.0001
     }
 
     /// `wet` ProCraft: панель 100 % — полный пул, выше не добавляет.

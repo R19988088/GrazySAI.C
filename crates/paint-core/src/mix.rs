@@ -24,6 +24,8 @@ pub enum MixMode {
 /// Настройки смешивания из панели инструмента, доли 0..=1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MixParams {
+    /// Раздел «Смешивание» включён переключателем; при выключенном значения сохраняются.
+    pub on: bool,
     /// «Смешивание» (Blending): доля цвета холста в краске.
     pub blending: f32,
     /// «Разбавление» (Dilution): сколько прозрачности холста подхватывает краска.
@@ -62,7 +64,7 @@ impl MixParams {
     /// Значения нового инструмента в образце: Кисть и Маркер — 0/0/50, Акварель — 30/30/50;
     /// порог размытия 50, нажим на смешивание включён.
     pub fn new(blending: f32, dilution: f32, persistence: f32) -> Self {
-        Self { blending, dilution, persistence, blend_by_pressure: true, blur_by_pressure: true, blur_pressure: 0.5, mode: MixMode::Sai, pressure_blending: 1.0, blur: false, marker: false, blur_only: false, blur_width: 0.5, smudge: false, smudge_color: 0.0, smudge_uncolor: 0.9 }
+        Self { on: true, blending, dilution, persistence, blend_by_pressure: true, blur_by_pressure: true, blur_pressure: 0.5, mode: MixMode::Sai, pressure_blending: 1.0, blur: false, marker: false, blur_only: false, blur_width: 0.5, smudge: false, smudge_color: 0.0, smudge_uncolor: 0.9 }
     }
 }
 

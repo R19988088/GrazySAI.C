@@ -1647,3 +1647,6 @@ A3, 300 dpi (альбом) = A3, 300 dpi (horizontal)
 Контроль плотности = Control de densidad
 Контроль яркости = Control de brillo
 Контроль потока = Control de flujo
+Базовые параметры = Parámetros básicos
+Управление формой = Control de forma
+Для этого инструмента нет параметров = No hay parámetros para esta herramienta

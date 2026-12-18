@@ -4792,6 +4792,7 @@ mod tests {
     fn grain_proc() -> paint_core::grain::ProcGrain {
         use paint_core::grain::GrainControl;
         paint_core::grain::ProcGrain {
+            on: true,
             density: 85.0,
             size: 140.0,
             size_jitter: 55.0,
@@ -5739,7 +5740,7 @@ mod tests {
             base.insert(*k, tb);
             cov.tiles.insert(*k, tc);
         }
-        let wet = paint_core::wetedge::WetEdge { width: 3.82, strength: 0.31, softness: 0.0, darken: 0.07, saturation: 0.18, solid: false };
+        let wet = paint_core::wetedge::WetEdge { on: true, width: 3.82, strength: 0.31, softness: 0.0, darken: 0.07, saturation: 0.18, solid: false };
         assert!(gpu.vram_begin(16));
         let ks: Vec<Key> = keys.clone();
         let ps: Vec<Option<&Tile<Px>>> = ks.iter().map(|k| paint.get(k)).collect();

@@ -59,6 +59,8 @@ impl GrainControl {
 /// Полные параметры зерна кисти в единицах панели (C3: BrushGrainConfig).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcGrain {
+    /// Раздел «Зерно» включён переключателем; при выключенном значения сохраняются.
+    pub on: bool,
     /// Плотность зерна, 0..=100 %.
     pub density: f32,
     /// Размер зерна, 1..=300 % (100 — базовый).
@@ -82,6 +84,7 @@ pub struct ProcGrain {
 impl Default for ProcGrain {
     fn default() -> Self {
         ProcGrain {
+            on: true,
             density: 0.0,
             size: 100.0,
             size_jitter: 0.0,
@@ -373,6 +376,7 @@ mod tests {
     #[test]
     fn resolve_applies_control_and_flow() {
         let g = ProcGrain {
+            on: true,
             density: 80.0,
             size: 100.0,
             size_jitter: 50.0,

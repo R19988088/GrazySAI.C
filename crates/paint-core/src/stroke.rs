@@ -1222,7 +1222,18 @@ struct MixPartial {
 }
 
 impl Stroke {
-    pub fn new(params: BrushParams) -> Self {
+    pub fn new(mut params: BrushParams) -> Self {
+        // Разделы с переключателем: выключенный не участвует в штрихе, но его значения
+        // остаются в настройках кисти (их хранит сама кисть, а не штрих).
+        if params.scatter.is_some_and(|s| !s.on) {
+            params.scatter = None;
+        }
+        if params.wet.is_some_and(|w| !w.active()) {
+            params.wet = None;
+        }
+        if params.mix.is_some_and(|m| !m.on) {
+            params.mix = None;
+        }
         Self {
             params,
             bounds: None,
@@ -1886,7 +1897,10 @@ impl Stroke {
             let q = InputPoint { x, y, ..p };
             let (shape, opacity) = match &tip {
                 Some(t) => {
-                    let a = t.angle + f.angle + turn;
+                    // «随笔画» из базового поворота и «角度控制» россыпи оба умеют вести угол
+                    // за направлением мазка: если россыпь направление не добавляет, берём его из t.follow
+                    let follow_turn = if t.follow && sc.angle_control == crate::scatter::AngleControl::None { heading } else { 0.0 };
+                    let a = t.angle + f.angle + turn + follow_turn;
                     let opacity = if self.is_mixing() {
                         self.sai_dab_sized(p.pressure, d).opacity(self.step_at(p.pressure, d))
                     } else {
