@@ -21,7 +21,7 @@ pub mod mix;
 pub mod history_disk;
 pub mod history_pack;
 pub mod paper;
-mod par;
+pub mod par;
 pub mod pixel;
 pub mod prof;
 pub mod puppet;

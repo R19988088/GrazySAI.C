@@ -144,7 +144,7 @@ fn resident_bench(tip: &Arc<Stamp>, side: i32) {
         ratio: 1.0,
         opacity: 0.7,
         cap: 32768,
-        density: 0.0,
+        clip_r: r * std::f32::consts::SQRT_2 + 1.0,
         x0: (cx - r).floor() as i32,
         y0: (cy - r).floor() as i32,
         x1: (cx + r).ceil() as i32,

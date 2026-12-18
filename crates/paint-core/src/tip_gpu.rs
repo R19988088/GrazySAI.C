@@ -29,9 +29,9 @@ pub struct TipDab {
     pub opacity: f32,
     /// Потолок покрытия (`Placed::cap`, 1/32768).
     pub cap: u32,
-    /// Плотность отпечатка смешивающей кисти. Не используется: непрозрачность уже решена
-    /// по шагу и диаметру в `opacity`; поле оставлено ради раскладки буфера ускорителя.
-    pub density: f32,
+    /// Радиус отпечатка на холсте, за которым покрытие строго нулевое
+    /// (`Shape::clip_r()`). Поле занимает прежнее место `density` в раскладке буфера.
+    pub clip_r: f32,
     /// Прямоугольник отпечатка на холсте, включительно.
     pub x0: i32,
     pub y0: i32,
@@ -95,6 +95,51 @@ pub struct VramMix {
     pub brush: [f32; 4],
 }
 
+/// Сетка уменьшенной копии слоя для «акварельного» размытия (`water_blur`) на видеокарте.
+/// Клетки — средние k×k пикселей слоя в шкале Q20 (`0..=2^20`), кратно 4 каналам.
+pub struct VramBlur {
+    /// Уровень копии 0..=3, шаг клетки `k = 1 << level`.
+    pub level: u32,
+    /// Радиусы двух проходов скользящего среднего в клетках.
+    pub r1: u32,
+    pub r2: u32,
+    /// Левый верхний угол сетки в клетках уровня (глобальные координаты).
+    pub lx0: i32,
+    pub ly0: i32,
+    pub w: u32,
+    pub h: u32,
+    /// `w*h*4` значений `u32` (Q20, little-endian).
+    pub grid: Vec<u32>,
+    /// Плитки, уже лежащие в paint-слябе и пересекающие сетку: их клетки шейдер
+    /// пересчитывает из сляба сам (в `grid` для них могут быть устаревшие данные).
+    pub tiles: Vec<Key>,
+}
+
+/// Параметры одного отпечатка «小p» для видеокарты.
+#[derive(Clone, Copy, Debug)]
+pub struct VramXiaopDab {
+    pub strength: f32,
+    /// `strength.clamp(0, 1)` — доля, с которой запас тянется к холсту.
+    pub keep: f32,
+    pub colour: f32,
+    /// Непрозрачность отпечатка (`Pending::opacity` / `Shape::opacity`).
+    pub opacity: f32,
+    /// Цвет кисти (предумноженный, 0..=1).
+    pub paint: [f32; 4],
+    /// Окно запаса этого отпечатка: левый верхний угол и сторона (`2r+1`).
+    pub wx0: i32,
+    pub wy0: i32,
+    pub side: u32,
+}
+
+/// Свежее окно запаса «小p»: `side × side` клеток с началом `(wx0, wy0)`.
+#[derive(Clone, Copy, Debug)]
+pub struct VramXiaopInit {
+    pub wx0: i32,
+    pub wy0: i32,
+    pub side: u32,
+}
+
 /// Ускоритель отпечатков-картинок. Реализация — `paint-app::gpu_tip` (wgpu).
 pub trait TipGpu: Send + Sync {
     /// Наложить отпечатки в покрытие. `false` — не смог, нужен путь на CPU.
@@ -154,11 +199,31 @@ pub trait TipGpu: Send + Sync {
     fn vram_wet_plain(&self, _keys: &[Key], _preserve: bool, _rgb: [u8; 3], _wet: VramWet) -> bool { false }
     /// Забыть видеопамять штриха.
     fn vram_end(&self) {}
-    /// Один шаг цепочки на видеокарте без ожидания: выборка цвета → смеситель → наложение →
-    /// (при влажном крае) предпросмотр. Возвращает `false`, если не смог.
-    fn vram_step(&self, _dabs: &[TipDab], _sample_jobs: &[VramJob], _jobs: &[VramJob], _pkeys: &[Key], _sample_view: &[bool], _mix: VramMix, _wet: Option<VramWet>, _preserve: bool) -> bool { false }
+    /// Один шаг цепочки на видеокарте без ожидания: выборка цвета → смеситель → (размытие) →
+    /// наложение → (при влажном крае) предпросмотр. `do_lay = false` — только размытие
+    /// («Размытие» и порог размытия). Возвращает `false`, если не смог.
+    fn vram_step(&self, _dabs: &[TipDab], _sample_jobs: &[VramJob], _jobs: &[VramJob], _pkeys: &[Key], _sample_view: &[bool], _mix: VramMix, _wet: Option<VramWet>, _preserve: bool, _blur: Option<&VramBlur>, _do_lay: bool) -> bool { false }
+    /// Шаг «小p» на видеокарте: размытие (если есть) → перенос запаса и цвет кисти по
+    /// отпечаткам (последовательно) → предпросмотр края. `init` — заново залить окно запаса
+    /// из paint-сляба. Возвращает `false`, если не смог.
+    fn vram_xiaop_step(&self, _dabs: &[TipDab], _par: &[VramXiaopDab], _init: Option<VramXiaopInit>, _blur: Option<&VramBlur>, _jobs: &[VramJob], _pkeys: &[Key], _wet: Option<VramWet>, _preserve: bool) -> bool { false }
+    /// Дождаться шага «小p»: ключи изменённых плиток и отметки предпросмотра.
+    fn vram_poll_xiaop(&self, _dirty: &mut Vec<Key>, _prev: &mut Vec<bool>) -> bool { false }
     /// Дождаться всех шагов `vram_step` и получить отметки попаданий по пачкам.
     fn vram_poll_hits(&self, _lay: &mut Vec<Vec<bool>>, _prev: &mut Vec<Vec<bool>>) -> bool { false }
+    /// Как `vram_poll_hits`, и в том же ожидании скопировать на процессор плитки чистой краски,
+    /// отмеченные попаданием, для ключей с `masks[batch][i] == true` в `target`.
+    /// `None` — путь не поддержан (нужно вызвать `vram_poll_hits` и `vram_flush`),
+    /// `Some(false)` — ошибка/откат на CPU.
+    fn vram_poll_hits_flush(
+        &self,
+        _masks: &[Vec<bool>],
+        _target: &mut std::collections::HashMap<Key, Tile<Px>>,
+        _lay: &mut Vec<Vec<bool>>,
+        _prev: &mut Vec<Vec<bool>>,
+    ) -> Option<bool> {
+        None
+    }
     /// Краска последней пачки, посчитанная на видеокарте (`None` — ещё не было).
     fn vram_last_paint(&self) -> Option<[f64; 4]> { None }
 }
