@@ -2133,6 +2133,16 @@ struct PaintApp {
     /// пустые места за пределами прежнего окна.
     prefetch_pos: usize,
     prefetch_more: bool,
+    /// До какого момента идёт непрерывное масштабирование/панорама: фоновая сборка
+    /// пирамиды и предзагрузка текстур не должны отнимать бюджет кадра у UI.
+    view_busy_until: Option<Instant>,
+    /// Прошлый показанный масштаб (для отметки активного изменения вида).
+    last_shown: f32,
+    /// Режим фильтрации текстур: 0 — LINEAR, 1 — LINEAR+MIPMAP, 2 — NEAREST (≥200 %),
+    /// 3 — NEAREST (точные 100 %). С гистерезисом, чтобы колесо у границ не пересоздавало
+    /// все текстуры плиток каждый кадр.
+    tex_mode: u8,
+    tex_options: egui::TextureOptions,
     /// Пирамида экранных плиток по уровням LOD (кроме активного уровня в `display`):
     /// строится фоном из `full_tiles`, чтобы смена масштаба была мгновенной.
     level_maps: HashMap<u32, DisplayMap>,
@@ -2631,6 +2641,10 @@ impl PaintApp {
             full_tiles: FullTileCache::new(),
             prefetch_pos: 0,
             prefetch_more: false,
+            view_busy_until: None,
+            last_shown: 0.0,
+            tex_mode: 0,
+            tex_options: egui::TextureOptions::LINEAR,
             level_maps: HashMap::new(),
             pyramid_plan: Vec::new(),
             pyramid_slot: 0,
@@ -8673,7 +8687,6 @@ app.open_canvas_dialog(d == "resolution")
             if level == self.disp_level {
                 for (k, block) in blocks {
                     insert_display_block(&mut self.display, level, k, &block);
-                    self.nav_dirty.insert(k);
                 }
             } else {
                 let map = self.level_maps.entry(level).or_default();
@@ -8692,6 +8705,12 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Пересчитывает часть ожидающих плиток, не дольше `budget`.
     fn render_pending(&mut self, budget: Duration) {
+        self.render_pending_ex(budget, true);
+    }
+
+    /// `allow_idle = false` — только очередь видимых/правленых плиток, без фоновой
+    /// догрузки всего холста и пирамиды (вызывается прямо в кадре смены масштаба).
+    fn render_pending_ex(&mut self, budget: Duration, allow_idle: bool) {
         let started = Instant::now();
         let dbg_perf = paint_core::debug_timing();
         let (mut dbg_batches, mut dbg_tiles) = (0usize, 0usize);
@@ -8979,22 +8998,139 @@ app.open_canvas_dialog(d == "resolution")
         }
         // Видимое готово — в простое догружаем остальной холст в кэш, чтобы быстрое
         // уменьшение масштаба не открывало пустые области за пределами прежнего окна.
-        if self.queue.is_empty() && self.live.is_none() && self.hold.is_none() {
+        if allow_idle && self.queue.is_empty() && self.live.is_none() && self.hold.is_none() {
             let now = Instant::now();
             let limit = (started + budget).min(now + Duration::from_millis(8));
             let pointer_down = self.ctx.as_ref().is_some_and(|c| c.input(|i| i.pointer.any_down()));
-            self.prefetch_more = if !pointer_down && now < limit {
-                if self.prefetch_full_tiles(limit, threads) {
+            let busy = self.view_busy_until.is_some_and(|t| now < t);
+            if busy || pointer_down || now >= limit {
+                // Идёт масштабирование/панорама или ввод: фон не трогаем в этом кадре.
+                // Флаг оставляем, чтобы после паузы ввода работа гарантированно продолжилась.
+                self.prefetch_more = true;
+            } else {
+                let mut more = if self.prefetch_full_tiles(limit, threads) {
                     true
                 } else {
                     let (tw, th) = ((self.doc.width as i32 + TILE - 1) / TILE, (self.doc.height as i32 + TILE - 1) / TILE);
                     let covered = tw > 0 && th > 0 && (tw as usize) * (th as usize) <= FULL_CACHE_TILES;
                     covered && self.pyramid_step(limit, threads)
-                }
-            } else {
-                false
-            };
+                };
+                // Текстуры готовых плиток пирамиды загружаем заранее, по 4 за кадр:
+                // смена масштаба потом не делает десятки загрузок в одном кадре.
+                // Вызываем всегда: если бюджет кадра исчерпан, шаг сам вернёт «есть ещё»,
+                // и предзагрузка продолжится в следующем кадре.
+                more |= self.preupload_step(limit, 4);
+                self.prefetch_more = more;
+            }
         }
+    }
+
+    fn zoomed_out_texture_options() -> egui::TextureOptions {
+        if std::env::var_os("PAINT_NO_MIPMAP").is_some() {
+            egui::TextureOptions::LINEAR
+        } else {
+            egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR }
+        }
+    }
+
+    fn texture_options_for_level(&self, level: u32) -> egui::TextureOptions {
+        if level == 0 {
+            self.tex_options
+        } else {
+            Self::zoomed_out_texture_options()
+        }
+    }
+
+    /// Выбор фильтрации текстуры плиток с гистерезисом у порогов 100 %, 99 % и 200 %.
+    fn update_tex_mode(&mut self, shown: f32, vang: f32) -> egui::TextureOptions {
+        let no_mip = std::env::var_os("PAINT_NO_MIPMAP").is_some();
+        let exact100 = (shown - 1.0).abs() < 1e-4 && vang == 0.0;
+        let mode = self.tex_mode;
+        let next = if shown >= 2.05 || (mode == 2 && shown > 1.95) {
+            2
+        } else if exact100 || (mode == 3 && shown > 0.995 && shown < 1.005) {
+            3
+        } else if !no_mip && (shown < 0.97 || (mode == 1 && shown < 1.03)) {
+            1
+        } else {
+            0
+        };
+        self.tex_mode = next;
+        let opts = match next {
+            2 | 3 => egui::TextureOptions::NEAREST,
+            1 => Self::zoomed_out_texture_options(),
+            _ => egui::TextureOptions::LINEAR,
+        };
+        self.tex_options = opts;
+        opts
+    }
+
+    /// Заранее поднимает в текстуры готовые экранные плитки (пирамида, затем активный
+    /// уровень): в простое это растянуто по кадрам, а переключение масштаба и панорама
+    /// не делают десятки загрузок в одном кадре.
+    fn preupload_step(&mut self, deadline: Instant, max_uploads: usize) -> bool {
+        let Some(ctx) = self.ctx.clone() else { return false };
+        let (ww, hh) = (self.doc.width as i32, self.doc.height as i32);
+        if ww <= 0 || hh <= 0 {
+            return false;
+        }
+        let mut cand: Vec<(bool, u32, (i32, i32))> = Vec::with_capacity(max_uploads + 1);
+        // Сначала самые грубые уровни: их плиток мало, а при уменьшении они нужны первыми.
+        let mut levels: Vec<u32> = self.level_maps.keys().copied().collect();
+        levels.sort_unstable_by(|a, b| b.cmp(a));
+        'outer: for lv in levels {
+            if let Some(map) = self.level_maps.get(&lv) {
+                for (&dk, t) in map {
+                    if t.texture.is_none() && Self::tile_ready(t, dk, lv, ww, hh) {
+                        cand.push((false, lv, dk));
+                        if cand.len() > max_uploads {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if cand.len() <= max_uploads {
+            let lv = self.disp_level;
+            for (&dk, t) in &self.display {
+                if t.texture.is_none() && Self::tile_ready(t, dk, lv, ww, hh) {
+                    cand.push((true, lv, dk));
+                    if cand.len() > max_uploads {
+                        break;
+                    }
+                }
+            }
+        }
+        if cand.is_empty() {
+            return false;
+        }
+        let mut uploaded = 0usize;
+        for (active, lv, dk) in cand.iter().copied() {
+            if uploaded >= max_uploads || Instant::now() >= deadline {
+                break;
+            }
+            let opts = self.texture_options_for_level(lv);
+            if active {
+                if let Some(t) = self.display.get_mut(&dk) {
+                    if t.texture.is_none() {
+                        let img = egui::ColorImage { size: [DT as usize, DT as usize], pixels: t.pixels.clone() };
+                        t.texture = Some(ctx.load_texture(format!("tile-l{lv}-{}-{}", dk.0, dk.1), img, opts));
+                        t.dirty = 0;
+                        t.options = Some(opts);
+                        uploaded += 1;
+                    }
+                }
+            } else if let Some(t) = self.level_maps.get_mut(&lv).and_then(|m| m.get_mut(&dk)) {
+                if t.texture.is_none() {
+                    let img = egui::ColorImage { size: [DT as usize, DT as usize], pixels: t.pixels.clone() };
+                    t.texture = Some(ctx.load_texture(format!("tile-l{lv}-{}-{}", dk.0, dk.1), img, opts));
+                    t.dirty = 0;
+                    t.options = Some(opts);
+                    uploaded += 1;
+                }
+            }
+        }
+        uploaded < cand.len()
     }
 
     
@@ -9002,13 +9138,24 @@ app.open_canvas_dialog(d == "resolution")
     /// полноразмерные плитки холста, попадающие в её область (края холста учитываются).
     fn tile_ready(t: &DisplayTile, dk: (i32, i32), level: u32, w: i32, h: i32) -> bool {
         let per = SUB << level;
-        for j in 0..per {
-            for i in 0..per {
-                let k = (dk.0 * per + i, dk.1 * per + j);
-                if k.0 * TILE >= w || k.1 * TILE >= h {
-                    continue;
-                }
-                if !t.shown.contains(&k) {
+        // Обрезаем обход по реальной сетке холста: на крупных LOD per доходит до 256
+        // (65536 проверок на плитку), хотя вне холста ключей всё равно нет.
+        let nx_tiles = (w + TILE - 1) / TILE;
+        let ny_tiles = (h + TILE - 1) / TILE;
+        let bx = (dk.0 * per).max(0);
+        let by = (dk.1 * per).max(0);
+        let ex = ((dk.0 + 1) * per).min(nx_tiles);
+        let ey = ((dk.1 + 1) * per).min(ny_tiles);
+        if bx == 0 && by == 0 && ex <= 0 && ey <= 0 {
+            return true;
+        }
+        let needed = ((ex - bx).max(0) as usize) * ((ey - by).max(0) as usize);
+        if t.shown.len() < needed {
+            return false;
+        }
+        for ky in by..ey {
+            for kx in bx..ex {
+                if !t.shown.contains(&(kx, ky)) {
                     return false;
                 }
             }
@@ -9017,11 +9164,8 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn disp_tile_ready(&self, dk: (i32, i32), level: u32) -> bool {
-        if level == 0 {
-            return true;
-        }
         let Some(t) = self.display.get(&dk) else { return false };
-        Self::tile_ready(t, dk, level, self.doc.width as i32, self.doc.height as i32)
+        Self::tile_ready(t, dk, level, self.doc.width as i32, self.doc.height as i32) && t.texture.is_some()
     }
 
     /// Все экранные плитки, пересекающие окно, готовы (для снятия подложки прежнего вида).
@@ -9067,9 +9211,6 @@ app.open_canvas_dialog(d == "resolution")
             self.level_maps.insert(old_level, old);
         }
         self.disp_level = next;
-        if self.disp_fallback.is_none() && self.level_maps.contains_key(&old_level) {
-            self.disp_fallback = Some(old_level);
-        }
         self.disp_evicted.clear();
         // Очередь прежнего уровня больше не нужна: её ключи считались под другой LOD.
         // Оставленные хвосты ставились впереди новых и тормозили первый кадр после смены.
@@ -9077,14 +9218,17 @@ app.open_canvas_dialog(d == "resolution")
         self.queued.clear();
         self.filled_view = None;
         if let Some(m) = self.level_maps.remove(&next) {
-            for t in m.values() {
-                for k in &t.shown {
-                    self.nav_dirty.insert(*k);
-                }
-            }
             self.display = m;
         } else {
             self.display = DisplayMap::new();
+        }
+        // Подложка должна ссылаться на карту, которая реально лежит в level_maps:
+        // целевой уровень только что изъят в display, а прежний — только что положен.
+        if self.disp_fallback.is_some_and(|fl| fl == next || !self.level_maps.contains_key(&fl)) {
+            self.disp_fallback = None;
+        }
+        if self.disp_fallback.is_none() && self.level_maps.contains_key(&old_level) {
+            self.disp_fallback = Some(old_level);
         }
         true
     }
@@ -14831,6 +14975,9 @@ app.open_canvas_dialog(d == "resolution")
         if self.pan_flick.gliding() {
             ui.ctx().request_repaint();
         }
+        if wheel_here || hand_drag || self.pan_flick.gliding() {
+            self.view_busy_until = Some(Instant::now() + Duration::from_millis(160));
+        }
         let ctrl = ui.input(|i| i.modifiers.command);
         let alt = ui.input(|i| i.modifiers.alt);
         if self.puppet_takes_mouse(pressed && response.hovered() && !panning) {
@@ -15263,14 +15410,13 @@ app.open_canvas_dialog(d == "resolution")
         // проценты масштаба — от пикселей экрана, как в SAI; при 100 % без поворота пиксель
         // холста — пиксель экрана, без размытия
         let shown = self.zoom * self.ppp;
-        let options = if shown >= 2.0 || ((shown - 1.0).abs() < 1e-3 && vang == 0.0) {
-            egui::TextureOptions::NEAREST
-        } else if shown < 0.99 && std::env::var_os("PAINT_NO_MIPMAP").is_none() {
-            // уменьшение — трилинейно по мипмапам: без мерцания и муара на мелких деталях
-            egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR }
-        } else {
-            egui::TextureOptions::LINEAR
-        };
+        if self.last_shown == 0.0 || (shown - self.last_shown).abs() > 1e-6 {
+            self.last_shown = shown;
+            // Любое изменение масштаба считается активным взаимодействием: фоновый
+            // предрасчёт пирамиды на это время уступает бюджет кадра интерфейсу.
+            self.view_busy_until = Some(Instant::now() + Duration::from_millis(160));
+        }
+        let options = self.update_tex_mode(shown, vang);
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         // уровень детализации — по главному виду (плавающий показывает те же плитки)
         let level_changed = if self.drawing_view == 0 { self.pick_level(shown) } else { false };
@@ -15281,7 +15427,8 @@ app.open_canvas_dialog(d == "resolution")
         // следующий кадр колеса снова сменит уровень, а на экране останется пустое
         // место за пределами прежнего окна и растянутая подложка.
         if level_changed {
-            self.render_pending(Duration::from_millis(10));
+            // Только очередь нового вида: фоновую пирамиду в кадре колеса не строим.
+            self.render_pending_ex(Duration::from_millis(10), false);
             self.fill_view_queue();
         }
         // прежний уровень больше не нужен, когда видимое нового готово целиком
@@ -15326,8 +15473,42 @@ app.open_canvas_dialog(d == "resolution")
                 egui::Stroke::NONE,
             ));
         }
-        // прежний уровень — растянутой подложкой (текстуры уже загружены)
-        if let Some(fl) = self.disp_fallback {
+        // Подложка: сначала целая плиточная карта грубого уровня (если уже загружены
+        // все её текстуры) — она закрывает весь холст, пока новые плитки догружаются
+        // порциями; поверх неё — прежний уровень в старом окне (он резче).
+        let fallback_active = self.disp_fallback.is_some();
+        let cover_level: Option<u32> = if fallback_active {
+            let (ww, hh) = (self.doc.width as i64, self.doc.height as i64);
+            let mut best: Option<u32> = None;
+            for (&lv, m) in &self.level_maps {
+                if m.is_empty() {
+                    continue;
+                }
+                let s = (DT as i64) << lv;
+                let n = ((ww + s - 1) / s).max(1) * ((hh + s - 1) / s).max(1);
+                if m.len() as i64 != n || !m.values().all(|t| t.texture.is_some()) {
+                    continue;
+                }
+                if best.is_none_or(|b| lv < b) {
+                    best = Some(lv);
+                }
+            }
+            best
+        } else {
+            None
+        };
+        let mut underlays: Vec<u32> = Vec::with_capacity(2);
+        if fallback_active {
+            if let Some(c) = cover_level {
+                underlays.push(c);
+            }
+            if let Some(fl) = self.disp_fallback {
+                if cover_level != Some(fl) {
+                    underlays.push(fl);
+                }
+            }
+        }
+        for fl in underlays {
             if let Some(fb) = self.level_maps.get(&fl) {
                 let span = (DT << fl) as f32;
                 for (&(dx, dy), tile) in fb {
@@ -15354,6 +15535,25 @@ app.open_canvas_dialog(d == "resolution")
         let span = (DT << self.disp_level) as f32;
         let draw_level = self.disp_level;
         let (doc_w, doc_h) = (self.doc.width as i32, self.doc.height as i32);
+        // Подложка видна, пока не все плитки нового получили текстуры: новые текстуры
+        // грузим порциями за кадр. Без полной подложки (холодный старт) не откладываем,
+        // иначе на экране были бы пустые плитки.
+        let defer_uploads = fallback_active && cover_level.is_some();
+        const MAX_NEW_TILE_TEXTURES: usize = 8;
+        let mut new_tex_uploads = 0usize;
+        // Смена только фильтра (содержимое плитки уже актуально) не обязана перезагружать
+        // все видимые текстуры в одном кадре: старый фильтр показывает те же пиксели,
+        // а обновление растягиваем на несколько кадров. Для точных 100 % держим выше
+        // бюджет, чтобы чёткость включалась почти сразу.
+        let exact_pixel = (shown - 1.0).abs() < 1e-4 && vang == 0.0;
+        let max_option_reuploads = if exact_pixel {
+            24
+        } else if options == egui::TextureOptions::NEAREST {
+            16
+        } else {
+            8
+        };
+        let mut option_reuploads = 0usize;
         for (&(dx, dy), tile) in self.display.iter_mut() {
             let (tx, ty) = (dx as f32 * span, dy as f32 * span);
             let shown_at: Vec<(f32, f32)> = copies
@@ -15374,12 +15574,20 @@ app.open_canvas_dialog(d == "resolution")
             if tile.texture.is_none() && !Self::tile_ready(tile, (dx, dy), draw_level, doc_w, doc_h) {
                 continue;
             }
+            if tile.texture.is_none() && defer_uploads && new_tex_uploads >= MAX_NEW_TILE_TEXTURES {
+                continue;
+            }
             // больше половины кусочков изменилось — одна загрузка целиком дешевле многих мелких
             let full = tile.texture.is_none() || tile.options != Some(options) || tile.dirty.count_ones() > (SUB * SUB / 2) as u32;
             // пересчёт всего холста: прежняя текстура, пока видимое не готово
             let held = holding && tile.texture.is_some() && tile.options == Some(options);
             if !held && (full || tile.dirty != 0) {
+                let existed = tile.texture.is_some();
+                let opts_only = existed && tile.dirty == 0 && tile.options != Some(options);
+                let defer_opt = opts_only && option_reuploads >= max_option_reuploads;
+                if !defer_opt {
                 let t0 = Instant::now();
+                let creating = tile.texture.is_none();
                 match &mut tile.texture {
                     // изменились отдельные кусочки — только они (в 16 раз меньше данных на видеокарту)
                     Some(t) if !full => {
@@ -15396,16 +15604,23 @@ app.open_canvas_dialog(d == "resolution")
                     Some(t) => t.set(egui::ColorImage { size: [DT as usize, DT as usize], pixels: tile.pixels.clone() }, options),
                     None => {
                         tile.texture = Some(ui.ctx().load_texture(
-                            format!("tile-{dx}-{dy}"),
+                            format!("tile-l{draw_level}-{dx}-{dy}"),
                             egui::ColorImage { size: [DT as usize, DT as usize], pixels: tile.pixels.clone() },
                             options,
                         ))
                     }
                 }
+                if creating {
+                    new_tex_uploads += 1;
+                }
+                if opts_only {
+                    option_reuploads += 1;
+                }
                 tile.dirty = 0;
                 tile.options = Some(options);
                 if let Some(s) = &self.frame_stats {
                     s.borrow_mut().upload += t0.elapsed().as_secs_f32() * 1000.0;
+                }
                 }
             }
             if let Some(t) = &tile.texture {
@@ -18781,8 +18996,16 @@ impl eframe::App for PaintApp {
         if let Some(s) = &self.frame_stats {
             s.borrow_mut().render += t.elapsed().as_secs_f32() * 1000.0;
         }
-        if !self.queue.is_empty() || self.prefetch_more {
+        if !self.queue.is_empty() {
             ctx.request_repaint();
+        } else if self.prefetch_more {
+            let now = Instant::now();
+            if let Some(t) = self.view_busy_until.filter(|&t| now < t) {
+                // Во время масштабирования не крутим лишние кадры: вернёмся к фону после паузы.
+                ctx.request_repaint_after(t - now);
+            } else {
+                ctx.request_repaint();
+            }
         }
     }
 }
