@@ -42,25 +42,133 @@ pub fn thumbnail(path: &Path, max: u32) -> Option<Rgba> {
             }
             (w as u32, h as u32, img)
         }
-        "psd" | "psb" => {
-            // сведение PSD — целым рисунком; большие файлы не трогаем
-            if std::fs::metadata(path).ok()?.len() > 64 << 20 {
-                return None;
-            }
-            let doc = crate::psd::load(path).ok()?;
-            (doc.width, doc.height, doc.flatten())
-        }
-        "sssp" => {
-            // C3: контейнер или JSON; большие файлы не трогаем
-            if std::fs::metadata(path).ok()?.len() > 64 << 20 {
-                return None;
-            }
-            let doc = crate::sssp::load(path).ok()?.document;
-            (doc.width, doc.height, doc.flatten())
-        }
+        "psd" | "psb" => psd_preview(path, std::fs::metadata(path).ok()?.len())?,
+        "sssp" => sssp_preview_or_compose(path, max)?,
         _ => paint_core::io::load_image(path).ok()?,
     };
     Some(shrink(full, max))
+}
+
+/// Встроенная миниатюра PSD/PSB (`8BIM`-ресурс 1036/1033: 28 байт заголовка и JFIF/JPEG)
+/// читается по диапазону: заголовок и секция ресурсов, без слоёв и сведённого изображения.
+/// Если встроенной нет — сведение только для маленьких документов (≤ 2048 px и ≤ 64 МБ).
+fn psd_preview(path: &Path, file_len: u64) -> Option<Rgba> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_RESOURCES: u32 = 32 << 20;
+    const MAX_FALLBACK_FILE: u64 = 64 << 20;
+    const MAX_FALLBACK_DECODED: u64 = 64 << 20;
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 26];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"8BPS" {
+        return None;
+    }
+    let version = u16::from_be_bytes([header[4], header[5]]);
+    if version != 1 && version != 2 {
+        return None;
+    }
+    let channels = u16::from_be_bytes([header[12], header[13]]) as u64;
+    let height = u32::from_be_bytes([header[14], header[15], header[16], header[17]]);
+    let width = u32::from_be_bytes([header[18], header[19], header[20], header[21]]);
+    let depth = u16::from_be_bytes([header[22], header[23]]);
+    let mut cmd_len = [0u8; 4];
+    file.read_exact(&mut cmd_len).ok()?;
+    let cmd_len = u32::from_be_bytes(cmd_len);
+    if cmd_len > 16 << 20 {
+        return None;
+    }
+    file.seek(SeekFrom::Current(cmd_len as i64)).ok()?;
+    let mut res_len = [0u8; 4];
+    file.read_exact(&mut res_len).ok()?;
+    let res_len = u32::from_be_bytes(res_len);
+    if res_len > 0 && res_len <= MAX_RESOURCES && u64::from(res_len) <= file_len {
+        let mut res = vec![0u8; res_len as usize];
+        if file.read_exact(&mut res).is_ok() {
+            if let Some(img) = psd_embedded_thumbnail(&res) {
+                return Some(img);
+            }
+        }
+    }
+    if width == 0 || height == 0 || width > 2048 || height > 2048 || file_len > MAX_FALLBACK_FILE {
+        return None;
+    }
+    let sample: u64 = match depth {
+        1 | 8 => 1,
+        16 => 2,
+        32 => 4,
+        _ => return None,
+    };
+    let decoded = u64::from(width).checked_mul(u64::from(height))?.checked_mul(channels)?.checked_mul(sample)?;
+    if decoded > MAX_FALLBACK_DECODED {
+        return None;
+    }
+    let doc = crate::psd::load(path).ok()?;
+    Some((doc.width, doc.height, doc.flatten()))
+}
+
+/// Разобрать ресурсы PSD и достать встроенную JPEG-миниатюру (ресурсы 1036 или 1033).
+fn psd_embedded_thumbnail(res: &[u8]) -> Option<Rgba> {
+    let mut p = 0usize;
+    while p + 12 <= res.len() {
+        if &res[p..p + 4] != b"8BIM" {
+            break;
+        }
+        let id = u16::from_be_bytes([res[p + 4], res[p + 5]]);
+        let name_len = res[p + 6] as usize;
+        let mut q = p + 6 + 1 + name_len;
+        if (1 + name_len) % 2 == 1 {
+            q += 1;
+        }
+        if q + 4 > res.len() {
+            break;
+        }
+        let size = u32::from_be_bytes([res[q], res[q + 1], res[q + 2], res[q + 3]]) as usize;
+        q += 4;
+        if size > res.len() - q {
+            break;
+        }
+        if (id == 1036 || id == 1033) && size > 28 {
+            if let Ok((w, h, rgba)) = paint_core::io::decode_image(&res[q + 28..q + size]) {
+                if w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4 {
+                    return Some((w, h, rgba));
+                }
+            }
+        }
+        p = q + size + (size & 1);
+    }
+    None
+}
+
+/// Миниатюра `.sssp`: сначала PNG-превью из таблицы `previews` контейнера C3 (как C3 и
+/// Photocraft — без сборки слоёв, работает и для многогигабайтных проектов); архив OpenRaster
+/// под тем же расширением — его `Thumbnails/thumbnail.png`; JSON или контейнер без превью —
+/// сведение слоёв, только если холст помещается в плоский кадр.
+fn sssp_preview_or_compose(path: &Path, max: u32) -> Option<Rgba> {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    if let Ok(mut f) = File::open(path) {
+        if f.read_exact(&mut magic).is_ok() && &magic == b"PK\x03\x04" {
+            return crate::ora::thumbnail(path).ok().map(|full| shrink(full, max));
+        }
+    }
+    if let Some(png) = crate::sssp::preview_png(path) {
+        if png.len() <= 64 << 20 {
+            if let Ok((w, h, rgba)) = paint_core::io::decode_png(&png) {
+                if w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4 {
+                    return Some(shrink((w, h, rgba), max));
+                }
+            }
+        }
+    }
+    // Превью нет (старый контейнер или JSON): собираем, но не тянем в память гигантские файлы.
+    if std::fs::metadata(path).ok()?.len() > 512 << 20 {
+        return None;
+    }
+    let doc = crate::sssp::load(path).ok()?.document;
+    if !doc.fits_flat() {
+        return None;
+    }
+    Some(shrink((doc.width, doc.height, doc.flatten()), max))
 }
 
 fn sai1_preview(path: &Path) -> Option<Rgba> {
@@ -181,6 +289,41 @@ mod tests {
         let o = dir.join("t.ora");
         crate::ora::save(&doc, &o).unwrap();
         assert!(thumbnail(&o, 128).is_some());
+        let s = dir.join("t.sssp");
+        crate::sssp::save(&doc, &s).unwrap();
+        let png = crate::sssp::preview_png(&s).expect("sssp container carries a previews page");
+        assert!(png.starts_with(b"\x89PNG"), "previews page is a PNG");
+        let (tw, th, _) = thumbnail(&s, 128).expect("миниатюра своего .sssp из встроенного превью");
+        assert_eq!(tw.max(th), 128);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn psd_embedded_thumbnail_resource_is_read_before_layers() {
+        let dir = std::env::temp_dir().join(format!("grazysai-preview-psd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpg = dir.join("thumb.jpg");
+        paint_core::io::save_jpeg(&jpg, 64, 48, &vec![200u8; 64 * 48 * 4], 80).ok();
+        let jpeg = std::fs::read(&jpg).unwrap_or_default();
+        if jpeg.is_empty() {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        // Ресурс 1036: 28 байт заголовка миниатюры + JFIF.
+        let mut data = vec![0u8; 28];
+        data.extend_from_slice(&jpeg);
+        let mut res = Vec::new();
+        res.extend_from_slice(b"8BIM");
+        res.extend_from_slice(&1036u16.to_be_bytes());
+        res.extend_from_slice(&[0, 0]); // пустое имя (паддинг до чётного)
+        res.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        res.extend_from_slice(&data);
+        if data.len() % 2 == 1 {
+            res.push(0);
+        }
+        let (w, h, px) = psd_embedded_thumbnail(&res).expect("встроенная миниатюра PSD");
+        assert_eq!((w, h), (64, 48));
+        assert_eq!(px.len(), 64 * 48 * 4);
         std::fs::remove_dir_all(dir).ok();
     }
 }

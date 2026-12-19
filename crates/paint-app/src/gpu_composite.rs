@@ -4,18 +4,20 @@
 //! Сохранение и сведение в файл считает процессор. Любая неудача — `None`, считает процессор.
 
 use eframe::wgpu;
+use paint_core::document::GpuOp;
 use paint_core::tile::{Key, TILE, TILE_LEN};
 use paint_core::Document;
 use std::collections::HashMap;
 
 const SHADER: &str = r#"
 struct E { slot: u32, mode: u32, op: f32, pad: u32 };
-struct P { bg: vec4<f32>, one: f32, pages: u32, pad0: u32, pad1: u32 };
+struct P { bg: vec4<f32>, one: f32, pages: u32, isolate: u32, positive: u32, k: u32, pad0: u32, pad1: u32, coeff: vec4<f32> };
 @group(0) @binding(0) var atlas: texture_2d_array<u32>;
 @group(0) @binding(1) var<storage, read> tiles: array<vec2<u32>>;
 @group(0) @binding(2) var<storage, read> entries: array<E>;
 @group(0) @binding(3) var<storage, read_write> out: array<u32>;
 @group(0) @binding(4) var<uniform> p: P;
+@group(0) @binding(5) var<storage, read> lut: array<u32>;
 
 fn dodge(b: f32, s: f32) -> f32 {
     if (b <= 0.0) { return 0.0; }
@@ -109,21 +111,51 @@ fn composite(m: u32, dst: vec4<f32>, src: vec4<f32>, op: f32) -> vec4<f32> {
     let mixed = vec3<f32>(channel(m, b.r, s.r), channel(m, b.g, s.g), channel(m, b.b, s.b));
     return vec4<f32>(sa * (1.0 - da) * s + da * (1.0 - sa) * b + sa * da * mixed, oa);
 }
-// id.x: 64 точки на плитку, id.y: строка
-@compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let t = id.x / 64u;
-    if (t >= arrayLength(&tiles)) { return; }
-    let lx = id.x % 64u;
-    let ly = id.y;
-    var c = p.bg;
-    let r = tiles[t];
+// Быстрый путь «Яркость/Контраст» (без маски, Normal, 100%, depth = 0) — то же, что
+// `adjust_into` на процессоре: для непрозрачного пикселя — таблица 15-битных значений,
+// для полупрозрачного — линейная формула в предумноженных на альфу координатах.
+fn apply_bc(cin: vec4<f32>) -> vec4<f32> {
+    if (cin.a <= 0.0) { return cin; }
+    if (cin.a == 1.0) {
+        let rgb = clamp(cin.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let q = vec3<u32>(floor(rgb * 32768.0 + vec3<f32>(0.5)));
+        return vec4<f32>(
+            f32(lut[min(q.r, 32768u)]) * p.one,
+            f32(lut[min(q.g, 32768u)]) * p.one,
+            f32(lut[min(q.b, 32768u)]) * p.one,
+            1.0,
+        );
+    }
+    let qa = floor(clamp(cin.a, 0.0, 1.0) * 32768.0 + 0.5);
+    if (qa <= 0.0) { return cin; }
+    let q = vec3<f32>(
+        min(floor(clamp(cin.r, 0.0, 1.0) * 32768.0 + 0.5), qa),
+        min(floor(clamp(cin.g, 0.0, 1.0) * 32768.0 + 0.5), qa),
+        min(floor(clamp(cin.b, 0.0, 1.0) * 32768.0 + 0.5), qa),
+    );
+    var t = p.coeff.x * q + vec3<f32>(p.coeff.y * qa);
+    if (p.positive != 0u) { t = min(t, vec3<f32>(qa)); } else { t = max(t, vec3<f32>(0.0)); }
+    let u = clamp(t * p.coeff.z + vec3<f32>(qa * p.coeff.w), vec3<f32>(0.0), vec3<f32>(qa));
+    let v = (floor(u + vec3<f32>(0.5)) * p.one / cin.a) * cin.a;
+    return vec4<f32>(v, cin.a);
+}
+// Один пиксель плитки (lx, ly) по записям `r`: сведение стопки + вывод RGBA8.
+fn shade(r: vec2<u32>, lx: u32, ly: u32) -> u32 {
+    var c = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    if (p.isolate == 0u) { c = p.bg; }
     for (var i = r.x; i < r.x + r.y; i++) {
         let e = entries[i];
+        if (e.slot == 4294967295u) {
+            c = apply_bc(c);
+            continue;
+        }
         let at = vec2<u32>((e.slot % 64u) * 64u + lx, ((e.slot / 64u) % 64u) * 64u + ly);
         let v = textureLoad(atlas, at, e.slot / 4096u, 0);
         if (v.a == 0u) { continue; }
         c = composite(e.mode, c, vec4<f32>(v) * p.one, e.op);
+    }
+    if (p.isolate != 0u) {
+        c = vec4<f32>(c.rgb + p.bg.rgb * (1.0 - c.a), 1.0);
     }
     // как to_rgba8(from_f32(..)): цвет не больше альфы, без предумножения
     let a = floor(clamp(c.a, 0.0, 1.0) * 32768.0 + 0.5);
@@ -133,14 +165,39 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let o = vec3<u32>(floor((q * 255.0 + vec3<f32>(floor(a / 2.0))) / a));
         px = o.r | (o.g << 8u) | (o.b << 16u) | (u32(floor((a * 255.0 + 16384.0) / 32768.0)) << 24u);
     }
-    out[(t * 4096u + ly * 64u + lx)] = px;
+    return px;
+}
+// k = 1, 2, 4… — во сколько раз уменьшен вывод (уровень детализации вида).
+// id.x: точки всех плиток пачки подряд, id.y: строка вывода.
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let k = p.k;
+    let cs = 64u / k;
+    let t = id.x / cs;
+    if (t >= arrayLength(&tiles) || id.y >= cs) { return; }
+    let ox = id.x % cs;
+    let oy = id.y;
+    let r = tiles[t];
+    if (k == 1u) {
+        out[t * 4096u + oy * 64u + ox] = shade(r, ox, oy);
+        return;
+    }
+    var acc = vec3<u32>(0u);
+    for (var yy = 0u; yy < k; yy++) {
+        for (var xx = 0u; xx < k; xx++) {
+            let px = shade(r, ox * k + xx, oy * k + yy);
+            acc += vec3<u32>(px & 255u, (px >> 8u) & 255u, (px >> 16u) & 255u);
+        }
+    }
+    let d = k * k;
+    out[t * cs * cs + oy * cs + ox] = (acc.r / d) | ((acc.g / d) << 8u) | ((acc.b / d) << 16u) | (255u << 24u);
 }
 "#;
 
 /// Плиток в странице атласа (сторона 4096 точек).
 const PER_PAGE: u32 = 4096;
 /// Сколько плиток считается за одну отправку: длинная работа одним куском — сброс драйвера (TDR).
-const CHUNK: usize = 256;
+const CHUNK: usize = 1024;
 
 /// Отпечаток плитки: от него зависит, загружать ли её заново.
 fn tile_hash(px: &[[u16; 4]]) -> u64 {
@@ -164,13 +221,17 @@ pub struct Composer {
     slots: HashMap<u64, (u32, u64)>,
     free: Vec<u32>,
     frame: u64,
+    /// Таблица «Яркость/Контраст» в виде u32 (15-битные значения) для shader'а.
+    lut_buf: wgpu::Buffer,
+    lut_key: Option<(i32, i32)>,
 }
 
 impl Composer {
     /// `pages` страниц по 134 МБ.
     pub fn new(device: std::sync::Arc<wgpu::Device>, queue: std::sync::Arc<wgpu::Queue>, pages: u32) -> Option<Self> {
+        use wgpu::util::DeviceExt;
         let limits = device.limits();
-        if limits.max_texture_dimension_2d < 4096 || limits.max_storage_buffers_per_shader_stage < 3 {
+        if limits.max_texture_dimension_2d < 4096 || limits.max_storage_buffers_per_shader_stage < 4 {
             return None;
         }
         let pages = pages.min(limits.max_texture_array_layers).max(1);
@@ -198,6 +259,7 @@ impl Composer {
                 entry(2, storage(true)),
                 entry(3, storage(false)),
                 entry(4, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                entry(5, storage(true)),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gpu_composite"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
@@ -214,7 +276,12 @@ impl Composer {
             eprintln!("сведение на видеокарте: {e}");
             return None;
         }
-        Some(Composer { device, queue, pipeline, layout, atlas, atlas_view, slots: HashMap::new(), free: (0..pages * PER_PAGE).rev().collect(), frame: 0 })
+        let lut_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gpu_composite_lut"),
+            contents: &vec![0u8; 32769 * 4],
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        Some(Composer { device, queue, pipeline, layout, atlas, atlas_view, slots: HashMap::new(), free: (0..pages * PER_PAGE).rev().collect(), frame: 0, lut_buf, lut_key: None })
     }
 
     /// Загрузить недостающее из `need` (отпечаток → пиксели). `false` — атлас мал, считает процессор.
@@ -250,24 +317,29 @@ impl Composer {
     }
 
     /// Сведённые плитки `keys`: RGBA8 без предумножения, как `Document::render_tile`.
-    pub fn render(&mut self, doc: &Document, keys: &[Key]) -> Option<Vec<(Key, Vec<u8>)>> {
+    pub fn render(&mut self, doc: &Document, keys: &[Key], adjust: Option<&HashMap<u64, paint_core::adjust::Adjust>>, level: u32) -> Option<Vec<(Key, Vec<u8>)>> {
         use wgpu::util::DeviceExt;
-        let (bg, stack) = doc.gpu_stack()?;
+        let (bg, stack, isolate) = doc.gpu_stack_with(adjust)?;
+        let level = level.min(6);
+        let k = 1u32 << level;
+        let cs = 64usize >> level;
         self.frame += 1;
         let timing = std::env::var_os("PAINT_TIMING").is_some();
         let t0 = std::time::Instant::now();
         // отпечатки — во всех потоках: это единственное, что приходится читать у каждой плитки
         struct Item<'a> {
             tile: usize,
-            layer: usize,
+            op: usize,
             px: &'a [[u16; 4]],
             hash: u64,
         }
         let mut items: Vec<Item> = Vec::new();
         for (t, k) in keys.iter().enumerate() {
-            for (l, (layer, _, _)) in stack.iter().enumerate() {
-                if let Some(tile) = layer.pixels.tiles.get(k) {
-                    items.push(Item { tile: t, layer: l, px: &tile.0, hash: 0 });
+            for (op_i, op) in stack.iter().enumerate() {
+                if let GpuOp::Layer(layer, _, _) = op {
+                    if let Some(tile) = layer.pixels.tiles.get(k) {
+                        items.push(Item { tile: t, op: op_i, px: &tile.0, hash: 0 });
+                    }
                 }
             }
         }
@@ -294,34 +366,77 @@ impl Composer {
         self.queue.submit(None);
         let t2 = t0.elapsed();
         let mut ranges = vec![[0u32; 2]; keys.len()];
-        let mut entries: Vec<[u32; 4]> = Vec::with_capacity(items.len());
-        for it in &items {
-            let r = &mut ranges[it.tile];
-            if r[1] == 0 {
-                r[0] = entries.len() as u32;
+        let mut entries: Vec<[u32; 4]> = Vec::with_capacity(items.len() + keys.len());
+        let mut cursor = 0usize;
+        for t in 0..keys.len() {
+            ranges[t][0] = entries.len() as u32;
+            for (op_i, op) in stack.iter().enumerate() {
+                while cursor < items.len() && items[cursor].tile == t && items[cursor].op == op_i {
+                    if let GpuOp::Layer(_, mode, oper) = op {
+                        let slot = self.slots[&items[cursor].hash].0;
+                        entries.push([slot, *mode, oper.to_bits(), 0]);
+                    }
+                    cursor += 1;
+                }
+                if let GpuOp::Brightness { .. } = op {
+                    entries.push([u32::MAX, 0, 1.0f32.to_bits(), 0]);
+                }
             }
-            r[1] += 1;
-            let (_, mode, op) = stack[it.layer];
-            entries.push([self.slots[&it.hash].0, mode, op.to_bits(), 0]);
+            ranges[t][1] = entries.len() as u32 - ranges[t][0];
         }
         if entries.is_empty() {
             entries.push([0; 4]);
         }
+        // Один набор параметров «Яркость/Контраст» на пачку (проверено в `gpu_stack_with`).
+        let bc = stack.iter().find_map(|op| match op {
+            GpuOp::Brightness { brightness, contrast } => Some((*brightness, *contrast)),
+            _ => None,
+        });
+        let (positive, ca, cb, ckk, cc) = if let Some((brightness, contrast)) = bc {
+            if self.lut_key != Some((brightness, contrast)) {
+                let lut = paint_core::document::brightness_lut(brightness, contrast);
+                let mut bytes = Vec::with_capacity(32769 * 4);
+                for q in lut.iter() {
+                    bytes.extend_from_slice(&(*q as u32).to_le_bytes());
+                }
+                self.queue.write_buffer(&self.lut_buf, 0, &bytes);
+                self.lut_key = Some((brightness, contrast));
+            }
+            let b = brightness as f64 * 0.01;
+            let bb = b * b;
+            let k = contrast as f64 * 0.01;
+            let kk = if k >= 0.0 { k * k * 4.0 + 1.0 } else { k + 1.0 };
+            let a = 1.0 + bb;
+            let bcoef = if b >= 0.0 { bb } else { -2.0 * bb };
+            let ccoef = 0.5 * (1.0 - kk);
+            ((b >= 0.0) as u32, a as f32, bcoef as f32, kk as f32, ccoef as f32)
+        } else {
+            (0, 0.0, 0.0, 1.0, 0.0)
+        };
         if entries.len() as u64 * 16 > self.device.limits().max_storage_buffer_binding_size as u64 {
             let _ = pollster::block_on(self.device.pop_error_scope());
             let _ = pollster::block_on(self.device.pop_error_scope());
             return None;
         }
-        let mut params = Vec::with_capacity(48);
+        let mut params = Vec::with_capacity(64);
         for v in bg {
             params.extend_from_slice(&v.to_le_bytes());
         }
         params.extend_from_slice(&(1.0 / paint_core::pixel::ONE as f32).to_le_bytes());
-        params.extend_from_slice(&[0u8; 12]);
+        params.extend_from_slice(&0u32.to_le_bytes());
+        params.extend_from_slice(&(isolate as u32).to_le_bytes());
+        params.extend_from_slice(&positive.to_le_bytes());
+        params.extend_from_slice(&k.to_le_bytes());
+        params.extend_from_slice(&0u32.to_le_bytes());
+        params.extend_from_slice(&0u32.to_le_bytes());
+        params.extend_from_slice(&0u32.to_le_bytes());
+        for v in [ca, cb, ckk, cc] {
+            params.extend_from_slice(&v.to_le_bytes());
+        }
         let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_composite"), contents: &params, usage: wgpu::BufferUsages::UNIFORM });
         let cast = |v: &[[u32; 4]]| v.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let ebuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_composite"), contents: &cast(&entries), usage: wgpu::BufferUsages::STORAGE });
-        let tile_bytes = (TILE_LEN * 4) as u64;
+        let tile_bytes = (cs * cs * 4) as u64;
         let mut out = Vec::with_capacity(keys.len());
         for (ci, chunk) in ranges.chunks(CHUNK).enumerate() {
             let rbytes: Vec<u8> = chunk.iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
@@ -338,6 +453,7 @@ impl Composer {
                     wgpu::BindGroupEntry { binding: 2, resource: ebuf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: obuf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 4, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.lut_buf.as_entire_binding() },
                 ],
             });
             let mut enc = self.device.create_command_encoder(&Default::default());
@@ -345,7 +461,7 @@ impl Composer {
                 let mut pass = enc.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups(chunk.len() as u32 * 4, 4, 1);
+                pass.dispatch_workgroups((chunk.len() * cs).div_ceil(16) as u32, cs.div_ceil(16) as u32, 1);
             }
             enc.copy_buffer_to_buffer(&obuf, 0, &read, 0, size);
             let sub = self.queue.submit(Some(enc.finish()));
@@ -412,20 +528,26 @@ impl Race {
     }
 
     /// Свести на видеокарте; `None` — считает процессор.
-    pub fn render(&mut self, doc: &Document, keys: &[Key]) -> Option<Vec<(Key, Vec<u8>)>> {
+    pub fn render(&mut self, doc: &Document, keys: &[Key], adjust: Option<&HashMap<u64, paint_core::adjust::Adjust>>, level: u32) -> Option<Vec<(Key, Vec<u8>)>> {
         if self.off || std::env::var("PAINT_GPU_COMPOSITE").as_deref() == Ok("off") {
             self.off = true;
             return None;
         }
-        doc.gpu_stack()?;
+        doc.gpu_stack_with(adjust)?;
         let forced = std::env::var("PAINT_GPU_COMPOSITE").as_deref() == Ok("force");
         if self.composer.is_none() {
             let Some(gpu) = crate::gpu_filter::current() else {
                 self.off = true;
                 return None;
             };
-            let (_, stack) = doc.gpu_stack()?;
-            let tiles: usize = stack.iter().map(|(l, _, _)| l.pixels.tiles.len()).sum();
+            let (_, stack, _) = doc.gpu_stack_with(adjust)?;
+            let tiles: usize = stack
+                .iter()
+                .map(|op| match op {
+                    GpuOp::Layer(l, _, _) => l.pixels.tiles.len(),
+                    GpuOp::Brightness { .. } => 0,
+                })
+                .sum();
             let pages = (tiles as u32 * 3 / 2 / PER_PAGE + 1).min(16);
             self.composer = Composer::new(gpu.device, gpu.queue, pages);
             if self.composer.is_none() {
@@ -435,7 +557,7 @@ impl Race {
         }
         let c = self.composer.as_mut()?;
         if self.decided || forced {
-            let r = c.render(doc, keys);
+            let r = c.render(doc, keys, adjust, level);
             if r.is_none() {
                 // не влезло или сбой — не занимать память заново на каждой пачке
                 self.composer = None;
@@ -444,9 +566,9 @@ impl Race {
             return r;
         }
         // проба: первый раз загружает плитки, сравнивается второй
-        let first = c.render(doc, keys);
+        let first = c.render(doc, keys, adjust, level);
         let t = std::time::Instant::now();
-        let second = first.and_then(|_| c.render(doc, keys));
+        let second = first.and_then(|_| c.render(doc, keys, adjust, level));
         let per_tile = t.elapsed().as_secs_f64() / keys.len().max(1) as f64;
         let cpu = self.cpu_per_tile.unwrap_or(0.0);
         if std::env::var_os("PAINT_TIMING").is_some() {
@@ -506,7 +628,7 @@ mod tests {
                     d.layers.push(layer(1, 128, 128, BlendMode::Normal, 0.8));
                     d.layers.push(layer(i as i32 + 2, 128, 128, mode, opacity));
                     d.layers.push(layer(99, 128, 128, BlendMode::Multiply, 0.3));
-                    let got = c.render(&d, &keys).expect("считается");
+                    let got = c.render(&d, &keys, None, 0).expect("считается");
                     let mut worst = 0;
                     for (k, px) in got {
                         let want = d.render_tile(k);
@@ -529,14 +651,94 @@ mod tests {
         d.layers.push(layer(1, 64, 64, BlendMode::Normal, 1.0));
         let used = |c: &Composer| c.slots.len();
         let keys = [(0, 0)];
-        let a = c.render(&d, &keys).unwrap();
+        let a = c.render(&d, &keys, None, 0).unwrap();
         let n = used(&c);
-        assert_eq!(c.render(&d, &keys).unwrap()[0].1, a[0].1);
+        assert_eq!(c.render(&d, &keys, None, 0).unwrap()[0].1, a[0].1);
         assert_eq!(used(&c), n, "то же содержимое не загружается заново");
         d.layers[0].pixels.set(5, 5, from_rgba8([1, 2, 3, 255]));
-        let b = c.render(&d, &keys).unwrap();
+        let b = c.render(&d, &keys, None, 0).unwrap();
         assert_eq!(b[0].1, d.render_tile((0, 0)), "новое содержимое");
         assert_ne!(b[0].1, a[0].1);
+    }
+
+    /// «Яркость/Контраст» на видеокарте — как на процессоре, включая полупрозрачные края.
+    #[test]
+    fn brightness_matches_cpu() {
+        let Some(mut c) = composer() else { return };
+        let keys: Vec<Key> = (0..2).flat_map(|y| (0..2).map(move |x| (x, y))).collect();
+        for (brightness, contrast) in [(35, 20), (-40, 15), (60, -30), (0, 0)] {
+            let mut d = Document::new(128, 128);
+            d.set_background(0x01, [255, 255, 255]);
+            d.layers.push(layer(1, 128, 128, BlendMode::Normal, 1.0));
+            d.layers.push(layer(2, 128, 128, BlendMode::Multiply, 0.8));
+            let mut adj = Layer::new("adj");
+            adj.adjust = Some(paint_core::adjust::Adjust::BrightnessContrast(paint_core::filters::BrightnessContrast {
+                brightness,
+                contrast,
+                depth: 0,
+            }));
+            d.layers.push(adj);
+            let got = c.render(&d, &keys, None, 0).expect("считается");
+            let (mut worst, mut diff) = (0i32, 0usize);
+            for (k, px) in got {
+                let want = d.render_tile(k);
+                for (a, b) in px.iter().zip(&want) {
+                    let dd = (*a as i32 - *b as i32).abs();
+                    if dd != 0 {
+                        diff += 1;
+                    }
+                    worst = worst.max(dd);
+                }
+            }
+            eprintln!("Яркость {brightness}/{contrast}: худшая разница {worst}, отличий {diff}");
+            assert!(worst <= 2, "brightness {brightness}/{contrast}: разница {worst}");
+        }
+    }
+
+    /// Непрозрачная плитка под «Яркостью/Контрастом» — побитово как процессор.
+    #[test]
+    fn brightness_opaque_exact() {
+        let Some(mut c) = composer() else { return };
+        let mut d = Document::new(64, 64);
+        d.set_background(0x21, [30, 80, 200]);
+        let mut l = Layer::new("paint");
+        for y in 0..64 {
+            for x in 0..64 {
+                l.pixels.set(x, y, from_rgba8([(x * 4) as u8, (y * 4) as u8, ((x + y) * 3) as u8, 255]));
+            }
+        }
+        d.layers.push(l);
+        let mut adj = Layer::new("adj");
+        adj.adjust = Some(paint_core::adjust::Adjust::BrightnessContrast(paint_core::filters::BrightnessContrast { brightness: 35, contrast: 20, depth: 0 }));
+        d.layers.push(adj);
+        let got = c.render(&d, &[(0, 0)], None, 0).expect("считается");
+        let full = d.render_tile((0, 0));
+        assert_eq!(got[0].1, full);
+        // Уменьшенный вывод: усреднение k×k целых байтов — как в decode_bytes.
+        for level in [1u32, 2, 3] {
+            let got = c.render(&d, &[(0, 0)], None, level).expect("считается");
+            let (k, cs) = (1usize << level, 64usize >> level);
+            let mut want = Vec::with_capacity(cs * cs * 4);
+            for y in 0..cs {
+                for x in 0..cs {
+                    let mut acc = [0u32; 3];
+                    for yy in 0..k {
+                        for xx in 0..k {
+                            let i = ((y * k + yy) * 64 + x * k + xx) * 4;
+                            for ch in 0..3 {
+                                acc[ch] += full[i + ch] as u32;
+                            }
+                        }
+                    }
+                    let n = (k * k) as u32;
+                    for ch in 0..3 {
+                        want.push((acc[ch] / n) as u8);
+                    }
+                    want.push(255);
+                }
+            }
+            assert_eq!(got[0].1, want, "уровень {level}");
+        }
     }
 
     /// Замер: `cargo test --release -p paint-app composite_speed -- --ignored --nocapture`.
@@ -553,7 +755,7 @@ mod tests {
             }
             for pass in ["первый", "второй"] {
                 let t = std::time::Instant::now();
-                let r = c.render(&d, &keys).map(|v| v.len());
+                let r = c.render(&d, &keys, None, 0).map(|v| v.len());
                 eprintln!("слоёв {n}, {pass}: {:?}, плиток {r:?}", t.elapsed());
             }
             let t = std::time::Instant::now();
@@ -568,6 +770,27 @@ mod tests {
                 }
             });
             eprintln!("слоёв {n}, процессор: {:?}", t.elapsed());
+        }
+        // тот же замер с нашей новой веткой «Яркость/Контраст» на видеокарте
+        let mut d = Document::new(3840, 2160);
+        d.set_background(0x01, [255, 255, 255]);
+        for i in 0..3 {
+            d.layers.push(layer(i, 3840, 2160, if i == 1 { BlendMode::Multiply } else { BlendMode::Normal }, 1.0));
+        }
+        let mut adj = Layer::new("adj");
+        adj.adjust = Some(paint_core::adjust::Adjust::BrightnessContrast(paint_core::filters::BrightnessContrast { brightness: 35, contrast: 20, depth: 0 }));
+        d.layers.push(adj);
+        for pass in ["первый", "второй"] {
+            let t = std::time::Instant::now();
+            let r = c.render(&d, &keys, None, 0).map(|v| v.len());
+            eprintln!("3 слоя + яркость/контраст, {pass}: {:?}, плиток {r:?}", t.elapsed());
+        }
+        for level in [1u32, 2, 3] {
+            for pass in ["первый", "второй"] {
+                let t = std::time::Instant::now();
+                let r = c.render(&d, &keys, None, level).map(|v| if v.is_empty() { 0 } else { v[0].1.len() });
+                eprintln!("3 слоя + яркость, свёртка 1/{} ({pass}): {:?}, байт плитки {r:?}", 1usize << level, t.elapsed());
+            }
         }
     }
 }

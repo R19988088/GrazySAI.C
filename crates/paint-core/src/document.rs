@@ -8,6 +8,7 @@ use crate::stroke::Stroke;
 use crate::tile::{ColorMap, Key, MaskMap, Tile, TILE, TILE_LEN};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Шаг истории. Обратный шаг получается при выполнении (`Document::apply_op`).
 enum Op {
@@ -2085,7 +2086,18 @@ impl Document {
     /// Чем показывается прозрачный холст в точке (x, y), как в SAI: шашка клетками 16 px или цвет.
     fn display_bg(&self, x: i32, y: i32) -> [f32; 4] {
         let g = |v: f32| [v, v, v, 1.0];
-        match self.bg_code >> 4 {
+        let color = || [self.bg_color[0] as f32 / 255.0, self.bg_color[1] as f32 / 255.0, self.bg_color[2] as f32 / 255.0, 1.0];
+        let kind = self.bg_code >> 4;
+        // Младшие 4 бита — непрозрачность (см. `set_background` и описание `bg_code`):
+        // непрозрачный лист всегда одноцветный, шашка бывает только у прозрачного.
+        if self.bg_code & 0xf != 0 {
+            return match kind {
+                0 => g(1.0),
+                1 => g(0.0),
+                _ => color(),
+            };
+        }
+        match kind {
             k @ (0 | 1) => {
                 let odd = ((x >> 4) + (y >> 4)) & 1 == 1;
                 // светлая: 0x4000 и 0x3800 из 0x4000; тёмная: 0x2000 и 0x1800
@@ -2094,7 +2106,7 @@ impl Document {
             }
             2 => g(1.0),
             3 => g(0.0),
-            _ => [self.bg_color[0] as f32 / 255.0, self.bg_color[1] as f32 / 255.0, self.bg_color[2] as f32 / 255.0, 1.0],
+            _ => color(),
         }
     }
 
@@ -2107,6 +2119,7 @@ impl Document {
             paper: if self.background.is_some() { self.background_f32() } else { [1.0, 1.0, 1.0, 1.0] },
             frame: self.timeline.enabled.then_some(self.timeline.frame),
             onion: None,
+            adjust: None,
         }
     }
 
@@ -2212,9 +2225,67 @@ impl Document {
         Some(if self.background.is_some() { self.background_f32() } else { [1.0, 1.0, 1.0, 1.0] })
     }
 
+    /// Цвет отображения пустой плитки, если он одинаков по всему холсту: сплошной лист,
+    /// белый/чёрный/цветной фон. Шашка прозрачного холста по плитке не одноцветна.
+    fn uniform_display_bg(&self) -> Option<[f32; 4]> {
+        let kind = self.bg_code >> 4;
+        let color = || [self.bg_color[0] as f32 / 255.0, self.bg_color[1] as f32 / 255.0, self.bg_color[2] as f32 / 255.0, 1.0];
+        if self.bg_code & 0xf != 0 {
+            return Some(match kind {
+                0 => [1.0, 1.0, 1.0, 1.0],
+                1 => [0.0, 0.0, 0.0, 1.0],
+                _ => color(),
+            });
+        }
+        match kind {
+            0 | 1 => None,
+            2 => Some([1.0, 1.0, 1.0, 1.0]),
+            3 => Some([0.0, 0.0, 0.0, 1.0]),
+            _ => Some(color()),
+        }
+    }
+
+    /// Пространственная коррекция читает соседей или строит сетку от координат пикселя,
+    /// поэтому на пустой плитке не сводится к одной точке. Остальные виды — точечные.
+    fn adjust_is_spatial(a: &crate::adjust::Adjust) -> bool {
+        matches!(
+            a,
+            crate::adjust::Adjust::CmykScreenPrint(_)
+                | crate::adjust::Adjust::LineArt(_)
+                | crate::adjust::Adjust::Halftone(_)
+                | crate::adjust::Adjust::ChromaticAberration(_)
+        )
+    }
+
     /// Пустая плитка при коррекции: если бумага белая и коррекции печатные, на ней ничего
-    /// не появляется — её можно класть белым, не сводя стопку. Иначе `None` (сводить целиком).
+    /// не появляется — её можно класть белым, не сводя стопку. Точечные коррекции не трогают
+    /// прозрачный пиксель, поэтому на пустой плитке виден ровно фон/бумага — тоже константа
+    /// (кроме шашки прозрачного холста). Иначе `None` (сводить целиком).
     fn blank_color(&self) -> Option<[f32; 4]> {
+        if !self.has_adjust() {
+            return self.background.map(|_| self.background_f32());
+        }
+        fn pointwise_only(layers: &[Layer]) -> bool {
+            layers.iter().filter(|l| l.visible && l.opacity > 0.0).all(|l| {
+                if l.clipping || l.mask.is_some() {
+                    return false;
+                }
+                match (&l.adjust, &l.children) {
+                    (Some(a), None) => !Document::adjust_is_spatial(a),
+                    (None, Some(children)) => pointwise_only(children),
+                    (None, None) => true,
+                    (Some(_), Some(_)) => false,
+                }
+            })
+        }
+        if pointwise_only(&self.layers) {
+            // «Цветовой баланс» просит бумагу для показа (белую на прозрачном холсте),
+            // остальные точечные коррекции не видны на пустом месте — показываем фон.
+            if self.paper_display().is_some() {
+                return Some(if self.background.is_some() { self.background_f32() } else { [1.0, 1.0, 1.0, 1.0] });
+            }
+            return self.uniform_display_bg();
+        }
         // важны только слои коррекции: обычные слои пустую плитку не трогают (`blank` это уже
         // проверил), а печатные коррекции на белой бумаге ничего не меняют
         fn adjustments_only(layers: &[Layer]) -> bool {
@@ -2228,9 +2299,6 @@ impl Document {
                 None => l.children.as_deref().is_none_or(adjustments_only),
             })
         }
-        if !self.has_adjust() {
-            return self.background.map(|_| self.background_f32());
-        }
         let paper = self.paper_display()?;
         (paper == [1.0, 1.0, 1.0, 1.0] && adjustments_only(&self.layers)).then_some(paper)
     }
@@ -2238,8 +2306,16 @@ impl Document {
     /// Для сведения на видеокарте: фон и слои снизу вверх со своими номером режима
     /// (`BlendMode::ALL`) и непрозрачностью. `None` — есть то, что умеет только процессор: годятся
     /// лишь обычные слои, как в быстрой ветке `render_group`, и сквозные папки без ослабления.
-    pub fn gpu_stack(&self) -> Option<([f32; 4], GpuStack<'_>)> {
-        fn add<'a>(layers: &'a [Layer], out: &mut Vec<(&'a Layer, u32, f32)>) -> Option<()> {
+    pub fn gpu_stack(&self) -> Option<([f32; 4], GpuStack<'_>, bool)> {
+        self.gpu_stack_with(None)
+    }
+
+    /// То же, но с подменой параметров коррекций на снимок прохода показа (`uid` → коррекция):
+    /// протяжка ползунка тогда считает все плитки одной пачки одинаковыми параметрами.
+    /// Поддерживаются только точечные «Яркость/Контраст» без маски в режиме Normal при
+    /// непрозрачности 100% и depth = 0 (быстрый путь `adjust_into`); остальное — процессор.
+    pub fn gpu_stack_with(&self, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>) -> Option<([f32; 4], GpuStack<'_>, bool)> {
+        fn add<'a>(layers: &'a [Layer], out: &mut Vec<GpuOp<'a>>, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>) -> Option<()> {
             for l in layers {
                 if l.clipping {
                     return None;
@@ -2247,18 +2323,36 @@ impl Document {
                 if !l.visible || l.opacity <= 0.0 {
                     continue;
                 }
-                if l.mask.is_some() || l.effect.is_some() || l.paper.is_some() || l.styles.is_some() || l.adjust.is_some() || l.anim.is_some() {
+                if l.mask.is_some() || l.effect.is_some() || l.paper.is_some() || l.styles.is_some() || l.anim.is_some() {
                     return None;
                 }
                 if let Some(ch) = &l.children {
                     if !l.pass_through || l.opacity < 1.0 {
                         return None;
                     }
-                    add(ch, out)?;
+                    add(ch, out, adjust)?;
+                    continue;
+                }
+                let a = adjust.and_then(|m| m.get(&l.uid)).or(l.adjust.as_ref());
+                if let Some(a) = a {
+                    match a {
+                        crate::adjust::Adjust::BrightnessContrast(bc) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal && bc.depth == 0 => {
+                            if let Some((pb, pc)) = out.iter().find_map(|op| match op {
+                                GpuOp::Brightness { brightness, contrast } => Some((*brightness, *contrast)),
+                                _ => None,
+                            }) {
+                                if (pb, pc) != (bc.brightness, bc.contrast) {
+                                    return None;
+                                }
+                            }
+                            out.push(GpuOp::Brightness { brightness: bc.brightness, contrast: bc.contrast });
+                        }
+                        _ => return None,
+                    }
                     continue;
                 }
                 let mode = crate::blend::BlendMode::ALL.iter().position(|m| *m == l.mode)? as u32;
-                out.push((l, mode, l.opacity));
+                out.push(GpuOp::Layer(l, mode, l.opacity));
             }
             Some(())
         }
@@ -2266,8 +2360,9 @@ impl Document {
             return None;
         }
         let mut out = Vec::new();
-        add(&self.layers, &mut out)?;
-        Some((self.background_f32(), out))
+        add(&self.layers, &mut out, adjust)?;
+        let isolate = out.iter().any(|op| matches!(op, GpuOp::Brightness { .. }));
+        Some((self.background_f32(), out, isolate))
     }
 
     /// Предрасчёт для показа: флаги стопки одинаковы для всех плиток кадра. Считать их на
@@ -2282,6 +2377,34 @@ impl Document {
             gpu: line_art_field_gpu(),
             blank: self.blank_color(),
         }
+    }
+
+    /// То же, но параметры слоёв коррекции берутся из снимка `adjust` (UID слоя → коррекция).
+    /// Нужно для многокадрового пересчёта при перетаскивании ползунка: пока проход не завершён,
+    /// все его плитки считаются с одними и теми же параметрами, а не с разными по кадру.
+    pub fn display_render_with(&self, adjust: Option<Arc<HashMap<u64, crate::adjust::Adjust>>>) -> DisplayRender {
+        let mut r = self.display_render();
+        if adjust.is_some() {
+            r.cx.adjust = adjust;
+        }
+        r
+    }
+
+    /// Снимок параметров всех слоёв коррекции по UID (для `display_render_with`).
+    pub fn adjust_snapshot(&self) -> HashMap<u64, crate::adjust::Adjust> {
+        fn walk(ls: &[Layer], out: &mut HashMap<u64, crate::adjust::Adjust>) {
+            for l in ls {
+                if let Some(a) = &l.adjust {
+                    out.insert(l.uid, a.clone());
+                }
+                if let Some(ch) = &l.children {
+                    walk(ch, out);
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        walk(&self.layers, &mut out);
+        out
     }
 
     /// Сведённая плитка для показа: RGBA по 8 бит, 64×64.
@@ -2520,6 +2643,8 @@ pub struct Rcx {
     pub paper: [f32; 4],
     pub frame: Option<u32>,
     pub onion: Option<crate::anim::Onion>,
+    /// Снимок параметров коррекций на время прохода показа (см. `display_render_with`).
+    pub adjust: Option<std::sync::Arc<HashMap<u64, crate::adjust::Adjust>>>,
 }
 
 /// Предрасчёт показа одной пачки плиток: одинаковые для всех плиток флаги стопки.
@@ -2648,15 +2773,126 @@ pub fn style_ring(layers: &[Layer]) -> i32 {
         .unwrap_or(0)
 }
 
+/// Таблица «яркость + контраст» (depth = 0) на 15-битные значения непрозрачного пикселя.
+/// Строится один раз на параметры и переиспользуется всеми потоками и плитками, поэтому
+/// перетаскивание ползунка не платит за 32769 вычислений на каждую плитку.
+pub fn brightness_lut(brightness: i32, contrast: i32) -> Arc<Vec<u16>> {
+    static CACHE: OnceLock<Mutex<(i32, i32, Option<Arc<Vec<u16>>>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((0, 0, None)));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 == brightness && guard.1 == contrast {
+        if let Some(l) = &guard.2 {
+            return Arc::clone(l);
+        }
+    }
+    let b = brightness as f64 * 0.01;
+    let bb = b * b;
+    let k = contrast as f64 * 0.01;
+    let kk = if k >= 0.0 { k * k * 4.0 + 1.0 } else { k + 1.0 };
+    let a = ONE as f64;
+    let mut lut = vec![0u16; ONE as usize + 1];
+    for (q, slot) in lut.iter_mut().enumerate() {
+        let c = q as f64 / a;
+        let v = if b >= 0.0 { (c + c * bb + bb).min(1.0) } else { (c - (1.0 - c) * bb - bb).max(0.0) };
+        let v = (v - 0.5) * kk + 0.5;
+        *slot = (v.clamp(0.0, 1.0) * a + 0.5) as u16;
+    }
+    let lut = Arc::new(lut);
+    *guard = (brightness, contrast, Some(Arc::clone(&lut)));
+    lut
+}
+
+/// Предвычисленные коэффициенты «яркость + контраст» (depth = 0) для полупрозрачных
+/// пикселей: обе операции — линейные по цвету (яркость: A·c + B, контраст: ·kk + C),
+/// поэтому деление на альфу не нужно — считаем в домноженных на альфу координатах.
+struct BcFast {
+    lut: Arc<Vec<u16>>,
+    a: f64,
+    b: f64,
+    kk: f64,
+    c: f64,
+    positive: bool,
+}
+
+impl BcFast {
+    fn new(brightness: i32, contrast: i32) -> Self {
+        let b = brightness as f64 * 0.01;
+        let bb = b * b;
+        let k = contrast as f64 * 0.01;
+        let kk = if k >= 0.0 { k * k * 4.0 + 1.0 } else { k + 1.0 };
+        Self {
+            lut: brightness_lut(brightness, contrast),
+            a: 1.0 + bb,
+            b: if b >= 0.0 { bb } else { -2.0 * bb },
+            kk,
+            c: 0.5 * (1.0 - kk),
+            positive: b >= 0.0,
+        }
+    }
+}
+
 /// Слой коррекции на точки `buf` (`key` — для маски): цвет — по коррекции, режимом и
 /// непрозрачностью слоя, альфа прежняя.
 fn adjust_into(layer: &Layer, a: &crate::adjust::Adjust, key: Key, buf: &mut [[f32; 4]]) {
     let mask = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
     let x0 = key.0 * TILE;
     let y0 = key.1 * TILE;
+    // Быстрый путь для самого частого случая: непрозрачный слой «Яркость/Контраст» без
+    // маски, depth = 0, режим «Обычный», непрозрачность 100%. Канал не зависит от других,
+    // поэтому непрозрачный пиксель — просто таблица 15-битного значения.
+    let fast_bc = match (layer.mask.as_ref(), layer.mode, layer.opacity, a) {
+        (None, crate::blend::BlendMode::Normal, op, crate::adjust::Adjust::BrightnessContrast(bc)) if op == 1.0 && bc.depth == 0 => {
+            Some((BcFast::new(bc.brightness, bc.contrast), bc.contrast == 0))
+        }
+        _ => None,
+    };
+    let quant = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * ONE as f32 + 0.5) as u16 };
+    let inv_one = 1.0 / ONE as f32;
     for (i, b) in buf.iter_mut().enumerate() {
         if b[3] <= 0.0 {
             continue;
+        }
+        if let Some((fast, plain)) = &fast_bc {
+            if b[3] == 1.0 {
+                let q = |v: f32| -> u16 { quant(v) };
+                *b = [
+                    fast.lut[q(b[0]) as usize] as f32 * inv_one,
+                    fast.lut[q(b[1]) as usize] as f32 * inv_one,
+                    fast.lut[q(b[2]) as usize] as f32 * inv_one,
+                    1.0,
+                ];
+                continue;
+            }
+            // Полупрозрачный пиксель: тот же результат в 15-битных величинах, без делений.
+            // У самой границы округления (доли ~1e-5) — эталонный скалярный путь, чтобы
+            // совпадение с прежним выводом было побитовым, а не «почти».
+            let al = b[3];
+            let qa = quant(al);
+            let qaf = qa as f64;
+            let mut out = [0u16; 3];
+            let mut ok = true;
+            if qa > 0 {
+                for c in 0..3 {
+                    let qi = quant(b[c]).min(qa) as f64;
+                    let mut t = fast.a * qi + fast.b * qaf;
+                    t = if fast.positive { t.min(qaf) } else { t.max(0.0) };
+                    let u = if *plain { t.clamp(0.0, qaf) } else { (t * fast.kk + qaf * fast.c).clamp(0.0, qaf) };
+                    let x = u + 0.5;
+                    // x лежит в [0.5, 32768.5]; floor — усечением, без round()/floor().
+                    let fl = x as u32;
+                    let frac = x - fl as f64;
+                    if !(1e-5..=0.99999).contains(&frac) {
+                        ok = false;
+                        break;
+                    }
+                    out[c] = fl as u16;
+                }
+            }
+            if ok {
+                let fix = |q: u16| (q as f32 * inv_one / al) * al;
+                *b = [fix(out[0]), fix(out[1]), fix(out[2]), al];
+                continue;
+            }
         }
         let k = mask.map_or(1.0, |t| 1.0 - t.0[i].min(0x4000) as f32 / 16384.0) * layer.opacity;
         if k <= 0.0 {
@@ -3058,7 +3294,8 @@ fn render_group_over_base(
             }
             continue;
         }
-        if let (Some(a), None) = (&base_layer.adjust, &base_layer.children) {
+        let adj = cx.adjust.as_ref().and_then(|m| m.get(&base_layer.uid)).or(base_layer.adjust.as_ref());
+        if let (Some(a), None) = (adj, &base_layer.children) {
             if let crate::adjust::Adjust::LineArt(la) = a {
                 // «База» нужна только слою контура — здесь, до его наложения. Копию 64 КБ
                 // на каждую плитку ради редкого случая больше не делаем.
@@ -3109,7 +3346,8 @@ fn render_group_over_base(
         apply_paper(base_layer, key, &mut src, cx.fx);
         crate::style::overlay(base_layer, &mut src);
         for clip in clips.iter().filter(|c| c.visible && c.opacity > 0.0) {
-            if let (Some(a), None) = (&clip.adjust, &clip.children) {
+            let clip_adj = cx.adjust.as_ref().and_then(|m| m.get(&clip.uid)).or(clip.adjust.as_ref());
+            if let (Some(a), None) = (clip_adj, &clip.children) {
                 // коррекция с обтравкой — только рисунок слоя под ней
                 adjust_into(clip, a, key, &mut src);
                 continue;
@@ -3143,8 +3381,13 @@ fn render_group(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: &Rcx)
     render_group_over(layers, key, backdrop, cx, None)
 }
 
-/// Слои для сведения на видеокарте: слой, номер режима, непрозрачность.
-pub type GpuStack<'a> = Vec<(&'a Layer, u32, f32)>;
+/// Слои для сведения на видеокарте: обычный слой (слой, номер режима, непрозрачность)
+/// или поддерживаемая shader'ом точечная коррекция.
+pub enum GpuOp<'a> {
+    Layer(&'a Layer, u32, f32),
+    Brightness { brightness: i32, contrast: i32 },
+}
+pub type GpuStack<'a> = Vec<GpuOp<'a>>;
 
 /// Пиксель после наложения краски `rgb` с долей `m` (0..=ONE): «поверх»; при сохранении
 /// непрозрачности — только цвет, альфа прежняя.
@@ -3348,5 +3591,144 @@ mod smoke_tests {
             }
         }
         assert!(worst <= 12, "шов между плитками: {worst}");
+    }
+
+    #[test]
+    fn blank_under_pointwise_adjusts_matches_render() {
+        let adjust = |i: usize| match i {
+            0 => crate::adjust::Adjust::BrightnessContrast(crate::filters::BrightnessContrast { brightness: 40, contrast: 20, depth: 0 }),
+            1 => crate::adjust::Adjust::BrightnessContrast(crate::filters::BrightnessContrast { brightness: -35, contrast: -40, depth: 30 }),
+            2 => crate::adjust::Adjust::Invert,
+            3 => crate::adjust::Adjust::Levels(crate::filters::Levels::default()),
+            4 => crate::adjust::Adjust::Posterize(4),
+            5 => crate::adjust::Adjust::Threshold(128),
+            6 => match crate::adjust::Adjust::gradient_default() {
+                    crate::adjust::Adjust::GradientMap(stops) => crate::adjust::Adjust::GradientMap(stops),
+                    _ => unreachable!(),
+                },
+            7 => crate::adjust::Adjust::HueSaturation(crate::filters::HueSaturation { hue: 30, saturation: 20, luminance: -10, colorize: false }),
+            8 => crate::adjust::Adjust::ColorBalance(crate::adjust::ColorBalance::default()),
+            _ => crate::adjust::Adjust::Unsupported("x".into()),
+        };
+        // (код фона, цвет) — непрозрачные листы, ровные прозрачные фоны и шашка
+        let backgrounds = [
+            (0x01, [0, 0, 0]),
+            (0x11, [0, 0, 0]),
+            (0x21, [0, 0, 0]),
+            (0x00, [0, 0, 0]),
+            (0x10, [0, 0, 0]),
+            (0x20, [0, 0, 0]),
+            (0x30, [0, 0, 0]),
+            (0x40, [17, 200, 90]),
+        ];
+        for &(code, color) in &backgrounds {
+            for i in 0..10 {
+                let mut doc = Document::new(64, 64);
+                doc.layers.clear();
+                doc.set_background(code, color);
+                let mut adj = Layer::new("adj");
+                adj.adjust = Some(adjust(i));
+                doc.layers.push(adj);
+                let mut r = doc.display_render();
+                let checker = code & 0xf == 0 && matches!(code >> 4, 0 | 1) && i != 8;
+                assert_eq!(r.blank.is_none(), checker, "blank flag for code {code:#x}, adjust {i}");
+                let fast = doc.render_tile_with((0, 0), &r);
+                r.blank = None;
+                let full = doc.render_tile_with((0, 0), &r);
+                assert_eq!(fast, full, "blank fast path differs at code {code:#x}, adjust {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn brightness_fast_matches_scalar() {
+        let params = [(40, 20), (-35, -40), (0, 0), (100, 100), (-100, -100)];
+        let mut samples: Vec<Px> = Vec::new();
+        for q in 0..=ONE as u16 {
+            samples.push([q, q, q, ONE as u16]);
+        }
+        samples.push([0, 123, 32768, ONE as u16]);
+        for &(brightness, contrast) in &params {
+            let lut = brightness_lut(brightness, contrast);
+            let bc = crate::filters::BrightnessContrast { brightness, contrast, depth: 0 };
+            for q in 0..=ONE as u16 {
+                let src = [q, 0, ONE as u16, ONE as u16];
+                let got = bc.apply(src);
+                assert_eq!(lut[q as usize], got[0], "lut mismatch b={brightness} c={contrast} q={q}");
+            }
+        }
+        let mut buf = vec![[0.0f32; 4]; TILE_LEN];
+        for (i, px) in buf.iter_mut().enumerate() {
+            match i % 5 {
+                0 => *px = [(i as f32 * 0.00037) % 1.0, (i as f32 * 0.0011) % 1.0, (i as f32 * 0.00071) % 1.0, 1.0],
+                1 => {
+                    let a = 0.25 + (i % 7) as f32 * 0.1;
+                    *px = [a * 0.3, a * 0.6, a * 0.9, a];
+                }
+                2 => *px = [0.0, 0.0, 0.0, 0.0],
+                3 => *px = [1.0, 1.0, 1.0, 1.0],
+                _ => *px = [0.0001 * (i % 997) as f32, 0.0002 * (i % 503) as f32, 0.0003 * (i % 251) as f32, 1.0],
+            }
+        }
+        for &(brightness, contrast) in &params {
+            for depth in [0, 25] {
+                let mut layer = Layer::new("bc");
+                layer.mode = crate::blend::BlendMode::Normal;
+                layer.opacity = 1.0;
+                let adj = crate::adjust::Adjust::BrightnessContrast(crate::filters::BrightnessContrast { brightness, contrast, depth });
+                let mut fast = buf.clone();
+                adjust_into(&layer, &adj, (0, 0), &mut fast);
+                // Эталон — прежний скалярный путь (без таблицы).
+                let mut slow = buf.clone();
+                for (i, b) in slow.iter_mut().enumerate() {
+                    if b[3] <= 0.0 {
+                        continue;
+                    }
+                    let al = b[3];
+                    let x = i as i32 % TILE;
+                    let y = i as i32 / TILE;
+                    let a2 = match &adj {
+                        // для depth != 0 быстрого пути нет — считаем тем же apply_at
+                        _ => adj.apply_at(from_f32(*b), x, y),
+                    };
+                    let adjf = to_f32(a2);
+                    let opaque = [b[0] / al, b[1] / al, b[2] / al, 1.0];
+                    let top = [adjf[0] / al, adjf[1] / al, adjf[2] / al, 1.0];
+                    let mixed = composite(layer.mode, opaque, top, layer.opacity);
+                    *b = [mixed[0] * al, mixed[1] * al, mixed[2] * al, al];
+                }
+                for (i, (f, s)) in fast.iter().zip(slow.iter()).enumerate() {
+                    assert_eq!(f.map(f32::to_bits), s.map(f32::to_bits), "fast path differs at {i} b={brightness} c={contrast} depth={depth}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adjust_snapshot_freezes_parameters_for_pass() {
+        let mut doc = Document::new(64, 64);
+        doc.layers.clear();
+        let mut layer = Layer::new("paint");
+        let mut px = ColorMap::new();
+        let tile = px.tile_mut((0, 0));
+        for (i, dst) in tile.0.iter_mut().enumerate() {
+            let a = if i % 3 == 0 { 255 } else { (i % 256) as u8 };
+            *dst = crate::pixel::from_rgba8([(i % 256) as u8, ((i * 7) % 256) as u8, ((i * 13) % 256) as u8, a]);
+        }
+        layer.pixels = px;
+        doc.layers.push(layer);
+        let mut adj = Layer::new("adj");
+        adj.adjust = Some(crate::adjust::Adjust::BrightnessContrast(crate::filters::BrightnessContrast { brightness: 40, contrast: 0, depth: 0 }));
+        doc.layers.push(adj);
+        let snap = std::sync::Arc::new(doc.adjust_snapshot());
+        let old = doc.render_tile_with((0, 0), &doc.display_render_with(Some(snap.clone())));
+        // меняем параметры «на лету», как при перетаскивании ползунка
+        if let Some(crate::adjust::Adjust::BrightnessContrast(bc)) = doc.layers[1].adjust.as_mut() {
+            bc.brightness = -40;
+        }
+        let frozen = doc.render_tile_with((0, 0), &doc.display_render_with(Some(snap)));
+        let live = doc.render_tile((0, 0));
+        assert_eq!(frozen, old, "snapshot pass must keep original parameters");
+        assert_ne!(live, old, "live doc must use new parameters");
     }
 }

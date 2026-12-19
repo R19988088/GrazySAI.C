@@ -44,10 +44,43 @@ pub fn is_container(path: &Path) -> bool {
     std::fs::read(path).map(|b| b.starts_with(SIGNATURE)).unwrap_or(false)
 }
 
+/// Длинная сторона PNG-превью, которое сохранение кладёт в таблицу `previews`: его рисуют
+/// календарь главной и большое превью, не собирая слои (как в C3 / Photocraft).
+const PREVIEW_SIDE: u32 = 1024;
+
+/// PNG-превью из таблицы `previews` контейнера SSSP, прочитанное одним запросом без
+/// метаданных и плиток. Предпочитается ручное сохранение (`manual`), затем автосохранение —
+/// тот же порядок, что у [`load`]. Для JSON-файла и контейнера без превью — `None`.
+pub fn preview_png(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut magic = [0u8; 16];
+    let mut file = std::fs::File::open(path).ok()?;
+    if file.read(&mut magic).ok()? != magic.len() || &magic != SIGNATURE {
+        return None;
+    }
+    drop(file);
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    // Ограничение на размер страницы: повреждённый/чужой файл не должен тянуть гигабайты.
+    const MAX_PREVIEW_BYTES: i64 = 64 << 20;
+    let mut statement = connection.prepare("SELECT data FROM previews WHERE head=? AND length(data) BETWEEN 1 AND ?").ok()?;
+    for head in ["manual", "automatic"] {
+        if let Ok(bytes) = statement.query_row(params![head, MAX_PREVIEW_BYTES], |row| row.get::<_, Vec<u8>>(0)) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
 /// Прочитать `.sssp`: контейнер C3 или одиночный JSON.
 pub fn load(path: &Path) -> Res<Loaded> {
-    let bytes = std::fs::read(path)?;
-    if bytes.starts_with(SIGNATURE) {
+    // Сигнатуру определяем по первым байтам: контейнеры бывают в сотни мегабайт, и читать
+    // их целиком только ради проверки `SQLite format 3` нельзя.
+    use std::io::Read;
+    let mut magic = [0u8; 16];
+    let mut probe = std::fs::File::open(path)?;
+    let n = probe.read(&mut magic)?;
+    drop(probe);
+    if n == magic.len() && &magic == SIGNATURE {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         let id: i64 = connection.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         if u32::try_from(id).unwrap_or(0) != APPLICATION_ID {
@@ -62,6 +95,7 @@ pub fn load(path: &Path) -> Res<Loaded> {
         let tiles = read_tiles(&connection, &head)?;
         build(metadata, Some((&connection, &tiles)))
     } else {
+        let bytes = std::fs::read(path)?;
         let metadata: Value = serde_json::from_slice(&bytes)?;
         if metadata.get("formatName").and_then(Value::as_str) != Some("sssp") {
             return Err("в JSON нет formatName = sssp".into());
@@ -1077,10 +1111,11 @@ fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize
             params![head, layer_id, *x as i64, *y as i64, version],
         )?;
     }
-    // Миниатюра для обозревателя C3: без неё файл в списке выглядит пустым. Сводим только
-    // холсты, которым хватает памяти на один плоский кадр; огромные проекты остаются без превью.
+    // Миниатюра для обозревателя C3 и календаря главной: без неё файл в списке выглядит
+    // пустым, а главной пришлось бы собирать слои. Сводим только холсты, которым хватает
+    // памяти на один плоский кадр; огромные проекты остаются без превью.
     if doc.fits_flat() {
-        let (w, h, rgba) = crate::preview::shrink((doc.width, doc.height, doc.flatten()), 256);
+        let (w, h, rgba) = crate::preview::shrink((doc.width, doc.height, doc.flatten()), PREVIEW_SIDE);
         let png = paint_core::io::encode_png(w, h, &rgba)?;
         connection.execute(
             "INSERT INTO previews(head, generation, data) VALUES(?, ?, ?)",

@@ -548,51 +548,42 @@ impl RecentWorks {
 }
 
 impl PaintApp {
-    /// Модальное окно «Новый холст». При `startup_new` его нельзя закрыть:
-    /// пока холст не выбран, документа нет.
+    /// Модальное окно «Новый холст» поверх домашней страницы или готового холста.
+    /// Закрывается по Esc и «Отмена»: домашняя страница сама по себе полноценный экран.
     pub(crate) fn new_canvas_window(&mut self, ctx: &egui::Context) {
         if !self.show_new {
             return;
         }
-        if !self.startup_new && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.show_new = false;
             return;
         }
 
-        // Затемнение нужно только поверх готового холста. На стартовом экране
-        // «новый холст» и недавние работы — одна страница, затемнять нечего.
+        // Затемнение поверх страницы: окно выбора холста читается как модальное.
         let screen = ctx.screen_rect();
-        if !self.startup_new {
-            egui::Area::new(egui::Id::new("new_canvas_scrim"))
-                .order(Order::Middle)
-                .fixed_pos(screen.min)
-                .show(ctx, |ui| {
-                    ui.set_clip_rect(screen);
-                    let rect = Rect::from_min_size(screen.min, screen.size());
-                    let _ = ui.interact(rect, ui.id().with("block"), Sense::click_and_drag());
-                    let alpha = if sai_ui::is_dark() { 130 } else { 60 };
-                    ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(alpha));
-                });
-        }
+        egui::Area::new(egui::Id::new("new_canvas_scrim"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                let rect = Rect::from_min_size(screen.min, screen.size());
+                let _ = ui.interact(rect, ui.id().with("block"), Sense::click_and_drag());
+                let alpha = if sai_ui::is_dark() { 130 } else { 60 };
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(alpha));
+            });
 
-        let frame = if self.startup_new {
-            // Стартовый экран: без панели-подложки, чтобы карточки и недавние
-            // работы читались как один лист.
-            egui::Frame::none().inner_margin(egui::Margin::same(16.0))
-        } else {
-            egui::Frame::none()
-                .fill(sai_ui::panel())
-                .stroke(Stroke::new(1.0_f32, sai_ui::border()))
-                .rounding(Rounding::same(4.0))
-                // Чёткая маленькая тень без размытия — как у панели C3.
-                .shadow(egui::epaint::Shadow {
-                    offset: Vec2::new(2.0, 3.0),
-                    blur: 0.0,
-                    spread: 0.0,
-                    color: Color32::from_black_alpha(if sai_ui::is_dark() { 90 } else { 45 }),
-                })
-                .inner_margin(egui::Margin::same(16.0))
-        };
+        let frame = egui::Frame::none()
+            .fill(sai_ui::panel())
+            .stroke(Stroke::new(1.0_f32, sai_ui::border()))
+            .rounding(Rounding::same(4.0))
+            // Чёткая маленькая тень без размытия — как у панели C3.
+            .shadow(egui::epaint::Shadow {
+                offset: Vec2::new(2.0, 3.0),
+                blur: 0.0,
+                spread: 0.0,
+                color: Color32::from_black_alpha(if sai_ui::is_dark() { 90 } else { 45 }),
+            })
+            .inner_margin(egui::Margin::same(16.0));
         // Ширина по числу карточек: 4 → 510 px контента (542 px окно).
         // Больше четырёх — горизонтальная прокрутка при максимальной ширине.
         let cards = self.canvas_presets.len();
@@ -761,7 +752,7 @@ impl PaintApp {
                 if ui.add(button).clicked() {
                     self.create_new_canvas();
                 }
-                if !self.startup_new && ui.button(tr("Отмена")).clicked() {
+                if ui.button(tr("Отмена")).clicked() {
                     self.show_new = false;
                 }
             });

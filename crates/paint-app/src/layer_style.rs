@@ -272,6 +272,7 @@ impl PaintApp {
         let keys = self.doc.insert_layer(&path, layer);
         self.selected = path;
         self.after_structure(keys);
+        self.clear_full_tiles();
         self.refresh_all();
         self.show_style = true;
     }
@@ -565,11 +566,18 @@ impl PaintApp {
         if bake {
             let keys = self.doc.bake_styles(&path);
             self.invalidate(keys);
-            self.thumbs.clear();
+            self.thumbs.remove(path.as_slice());
             self.dirty = true;
         } else if changed {
-            self.refresh_all();
-            self.thumbs.clear();
+            // Слой коррекции влияет на весь холст — полный пересчёт (отложенно, одним заходом
+            // в конце кадра). Стиль обычного слоя — только его плитки.
+            if self.doc.layer(&path).is_some_and(|l| l.adjust.is_some()) {
+                self.adjust_version += 1;
+                self.pending_refresh_all = true;
+                self.pending_adjust_refresh = true;
+            } else {
+                self.pending_layer_refresh.push(path.clone());
+            }
             self.dirty = true;
         }
     }
