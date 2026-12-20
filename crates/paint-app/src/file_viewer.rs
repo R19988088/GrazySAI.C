@@ -305,7 +305,7 @@ impl FileViewer {
         let mut open = true;
         let title = if self.mode == Mode::Open { tr("Открыть") } else { tr("Сохранить") };
         let screen = ctx.screen_rect();
-        egui::Window::new(title)
+        crate::sai_ui::dialog(title)
             .id(egui::Id::new("file_viewer"))
             .open(&mut open)
             .collapsible(false)
@@ -419,9 +419,6 @@ impl FileViewer {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(&self.status).color(Color32::from_rgb(170, 40, 30)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tr("Отмена")).clicked() {
-                    out = Some(Outcome::Cancel);
-                }
                 if ui.button("OK").clicked() {
                     out = self.ok();
                 }
@@ -748,7 +745,8 @@ impl FileViewer {
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(mut name) = self.new_folder.take() {
             let mut keep = true;
-            egui::Window::new(tr("Новая папка")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            let mut open = true;
+            crate::sai_ui::dialog(tr("Новая папка")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                 let r = ui.text_edit_singleline(&mut name);
                 r.request_focus();
                 ui.horizontal(|ui| {
@@ -759,18 +757,19 @@ impl FileViewer {
                         }
                         keep = false;
                     }
-                    if ui.button(tr("Отмена")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        keep = false;
-                    }
                 });
             });
+            if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                keep = false;
+            }
             if keep {
                 self.new_folder = Some(name);
             }
         }
         if let Some((path, mut name)) = self.rename.take() {
             let mut keep = true;
-            egui::Window::new(tr("Переименовать")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            let mut open = true;
+            crate::sai_ui::dialog(tr("Переименовать")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                 ui.text_edit_singleline(&mut name).request_focus();
                 ui.horizontal(|ui| {
                     if ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -785,17 +784,18 @@ impl FileViewer {
                         }
                         keep = false;
                     }
-                    if ui.button(tr("Отмена")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        keep = false;
-                    }
                 });
             });
+            if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                keep = false;
+            }
             if keep {
                 self.rename = Some((path, name));
             }
         }
         if let Some(path) = self.delete_ask.clone() {
-            egui::Window::new(tr("Удалить")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            let mut open = true;
+            crate::sai_ui::dialog(tr("Удалить")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                 let msg = if cfg!(xdg) { tr("Переместить в корзину:") } else { tr("Удалить навсегда:") };
                 ui.label(msg);
                 ui.label(path.display().to_string());
@@ -810,11 +810,11 @@ impl FileViewer {
                         }
                         self.delete_ask = None;
                     }
-                    if ui.button(tr("Отмена")).clicked() {
-                        self.delete_ask = None;
-                    }
                 });
             });
+            if !open {
+                self.delete_ask = None;
+            }
         }
         if self.overwrite_ask.is_some() {
             // ответ «да» отдаётся через `confirmed_overwrite`
@@ -825,18 +825,19 @@ impl FileViewer {
     pub fn overwrite_window(&mut self, ctx: &egui::Context) -> Option<Outcome> {
         let path = self.overwrite_ask.clone()?;
         let mut out = None;
-        egui::Window::new(tr("Сохранить")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        let mut open = true;
+        crate::sai_ui::dialog(tr("Сохранить")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             ui.label(trf("Файл уже есть: {0}. Заменить?", &[&path.display()]));
             ui.horizontal(|ui| {
                 if ui.button(tr("Заменить")).clicked() {
                     out = Some(Outcome::Save(path.clone()));
                     self.overwrite_ask = None;
                 }
-                if ui.button(tr("Отмена")).clicked() {
-                    self.overwrite_ask = None;
-                }
             });
         });
+        if !open {
+            self.overwrite_ask = None;
+        }
         out
     }
 }

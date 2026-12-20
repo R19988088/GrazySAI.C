@@ -2787,8 +2787,7 @@ impl crate::PaintApp {
 
         let screen = ctx.screen_rect();
         let avail = ctx.available_rect();
-        // Внутренний размер содержимого; рамку, заголовок и крестик рисует само окно egui —
-        // стандартное квадратное окно приложения (как «Сохранить как»).
+        // Внутренний размер содержимого; тёмную рамку и заголовок рисует общее окно диалога.
         let content_w = (avail.width() - 90.0).clamp(740.0, 1016.0);
         let content_h = (avail.height() - 120.0).clamp(420.0, 610.0);
         // Затемнение и блокировка кликов под окном — как у окна нового холста.
@@ -2800,27 +2799,28 @@ impl crate::PaintApp {
             ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(a));
         });
         // Центр окна приложения (первый кадр — по центру; дальше egui помнит позицию).
-        let margin = 8.0;
-        let left = avail.left() + ((avail.width() - content_w) * 0.5).max(0.0) - margin;
-        let top = avail.top() + ((avail.height() - content_h) * 0.5).max(0.0) - margin - 12.0;
+        let ppp = ctx.pixels_per_point();
+        let dlg_frame = sai_ui::dialog_frame(ppp);
+        let dlg_title = sai_ui::dialog_title_h(ppp);
+        let total_w = content_w + 2.0 * dlg_frame;
+        let total_h = content_h + 2.0 * dlg_frame + dlg_title;
+        let left = avail.left() + ((avail.width() - total_w) * 0.5).max(0.0);
+        let top = avail.top() + ((avail.height() - total_h) * 0.5).max(0.0) - 12.0;
         let mut open = true;
         let mut action: Option<HomeAction> = None;
-        // Та же стандартная квадратная рамка, что у остальных окон приложения,
-        // только без нижнего поля: сетка доходит до самой рамки окна.
-        let wm = ctx.style().spacing.window_margin;
-        let frame = egui::Frame::window(&ctx.style()).inner_margin(egui::Margin { left: wm.left, right: wm.right, top: wm.top, bottom: 0.0 });
-        egui::Window::new(tr("Открыть"))
+        // Тело без полей: сетка доходит до самой рамки окна.
+        crate::sai_ui::dialog(tr("Открыть"))
             .id(Id::new("open_picker_card"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .order(egui::Order::Foreground)
-            .frame(frame)
+            .padding(egui::Margin::same(0.0))
             .default_pos(pos2(left, top))
             .min_width(content_w)
             .max_width(content_w)
-            .min_height(content_h)
-            .max_height(content_h)
+            .min_height(content_h + dlg_title)
+            .max_height(content_h + dlg_title)
             .show(ctx, |ui| {
                 action = self.home_calendar.picker_ui(ui, &data, vec2(content_w, content_h));
             });

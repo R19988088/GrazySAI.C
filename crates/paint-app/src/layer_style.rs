@@ -479,202 +479,243 @@ impl PaintApp {
         let mut open = true;
         let mut changed = false;
         let mut bake = false;
+        let mut vis_toggled = false;
         let path = self.selected.clone();
         let title = self.doc.layer(&path).and_then(|l| l.adjust.as_ref()).map_or(tr("Стиль и коррекция слоя"), adjust_name);
-        egui::Window::new(title).id(egui::Id::new("layer_style")).open(&mut open).min_width(240.0).max_width(240.0).default_width(240.0).resizable(false).show(ctx, |ui| {
-            ui.set_min_width(224.0);
-            ui.set_max_width(224.0);
+        let has_adjust = self.doc.layer(&path).is_some_and(|l| l.adjust.is_some());
+        let mut dlg = crate::sai_ui::dialog(title).id(egui::Id::new("layer_style")).open(&mut open).resizable(false);
+        dlg = if has_adjust { dlg.form().top_frame() } else { dlg.min_width(240.0).max_width(240.0).default_width(240.0) };
+        dlg.show(ctx, |ui| {
+            if !has_adjust {
+                ui.set_min_width(224.0);
+                ui.set_max_width(224.0);
+            }
             let Some(layer) = self.doc.layer_mut(&path) else { return };
             if let Some(a) = layer.adjust.as_mut() {
+                use crate::dialog_form::{inline_button_w, Form, ROW_H, VALUE_AREA_W, VALUE_W};
                 let kind = adjust_name(a);
+                let mut form = Form::new(ui);
+                let mut preview = layer.visible;
                 if layer.name != kind {
-                    ui.label(egui::RichText::new(&layer.name).small());
+                    let name = layer.name.clone();
+                    form.note(&name);
                 }
-                let mut reset = false;
                 match a {
                     Adjust::GradientMap(stops) => {
-                        let w = ui.available_width().min(300.0);
-                        gradient_bar(ui, stops, w);
+                        form.custom_centered(48.0, |ui, s| {
+                            gradient_bar(ui, stops, VALUE_AREA_W * s);
+                            false
+                        });
                         let mut remove = None;
-                        for (i, s) in stops.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                changed |= ui.color_edit_button_srgb(&mut s.color).changed();
-                                changed |= ui.add(egui::Slider::new(&mut s.at, 0.0..=1.0).fixed_decimals(2)).changed();
-                                if ui.small_button(egui_phosphor::regular::X).on_hover_text(tr("Убрать узел")).clicked() {
-                                    remove = Some(i);
-                                }
+                        let n = stops.len();
+                        for (i, st) in stops.iter_mut().enumerate() {
+                            let label = format!("{:.0}%", st.at * 100.0);
+                            form.custom(&label, ROW_H, |ui, s| {
+                                let mut ch = false;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0 * s;
+                                    if ui.add_sized([VALUE_W * s, ROW_H * s], |ui: &mut egui::Ui| ui.color_edit_button_srgb(&mut st.color)).changed() {
+                                        ch = true;
+                                    }
+                                    let avail = (ui.available_width() - 34.0 * s).max(40.0 * s);
+                                    if ui.add_sized([avail, ROW_H * s], egui::Slider::new(&mut st.at, 0.0..=1.0).fixed_decimals(2)).changed() {
+                                        ch = true;
+                                    }
+                                    if n > 2 && ui.add_sized([28.0 * s, ROW_H * s], egui::Button::new(egui_phosphor::regular::X)).clicked() {
+                                        remove = Some(i);
+                                        ch = true;
+                                    }
+                                });
+                                ch
                             });
                         }
                         if let Some(i) = remove.filter(|_| stops.len() > 2) {
                             stops.remove(i);
-                            changed = true;
+                            form.changed = true;
                         }
-                        ui.horizontal(|ui| {
-                            if ui.button(tr("Добавить узел")).clicked() {
-                                let c = Adjust::gradient_at(stops, 0.5).map(|v| (v * 255.0).round() as u8);
-                                stops.push(Stop { at: 0.5, color: c });
-                                changed = true;
-                            }
-                            if ui.button(tr("Обратить")).clicked() {
-                                for s in stops.iter_mut() {
-                                    s.at = 1.0 - s.at;
+                        form.custom("", ROW_H, |ui, s| {
+                            let mut ch = false;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0 * s;
+                                if inline_button_w(ui, tr("Добавить узел"), 132.0, s) {
+                                    let c = Adjust::gradient_at(stops, 0.5).map(|v| (v * 255.0).round() as u8);
+                                    stops.push(Stop { at: 0.5, color: c });
+                                    ch = true;
                                 }
-                                changed = true;
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            for (name, p) in presets() {
-                                if ui.button(tr(name)).clicked() {
-                                    *stops = p;
-                                    changed = true;
+                                if inline_button_w(ui, tr("Обратить"), 92.0, s) {
+                                    for st in stops.iter_mut() {
+                                        st.at = 1.0 - st.at;
+                                    }
+                                    ch = true;
                                 }
-                            }
+                            });
+                            ch
                         });
-                        if changed {
+                        form.custom("", ROW_H, |ui, s| {
+                            let mut ch = false;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0 * s, 4.0 * s);
+                                for (name, p) in presets() {
+                                    if inline_button_w(ui, tr(name), 80.0, s) {
+                                        *stops = p;
+                                        ch = true;
+                                    }
+                                }
+                            });
+                            ch
+                        });
+                        if form.changed {
                             stops.sort_by(|a, b| a.at.total_cmp(&b.at));
                         }
                     }
                     Adjust::Levels(l) => {
-                        changed |= adjust_u8_bar(ui, tr("вход: чёрное"), &mut l.in_black, 0, 254);
-                        changed |= adjust_u8_bar(ui, tr("вход: белое"), &mut l.in_white, 1, 255);
-                        let mut gamma = l.gamma as f32;
-                        if adjust_bar(ui, tr("гамма"), &mut gamma, 0.1, 10.0, 2, 0.01) {
-                            l.gamma = gamma as f64;
-                            changed = true;
+                        let mut ib = l.in_black as i32;
+                        if form.slider_i32(tr("вход: чёрное"), &mut ib, 0..=254, "") {
+                            l.in_black = ib.clamp(0, 254) as u8;
                         }
-                        changed |= adjust_u8_bar(ui, tr("выход: чёрное"), &mut l.out_black, 0, 255);
-                        changed |= adjust_u8_bar(ui, tr("выход: белое"), &mut l.out_white, 0, 255);
+                        let mut iw = l.in_white as i32;
+                        if form.slider_i32(tr("вход: белое"), &mut iw, 1..=255, "") {
+                            l.in_white = iw.clamp(1, 255) as u8;
+                        }
+                        form.slider_f64(tr("гамма"), &mut l.gamma, 0.1, 10.0, true, 2, 0.01, "");
+                        let mut ob = l.out_black as i32;
+                        if form.slider_i32(tr("выход: чёрное"), &mut ob, 0..=255, "") {
+                            l.out_black = ob.clamp(0, 255) as u8;
+                        }
+                        let mut ow = l.out_white as i32;
+                        if form.slider_i32(tr("выход: белое"), &mut ow, 0..=255, "") {
+                            l.out_white = ow.clamp(0, 255) as u8;
+                        }
                     }
                     Adjust::HueSaturation(h) => {
-                        changed |= adjust_i32_bar(ui, tr("тон"), &mut h.hue, -180, 180, 1.0);
-                        changed |= adjust_i32_bar(ui, tr("насыщенность"), &mut h.saturation, -100, 100, 1.0);
-                        changed |= adjust_i32_bar(ui, tr("яркость"), &mut h.luminance, -100, 100, 1.0);
-                        changed |= ui.checkbox(&mut h.colorize, tr("окрасить")).changed();
+                        form.slider_i32(tr("тон"), &mut h.hue, -180..=180, "");
+                        form.slider_i32(tr("насыщенность"), &mut h.saturation, -100..=100, "");
+                        form.slider_i32(tr("яркость"), &mut h.luminance, -100..=100, "");
+                        form.check(tr("окрасить"), &mut h.colorize);
                     }
                     Adjust::BrightnessContrast(b) => {
-                        changed |= adjust_i32_bar(ui, tr("яркость"), &mut b.brightness, -100, 100, 1.0);
-                        changed |= adjust_i32_bar(ui, tr("контраст"), &mut b.contrast, -100, 100, 1.0);
-                        changed |= adjust_i32_bar(ui, tr("глубина цвета"), &mut b.depth, -100, 100, 1.0);
+                        form.slider_i32(tr("яркость"), &mut b.brightness, -100..=100, "");
+                        form.slider_i32(tr("контраст"), &mut b.contrast, -100..=100, "");
+                        form.slider_i32(tr("глубина цвета"), &mut b.depth, -100..=100, "");
                     }
-                    Adjust::Posterize(n) => changed |= adjust_u8_bar(ui, tr("уровней"), n, 2, 64),
-                    Adjust::Threshold(t) => changed |= adjust_u8_bar(ui, tr("порог"), t, 1, 255),
-                    Adjust::Curves(c) => {
-                        curves_editor(ui, c, &mut changed);
-                        ui.separator();
-                        if ui.button(tr("Сбросить")).clicked() {
-                            reset = true;
+                    Adjust::Posterize(n) => {
+                        let mut v = *n as i32;
+                        if form.slider_i32(tr("уровней"), &mut v, 2..=64, "") {
+                            *n = v.clamp(2, 64) as u8;
                         }
+                    }
+                    Adjust::Threshold(t) => {
+                        let mut v = *t as i32;
+                        if form.slider_i32(tr("порог"), &mut v, 1..=255, "") {
+                            *t = v.clamp(1, 255) as u8;
+                        }
+                    }
+                    Adjust::Curves(c) => {
+                        form.custom_centered(380.0, |ui, _s| {
+                            let mut ch = false;
+                            curves_editor(ui, c, &mut ch);
+                            ch
+                        });
                     }
                     Adjust::CmykScreenPrint(c) => {
-                        changed |= adjust_int_bar(ui, tr("Размер"), &mut c.dot_size, 2.0, 96.0);
-                        changed |= adjust_angle_bar(ui, tr("Угол"), &mut c.angle);
-                        changed |= adjust_int_bar(ui, "C", &mut c.cyan, -100.0, 100.0);
-                        changed |= adjust_int_bar(ui, "M", &mut c.magenta, -100.0, 100.0);
-                        changed |= adjust_int_bar(ui, "Y", &mut c.yellow, -100.0, 100.0);
-                        changed |= adjust_int_bar(ui, "K", &mut c.black, -100.0, 100.0);
-                        ui.separator();
-                        if ui.button(tr("Сбросить")).clicked() {
-                            reset = true;
-                        }
+                        form.slider_f32(tr("Размер"), &mut c.dot_size, 2.0, 96.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Угол"), &mut c.angle, 0.0, 180.0, false, 0, 1.0, "°");
+                        form.slider_f32("C", &mut c.cyan, -100.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32("M", &mut c.magenta, -100.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32("Y", &mut c.yellow, -100.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32("K", &mut c.black, -100.0, 100.0, false, 0, 1.0, "");
                     }
                     Adjust::LineArt(l) => {
-                        changed |= adjust_int_bar(ui, tr("Сила"), &mut l.intensity, 0.0, 300.0);
-                        changed |= adjust_int_bar(ui, tr("Резкость"), &mut l.sharpness, 0.0, 100.0);
-                        changed |= adjust_int_bar(ui, tr("Толщина"), &mut l.thickness, 1.0, 30.0);
-                        changed |= adjust_int_bar(ui, tr("Тени"), &mut l.shadows, 0.0, 100.0);
-                        changed |= adjust_int_bar(ui, tr("Средние тона"), &mut l.midtones, 0.0, 100.0);
-                        changed |= adjust_int_bar(ui, tr("Светлые тона"), &mut l.highlights, 0.0, 100.0);
-                        ui.horizontal(|ui| {
-                            ui.label(tr("Цвет"));
-                            changed |= ui.color_edit_button_srgb(&mut l.color).changed();
-                        });
-                        egui::ComboBox::from_id_salt("lineart_blend").selected_text(tr(l.blend.label())).show_ui(ui, |ui| {
+                        form.slider_f32(tr("Сила"), &mut l.intensity, 0.0, 300.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Резкость"), &mut l.sharpness, 0.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Толщина"), &mut l.thickness, 1.0, 30.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Тени"), &mut l.shadows, 0.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Средние тона"), &mut l.midtones, 0.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Светлые тона"), &mut l.highlights, 0.0, 100.0, false, 0, 1.0, "");
+                        form.color(tr("Цвет"), &mut l.color);
+                        let sel = tr(l.blend.label()).to_string();
+                        form.combo(tr("Смешивание"), &sel, |ui| {
+                            let mut ch = false;
                             for b in LineArtBlend::ALL {
                                 if ui.selectable_value(&mut l.blend, b, tr(b.label())).clicked() {
-                                    changed = true;
+                                    ch = true;
                                 }
                             }
+                            ch
                         });
-                        ui.separator();
-                        if ui.button(tr("Сбросить")).clicked() {
-                            reset = true;
-                        }
                     }
                     Adjust::ChromaticAberration(c) => {
-                        changed |= adjust_int_bar(ui, tr("Сила"), &mut c.strength, 0.0, 100.0);
-                        changed |= adjust_int_bar(ui, tr("Резкость края"), &mut c.edge_sharpen, 0.0, 100.0);
-                        changed |= adjust_angle_bar(ui, tr("Угол"), &mut c.angle);
-                        changed |= adjust_int_bar(ui, tr("Углы"), &mut c.corner_boost, 0.0, 100.0);
-                        changed |= adjust_int_bar(ui, tr("Размытие в светах"), &mut c.dynamic_blur, 0.0, 100.0);
-                        ui.label(egui::RichText::new(tr("Только SSSP")).small());
-                        ui.separator();
-                        if ui.button(tr("Сбросить")).clicked() {
-                            reset = true;
-                        }
+                        form.slider_f32(tr("Сила"), &mut c.strength, 0.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Резкость края"), &mut c.edge_sharpen, 0.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Угол"), &mut c.angle, -180.0, 180.0, false, 0, 1.0, "°");
+                        form.slider_f32(tr("Углы"), &mut c.corner_boost, 0.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Размытие в светах"), &mut c.dynamic_blur, 0.0, 100.0, false, 0, 1.0, "");
+                        form.note(tr("Только SSSP"));
                     }
                     Adjust::ColorBalance(b) => {
-                        let zone = |ui: &mut egui::Ui, name: &'static str, z: &mut ColorBalanceZone, changed: &mut bool| {
-                            ui.label(egui::RichText::new(tr(name)).strong());
-                            *changed |= adjust_i32_bar(ui, tr("голубой — красный"), &mut z.cyan_red, -100, 100, 1.0);
-                            *changed |= adjust_i32_bar(ui, tr("пурпурный — зелёный"), &mut z.magenta_green, -100, 100, 1.0);
-                            *changed |= adjust_i32_bar(ui, tr("жёлтый — синий"), &mut z.yellow_blue, -100, 100, 1.0);
+                        let zone = |form: &mut Form, name: &'static str, z: &mut ColorBalanceZone| {
+                            form.header(tr(name));
+                            form.slider_i32(tr("голубой — красный"), &mut z.cyan_red, -100..=100, "");
+                            form.slider_i32(tr("пурпурный — зелёный"), &mut z.magenta_green, -100..=100, "");
+                            form.slider_i32(tr("жёлтый — синий"), &mut z.yellow_blue, -100..=100, "");
                         };
-                        zone(ui, "Тени", &mut b.shadows, &mut changed);
-                        zone(ui, "Средние тона", &mut b.midtones, &mut changed);
-                        zone(ui, "Светлые тона", &mut b.highlights, &mut changed);
-                        changed |= ui.checkbox(&mut b.preserve_luminosity, tr("Сохранять светлоту")).changed();
-                        ui.separator();
-                        if ui.button(tr("Сбросить")).clicked() {
-                            reset = true;
-                        }
+                        zone(&mut form, "Тени", &mut b.shadows);
+                        zone(&mut form, "Средние тона", &mut b.midtones);
+                        zone(&mut form, "Светлые тона", &mut b.highlights);
+                        form.check(tr("Сохранять светлоту"), &mut b.preserve_luminosity);
                     }
                     Adjust::Halftone(h) => {
-                        // Форма точки — первой строкой на всю ширину панели, как в C3.
-                        ui.add_enabled_ui(!h.color, |ui| {
-                            let w = (ui.available_width() - 2.0).max(48.0);
-                            egui::ComboBox::from_id_salt("halftone_shape")
-                                .width(w)
-                                .selected_text(tr(h.shape.label()))
-                                .show_ui(ui, |ui| {
-                                    for s in HalftoneShape::ALL {
-                                        if ui.selectable_value(&mut h.shape, s, tr(s.label())).clicked() {
-                                            changed = true;
-                                        }
+                        // Форма точки — первой строкой; в цветном режиме недоступна.
+                        let sel = tr(h.shape.label()).to_string();
+                        let color = h.color;
+                        form.combo(tr("Форма"), &sel, |ui| {
+                            let mut ch = false;
+                            ui.add_enabled_ui(!color, |ui| {
+                                for s in HalftoneShape::ALL {
+                                    if ui.selectable_value(&mut h.shape, s, tr(s.label())).clicked() {
+                                        ch = true;
                                     }
-                                });
+                                }
+                            });
+                            ch
                         });
-                        changed |= adjust_int_bar(ui, tr("Размер"), &mut h.size, 1.0, 180.0);
-                        changed |= adjust_angle_bar(ui, tr("Угол"), &mut h.angle);
-                        changed |= adjust_int_bar(ui, tr("Плотность"), &mut h.density, 0.0, 100.0);
-                        changed |= adjust_int_bar(ui, tr("контраст"), &mut h.contrast, -100.0, 100.0);
-                        changed |= adjust_int_bar(ui, tr("яркость"), &mut h.brightness, -100.0, 100.0);
-                        changed |= ui.checkbox(&mut h.color, tr("Цветной (CMYK)")).changed();
-                        changed |= ui.checkbox(&mut h.preserve_white, tr("Сохранять белый")).changed();
+                        form.slider_f32(tr("Размер"), &mut h.size, 1.0, 180.0, false, 1, 0.0, "");
+                        form.slider_f32(tr("Угол"), &mut h.angle, 0.0, 180.0, false, 0, 1.0, "°");
+                        form.slider_f32(tr("Плотность"), &mut h.density, 0.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("контраст"), &mut h.contrast, -100.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("яркость"), &mut h.brightness, -100.0, 100.0, false, 0, 1.0, "");
+                        form.check(tr("Цветной (CMYK)"), &mut h.color);
+                        form.check(tr("Сохранять белый"), &mut h.preserve_white);
                         if h.color {
                             // В цветном режиме C3 печатает четыре формы CMYK; форма точки,
                             // дрожание и пороги бумаги к этой модели не относятся.
-                            ui.label(egui::RichText::new(tr("CMYK: C+M — синий, C+Y — зелёный, M+Y — красный")).small());
+                            form.note(tr("CMYK: C+M — синий, C+Y — зелёный, M+Y — красный"));
                         } else {
-                            changed |= adjust_int_bar(ui, tr("Дрожание"), &mut h.jitter, 0.0, 100.0);
-                            changed |= adjust_int_bar(ui, tr("Белый"), &mut h.white, 0.0, 100.0);
-                            changed |= adjust_int_bar(ui, tr("Чёрный"), &mut h.black, 0.0, 100.0);
-                        }
-                        ui.separator();
-                        if ui.button(tr("Сбросить")).clicked() {
-                            reset = true;
+                            form.slider_f32(tr("Дрожание"), &mut h.jitter, 0.0, 100.0, false, 0, 1.0, "");
+                            form.slider_f32(tr("Белый"), &mut h.white, 0.0, 100.0, false, 0, 1.0, "");
+                            form.slider_f32(tr("Чёрный"), &mut h.black, 0.0, 100.0, false, 0, 1.0, "");
                         }
                     }
                     Adjust::Invert => {}
                     Adjust::Unsupported(kind) => {
-                        ui.label(egui::RichText::new(format!("C3: {kind}")).monospace());
-                        ui.label(egui::RichText::new(tr("Этот вид коррекции C3 пока сохраняется в SSSP как есть и не меняет цвет.")).small());
+                        let line = format!("C3: {kind}");
+                        form.note(&line);
+                        form.note(tr("Этот вид коррекции C3 пока сохраняется в SSSP как есть и не меняет цвет."));
                     }
                 }
-                if reset {
+                let foot = form.footer(Some(&mut preview), true, false, false);
+                if preview != layer.visible {
+                    layer.visible = preview;
+                    vis_toggled = true;
+                }
+                if foot.reset {
                     if let Some(d) = default_adjust(a) {
                         *a = d;
                         changed = true;
                     }
+                }
+                if form.changed {
+                    changed = true;
                 }
                 if changed {
                     remember_adjust(a);
@@ -764,6 +805,13 @@ impl PaintApp {
         if !open {
             save_last_adjusts();
             self.show_style = false;
+        }
+        if vis_toggled && self.doc.layer(&path).is_some_and(|l| l.adjust.is_some()) {
+            // «Предпросмотр» = глаз слоя коррекции: видимость меняется сразу, полный пересчёт.
+            self.adjust_version += 1;
+            self.pending_refresh_all = true;
+            self.pending_adjust_refresh = true;
+            self.pending_layer_refresh.push(path.clone());
         }
         if bake {
             let keys = self.doc.bake_styles(&path);

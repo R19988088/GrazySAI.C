@@ -339,7 +339,7 @@ impl PaintApp {
         if self.timeline.onion_settings {
             let mut open = true;
             let mut changed = false;
-            egui::Window::new(tr("Настройки Onion skin")).open(&mut open).resizable(false).show(ctx, |ui| {
+            crate::sai_ui::dialog(tr("Настройки Onion skin")).open(&mut open).resizable(false).show(ctx, |ui| {
                 let o = &mut self.doc.timeline.onion;
                 changed |= ui.add(egui::Slider::new(&mut o.before, 0..=10).text(tr("кадров до"))).changed();
                 changed |= ui.add(egui::Slider::new(&mut o.after, 0..=10).text(tr("кадров после"))).changed();
@@ -369,7 +369,7 @@ impl PaintApp {
             return;
         }
         let mut open = true;
-        egui::Window::new(tr("Таймлайн")).id(egui::Id::new("timeline")).open(&mut open).default_width(640.0).default_pos([440.0, 600.0]).resizable(true).show(ctx, |ui| self.timeline_panel(ui));
+        crate::sai_ui::dialog(tr("Таймлайн")).id(egui::Id::new("timeline")).open(&mut open).default_width(640.0).default_pos([440.0, 600.0]).resizable(true).show(ctx, |ui| self.timeline_panel(ui));
         if !open {
             self.timeline.show = false;
         }

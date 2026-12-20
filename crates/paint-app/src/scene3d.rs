@@ -560,7 +560,7 @@ impl PaintApp {
         let e = self.s3d.as_mut().unwrap();
         let mut changed = false;
         let mut msg: Option<String> = None;
-        egui::Window::new(format!("3D — {layer_name}")).id(egui::Id::new("window3d")).open(&mut open).default_width(330.0).resizable(true).show(ctx, |ui| {
+        crate::sai_ui::dialog(format!("3D — {layer_name}")).id(egui::Id::new("window3d")).open(&mut open).default_width(330.0).resizable(true).show(ctx, |ui| {
             ui.spacing_mut().slider_width = 170.0;
             ui.horizontal(|ui| {
                 ui.label(tr("Мышь на холсте:"));

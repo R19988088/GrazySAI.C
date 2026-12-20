@@ -572,37 +572,31 @@ impl PaintApp {
                 ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(alpha));
             });
 
-        let frame = egui::Frame::none()
-            .fill(sai_ui::panel())
-            .stroke(Stroke::new(1.0_f32, sai_ui::border()))
-            .rounding(Rounding::same(4.0))
-            // Чёткая маленькая тень без размытия — как у панели C3.
-            .shadow(egui::epaint::Shadow {
-                offset: Vec2::new(2.0, 3.0),
-                blur: 0.0,
-                spread: 0.0,
-                color: Color32::from_black_alpha(if sai_ui::is_dark() { 90 } else { 45 }),
-            })
-            .inner_margin(egui::Margin::same(16.0));
-        // Ширина по числу карточек: 4 → 510 px контента (542 px окно).
+        // Ширина по числу карточек: 4 → 510 px контента.
         // Больше четырёх — горизонтальная прокрутка при максимальной ширине.
         let cards = self.canvas_presets.len();
         let win_w = (CARD_W * cards as f32 + 26.0 * cards.saturating_sub(1) as f32).clamp(430.0, 648.0);
         // `screen_rect` может быть размером всего монитора; окно держим по центру
         // именно окна приложения, иначе на широком экране оно уезжает за край.
         let avail_w = ctx.available_rect().width().min(screen.width());
-        let left = screen.left() + ((avail_w - win_w) * 0.5).max(0.0);
-        egui::Window::new("new_canvas_card")
+        // рамка 8 px + поля тела 16 px с каждой стороны
+        let total_w = win_w + 2.0 * (crate::sai_ui::dialog_frame(ctx.pixels_per_point()) + 16.0);
+        let left = screen.left() + ((avail_w - total_w) * 0.5).max(0.0);
+        let mut open = true;
+        crate::sai_ui::dialog(tr("Новый холст"))
             .id(egui::Id::new("new_canvas_card"))
-            .title_bar(false)
+            .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .order(Order::Foreground)
             .fixed_pos(egui::pos2(left, screen.top() + 44.0))
-            .frame(frame)
-            .max_width(win_w)
-            .min_width(win_w)
+            .padding(egui::Margin::same(16.0))
+            .max_width(win_w + 32.0)
+            .min_width(win_w + 32.0)
             .show(ctx, |ui| self.new_canvas_body(ui, win_w));
+        if !open {
+            self.show_new = false;
+        }
     }
 
     /// Текущий угол бумаги: 0° или 90° с анимацией между ними.
@@ -638,12 +632,6 @@ impl PaintApp {
         let angle = self.new_canvas_angle();
 
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(tr("Новый холст"))
-                    .font(FontId::proportional(15.0))
-                    .strong()
-                    .color(sai_ui::ink()),
-            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Шеврон C3: панель параметров выезжает слева от кнопки.
                 let chevron = if self.new_opts_open { "›" } else { "‹" };
@@ -751,9 +739,6 @@ impl PaintApp {
                     .min_size(Vec2::new(96.0, 26.0));
                 if ui.add(button).clicked() {
                     self.create_new_canvas();
-                }
-                if ui.button(tr("Отмена")).clicked() {
-                    self.show_new = false;
                 }
             });
         });

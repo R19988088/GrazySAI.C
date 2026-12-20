@@ -225,6 +225,7 @@ PSD (со слоями) = PSD (avec calques)
 Радиус: = Rayon :
 Предпросмотр = Aperçu
 Отмена = Annuler
+Подтвердить = Confirmer
 Разрешение холста = Résolution de la toile
 Размер холста = Taille de la toile
 Сейчас: {0}×{1} px = Actuellement : {0}×{1} px
@@ -470,8 +471,12 @@ S-кривая = Courbe en S
 # Вкладки холстов (0.8.22)
 Закрыть = Fermer
 Закрыть холст = Fermer le canevas
-В «{0}» есть несохранённые изменения. = « {0} » a des modifications non enregistrées.
-Закрыть без сохранения = Fermer sans enregistrer
+Подтверждение сохранения = Confirmer l'enregistrement
+«{0}» не сохранён. = « {0} » n'a pas été enregistré.
+Сохранить перед закрытием холста? = Enregistrer avant de fermer le canevas ?
+Да (Y) = Oui (Y)
+Нет (N) = Non (N)
+Отмена (C) = Annuler (C)
 
 # Режим ползунков HSV (0.8.25)
 Режим ползунков HSV = Mode HSV/HSL

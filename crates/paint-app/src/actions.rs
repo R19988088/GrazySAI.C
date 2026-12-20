@@ -412,7 +412,7 @@ impl PaintApp {
         }
         let mut open = true;
         let mut play: Option<(usize, usize, usize)> = None;
-        egui::Window::new(tr("Автодействия")).id(egui::Id::new("auto_actions")).open(&mut open).default_width(300.0).resizable(true).show(ctx, |ui| {
+        crate::sai_ui::dialog(tr("Автодействия")).id(egui::Id::new("auto_actions")).open(&mut open).default_width(300.0).resizable(true).show(ctx, |ui| {
             let a = &mut self.actions;
             // набор
             ui.horizontal(|ui| {

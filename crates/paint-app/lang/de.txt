@@ -225,6 +225,7 @@ PSD (со слоями) = PSD (mit Ebenen)
 Радиус: = Radius:
 Предпросмотр = Vorschau
 Отмена = Abbrechen
+Подтвердить = Bestätigen
 Разрешение холста = Leinwandauflösung
 Размер холста = Leinwandgröße
 Сейчас: {0}×{1} px = Aktuell: {0}×{1} px
@@ -470,8 +471,12 @@ S-кривая = S-Kurve
 # Вкладки холстов (0.8.22)
 Закрыть = Schließen
 Закрыть холст = Leinwand schließen
-В «{0}» есть несохранённые изменения. = „{0}“ hat ungespeicherte Änderungen.
-Закрыть без сохранения = Ohne Speichern schließen
+Подтверждение сохранения = Leinwand speichern bestätigen
+«{0}» не сохранён. = „{0}“ wurde nicht gespeichert.
+Сохранить перед закрытием холста? = Vor dem Schließen der Leinwand speichern?
+Да (Y) = Ja (Y)
+Нет (N) = Nein (N)
+Отмена (C) = Abbrechen (C)
 
 # Режим ползунков HSV (0.8.25)
 Режим ползунков HSV = HSV/HSL-Modus

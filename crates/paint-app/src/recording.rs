@@ -211,7 +211,7 @@ impl PaintApp {
         let Some(d) = self.rec_export.as_mut() else { return };
         let mut open = true;
         let mut go = false;
-        egui::Window::new(tr("Выгрузить запись процесса")).open(&mut open).resizable(false).show(ctx, |ui| {
+        crate::sai_ui::dialog(tr("Выгрузить запись процесса")).open(&mut open).resizable(false).show(ctx, |ui| {
             let secs = d.info.last_ms.saturating_sub(d.info.first_ms) / 1000;
             ui.label(trf("Шагов: {0}, время записи: {1}, файл: {2}", &[&d.info.frames, &format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60), &size_text(d.info.bytes)]));
             ui.separator();

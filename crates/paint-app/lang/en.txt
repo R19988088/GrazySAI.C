@@ -230,6 +230,7 @@ PSD (со слоями) = PSD (with layers)
 Радиус: = Radius:
 Предпросмотр = Preview
 Отмена = Cancel
+Подтвердить = Confirm
 Разрешение холста = Canvas Resolution
 Размер холста = Canvas Size
 Сейчас: {0}×{1} px = Now: {0}×{1} px
@@ -475,8 +476,12 @@ S-кривая = S-Curve Gradation
 # Вкладки холстов (0.8.22)
 Закрыть = Close
 Закрыть холст = Close Canvas
-В «{0}» есть несохранённые изменения. = “{0}” has unsaved changes.
-Закрыть без сохранения = Close Without Saving
+Подтверждение сохранения = Confirm Save Canvas
+«{0}» не сохранён. = "{0}" has not been saved.
+Сохранить перед закрытием холста? = Save before closing the canvas?
+Да (Y) = Yes (Y)
+Нет (N) = No (N)
+Отмена (C) = Cancel (C)
 
 # Режим ползунков HSV (0.8.25)
 Режим ползунков HSV = HSV/HSL Mode

@@ -225,6 +225,7 @@ PSD (со слоями) = PSD (con capas)
 Радиус: = Radio:
 Предпросмотр = Vista previa
 Отмена = Cancelar
+Подтвердить = Confirmar
 Разрешение холста = Resolución del lienzo
 Размер холста = Tamaño del lienzo
 Сейчас: {0}×{1} px = Actual: {0}×{1} px
@@ -470,8 +471,12 @@ S-кривая = Curva en S
 # Вкладки холстов (0.8.22)
 Закрыть = Cerrar
 Закрыть холст = Cerrar lienzo
-В «{0}» есть несохранённые изменения. = «{0}» tiene cambios sin guardar.
-Закрыть без сохранения = Cerrar sin guardar
+Подтверждение сохранения = Confirmar guardado del lienzo
+«{0}» не сохранён. = «{0}» no se ha guardado.
+Сохранить перед закрытием холста? = ¿Guardar antes de cerrar el lienzo?
+Да (Y) = Sí (Y)
+Нет (N) = No (N)
+Отмена (C) = Cancelar (C)
 
 # Режим ползунков HSV (0.8.25)
 Режим ползунков HSV = Modo HSV/HSL

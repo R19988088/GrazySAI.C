@@ -295,16 +295,17 @@ impl PaintApp {
         if let Some(mut name) = self.custom.ws_name.take() {
             let mut keep = true;
             let mut ok = false;
-            egui::Window::new(tr("Сохранить рабочее пространство")).collapsible(false).resizable(false).show(ctx, |ui| {
+            let mut open = true;
+            crate::sai_ui::dialog(tr("Сохранить рабочее пространство")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
                 let r = ui.text_edit_singleline(&mut name);
                 r.request_focus();
                 ui.horizontal(|ui| {
                     ok = ui.button("OK").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                    if ui.button(tr("Отмена")).clicked() {
-                        keep = false;
-                    }
                 });
             });
+            if !open {
+                keep = false;
+            }
             if ok && !name.trim().is_empty() {
                 let data = self.layout_text();
                 let n = name.trim().to_string();
@@ -337,7 +338,7 @@ impl PaintApp {
         let mut run: Option<Cmd> = None;
         let mut close = false;
         let title = if add { tr("Добавить в быстрый доступ") } else { tr("Поиск команд") };
-        egui::Window::new(title).id(egui::Id::new("cmd_palette")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]).fixed_size([420.0, 360.0]).show(ctx, |ui| {
+        crate::sai_ui::dialog(title).id(egui::Id::new("cmd_palette")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]).fixed_size([420.0, 360.0]).show(ctx, |ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(tr("Начните вводить название команды")).desired_width(400.0));
             r.request_focus();
             if r.changed() {
@@ -396,7 +397,7 @@ impl PaintApp {
         let mut run: Option<Cmd> = None;
         let mut changed = false;
         let mut add = false;
-        egui::Window::new(tr("Быстрый доступ")).id(egui::Id::new("quick_access")).open(&mut open).default_width(240.0).resizable(true).show(ctx, |ui| {
+        crate::sai_ui::dialog(tr("Быстрый доступ")).id(egui::Id::new("quick_access")).open(&mut open).default_width(240.0).resizable(true).show(ctx, |ui| {
             let c = &mut self.custom;
             ui.horizontal(|ui| {
                 let cur = c.quick.get(c.quick_set).map(|s| s.name.clone()).unwrap_or_default();

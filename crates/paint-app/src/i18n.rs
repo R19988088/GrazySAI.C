@@ -400,6 +400,10 @@ mod tests {
         let mut keys = Vec::new();
         for e in dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten() {
             let path = e.unwrap().path();
+            // подпапки (например, src/bin с отдельной утилитой) — не исходники этого модуля
+            if !path.is_file() {
+                continue;
+            }
             // отчёт самопроверки — для разработчика, по-русски и по-английски сразу, без перевода
             if path.ends_with("i18n.rs") || path.ends_with("self_test.rs") {
                 continue;

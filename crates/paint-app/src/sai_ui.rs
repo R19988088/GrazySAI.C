@@ -2859,6 +2859,317 @@ pub fn points_editor(ui: &mut Ui, pts: &mut [[f32; 2]; 4], width: f32, height: f
     changed
 }
 
+// ─── Всплывающие окна ────────────────────────────────────────────────────────
+// Оформление окон в духе SAI 2: тёмный обвод 8 px, полоса заголовка того же цвета
+// с белым полужирным текстом, светлое тело цветом панели и малая мягкая тень.
+
+/// Толщина тёмной внешней рамки всплывающего окна, физические пиксели (как в SAI 2).
+pub const DIALOG_FRAME_PX: f32 = 8.0;
+/// Высота полосы заголовка без рамки, физические пиксели.
+pub const DIALOG_TITLE_H_PX: f32 = 40.0;
+/// Кегль заголовка, физические пиксели: иероглифы дают высоту штриха ~22 px, как в SAI 2.
+pub const DIALOG_TITLE_FONT_PX: f32 = 24.5;
+
+/// Толщина рамки в логических точках egui для данного масштаба экрана.
+pub fn dialog_frame(ppp: f32) -> f32 {
+    DIALOG_FRAME_PX / ppp.max(0.1)
+}
+
+/// Высота полосы заголовка в логических точках egui для данного масштаба экрана.
+pub fn dialog_title_h(ppp: f32) -> f32 {
+    DIALOG_TITLE_H_PX / ppp.max(0.1)
+}
+
+/// Цвет рамки окна из системы: Windows — цвет рамки/акцента DWM (`DwmGetColorizationColor`),
+/// macOS — системный акцентный цвет окна (`NSColor.controlAccentColor`).
+#[cfg(windows)]
+fn os_window_frame_color() -> Option<Color32> {
+    use windows_sys::Win32::Graphics::Dwm::DwmGetColorizationColor;
+    let mut color: u32 = 0;
+    let mut opaque: windows_sys::core::BOOL = 0;
+    let hr = unsafe { DwmGetColorizationColor(&mut color, &mut opaque) };
+    if hr >= 0 {
+        return Some(Color32::from_rgb(
+            ((color >> 16) & 0xFF) as u8,
+            ((color >> 8) & 0xFF) as u8,
+            (color & 0xFF) as u8,
+        ));
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn os_window_frame_color() -> Option<Color32> {
+    use objc2_app_kit::{NSColor, NSColorSpace};
+    let c = NSColor::controlAccentColor();
+    let c = c.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
+    let ch = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some(Color32::from_rgb(ch(c.redComponent()), ch(c.greenComponent()), ch(c.blueComponent())))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn os_window_frame_color() -> Option<Color32> {
+    None
+}
+
+/// Цвет внешней рамки и полосы заголовка всплывающих окон: системный цвет рамки окна
+/// (на Windows берётся из DWM, на macOS — системный акцент). Кэшируется на сессию.
+pub fn dialog_frame_color() -> Color32 {
+    static CACHE: std::sync::OnceLock<Color32> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| os_window_frame_color().unwrap_or(Color32::from_rgb(48, 48, 48)))
+}
+
+/// Малая мягкая тень под всплывающим окном (размеры в физических пикселях).
+pub fn dialog_shadow(opacity: f32, ppp: f32) -> egui::epaint::Shadow {
+    let a = if is_dark() { 120.0 } else { 90.0 } * opacity;
+    let k = 1.0 / ppp.max(0.1);
+    egui::epaint::Shadow {
+        offset: Vec2::new(0.0, 2.0 * k),
+        blur: 6.0 * k,
+        spread: 0.0,
+        color: Color32::from_black_alpha(a.round() as u8),
+    }
+}
+
+/// Полужирный текст без отдельного жирного начертания: галерея рисуется дважды со
+/// сдвигом в полпикселя — штрихи плотнее, как у заголовков и крупных кнопок SAI 2.
+pub fn paint_bold(painter: &Painter, pos: Pos2, text: &str, size: f32, color: Color32) {
+    let font = egui::FontId::proportional(size);
+    let galley = painter.layout_no_wrap(text.to_string(), font, color);
+    let dx = 0.55 / painter.ctx().pixels_per_point().max(0.1);
+    painter.galley(pos, galley.clone(), color);
+    painter.galley(pos + Vec2::new(dx, 0.0), galley, color);
+}
+
+/// Всплывающее окно в оформлении окна SAI 2. Заменяет `egui::Window::new`:
+/// те же методы-построители, но своя тёмная рамка, полоса заголовка, цветной
+/// заголовок, крестик закрытия и малая тень.
+pub struct Dialog<'open> {
+    window: egui::Window<'open>,
+    title: egui::WidgetText,
+    open: Option<&'open mut bool>,
+    pad: egui::Margin,
+    opacity: f32,
+    /// Единая форма фильтров/коррекции: поля тела 20×15 физ. px и постоянная ширина 419 px.
+    form: bool,
+    /// Убрать внешнюю рамку слева, справа и снизу (остаётся только тёмная полоса заголовка).
+    top_frame: bool,
+}
+
+/// Создать всплывающее окно с заголовком (замена `egui::Window::new`).
+pub fn dialog<'open>(title: impl Into<egui::WidgetText>) -> Dialog<'open> {
+    let title: egui::WidgetText = title.into();
+    Dialog {
+        window: egui::Window::new(title.clone()),
+        title,
+        open: None,
+        pad: egui::Margin::symmetric(12.0, 10.0),
+        opacity: 1.0,
+        form: false,
+        top_frame: false,
+    }
+}
+
+impl<'open> Dialog<'open> {
+    pub fn id(mut self, id: egui::Id) -> Self {
+        self.window = self.window.id(id);
+        self
+    }
+
+    pub fn open(mut self, open: &'open mut bool) -> Self {
+        self.open = Some(open);
+        self
+    }
+
+    pub fn movable(mut self, movable: bool) -> Self {
+        self.window = self.window.movable(movable);
+        self
+    }
+
+    pub fn order(mut self, order: egui::Order) -> Self {
+        self.window = self.window.order(order);
+        self
+    }
+
+    pub fn min_width(mut self, w: f32) -> Self {
+        self.window = self.window.min_width(w);
+        self
+    }
+
+    pub fn min_height(mut self, h: f32) -> Self {
+        self.window = self.window.min_height(h);
+        self
+    }
+
+    pub fn max_width(mut self, w: f32) -> Self {
+        self.window = self.window.max_width(w);
+        self
+    }
+
+    pub fn max_height(mut self, h: f32) -> Self {
+        self.window = self.window.max_height(h);
+        self
+    }
+
+    pub fn current_pos(mut self, pos: impl Into<Pos2>) -> Self {
+        self.window = self.window.current_pos(pos);
+        self
+    }
+
+    pub fn default_pos(mut self, pos: impl Into<Pos2>) -> Self {
+        self.window = self.window.default_pos(pos);
+        self
+    }
+
+    pub fn fixed_pos(mut self, pos: impl Into<Pos2>) -> Self {
+        self.window = self.window.fixed_pos(pos);
+        self
+    }
+
+    pub fn anchor(mut self, align: Align2, offset: impl Into<Vec2>) -> Self {
+        self.window = self.window.anchor(align, offset);
+        self
+    }
+
+    pub fn default_size(mut self, size: impl Into<Vec2>) -> Self {
+        self.window = self.window.default_size(size);
+        self
+    }
+
+    pub fn default_width(mut self, w: f32) -> Self {
+        self.window = self.window.default_width(w);
+        self
+    }
+
+    pub fn default_height(mut self, h: f32) -> Self {
+        self.window = self.window.default_height(h);
+        self
+    }
+
+    pub fn fixed_size(mut self, size: impl Into<Vec2>) -> Self {
+        self.window = self.window.fixed_size(size);
+        self
+    }
+
+    pub fn resizable(mut self, resizable: impl Into<egui::Vec2b>) -> Self {
+        self.window = self.window.resizable(resizable);
+        self
+    }
+
+    /// Свёртывание убрано у всех окон приложения — метод оставлен для совместимости.
+    pub fn collapsible(self, _collapsible: bool) -> Self {
+        self
+    }
+
+    /// Отступы светлого тела окна (по умолчанию 12×10).
+    pub fn padding(mut self, pad: egui::Margin) -> Self {
+        self.pad = pad;
+        self
+    }
+
+    /// Прозрачность всего окна (для подложек вроде окон опорных картинок).
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Тело под единую форму (фильтры, слои коррекции): поля 20×15 и внутренняя ширина 419 px.
+    pub fn form(mut self) -> Self {
+        self.form = true;
+        self
+    }
+
+    /// Без внешней рамки слева, справа и снизу: тело окна доходит до краёв, сверху — полоса заголовка.
+    pub fn top_frame(mut self) -> Self {
+        self.top_frame = true;
+        self
+    }
+
+    pub fn show<R>(self, ctx: &egui::Context, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> Option<egui::InnerResponse<Option<R>>> {
+        if let Some(open) = self.open.as_deref() {
+            if !*open {
+                return None;
+            }
+        }
+        let Dialog { window, title, mut open, pad, opacity, form, top_frame } = self;
+        let has_open = open.is_some();
+        let title_text = title.text().to_string();
+        let ppp = ctx.pixels_per_point().max(0.1);
+        let (pad, window) = if form {
+            use crate::dialog_form::{CONTENT_W, PAD_X, PAD_Y};
+            let pad = egui::Margin { left: PAD_X / ppp, right: PAD_X / ppp, top: PAD_Y / ppp, bottom: PAD_Y / ppp };
+            let w = CONTENT_W / ppp + 2.0 * PAD_X / ppp;
+            (pad, window.min_width(w).max_width(w))
+        } else {
+            (pad, window)
+        };
+        let frame_w = dialog_frame(ppp);
+        let title_h = dialog_title_h(ppp);
+        let body_fill = panel().gamma_multiply(opacity);
+        let frame_fill = dialog_frame_color().gamma_multiply(opacity);
+        let shadow = dialog_shadow(opacity, ppp);
+        let title_color = Color32::WHITE.gamma_multiply(opacity);
+        let mut close_clicked = false;
+        let inner = window
+            .title_bar(false)
+            .collapsible(false)
+            .frame(
+                egui::Frame::none()
+                    .fill(frame_fill)
+                    .inner_margin(if top_frame {
+                        egui::Margin { left: 0.0, right: 0.0, top: frame_w, bottom: 0.0 }
+                    } else {
+                        egui::Margin::same(frame_w)
+                    })
+                    .rounding(egui::Rounding::ZERO)
+                    .shadow(shadow),
+            )
+            .show(ctx, |ui| {
+                let origin = ui.cursor().min;
+                // Полоса заголовка — это просто тёмный фон рамки; тело начинается ниже.
+                ui.add_space(title_h);
+                let body = egui::Frame::none()
+                    .fill(body_fill)
+                    .inner_margin(pad)
+                    .show(ui, |ui| add_contents(ui));
+                let content = ui.min_rect();
+                // Заголовок и крестик рисуем после тела: ширина окна уже известна.
+                let strip = Rect::from_min_size(origin, Vec2::new(content.width(), title_h));
+                let painter = ui.painter().clone();
+                let title_size = DIALOG_TITLE_FONT_PX / ppp;
+                let galley = painter.layout_no_wrap(title_text, egui::FontId::proportional(title_size), title_color);
+                // Левый отступ: 4 px и полужирный сдвиг 0.55 px — как в SAI 2; у окна без боковой рамки —
+                // пол-символа заголовка, чтобы надпись не липла к краю.
+                let title_inset = if top_frame { title_size * 0.5 } else { 4.0 / ppp };
+                let pos = Pos2::new(strip.left() + title_inset, strip.center().y - galley.size().y * 0.5);
+                painter.galley(pos, galley.clone(), title_color);
+                painter.galley(pos + Vec2::new(0.55 / ppp, 0.0), galley, title_color);
+                if has_open {
+                    let rect = Rect::from_center_size(Pos2::new(strip.right() - 20.0 / ppp, strip.center().y), Vec2::splat(28.0 / ppp));
+                    let resp = ui.interact(rect, ui.id().with("dialog_close"), Sense::click());
+                    if resp.hovered() {
+                        painter.rect_filled(rect, 2.0 / ppp, Color32::from_white_alpha(30));
+                    }
+                    let cross = if resp.hovered() { title_color } else { Color32::from_rgb(226, 226, 226).gamma_multiply(opacity) };
+                    let stroke = Stroke::new(1.5_f32 / ppp, cross);
+                    let q = rect.shrink(9.0 / ppp);
+                    painter.line_segment([q.left_top(), q.right_bottom()], stroke);
+                    painter.line_segment([q.right_top(), q.left_bottom()], stroke);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Закрыть")).clicked() {
+                        close_clicked = true;
+                    }
+                }
+                body.inner
+            });
+        if close_clicked {
+            if let Some(o) = open.as_deref_mut() {
+                *o = false;
+            }
+        }
+        inner
+    }
+}
+
 #[cfg(test)]
 mod slider_tests {
     use super::*;
