@@ -12118,39 +12118,47 @@ app.open_canvas_dialog(d == "resolution")
                     ui.close_menu();
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                use egui_phosphor::regular as ph;
-                let icon_font = egui::FontId::proportional(16.0);
-                // зеркало вида — самая правая кнопка, как просили
-                let flip_on = self.view_flip;
-                let mut flip = egui::Button::new(egui::RichText::new(ph::FLIP_HORIZONTAL).font(icon_font.clone()))
-                    .min_size(egui::vec2(24.0, 20.0))
-                    .frame(flip_on);
-                if flip_on {
-                    flip = flip.fill(ui.visuals().selection.bg_fill);
+            self.top_right_tools(ui);
+        });
+    }
+
+    /// Правая часть верхней полосы: зеркало вида, показ масштаба и уведомление об обновлении.
+    /// На Windows она рисуется в конце egui-меню (`menu_bar`), на macOS — в отдельной
+    /// верхней панели: само меню там системное (NSMenu), а зеркало и масштаб должны
+    /// оставаться в правом верхнем углу окна, как на Windows.
+    fn top_right_tools(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            use egui_phosphor::regular as ph;
+            let icon_font = egui::FontId::proportional(16.0);
+            // зеркало вида — самая правая кнопка, как просили
+            let flip_on = self.view_flip;
+            let mut flip = egui::Button::new(egui::RichText::new(ph::FLIP_HORIZONTAL).font(icon_font.clone()))
+                .min_size(egui::vec2(24.0, 20.0))
+                .frame(flip_on);
+            if flip_on {
+                flip = flip.fill(ui.visuals().selection.bg_fill);
+            }
+            if ui.add(flip).on_hover_text(tr("Зеркало вида (H)")).clicked() {
+                self.view_flip = !self.view_flip;
+            }
+            // Всё, что было левее зеркала (GitHub, фильтры, плагины), убрано;
+            // показ масштаба перенесён сюда из нижней строки — сразу слева от зеркала.
+            self.zoom_widgets_rtl(ui);
+            // ненавязчиво: одна строка справа в меню, по щелчку — окно обновления
+            let state = self.update.lock().unwrap().clone();
+            let notice = match &state {
+                update::State::Available(r) => Some(trf("Вышла версия {0}", &[&r.version])),
+                update::State::Downloading(_) => Some(tr("Загрузка обновления…").to_string()),
+                update::State::Installed(r) => Some(trf("Версия {0} готова — перезапустите", &[&r.version])),
+                _ => None,
+            };
+            if let Some(text) = notice {
+                ui.separator();
+                let text = egui::RichText::new(format!("⬆ {text}")).color(sai_ui::header());
+                if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                    self.show_update = true;
                 }
-                if ui.add(flip).on_hover_text(tr("Зеркало вида (H)")).clicked() {
-                    self.view_flip = !self.view_flip;
-                }
-                // Всё, что было левее зеркала (GitHub, фильтры, плагины), убрано;
-                // показ масштаба перенесён сюда из нижней строки — сразу слева от зеркала.
-                self.zoom_widgets_rtl(ui);
-                // ненавязчиво: одна строка справа в меню, по щелчку — окно обновления
-                let state = self.update.lock().unwrap().clone();
-                let notice = match &state {
-                    update::State::Available(r) => Some(trf("Вышла версия {0}", &[&r.version])),
-                    update::State::Downloading(_) => Some(tr("Загрузка обновления…").to_string()),
-                    update::State::Installed(r) => Some(trf("Версия {0} готова — перезапустите", &[&r.version])),
-                    _ => None,
-                };
-                if let Some(text) = notice {
-                    ui.separator();
-                    let text = egui::RichText::new(format!("⬆ {text}")).color(sai_ui::header());
-                    if ui.add(egui::Button::new(text).frame(false)).clicked() {
-                        self.show_update = true;
-                    }
-                }
-            });
+            }
         });
     }
 
@@ -18293,7 +18301,6 @@ impl eframe::App for PaintApp {
                 mac_menu::install(ctx);
                 mac_gesture::install();
             }
-            mac_menu::ensure_titlebar();
             if let Some(cmd) = mac_menu::take() {
                 self.run_mac_menu(ctx, cmd);
             }
@@ -18859,9 +18866,15 @@ impl eframe::App for PaintApp {
             self.last_title = title;
         }
         // На странице-календаре меню скрыто: оно появляется только после старта холста.
-        #[cfg(not(target_os = "macos"))]
         if !self.startup_new {
+            #[cfg(not(target_os = "macos"))]
             egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui));
+            // macOS: меню системное (NSMenu), но правая часть верхней полосы — зеркало вида
+            // и показ масштаба — рисуется в окне так же, как на Windows.
+            #[cfg(target_os = "macos")]
+            egui::TopBottomPanel::top("menu").show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| self.top_right_tools(ui));
+            });
         }
         // Пока холст не создан, показывается домашняя страница с календарём работ.
         if self.startup_new {

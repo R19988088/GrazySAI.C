@@ -16,10 +16,9 @@ use std::sync::{Mutex, OnceLock};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSAutoresizingMaskOptions, NSButton, NSButtonType, NSControlStateValueOff,
-    NSControlStateValueOn, NSMenu, NSMenuItem, NSView, NSWindow, NSWindowButton,
+    NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSMenu, NSMenuItem,
 };
-use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{MainThreadMarker, NSObject, NSString};
 
 use crate::i18n::tr;
 use crate::keys::{self, Action};
@@ -121,7 +120,6 @@ static SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
 static LAST_SIG: Mutex<Option<String>> = Mutex::new(None);
 static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-static TITLEBAR: AtomicBool = AtomicBool::new(false);
 static TARGET_PTR: std::sync::atomic::AtomicPtr<MenuTarget> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 thread_local! {
@@ -167,38 +165,6 @@ define_class!(
             let cmd = ITEMS.lock().ok().and_then(|v| v.get(idx as usize).cloned());
             if let Some(cmd) = cmd {
                 push(cmd);
-            }
-        }
-
-        // SAFETY: сигнатуры совпадают с target/action AppKit.
-        #[unsafe(method(flipAction:))]
-        fn flip_action(&self, _sender: &NSButton) {
-            push(Cmd::FlipView);
-        }
-
-        // SAFETY: сигнатуры совпадают с target/action AppKit.
-        #[unsafe(method(pluginsAction:))]
-        fn plugins_action(&self, _sender: &NSButton) {
-            push(Cmd::Plugins);
-        }
-
-        // SAFETY: сигнатуры совпадают с target/action AppKit.
-        #[unsafe(method(filtersAction:))]
-        fn filters_action(&self, sender: &NSButton) {
-            if MainThreadMarker::new().is_none() {
-                return;
-            }
-            let Some(mtm) = MainThreadMarker::new() else { return };
-            let snap = current_snapshot();
-            // SAFETY: главный поток, AppKit.
-            unsafe {
-                let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
-                build_entries(mtm, self, &menu, filters_entries(), &snap, false);
-                let _ = menu.popUpMenuPositioningItem_atLocation_inView(
-                    None,
-                    NSPoint::new(0.0, 0.0),
-                    Some(sender),
-                );
             }
         }
     }
@@ -1226,65 +1192,4 @@ pub fn install(ctx: &eframe::egui::Context) {
     }
     // SAFETY: target живёт до конца процесса (forget выше), главный поток.
     unsafe { install_main(&*ptr, &snap) };
-}
-
-/// Кнопки в заголовке окна: окно появляется позже первого кадра, поэтому пробуем каждый кадр.
-pub fn ensure_titlebar() {
-    if TITLEBAR.load(Ordering::SeqCst) {
-        return;
-    }
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let ptr = TARGET_PTR.load(Ordering::SeqCst);
-    if ptr.is_null() {
-        return;
-    }
-    let app = NSApplication::sharedApplication(mtm);
-    let ws = app.windows();
-    let mut picked: Option<Retained<NSWindow>> = None;
-    for i in 0..ws.count() {
-        let w = ws.objectAtIndex(i);
-        let t = w.title().to_string();
-        if t.contains("GrazySAI 1.") || t.contains("—") {
-            picked = Some(w);
-            break;
-        }
-    }
-    let Some(window) = picked.or_else(|| app.mainWindow()).or_else(|| app.keyWindow()) else { return };
-    TITLEBAR.store(true, Ordering::SeqCst);
-    // SAFETY: target живёт до конца процесса (forget выше), главный поток.
-    unsafe { install_titlebar(mtm, &*ptr, &window) }
-}
-
-unsafe fn install_titlebar(mtm: MainThreadMarker, target: &MenuTarget, window: &NSWindow) {
-    let width = 96.0;
-    let height = 22.0;
-    let container = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 28.0)));
-    let mk = |symbol: &str, sel: objc2::runtime::Sel, x: f64| -> Retained<NSButton> {
-        let button = NSButton::buttonWithTitle_target_action(
-            &NSString::from_str(""),
-            Some(target.as_ref()),
-            Some(sel),
-            mtm,
-        );
-        button.setBordered(false);
-        button.setButtonType(NSButtonType::MomentaryPushIn);
-        button.setTitle(&NSString::from_str(symbol));
-        button.setFrame(NSRect::new(NSPoint::new(x, 0.0), NSSize::new(28.0, height)));
-        button
-    };
-    let filter = mk("☰", sel!(filtersAction:), 2.0);
-    let plugins = mk("🧩", sel!(pluginsAction:), 32.0);
-    let flip = mk("⇄", sel!(flipAction:), 62.0);
-    container.addSubview(&filter);
-    container.addSubview(&plugins);
-    container.addSubview(&flip);
-    if let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton) {
-        if let Some(bar) = close.superview() {
-            let bw = bar.frame().size.width;
-            let x = (bw - width - 6.0).max(70.0);
-            container.setFrame(NSRect::new(NSPoint::new(x, 2.0), NSSize::new(width, height)));
-            container.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMinYMargin);
-            bar.addSubview(&container);
-        }
-    }
 }
