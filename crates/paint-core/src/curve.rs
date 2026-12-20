@@ -42,7 +42,7 @@ impl PressureCurve {
         let k = self.knots();
         let x = p.clamp(0.0, 1.0);
         // наклоны отрезков и касательные по Фритчу — Карлсону
-        let d: Vec<f32> = (0..3).map(|i| (k[i + 1][1] - k[i][1]) / (k[i + 1][0] - k[i][0])).collect();
+        let d: [f32; 3] = std::array::from_fn(|i| (k[i + 1][1] - k[i][1]) / (k[i + 1][0] - k[i][0]));
         let mut m = [d[0], 0.0, 0.0, d[2]];
         for i in 1..3 {
             m[i] = if d[i - 1] * d[i] <= 0.0 { 0.0 } else { (d[i - 1] + d[i]) / 2.0 };

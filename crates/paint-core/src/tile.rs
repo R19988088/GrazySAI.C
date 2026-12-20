@@ -25,9 +25,39 @@ impl<T: Copy> Tile<T> {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Debug)]
+#[derive(Default, PartialEq, Debug)]
 pub struct TileMap<T: Copy + Default> {
     pub tiles: HashMap<Key, Tile<T>>,
+}
+
+// Копирование холста — постоянная статья расходов почти каждого фильтра: 135 отдельных
+// аллокаций по 64×64 пикселя. Делаем их параллельно (по потоку на диапазон плиток),
+// иначе на Windows последовательные аллокации + page fault дают 2–3 мс на пустом месте.
+impl<T: Copy + Default + Send + Sync> Clone for TileMap<T> {
+    fn clone(&self) -> Self {
+        let n = self.tiles.len();
+        if n < 8 {
+            return Self { tiles: self.tiles.clone() };
+        }
+        let src: Vec<(Key, &Tile<T>)> = self.tiles.iter().map(|(&k, t)| (k, t)).collect();
+        let threads = crate::threads().min(n).max(1);
+        let mut out: Vec<(Key, Tile<T>)> = Vec::with_capacity(n);
+        std::thread::scope(|scope| {
+            let chunk = n.div_ceil(threads);
+            let mut parts = Vec::new();
+            for part in src.chunks(chunk) {
+                parts.push(scope.spawn(move || {
+                    part.iter().map(|&(k, t)| (k, Tile(t.0.clone()))).collect::<Vec<_>>()
+                }));
+            }
+            for p in parts {
+                out.extend(p.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            }
+        });
+        let mut tiles = HashMap::with_capacity(n);
+        tiles.extend(out);
+        Self { tiles }
+    }
 }
 
 impl<T: Copy + Default> TileMap<T> {

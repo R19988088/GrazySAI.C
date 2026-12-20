@@ -708,19 +708,10 @@ fn filter_result(f: &FilterDialog, w: u32, h: u32, color: Color32) -> paint_core
             let hs = f.hs;
             map_pixels(&f.original, &amount, &|p| hs.apply(p))
         }
-        FilterKind::BrightnessContrast => {
-            let bc = f.bc;
-            map_pixels(&f.original, &amount, &|p| bc.apply(p))
-        }
+        FilterKind::BrightnessContrast => paint_core::filters::brightness_contrast_map(&f.original, &amount, &f.bc),
         FilterKind::GaussianBlur => gaussian_blur(&f.original, w, h, f.radius, &amount),
-        FilterKind::Levels => {
-            let l = f.levels;
-            map_pixels(&f.original, &amount, &|p| l.apply(p))
-        }
-        FilterKind::Curves => {
-            let c = f.curve;
-            map_pixels(&f.original, &amount, &|p| paint_core::filters::curves(&c, p))
-        }
+        FilterKind::Levels => paint_core::filters::levels_map(&f.original, &amount, &f.levels),
+        FilterKind::Curves => paint_core::filters::curves_map(&f.original, &amount, &f.curve),
         FilterKind::ReplaceColor => paint_core::filters::replace_color(&f.original, &amount, &f.replace),
         FilterKind::Median => paint_core::filters::median(&f.original, w, h, f.median_r, &amount),
         FilterKind::Sharpen | FilterKind::SharpenMore => {
@@ -870,6 +861,47 @@ struct FilterDialog {
     sel: Arc<paint_core::selection::Selection>,
     /// Настройки изменились — пересчитать предпросмотр.
     dirty: bool,
+}
+
+/// Изменились ли настройки фильтра, влияющие на предпросмотр (всё, кроме служебных полей
+/// открытого окна: пути слоя, исходных пикселей, выделения и флагов интерфейса).
+fn filter_changed(a: &FilterDialog, b: &FilterDialog) -> bool {
+    a.kind != b.kind
+        || a.hs != b.hs
+        || a.bc != b.bc
+        || a.levels != b.levels
+        || a.curve != b.curve
+        || a.replace != b.replace
+        || a.median_r != b.median_r
+        || a.radius != b.radius
+        || a.amount != b.amount
+        || a.threshold != b.threshold
+        || a.width_px != b.width_px
+        || a.thicken != b.thicken
+        || a.dust_size != b.dust_size
+        || a.dust_mode != b.dust_mode
+        || a.ca_radial != b.ca_radial
+        || a.ca_px != b.ca_px
+        || a.ca_angle != b.ca_angle
+        || a.noise_color != b.noise_color
+        || a.noise_amount != b.noise_amount
+        || a.tile != b.tile
+        || a.cell != b.cell
+        || a.randomness != b.randomness
+        || a.tiling != b.tiling
+        || a.retro != b.retro
+        || a.perlin != b.perlin
+        || a.motion != b.motion
+        || a.radial != b.radial
+        || a.spin_angle != b.spin_angle
+        || a.spin_dir != b.spin_dir
+        || a.lens_radius != b.lens_radius
+        || a.lens_sides != b.lens_sides
+        || a.lens_highlight != b.lens_highlight
+        || a.distort != b.distort
+        || a.pencil != b.pencil
+        || a.artistic != b.artistic
+        || a.preview != b.preview
 }
 
 /// Строка панели C3: подпись слева, `−`, полоса со значением, `+`.
@@ -10818,14 +10850,16 @@ app.open_canvas_dialog(d == "resolution")
         let gen = job.gen;
         self.filter_job = None;
         let Some(f) = self.filter.as_ref() else { return };
-        if f.preview {
-            let f_dirty = f.dirty;
+        // Настройки уже изменились, пока считался этот кадр: не показываем устаревший
+        // предпросмотр (иначе при перетаскивании ползунков видны рывки старыми значениями) —
+        // актуальные настройки сразу уйдут в новый расчёт ниже.
+        if f.preview && !f.dirty {
             let path = f.path.clone();
             let keys = self.doc.set_layer_pixels(&path, pixels);
             self.invalidate(keys);
             // показанное с видеокарты «OK» не примет: точный расчёт — следом, в фоне
             self.filter_shown = exact.then_some(gen);
-            if !exact && !f_dirty {
+            if !exact {
                 let (job, w, h, color, ctx) = (self.filter.clone(), self.doc.width, self.doc.height, self.color(), ctx.clone());
                 let Some(job) = job else { return };
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -16276,7 +16310,7 @@ impl PaintApp {
             let title = filter_title(f.kind);
             let mut open = true;
             egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-                let before = (f.hs, f.bc, f.radius, f.preview, f.amount, f.threshold, (f.width_px, f.thicken, f.dust_size, f.dust_mode));
+                let before = f.clone();
                 let mut ch = false;
                 if f.kind == FilterKind::ReplaceColor {
                     replace_color_filter_ui(ui, f, &mut ch);
@@ -16663,7 +16697,7 @@ impl PaintApp {
                         ui.spinner().on_hover_text(tr("Считается предпросмотр…"));
                     }
                 });
-                if ch || before != (f.hs, f.bc, f.radius, f.preview, f.amount, f.threshold, (f.width_px, f.thicken, f.dust_size, f.dust_mode)) {
+                if ch || filter_changed(&before, f) {
                     f.dirty = true;
                 }
             });
