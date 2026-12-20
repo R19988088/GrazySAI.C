@@ -1226,7 +1226,7 @@ Zip с паролем = Zip mit Passwort
 Диск, куда уходит история отмены = Laufwerk für den Rückgängig-Verlauf
 Диск занят = Laufwerk belegt
 
-Список размеров — над настройками кисти = Größenliste oberhalb der Pinseleinstellungen
+Список размеров — под настройками кисти = Größenliste unterhalb der Pinseleinstellungen
 Список размеров — только числа = Größenliste nur als Zahlen
 
 Библиотека = Bibliothek

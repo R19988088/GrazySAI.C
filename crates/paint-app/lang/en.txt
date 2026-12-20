@@ -1231,7 +1231,7 @@ Zip с паролем = Password-protected zip
 Диск, куда уходит история отмены = The drive that holds the undo history
 Диск занят = Drive Usage
 
-Список размеров — над настройками кисти = Show Brush Size List on Upper Side
+Список размеров — под настройками кисти = Show Brush Size List on Lower Side
 Список размеров — только числа = Show Brush Size List Items in Numerals Only
 
 Библиотека = Library

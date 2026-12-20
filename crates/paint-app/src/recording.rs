@@ -158,7 +158,7 @@ impl PaintApp {
     }
 
     /// Файл записи текущего рисунка (идущей или лежащей рядом).
-    fn record_file(&self) -> Option<PathBuf> {
+    pub(crate) fn record_file(&self) -> Option<PathBuf> {
         self.rec.as_ref().map(|r| r.path.clone()).or_else(|| self.file.as_deref().map(sidecar).filter(|p| p.exists()))
     }
 
@@ -184,7 +184,7 @@ impl PaintApp {
         });
     }
 
-    fn open_record_export(&mut self, rec: PathBuf) {
+    pub(crate) fn open_record_export(&mut self, rec: PathBuf) {
         if let Some(r) = self.rec.as_mut() {
             r.capture(&mut self.doc);
         }

@@ -1,17 +1,23 @@
 //! Системная строка меню macOS (NSMenu) и кнопки в заголовке окна.
 //! Пункты складываются в очередь, `PaintApp` забирает их в начале кадра и выполняет
 //! теми же путями, что и клавиши/меню в окне.
+//!
+//! Состав меню повторяет меню окна (включая все флажки и переключатели). Перед каждым
+//! кадром `sync` обновляет галочки и доступность пунктов, а при смене состава (язык,
+//! недавние файлы, рабочие пространства, плагины, открытые холсты, запись) меню
+//! пересобирается заново — поэтому в нём всегда актуальные подписи и подменю.
 
 #![allow(unsafe_code)]
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSAutoresizingMaskOptions, NSButton, NSButtonType, NSMenu, NSMenuItem,
-    NSView, NSWindow, NSWindowButton,
+    NSApplication, NSAutoresizingMaskOptions, NSButton, NSButtonType, NSControlStateValueOff,
+    NSControlStateValueOn, NSMenu, NSMenuItem, NSView, NSWindow, NSWindowButton,
 };
 use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSRect, NSSize, NSString};
 
@@ -19,20 +25,51 @@ use crate::i18n::tr;
 use crate::keys::{self, Action};
 use crate::FilterKind;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, PartialEq)]
 pub enum Cmd {
     Action(Action),
     Filter(FilterKind),
     About,
     Settings,
     Keys,
+    /// «Быстрые клавиши…» — то же окно, что `Keys`, но с подписью из меню «Окно».
+    Hotkeys,
     Github,
     Update,
     Quit,
     Plugins,
     PluginsFolder,
+    PluginCommand(usize, usize),
     FlipView,
     Fit,
+    NewCanvas,
+    Recent(String),
+    ClearRecent,
+    RecStart,
+    RecStop,
+    RecExport,
+    Actions,
+    Assets,
+    QuickAccess,
+    WorkspaceApply(usize),
+    WorkspaceSave,
+    WorkspaceDelete(usize),
+    RefImage,
+    PixelGrid,
+    WrapAround,
+    FloatView,
+    SwitchTab(usize),
+    HsvMode(u8),
+    SwatchSize(u8),
+    ToolsRight,
+    LayersRight,
+    Dock,
+    ResetDock,
+    DotCursor,
+    BrushCircle,
+    SizeNumbers,
+    SizeListBottom,
+    CheckUpdates,
     CanvasResize(bool),
     CanvasGray,
     CanvasFlip(u8),
@@ -78,12 +115,19 @@ pub enum Cmd {
 }
 
 static PENDING: Mutex<Option<Cmd>> = Mutex::new(None);
-/// Пункты в порядке добавления: тег пункта — индекс сюда.
-static ITEMS: Mutex<Vec<Option<Cmd>>> = Mutex::new(Vec::new());
+/// Все встреченные команды: тег пункта — индекс сюда (одинаковые команды — один тег).
+static ITEMS: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
+static SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
+static LAST_SIG: Mutex<Option<String>> = Mutex::new(None);
 static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static TITLEBAR: AtomicBool = AtomicBool::new(false);
 static TARGET_PTR: std::sync::atomic::AtomicPtr<MenuTarget> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+thread_local! {
+    /// Пункты главного меню, у которых есть состояние (галочка/доступность).
+    static MENU_ITEMS: RefCell<Vec<(Retained<NSMenuItem>, Cmd)>> = const { RefCell::new(Vec::new()) };
+}
 
 pub fn take() -> Option<Cmd> {
     PENDING.lock().ok().and_then(|mut p| p.take())
@@ -96,6 +140,14 @@ fn push(cmd: Cmd) {
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
     }
+}
+
+fn tag_for(items: &mut Vec<Cmd>, cmd: &Cmd) -> isize {
+    if let Some(i) = items.iter().position(|c| c == cmd) {
+        return i as isize;
+    }
+    items.push(cmd.clone());
+    (items.len() - 1) as isize
 }
 
 define_class!(
@@ -112,7 +164,7 @@ define_class!(
             if idx < 0 {
                 return;
             }
-            let cmd = ITEMS.lock().ok().and_then(|v| v.get(idx as usize).copied().flatten());
+            let cmd = ITEMS.lock().ok().and_then(|v| v.get(idx as usize).cloned());
             if let Some(cmd) = cmd {
                 push(cmd);
             }
@@ -137,14 +189,11 @@ define_class!(
                 return;
             }
             let Some(mtm) = MainThreadMarker::new() else { return };
+            let snap = current_snapshot();
             // SAFETY: главный поток, AppKit.
             unsafe {
                 let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
-                {
-                    if let Ok(mut items) = ITEMS.lock() {
-                        build_entries(mtm, self, &menu, filters_entries(), &mut items);
-                    }
-                }
+                build_entries(mtm, self, &menu, filters_entries(), &snap, false);
                 let _ = menu.popUpMenuPositioningItem_atLocation_inView(
                     None,
                     NSPoint::new(0.0, 0.0),
@@ -176,14 +225,276 @@ fn bare(key: &'static str) -> String {
     }
 }
 
+const BG_CODES: [u8; 8] = [0x40, 0x30, 0x20, 0x10, 0x00, 0x21, 0x11, 0x01];
+const FX_CODES: [u8; 5] = [4, 3, 2, 1, 0];
+const SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
+
+/// Команда плагина в системном меню (номер плагина и номер команды).
+#[derive(Clone)]
+struct PluginItem {
+    group: String,
+    label: String,
+    pi: usize,
+    ci: usize,
+}
+
+/// Снимок состояния приложения для меню: галочки, доступность и динамические списки.
+#[derive(Clone, Default)]
+struct Snapshot {
+    checked: Vec<(Cmd, bool)>,
+    disabled: Vec<Cmd>,
+    recents: Vec<(String, String)>,
+    workspaces: Vec<String>,
+    plugins: Vec<PluginItem>,
+    tabs: Vec<(String, bool)>,
+    recording: bool,
+    dock: bool,
+}
+
+impl Snapshot {
+    fn checked(&self, cmd: &Cmd) -> Option<bool> {
+        self.checked.iter().find(|(c, _)| c == cmd).map(|(_, on)| *on)
+    }
+
+    fn is_checked(&self, cmd: &Cmd) -> Option<bool> {
+        self.checked(cmd)
+    }
+
+    fn is_disabled(&self, cmd: &Cmd) -> bool {
+        self.disabled.iter().any(|c| c == cmd)
+    }
+
+    /// Отпечаток состава меню: при изменении меню пересобирается целиком.
+    fn signature(&self) -> String {
+        let mut s = String::new();
+        s.push_str(crate::i18n::code());
+        s.push('|');
+        for (n, p) in &self.recents {
+            s.push_str(n);
+            s.push('\u{1f}');
+            s.push_str(p);
+            s.push('\u{1e}');
+        }
+        s.push('|');
+        for w in &self.workspaces {
+            s.push_str(w);
+            s.push('\u{1f}');
+        }
+        s.push('|');
+        for p in &self.plugins {
+            s.push_str(&p.group);
+            s.push('\u{1f}');
+            s.push_str(&p.label);
+            s.push('\u{1f}');
+            s.push_str(&format!("{}:{}", p.pi, p.ci));
+            s.push('\u{1e}');
+        }
+        s.push('|');
+        for (l, on) in &self.tabs {
+            s.push_str(l);
+            s.push(if *on { '+' } else { '-' });
+            s.push('\u{1e}');
+        }
+        s.push('|');
+        s.push(if self.recording { 'r' } else { '-' });
+        s.push(if self.dock { 'd' } else { '-' });
+        s
+    }
+
+    fn of(app: &crate::PaintApp) -> Self {
+        use crate::keys::Action as A;
+        let mut s = Snapshot::default();
+        {
+            let mut mark = |c: Cmd, on: bool| s.checked.push((c, on));
+            for i in 0..crate::SHOW_NAMES.len() {
+                mark(Cmd::TogglePanel(i), app.win.show.get(i).copied().unwrap_or(false));
+            }
+            for i in 0..4 {
+                mark(Cmd::SeparatePanel(i), app.win.separate.get(i).copied().unwrap_or(false));
+            }
+            for (code, _, _) in crate::i18n::LANGS {
+                mark(Cmd::Lang(code), crate::i18n::code() == code);
+            }
+            for (i, z) in SCALES.into_iter().enumerate() {
+                mark(Cmd::Scale(i as u8), (app.win.ui_scale - z).abs() < 0.01);
+            }
+            for m in [2u8, 1, 0] {
+                mark(Cmd::HsvMode(m), app.win.hsv_mode == m);
+            }
+            for m in 0..3u8 {
+                mark(Cmd::SwatchSize(m), app.win.swatch_size == m);
+            }
+            for i in 0..8u8 {
+                mark(Cmd::CanvasBgMode(i), app.doc.bg_code == BG_CODES[i as usize]);
+            }
+            let fx = app.doc.fx();
+            for i in 0..5u8 {
+                mark(Cmd::CanvasFxColor(i), fx == FX_CODES[i as usize]);
+            }
+            mark(Cmd::FlipView, app.view_flip);
+            mark(Cmd::ToggleViewer, app.always_viewer);
+            mark(Cmd::History, app.show_history);
+            mark(Cmd::Presets, app.presets_ui.open);
+            mark(Cmd::Hints, keys::hints());
+            mark(Cmd::Dark, app.dark_theme);
+            mark(Cmd::AnimTimeline, app.doc.timeline.enabled);
+            mark(Cmd::AnimWindow, app.timeline.show);
+            mark(Cmd::AnimOnion, app.doc.timeline.onion_on);
+            mark(Cmd::QuickAccess, app.custom.show_quick);
+            mark(Cmd::ToolsRight, app.win.tools_right);
+            mark(Cmd::LayersRight, app.win.layers_right);
+            mark(Cmd::Dock, app.win.dock);
+            mark(Cmd::DotCursor, app.win.dot_cursor);
+            mark(Cmd::BrushCircle, app.win.brush_circle);
+            mark(Cmd::SizeNumbers, app.win.size_numbers);
+            mark(Cmd::SizeListBottom, app.win.size_list_bottom);
+            mark(Cmd::PixelGrid, app.pixel_grid);
+            mark(Cmd::WrapAround, app.wrap_around);
+            mark(Cmd::CheckUpdates, app.check_updates);
+            mark(Cmd::Action(A::FlipView), app.view_flip);
+            mark(Cmd::Action(A::Fullscreen), app.win.fullscreen);
+            mark(Cmd::Action(A::TogglePanels), !app.win.panels_hidden);
+            mark(Cmd::Action(A::ShowAlone), app.solo.is_some());
+            mark(Cmd::Action(A::Ruler), app.ruler.visible);
+            mark(Cmd::Action(A::IgnoreRuler), app.ruler.ignore);
+            mark(Cmd::Action(A::StraightLine), app.straight);
+        }
+        s.workspaces = app.custom.workspaces.iter().map(|(n, _)| n.clone()).collect();
+        s.recording = app.rec.is_some();
+        s.dock = app.win.dock;
+        for p in &app.recent {
+            let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+            s.recents.push((name, p.to_string_lossy().into_owned()));
+        }
+        for (pi, inst) in app.plugins.iter().enumerate() {
+            for (ci, c) in inst.plugin.commands.iter().enumerate() {
+                let parts: Vec<&str> = c.menu.split('/').map(str::trim).filter(|p| !p.is_empty()).collect();
+                let (group, label) = match parts.as_slice() {
+                    [] => (String::new(), c.menu.clone()),
+                    [one] => (String::new(), one.to_string()),
+                    [g, rest @ ..] => (g.to_string(), rest.join(" / ")),
+                };
+                let label = if inst.dev { format!("{label} ✱") } else { label };
+                s.plugins.push(PluginItem { group, label, pi, ci });
+            }
+        }
+        for i in 0..app.tabs.len() {
+            let label = match app.tabs.get(i) {
+                Some(Some(t)) => format!("{} {}", i + 1, t.title()),
+                _ => format!("{} {}", i + 1, app.file_name()),
+            };
+            let on = i == app.active_tab;
+            s.tabs.push((label, on));
+            s.checked.push((Cmd::SwitchTab(i), on));
+        }
+        // недоступные команды — как в меню окна
+        if !app.doc.can_undo() {
+            s.disabled.push(Cmd::Action(A::Undo));
+        }
+        if !app.doc.can_redo() {
+            s.disabled.push(Cmd::Action(A::Redo));
+        }
+        let sel_empty = app.doc.selection.is_empty();
+        if sel_empty {
+            s.disabled.push(Cmd::CopyBounds);
+            s.disabled.push(Cmd::CanvasTrim);
+        }
+        if !app.lib.as_ref().is_some_and(|l| !l.entries.is_empty()) {
+            s.disabled.push(Cmd::Library);
+        }
+        if app.s3d.is_none() {
+            s.disabled.push(Cmd::Layer3DWindow);
+        }
+        let masked = app.doc.layer(&app.selected).is_some_and(|l| l.mask.is_some());
+        let raster = app.doc.layer(&app.selected).is_some_and(|l| l.children.is_none());
+        let is_vec = app.doc.layer(&app.selected).is_some_and(|l| l.vector.is_some() || l.scene3d.is_some());
+        if masked {
+            s.disabled.push(Cmd::LayerMask(0));
+        }
+        if !(masked && raster) {
+            s.disabled.push(Cmd::LayerMask(1));
+        }
+        if !masked {
+            s.disabled.push(Cmd::LayerMask(2));
+        }
+        if !raster {
+            s.disabled.push(Cmd::LayerColorize);
+        }
+        if !is_vec {
+            s.disabled.push(Cmd::LayerRasterize);
+        }
+        if app.views.len() <= 1 {
+            s.disabled.push(Cmd::Action(A::PrevView));
+            s.disabled.push(Cmd::Action(A::NextView));
+            s.disabled.push(Cmd::Action(A::CloseAllViews));
+        }
+        if app.recent.is_empty() {
+            s.disabled.push(Cmd::ClearRecent);
+        }
+        s
+    }
+}
+
+fn current_snapshot() -> Snapshot {
+    SNAPSHOT.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
+}
+
+/// Обновить состояние меню из приложения. Вызывать каждый кадр на главном потоке.
+pub fn sync(app: &crate::PaintApp) {
+    let snap = Snapshot::of(app);
+    if let Ok(mut g) = SNAPSHOT.lock() {
+        *g = Some(snap.clone());
+    }
+    let sig = snap.signature();
+    let rebuild = LAST_SIG
+        .lock()
+        .map(|mut g| {
+            if g.as_deref() == Some(sig.as_str()) {
+                false
+            } else {
+                *g = Some(sig);
+                true
+            }
+        })
+        .unwrap_or(false);
+    if rebuild {
+        let ptr = TARGET_PTR.load(Ordering::SeqCst);
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: главный поток, target живёт до конца процесса.
+        unsafe { install_main(&*ptr, &snap) };
+        return;
+    }
+    MENU_ITEMS.with(|v| {
+        for (item, cmd) in v.borrow().iter() {
+            let want = if snap.checked(cmd).unwrap_or(false) { NSControlStateValueOn } else { NSControlStateValueOff };
+            if item.state() != want {
+                item.setState(want);
+            }
+            let on = !snap.is_disabled(cmd);
+            if item.isEnabled() != on {
+                item.setEnabled(on);
+            }
+        }
+    });
+}
+
 #[derive(Clone)]
 enum Entry {
     Sep,
     Cmd(Cmd),
-    Sub(&'static str, Vec<Entry>),
+    /// Пункт с готовой подписью (недавние файлы, рабочие пространства, команды плагинов, холсты).
+    Titled(Cmd, String),
+    /// Подменю с готовым заголовком.
+    Sub(String, Vec<Entry>),
 }
 
-fn entries(menu: Menu) -> Vec<Entry> {
+fn sub(name: &str, children: Vec<Entry>) -> Entry {
+    Entry::Sub(tr_sub(name), children)
+}
+
+fn entries(menu: Menu, snap: &Snapshot) -> Vec<Entry> {
     use Action as A;
     use Cmd::Action as C;
     match menu {
@@ -199,25 +510,25 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(Cmd::Quit),
         ],
         Menu::File => vec![
-            Entry::Cmd(C(A::New)),
+            Entry::Cmd(Cmd::NewCanvas),
             Entry::Cmd(C(A::Open)),
             Entry::Sep,
             Entry::Cmd(C(A::Save)),
             Entry::Cmd(C(A::SaveAs)),
+            Entry::Cmd(C(A::Close)),
             Entry::Cmd(Cmd::SaveNumbered),
             Entry::Cmd(Cmd::SaveBrushes),
-            Entry::Sep,
-            Entry::Sub("Экспорт", export_entries()),
-            Entry::Sep,
-            Entry::Cmd(Cmd::ViewerOpen),
-            Entry::Cmd(Cmd::ViewerSave),
-            Entry::Cmd(Cmd::ToggleViewer),
-            Entry::Sep,
+            sub("Запись процесса", recording_entries(snap)),
             Entry::Cmd(Cmd::Watermark),
             Entry::Sep,
-            Entry::Cmd(C(A::FromClipboard)),
+            Entry::Cmd(Cmd::ToggleViewer),
+            Entry::Cmd(Cmd::ViewerOpen),
+            Entry::Cmd(Cmd::ViewerSave),
             Entry::Sep,
-            Entry::Cmd(C(A::Close)),
+            sub("Экспорт", export_entries()),
+            sub("Недавние", recent_entries(snap)),
+            Entry::Sep,
+            Entry::Cmd(C(A::FromClipboard)),
             Entry::Sep,
             Entry::Cmd(Cmd::Quit),
         ],
@@ -244,8 +555,8 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(Cmd::CanvasTrim),
             Entry::Sep,
             Entry::Cmd(Cmd::CanvasBgColor),
-            Entry::Sub("Фон холста", bg_entries()),
-            Entry::Sub("Цвет эффектов слоя", fx_entries()),
+            sub("Фон холста", bg_entries()),
+            sub("Цвет эффектов слоя", fx_entries()),
         ],
         Menu::Layer => vec![
             Entry::Cmd(C(A::LayerAbove)),
@@ -257,7 +568,7 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(Cmd::LayerNew(3)),
             Entry::Cmd(Cmd::Layer3D),
             Entry::Cmd(Cmd::Layer3DWindow),
-            Entry::Sub("Новый слой коррекции", adjust_entries()),
+            sub("Новый слой коррекции", adjust_entries()),
             Entry::Cmd(Cmd::LayerPuppet),
             Entry::Cmd(Cmd::LayerStyle),
             Entry::Sep,
@@ -273,6 +584,7 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(C(A::LayerBack)),
             Entry::Cmd(C(A::ToggleFolder)),
             Entry::Cmd(C(A::ToggleVisible)),
+            Entry::Sep,
             Entry::Cmd(C(A::ShowAlone)),
             Entry::Sep,
             Entry::Cmd(Cmd::LayerTurn(0)),
@@ -289,7 +601,7 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(Cmd::LayerRasterize),
             Entry::Cmd(Cmd::LayerLuminance),
         ],
-        Menu::View => view_entries(),
+        Menu::View => view_entries(snap),
         Menu::Filter => filters_entries(),
         Menu::Animation => vec![
             Entry::Cmd(Cmd::AnimFolder),
@@ -314,71 +626,190 @@ fn entries(menu: Menu) -> Vec<Entry> {
             Entry::Cmd(C(A::IgnoreRuler)),
             Entry::Cmd(C(A::StraightLine)),
         ],
-        Menu::Window => vec![
-            Entry::Sub("Вид", view_entries()),
-            Entry::Sep,
-            Entry::Cmd(C(A::Commands)),
-            Entry::Cmd(C(A::QuickAccess)),
-            Entry::Sep,
-            Entry::Cmd(Cmd::Settings),
-            Entry::Cmd(Cmd::Keys),
-            Entry::Sep,
-            Entry::Cmd(Cmd::Plugins),
-            Entry::Cmd(Cmd::PluginsFolder),
-            Entry::Sep,
-            Entry::Cmd(Cmd::Library),
-            Entry::Sub("Показать", (0..crate::SHOW_NAMES.len()).map(|i| Entry::Cmd(Cmd::TogglePanel(i))).collect()),
-            Entry::Sub("Отдельные панели", (0..4).map(|i| Entry::Cmd(Cmd::SeparatePanel(i))).collect()),
-            Entry::Sub("Язык", i18n_langs()), // не перевод
-            Entry::Sep,
-            Entry::Cmd(Cmd::History),
-            Entry::Cmd(Cmd::Presets),
-            Entry::Cmd(Cmd::Dark),
-            Entry::Sub("Масштаб интерфейса", vec![
-                Entry::Cmd(Cmd::Scale(0)),
-                Entry::Cmd(Cmd::Scale(1)),
-                Entry::Cmd(Cmd::Scale(2)),
-                Entry::Cmd(Cmd::Scale(3)),
-            ]),
-            Entry::Cmd(Cmd::Hints),
-        ],
+        Menu::Window => {
+            let mut v = vec![
+                sub("Вид", view_entries(snap)),
+                Entry::Sep,
+                Entry::Cmd(Cmd::Library),
+                Entry::Cmd(Cmd::Actions),
+                sub("Плагины", plugins_entries(snap)),
+                Entry::Cmd(C(A::Commands)),
+                Entry::Cmd(Cmd::QuickAccess),
+                sub("Рабочее пространство", workspace_entries(snap)),
+                Entry::Cmd(Cmd::Assets),
+                sub("Показать", (0..crate::SHOW_NAMES.len()).map(|i| Entry::Cmd(Cmd::TogglePanel(i))).collect()),
+                sub("Отдельные панели", (0..4).map(|i| Entry::Cmd(Cmd::SeparatePanel(i))).collect()),
+                sub("Язык", i18n_langs()), // не перевод
+                Entry::Sep,
+                Entry::Cmd(Cmd::Hints),
+                Entry::Sep,
+                Entry::Cmd(Cmd::Settings),
+                Entry::Cmd(Cmd::History),
+                Entry::Cmd(Cmd::Presets),
+                Entry::Cmd(Cmd::RefImage),
+                Entry::Cmd(Cmd::Dark),
+                sub("Масштаб интерфейса", vec![
+                    Entry::Cmd(Cmd::Scale(0)),
+                    Entry::Cmd(Cmd::Scale(1)),
+                    Entry::Cmd(Cmd::Scale(2)),
+                    Entry::Cmd(Cmd::Scale(3)),
+                ]),
+                Entry::Cmd(Cmd::Hotkeys),
+                sub("Режим ползунков HSV", vec![
+                    Entry::Cmd(Cmd::HsvMode(2)),
+                    Entry::Cmd(Cmd::HsvMode(1)),
+                    Entry::Cmd(Cmd::HsvMode(0)),
+                ]),
+                sub("Размер образцов", vec![
+                    Entry::Cmd(Cmd::SwatchSize(0)),
+                    Entry::Cmd(Cmd::SwatchSize(1)),
+                    Entry::Cmd(Cmd::SwatchSize(2)),
+                ]),
+                Entry::Cmd(Cmd::ToolsRight),
+                Entry::Cmd(Cmd::LayersRight),
+                Entry::Cmd(Cmd::Dock),
+            ];
+            if snap.dock {
+                v.push(Entry::Cmd(Cmd::ResetDock));
+            }
+            v.extend([
+                Entry::Sep,
+                Entry::Cmd(C(A::Fullscreen)),
+                Entry::Cmd(C(A::TogglePanels)),
+                Entry::Cmd(Cmd::DotCursor),
+                Entry::Cmd(Cmd::BrushCircle),
+                Entry::Cmd(Cmd::SizeNumbers),
+                Entry::Cmd(Cmd::SizeListBottom),
+            ]);
+            v
+        }
         Menu::Help => vec![
             Entry::Cmd(C(A::Commands)),
             Entry::Sep,
             Entry::Cmd(Cmd::Keys),
+            Entry::Cmd(Cmd::Settings),
+            Entry::Sep,
             Entry::Cmd(Cmd::Github),
             Entry::Cmd(Cmd::Update),
+            Entry::Cmd(Cmd::CheckUpdates),
+            Entry::Sep,
             Entry::Cmd(Cmd::About),
         ],
     }
+}
+
+fn recording_entries(snap: &Snapshot) -> Vec<Entry> {
+    let mut v = Vec::new();
+    if snap.recording {
+        v.push(Entry::Cmd(Cmd::RecStop));
+    } else {
+        v.push(Entry::Cmd(Cmd::RecStart));
+    }
+    v.push(Entry::Cmd(Cmd::RecExport));
+    v
+}
+
+fn recent_entries(snap: &Snapshot) -> Vec<Entry> {
+    let mut v: Vec<Entry> = snap
+        .recents
+        .iter()
+        .map(|(name, path)| Entry::Titled(Cmd::Recent(path.clone()), name.clone()))
+        .collect();
+    if !v.is_empty() {
+        v.push(Entry::Sep);
+    }
+    v.push(Entry::Cmd(Cmd::ClearRecent));
+    v
+}
+
+fn workspace_entries(snap: &Snapshot) -> Vec<Entry> {
+    let mut v: Vec<Entry> = snap
+        .workspaces
+        .iter()
+        .enumerate()
+        .map(|(i, n)| Entry::Titled(Cmd::WorkspaceApply(i), n.clone()))
+        .collect();
+    if !v.is_empty() {
+        v.push(Entry::Sep);
+    }
+    v.push(Entry::Cmd(Cmd::WorkspaceSave));
+    if !snap.workspaces.is_empty() {
+        let del = snap
+            .workspaces
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Entry::Titled(Cmd::WorkspaceDelete(i), n.clone()))
+            .collect();
+        v.push(sub("Удалить", del));
+    }
+    v
+}
+
+fn plugins_entries(snap: &Snapshot) -> Vec<Entry> {
+    let mut v = Vec::new();
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, p) in snap.plugins.iter().enumerate() {
+        if p.group.is_empty() {
+            v.push(Entry::Titled(Cmd::PluginCommand(p.pi, p.ci), p.label.clone()));
+        } else {
+            match groups.iter_mut().find(|(g, _)| *g == p.group) {
+                Some((_, list)) => list.push(i),
+                None => groups.push((p.group.clone(), vec![i])),
+            }
+        }
+    }
+    for (g, list) in groups {
+        let children = list
+            .into_iter()
+            .map(|i| {
+                let p = &snap.plugins[i];
+                Entry::Titled(Cmd::PluginCommand(p.pi, p.ci), p.label.clone())
+            })
+            .collect();
+        v.push(Entry::Sub(g, children));
+    }
+    if !snap.plugins.is_empty() {
+        v.push(Entry::Sep);
+    }
+    v.push(Entry::Cmd(Cmd::Plugins));
+    v.push(Entry::Cmd(Cmd::PluginsFolder));
+    v
 }
 
 fn i18n_langs() -> Vec<Entry> {
     crate::i18n::LANGS.iter().map(|(code, _, _)| Entry::Cmd(Cmd::Lang(code))).collect()
 }
 
-fn view_entries() -> Vec<Entry> {
+fn view_entries(snap: &Snapshot) -> Vec<Entry> {
     use Action as A;
     use Cmd::Action as C;
-    vec![
+    let mut v = vec![
         Entry::Cmd(C(A::ZoomIn)),
         Entry::Cmd(C(A::ZoomOut)),
         Entry::Cmd(C(A::Zoom100)),
         Entry::Cmd(Cmd::Fit),
+        Entry::Cmd(Cmd::PixelGrid),
+        Entry::Cmd(Cmd::WrapAround),
         Entry::Sep,
         Entry::Cmd(C(A::RotateCcw)),
         Entry::Cmd(C(A::RotateCw)),
-        Entry::Cmd(C(A::ResetRotation)),
         Entry::Cmd(C(A::ResetView)),
-        Entry::Sep,
-        Entry::Cmd(Cmd::FlipView),
+        Entry::Cmd(C(A::ResetRotation)),
+        Entry::Cmd(C(A::NewView)),
+        Entry::Cmd(Cmd::FloatView),
         Entry::Cmd(C(A::PrevView)),
         Entry::Cmd(C(A::NextView)),
         Entry::Cmd(C(A::CloseAllViews)),
         Entry::Sep,
-        Entry::Cmd(C(A::Fullscreen)),
-        Entry::Cmd(C(A::TogglePanels)),
-    ]
+        Entry::Cmd(Cmd::FlipView),
+    ];
+    if !snap.tabs.is_empty() {
+        v.push(Entry::Sep);
+        for (i, (name, _)) in snap.tabs.iter().enumerate() {
+            v.push(Entry::Titled(Cmd::SwitchTab(i), name.clone()));
+        }
+    }
+    v
 }
 
 fn filters_entries() -> Vec<Entry> {
@@ -389,7 +820,8 @@ fn filters_entries() -> Vec<Entry> {
         Entry::Cmd(Cmd::Filter(F::BrightnessContrast)),
         Entry::Cmd(Cmd::Filter(F::Levels)),
         Entry::Cmd(Cmd::Filter(F::Curves)),
-        Entry::Sub("Размытие", vec![
+        Entry::Cmd(Cmd::Filter(F::ReplaceColor)),
+        sub("Размытие", vec![
             Entry::Cmd(Cmd::Filter(F::Average)),
             Entry::Cmd(Cmd::Filter(F::Blur)),
             Entry::Cmd(Cmd::Filter(F::BlurStrong)),
@@ -400,7 +832,7 @@ fn filters_entries() -> Vec<Entry> {
             Entry::Cmd(Cmd::Filter(F::Spin)),
             Entry::Cmd(Cmd::Filter(F::Smoothing)),
         ]),
-        Entry::Sub("Эффекты", vec![
+        sub("Эффекты", vec![
             Entry::Cmd(Cmd::Filter(F::Aberration)),
             Entry::Cmd(Cmd::Filter(F::Noise)),
             Entry::Cmd(Cmd::Filter(F::Mosaic)),
@@ -409,7 +841,7 @@ fn filters_entries() -> Vec<Entry> {
             Entry::Cmd(Cmd::Filter(F::Pencil)),
             Entry::Cmd(Cmd::Filter(F::Artistic)),
         ]),
-        Entry::Sub("Искажение", vec![
+        sub("Искажение", vec![
             Entry::Cmd(Cmd::Filter(F::Distort(D::Pinch))),
             Entry::Cmd(Cmd::Filter(F::Distort(D::Ripple))),
             Entry::Cmd(Cmd::Filter(F::Distort(D::Fisheye))),
@@ -417,13 +849,13 @@ fn filters_entries() -> Vec<Entry> {
             Entry::Cmd(Cmd::Filter(F::Distort(D::Wave))),
             Entry::Cmd(Cmd::Filter(F::Distort(D::Twirl))),
         ]),
-        Entry::Sub("Отрисовка", vec![Entry::Cmd(Cmd::Filter(F::Perlin))]),
-        Entry::Sub("Коррекция", vec![
+        sub("Отрисовка", vec![Entry::Cmd(Cmd::Filter(F::Perlin))]),
+        sub("Коррекция", vec![
             Entry::Cmd(Cmd::Filter(F::Dust)),
             Entry::Cmd(Cmd::Filter(F::LineWidth)),
             Entry::Cmd(Cmd::Filter(F::Median)),
         ]),
-        Entry::Sub("Резкость", vec![
+        sub("Резкость", vec![
             Entry::Cmd(Cmd::Filter(F::Sharpen)),
             Entry::Cmd(Cmd::Filter(F::SharpenMore)),
             Entry::Cmd(Cmd::Filter(F::Unsharp)),
@@ -433,12 +865,14 @@ fn filters_entries() -> Vec<Entry> {
 }
 
 fn export_entries() -> Vec<Entry> {
-    [
-        "png", "jpg", "bmp", "tga", "tiff", "webp", "qoi", "psd", "psb", "ora",
-    ]
-    .into_iter()
-    .map(|ext| Entry::Cmd(Cmd::Export(ext)))
-    .collect()
+    let mut v = Vec::new();
+    for (label, ext) in crate::EXPORTS {
+        if ext == "psd" {
+            v.push(Entry::Sep);
+        }
+        v.push(Entry::Titled(Cmd::Export(ext), tr(label).to_string()));
+    }
+    v
 }
 
 fn bg_entries() -> Vec<Entry> {
@@ -471,6 +905,21 @@ enum Menu {
     Help,
 }
 
+const MENUS: [Menu; 12] = [
+    Menu::App,
+    Menu::File,
+    Menu::Edit,
+    Menu::View,
+    Menu::Canvas,
+    Menu::Layer,
+    Menu::Filter,
+    Menu::Animation,
+    Menu::Selection,
+    Menu::Ruler,
+    Menu::Window,
+    Menu::Help,
+];
+
 fn title(menu: Menu) -> String {
     match menu {
         Menu::App => String::from("GrazySAI"),
@@ -488,20 +937,53 @@ fn title(menu: Menu) -> String {
     }
 }
 
-fn label(cmd: Cmd) -> String {
+fn label(cmd: &Cmd) -> String {
     match cmd {
-        Cmd::Action(a) => tr(action_label(a)).to_string(),
-        Cmd::Filter(k) => tr(crate::filter_title(k)).to_string(),
+        Cmd::Action(a) => tr(action_label(*a)).to_string(),
+        Cmd::Filter(k) => tr(crate::filter_title(*k)).to_string(),
         Cmd::About => tr("О программе").to_string(),
         Cmd::Settings => tr("Настройки…").to_string(),
         Cmd::Keys => tr("Клавиши…").to_string(),
+        Cmd::Hotkeys => tr("Быстрые клавиши…").to_string(),
         Cmd::Github => tr("GrazySAI на GitHub").to_string(),
         Cmd::Update => tr("Проверить обновления…").to_string(),
         Cmd::Quit => tr("Завершить GrazySAI").to_string(),
         Cmd::Plugins => tr("Управление плагинами…").to_string(),
         Cmd::PluginsFolder => tr("Открыть папку плагинов").to_string(),
+        Cmd::PluginCommand(..) => String::new(),
         Cmd::FlipView => tr("Зеркало вида").to_string(),
         Cmd::Fit => tr("Вписать в окно").to_string(),
+        Cmd::NewCanvas => tr("Создать холст…").to_string(),
+        Cmd::Recent(_) => String::new(),
+        Cmd::ClearRecent => tr("Очистить список").to_string(),
+        Cmd::RecStart => tr("Начать запись").to_string(),
+        Cmd::RecStop => tr("Остановить запись").to_string(),
+        Cmd::RecExport => tr("Выгрузить видео…").to_string(),
+        Cmd::Actions => tr("Автодействия…").to_string(),
+        Cmd::Assets => tr("Менеджер ресурсов…").to_string(),
+        Cmd::QuickAccess => tr("Быстрый доступ").to_string(),
+        Cmd::WorkspaceApply(_) | Cmd::WorkspaceDelete(_) => String::new(),
+        Cmd::WorkspaceSave => tr("Сохранить текущее…").to_string(),
+        Cmd::RefImage => tr("Опорная картинка…").to_string(),
+        Cmd::PixelGrid => tr("Пиксельная сетка (от 800 %)").to_string(),
+        Cmd::WrapAround => tr("Бесшовный режим (холст повторяется)").to_string(),
+        Cmd::FloatView => tr("Новый плавающий вид").to_string(),
+        Cmd::SwitchTab(_) => String::new(),
+        Cmd::HsvMode(2) => String::from("HSV"),
+        Cmd::HsvMode(1) => String::from("HSL"),
+        Cmd::HsvMode(_) => String::from("V-HSV"),
+        Cmd::SwatchSize(0) => tr("Маленький").to_string(),
+        Cmd::SwatchSize(1) => tr("Средний").to_string(),
+        Cmd::SwatchSize(_) => tr("Большой").to_string(),
+        Cmd::ToolsRight => tr("Панель цвета и инструментов справа").to_string(),
+        Cmd::LayersRight => tr("Панель навигатора и слоёв справа").to_string(),
+        Cmd::Dock => tr("Стыкуемые панели").to_string(),
+        Cmd::ResetDock => tr("Сбросить раскладку панелей").to_string(),
+        Cmd::DotCursor => tr("Курсор-точка у кистей").to_string(),
+        Cmd::BrushCircle => tr("Кружок размера кисти").to_string(),
+        Cmd::SizeNumbers => tr("Список размеров — только числа").to_string(),
+        Cmd::SizeListBottom => tr("Список размеров — под настройками кисти").to_string(),
+        Cmd::CheckUpdates => tr("Проверять обновления при запуске").to_string(),
         Cmd::CanvasResize(true) => tr("Изменить разрешение…").to_string(),
         Cmd::CanvasResize(false) => tr("Изменить размер…").to_string(),
         Cmd::CanvasGray => tr("Перевести в оттенки серого…").to_string(),
@@ -518,15 +1000,15 @@ fn label(cmd: Cmd) -> String {
         Cmd::AnimWindow => tr("Окно «Таймлайн»").to_string(),
         Cmd::AnimOnion => String::from("Onion skin"),
         Cmd::AnimOnionSettings => tr("Настройки Onion skin…").to_string(),
-        Cmd::Lang(code) => crate::i18n::LANGS.iter().find(|e| e.0 == code).map(|e| e.1.to_string()).unwrap_or_default(),
+        Cmd::Lang(code) => crate::i18n::LANGS.iter().find(|e| e.0 == *code).map(|e| e.1.to_string()).unwrap_or_default(),
         Cmd::Dark => tr("Тёмная тема").to_string(),
         Cmd::Scale(0) => String::from("100%"),
         Cmd::Scale(1) => String::from("125%"),
         Cmd::Scale(2) => String::from("150%"),
         Cmd::Scale(3) => String::from("200%"),
         Cmd::Scale(_) => String::new(),
-        Cmd::TogglePanel(i) => tr(crate::SHOW_NAMES.get(i).copied().unwrap_or("")).to_string(),
-        Cmd::SeparatePanel(i) => tr(crate::SHOW_NAMES.get(i).copied().unwrap_or("")).to_string(),
+        Cmd::TogglePanel(i) => tr(crate::SHOW_NAMES.get(*i).copied().unwrap_or("")).to_string(),
+        Cmd::SeparatePanel(i) => tr(crate::SHOW_NAMES.get(*i).copied().unwrap_or("")).to_string(),
         Cmd::History => tr("История").to_string(),
         Cmd::Presets => tr("Пресеты").to_string(),
         Cmd::Hints => tr("Показывать быстрые клавиши").to_string(),
@@ -539,8 +1021,8 @@ fn label(cmd: Cmd) -> String {
         Cmd::ViewerSave => tr("Сохранить через обозреватель…").to_string(),
         Cmd::ToggleViewer => tr("Всегда использовать обозреватель файлов").to_string(),
         Cmd::CopyBounds => tr("Копировать по границам выделения").to_string(),
-        Cmd::CanvasBgMode(i) => tr(bg_label(i)).to_string(),
-        Cmd::CanvasFxColor(i) => tr(fx_label(i)).to_string(),
+        Cmd::CanvasBgMode(i) => tr(bg_label(*i)).to_string(),
+        Cmd::CanvasFxColor(i) => tr(fx_label(*i)).to_string(),
         Cmd::LayerNew(0) => tr("Новый слой").to_string(),
         Cmd::LayerNew(1) => tr("Новый слой контура").to_string(),
         Cmd::LayerNew(2) => tr("Новый слой фигур").to_string(),
@@ -548,12 +1030,12 @@ fn label(cmd: Cmd) -> String {
         Cmd::Layer3D => tr("Новый слой 3D…").to_string(),
         Cmd::Layer3DWindow => tr("Окно 3D").to_string(),
         Cmd::LayerAdjust(i) => crate::layer_style::kinds()
-            .get(i as usize)
+            .get(*i as usize)
             .map(|a| crate::layer_style::adjust_name(a).to_string())
             .unwrap_or_default(),
         Cmd::LayerPuppet => tr("Марионетка (Puppet)…").to_string(),
         Cmd::LayerStyle => tr("Стиль и коррекция слоя…").to_string(),
-        Cmd::LayerAction(i) => tr(layer_action_label(i)).to_string(),
+        Cmd::LayerAction(i) => tr(layer_action_label(*i)).to_string(),
         Cmd::LayerTurn(0) => tr("Повернуть слой на 90° против часовой").to_string(),
         Cmd::LayerTurn(1) => tr("Повернуть слой на 90° по часовой").to_string(),
         Cmd::LayerTurn(2) => tr("Отразить слой по горизонтали").to_string(),
@@ -617,36 +1099,60 @@ fn layer_action_label(i: u8) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn add_cmd(
+    mtm: MainThreadMarker,
+    target: &MenuTarget,
+    menu: &NSMenu,
+    cmd: Cmd,
+    title: Option<String>,
+    snap: &Snapshot,
+    track: bool,
+) {
+    let item = NSMenuItem::new(mtm);
+    let text = title.unwrap_or_else(|| label(&cmd));
+    item.setTitle(&NSString::from_str(&text));
+    let tag = ITEMS.lock().map(|mut items| tag_for(&mut items, &cmd)).unwrap_or(0);
+    item.setTag(tag);
+    // SAFETY: селектор существует у MenuTarget, target живёт до конца процесса.
+    unsafe {
+        item.setAction(Some(sel!(menuAction:)));
+        item.setTarget(Some(target));
+    }
+    if let Some(on) = snap.is_checked(&cmd) {
+        item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+    }
+    if snap.is_disabled(&cmd) {
+        item.setEnabled(false);
+    }
+    menu.addItem(&item);
+    if track {
+        MENU_ITEMS.with(|v| v.borrow_mut().push((item, cmd)));
+    }
+}
+
 fn build_entries(
     mtm: MainThreadMarker,
     target: &MenuTarget,
     menu: &NSMenu,
     list: Vec<Entry>,
-    items: &mut Vec<Option<Cmd>>,
+    snap: &Snapshot,
+    track: bool,
 ) {
+    menu.setAutoenablesItems(false);
     for entry in list {
         match entry {
             Entry::Sep => {
                 let sep = NSMenuItem::separatorItem(mtm);
                 menu.addItem(&sep);
             }
-            Entry::Cmd(cmd) => {
-                let item = NSMenuItem::new(mtm);
-                item.setTitle(&NSString::from_str(&label(cmd)));
-                items.push(Some(cmd));
-                item.setTag((items.len() - 1) as isize);
-                // SAFETY: селектор существует у MenuTarget, target живёт до конца процесса.
-                unsafe {
-                    item.setAction(Some(sel!(menuAction:)));
-                    item.setTarget(Some(target));
-                }
-                menu.addItem(&item);
-            }
+            Entry::Cmd(cmd) => add_cmd(mtm, target, menu, cmd, None, snap, track),
+            Entry::Titled(cmd, title) => add_cmd(mtm, target, menu, cmd, Some(title), snap, track),
             Entry::Sub(name, children) => {
                 let item = NSMenuItem::new(mtm);
-                item.setTitle(&NSString::from_str(&tr_sub(name)));
+                item.setTitle(&NSString::from_str(&name));
                 let sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
-                build_entries(mtm, target, &sub, children, items);
+                build_entries(mtm, target, &sub, children, snap, track);
                 item.setSubmenu(Some(&sub));
                 menu.addItem(&item);
             }
@@ -656,6 +1162,13 @@ fn build_entries(
 
 fn tr_sub(name: &str) -> String {
     match name {
+        "Запись процесса" => tr("Запись процесса").to_string(),
+        "Недавние" => tr("Недавние").to_string(),
+        "Удалить" => tr("Удалить").to_string(),
+        "Плагины" => tr("Плагины").to_string(),
+        "Рабочее пространство" => tr("Рабочее пространство").to_string(),
+        "Режим ползунков HSV" => tr("Режим ползунков HSV").to_string(),
+        "Размер образцов" => tr("Размер образцов").to_string(),
         "Вид" => tr("Вид").to_string(),
         "Экспорт" => tr("Экспорт").to_string(),
         "Фон холста" => tr("Фон холста").to_string(),
@@ -675,13 +1188,24 @@ fn tr_sub(name: &str) -> String {
     }
 }
 
-fn build_menu(mtm: MainThreadMarker, target: &MenuTarget, menu: Menu) -> Retained<NSMenu> {
-    // SAFETY: обычный init; заголовок не важен.
-    let menu_obj = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
-    if let Ok(mut items) = ITEMS.lock() {
-        build_entries(mtm, target, &menu_obj, entries(menu), &mut items);
+fn install_main(target: &MenuTarget, snap: &Snapshot) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // SAFETY: главный поток, AppKit.
+    unsafe {
+        let main = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("GrazySAI"));
+        main.setAutoenablesItems(false);
+        MENU_ITEMS.with(|v| v.borrow_mut().clear());
+        for menu in MENUS {
+            let item = NSMenuItem::new(mtm);
+            item.setTitle(&NSString::from_str(&title(menu)));
+            let sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
+            build_entries(mtm, target, &sub, entries(menu, snap), snap, true);
+            item.setSubmenu(Some(&sub));
+            main.addItem(&item);
+        }
+        let app = NSApplication::sharedApplication(mtm);
+        app.setMainMenu(Some(&main));
     }
-    menu_obj
 }
 
 /// Ставит системную строку меню. Вызывать один раз на главном потоке после старта окна.
@@ -691,36 +1215,17 @@ pub fn install(ctx: &eframe::egui::Context) {
     }
     let _ = CTX.set(ctx.clone());
     let Some(mtm) = MainThreadMarker::new() else { return };
-    // SAFETY: всё ниже — главный поток, AppKit.
-    unsafe {
-        let target = MenuTarget::new(mtm);
-        let main = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("GrazySAI"));
-        for menu in [
-            Menu::App,
-            Menu::File,
-            Menu::Edit,
-            Menu::View,
-            Menu::Canvas,
-            Menu::Layer,
-            Menu::Filter,
-            Menu::Animation,
-            Menu::Selection,
-            Menu::Ruler,
-            Menu::Window,
-            Menu::Help,
-        ] {
-            let item = NSMenuItem::new(mtm);
-            item.setTitle(&NSString::from_str(&title(menu)));
-            let sub = build_menu(mtm, &target, menu);
-            item.setSubmenu(Some(&sub));
-            main.addItem(&item);
-        }
-        let app = NSApplication::sharedApplication(mtm);
-        app.setMainMenu(Some(&main));
-        TARGET_PTR.store(Retained::as_ptr(&target) as *mut MenuTarget, Ordering::SeqCst);
-        // AppKit держит target слабо — оставляем объект жить вместе с приложением.
-        std::mem::forget(target);
+    let snap = current_snapshot();
+    let target = MenuTarget::new(mtm);
+    let ptr = Retained::as_ptr(&target) as *mut MenuTarget;
+    TARGET_PTR.store(ptr, Ordering::SeqCst);
+    // AppKit держит target слабо — оставляем объект жить вместе с приложением.
+    std::mem::forget(target);
+    if let Ok(mut g) = LAST_SIG.lock() {
+        *g = Some(snap.signature());
     }
+    // SAFETY: target живёт до конца процесса (forget выше), главный поток.
+    unsafe { install_main(&*ptr, &snap) };
 }
 
 /// Кнопки в заголовке окна: окно появляется позже первого кадра, поэтому пробуем каждый кадр.

@@ -1226,7 +1226,7 @@ Zip с паролем = Zip com senha
 Диск, куда уходит история отмены = Disco que guarda o histórico de desfazer
 Диск занят = Disco usado
 
-Список размеров — над настройками кисти = Lista de tamanhos acima das configurações
+Список размеров — под настройками кисти = Lista de tamanhos abaixo das configurações
 Список размеров — только числа = Lista de tamanhos só com números
 
 Библиотека = Biblioteca

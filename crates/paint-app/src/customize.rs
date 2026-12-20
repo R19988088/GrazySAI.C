@@ -189,7 +189,7 @@ impl PaintApp {
             b(w.dot_cursor),
             b(w.brush_circle),
             b(w.size_numbers),
-            b(w.size_list_top),
+            b(w.size_list_bottom),
             w.hsv_mode,
             w.swatch_size,
             w.show.iter().map(|&v| b(v)).collect::<String>(),
@@ -215,7 +215,7 @@ impl PaintApp {
         w.dot_cursor = one(p[3]);
         w.brush_circle = one(p[4]);
         w.size_numbers = one(p[5]);
-        w.size_list_top = one(p[6]);
+        w.size_list_bottom = one(p[6]);
         w.hsv_mode = p[7].parse::<u8>().unwrap_or(0).min(2);
         w.swatch_size = p[8].parse::<u8>().unwrap_or(2).min(2);
         for (i, c) in p[9].chars().take(w.show.len()).enumerate() {
@@ -272,6 +272,22 @@ impl PaintApp {
                 });
             }
         });
+    }
+
+    /// Применить рабочее пространство по номеру (пункт системного меню macOS).
+    pub(crate) fn apply_workspace(&mut self, i: usize) {
+        if let Some((_, t)) = self.custom.workspaces.get(i).cloned() {
+            self.apply_layout(&t);
+            self.save_settings();
+        }
+    }
+
+    /// Удалить рабочее пространство по номеру (пункт системного меню macOS).
+    pub(crate) fn delete_workspace(&mut self, i: usize) {
+        if i < self.custom.workspaces.len() {
+            self.custom.workspaces.remove(i);
+            self.save_settings();
+        }
     }
 
     pub(crate) fn customize_windows(&mut self, ctx: &egui::Context) {

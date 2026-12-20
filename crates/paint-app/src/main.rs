@@ -1293,9 +1293,10 @@ struct WindowOpts {
     panels_hidden: bool,
     dot_cursor: bool,
     brush_circle: bool,
-    /// Список размеров кисти: только числа (без кружков) и над настройками кисти (SAI 2).
+    /// Список размеров кисти: только числа (без кружков) и под настройками кисти
+    /// (по умолчанию список показывается над настройками кисти, как в SAI 2).
     size_numbers: bool,
-    size_list_top: bool,
+    size_list_bottom: bool,
     /// Режим ползунков HSV: 0 — V-HSV (как SAI по умолчанию), 1 — HSL, 2 — HSV.
     hsv_mode: u8,
     /// Размер образцов: 0 — маленький (10 px), 1 — средний (12), 2 — большой (14, по умолчанию).
@@ -1312,7 +1313,7 @@ struct WindowOpts {
 
 impl Default for WindowOpts {
     fn default() -> Self {
-        Self { ui_scale: 1.0, tools_right: false, layers_right: false, fullscreen: false, panels_hidden: false, dot_cursor: false, brush_circle: true, size_numbers: false, size_list_top: false, hsv_mode: 0, swatch_size: 2, show: [true; 7], separate: [false; 4], dock: false }
+        Self { ui_scale: 1.0, tools_right: false, layers_right: false, fullscreen: false, panels_hidden: false, dot_cursor: false, brush_circle: true, size_numbers: false, size_list_bottom: false, hsv_mode: 0, swatch_size: 2, show: [true; 7], separate: [false; 4], dock: false }
     }
 }
 
@@ -3266,7 +3267,7 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(v) = s.f32("params.h") {
             self.bp_h = Some(v.clamp(160.0, 4000.0));
         }
-        s.read_bool("size_list_top", &mut self.win.size_list_top);
+        s.read_bool("size_list_bottom", &mut self.win.size_list_bottom);
         if let Some(v) = s.f32("hsv_mode") {
             self.win.hsv_mode = (v as u8).min(2);
         }
@@ -3601,7 +3602,8 @@ app.open_canvas_dialog(d == "resolution")
         s.set("params.open", self.params_open as u8);
         s.set("params.tab", self.bp_tab);
         s.set("params.h", self.bp_h.unwrap_or(Self::BP_H_DEFAULT));
-        s.set("size_list_top", w.size_list_top as u8);
+        s.set("size_list_bottom", w.size_list_bottom as u8);
+        s.remove("size_list_top");
         s.set("hsv_mode", w.hsv_mode);
         s.set("swatch_size", w.swatch_size);
         s.set("canvas_preset.count", self.canvas_presets.len());
@@ -12084,7 +12086,7 @@ app.open_canvas_dialog(d == "resolution")
                 ui.checkbox(&mut w.dot_cursor, tr("Курсор-точка у кистей"));
                 ui.checkbox(&mut w.brush_circle, tr("Кружок размера кисти"));
                 ui.checkbox(&mut w.size_numbers, tr("Список размеров — только числа"));
-                ui.checkbox(&mut w.size_list_top, tr("Список размеров — над настройками кисти"));
+                ui.checkbox(&mut w.size_list_bottom, tr("Список размеров — под настройками кисти"));
             });
             ui.menu_button(menu_title(keys::hint(tr("Помощь(H)"))), |ui| {
                 if ui.add(menu_icons::button("Клавиши…")).clicked() {
@@ -12829,12 +12831,13 @@ app.open_canvas_dialog(d == "resolution")
         let lw = (panel_w - right_w - 8.0).max(64.0);
         let w = right_w;
         // своя динамика из плагинов: «id/имя» → подпись
-        let (size_top, size_numbers) = (self.win.size_list_top, self.win.size_numbers);
+        // список размеров по умолчанию сверху; флажок «под настройками кисти» переносит его вниз
+        let (size_bottom, size_numbers) = (self.win.size_list_bottom, self.win.size_numbers);
         let current_size = self.brushes[self.brush].params.size;
         let mut pick = None;
         // размер правят полосой или сеткой размеров — кружок показывается в центре холста
         let mut size_drag = false;
-        if size_top {
+        if !size_bottom {
             ui.add_space(4.0);
             pick = size_grid(ui, current_size, size_numbers, true);
             ui.add_space(4.0);
@@ -13102,8 +13105,8 @@ app.open_canvas_dialog(d == "resolution")
         // Ниже — пусто: разделы «Россыпь / Влажный край / Форма / Текстура / Динамика /
         // Разное / давление» переехали в отдельное плавающее окно «Параметры кисти»
         // (`brush_params_window`), рамка и ширина у него — как у окна пресетов.
-        // Сетка размеров: кружок и число, 5 в ряд (или над настройками — см. выше).
-        if !size_top {
+        // Сетка размеров: кружок и число, 5 в ряд (или под настройками — если включён флажок).
+        if size_bottom {
             pick = size_grid(ui, current_size, size_numbers, false);
         }
         if let Some(size) = pick {
@@ -17688,6 +17691,109 @@ impl PaintApp {
             M::About => self.show_about = true,
             M::Settings => self.opts_edit = Some(self.opts),
             M::Keys => self.show_keys = true,
+            M::Hotkeys => self.show_keys = true,
+            M::NewCanvas => {
+                // как в меню окна: текстура нового холста — с текущего холста
+                self.new_paper = self
+                    .doc
+                    .layers
+                    .first()
+                    .and_then(|l| l.paper.as_ref())
+                    .map_or_else(String::new, |p| p.name.clone());
+                self.show_new = true;
+            }
+            M::Recent(path) => {
+                let p = std::path::PathBuf::from(path);
+                if p.exists() {
+                    self.open(p);
+                } else {
+                    self.status = trf("Файла больше нет: {0}", &[&p.display()]);
+                    self.recent.retain(|r| *r != p);
+                }
+            }
+            M::ClearRecent => {
+                self.recent.clear();
+                self.save_settings();
+            }
+            M::RecStart => self.start_recording(),
+            M::RecStop => self.stop_recording_by(true),
+            M::RecExport => {
+                if let Some(f) = self.record_file() {
+                    self.open_record_export(f);
+                }
+            }
+            M::Actions => self.show_actions = true,
+            M::Assets => self.assets = Some(AssetsWindow::default()),
+            M::QuickAccess => {
+                self.custom.show_quick = !self.custom.show_quick;
+                self.save_settings();
+            }
+            M::WorkspaceApply(i) => self.apply_workspace(i),
+            M::WorkspaceSave => {
+                self.custom.ws_name = Some(trf("Пространство {0}", &[&(self.custom.workspaces.len() + 1)]));
+            }
+            M::WorkspaceDelete(i) => self.delete_workspace(i),
+            M::PluginCommand(pi, ci) => {
+                if let Some(c) = self.plugins.get(pi).and_then(|p| p.plugin.commands.get(ci)) {
+                    let values: Vec<(String, f64)> = c.params.iter().map(|p| (p.id.clone(), p.default)).collect();
+                    if c.params.is_empty() {
+                        self.run_plugin(pi, ci, &values);
+                    } else {
+                        self.plugin_ask = Some((pi, ci, values));
+                    }
+                }
+            }
+            M::RefImage => {
+                let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
+                if !self.native_dialog(files::Ask::Reference, &dir) {
+                    self.status = String::from(tr("Перетащите картинку в окно с Ctrl"));
+                }
+            }
+            M::PixelGrid => self.pixel_grid = !self.pixel_grid,
+            M::WrapAround => self.wrap_around = !self.wrap_around,
+            M::FloatView => {
+                self.float_view = Some(FloatView { zoom: self.zoom, offset: self.offset, angle: self.view_angle, flip: self.view_flip });
+            }
+            M::SwitchTab(i) => self.switch_tab(i),
+            M::HsvMode(m) => self.win.hsv_mode = m,
+            M::SwatchSize(m) => self.win.swatch_size = m,
+            M::ToolsRight => {
+                self.win.tools_right = !self.win.tools_right;
+                // у стыкуемых панелей сторона — в дереве вкладок: собрать его заново
+                if self.win.dock {
+                    self.dock = dock::default_layout(self.win.tools_right, self.win.layers_right);
+                }
+            }
+            M::LayersRight => {
+                self.win.layers_right = !self.win.layers_right;
+                if self.win.dock {
+                    self.dock = dock::default_layout(self.win.tools_right, self.win.layers_right);
+                }
+            }
+            M::Dock => self.win.dock = !self.win.dock,
+            M::ResetDock => self.dock = dock::default_layout(self.win.tools_right, self.win.layers_right),
+            M::DotCursor => {
+                self.win.dot_cursor = !self.win.dot_cursor;
+                self.save_settings();
+            }
+            M::BrushCircle => {
+                self.win.brush_circle = !self.win.brush_circle;
+                self.save_settings();
+            }
+            M::SizeNumbers => {
+                self.win.size_numbers = !self.win.size_numbers;
+                self.save_settings();
+            }
+            M::SizeListBottom => {
+                self.win.size_list_bottom = !self.win.size_list_bottom;
+                self.save_settings();
+            }
+            M::CheckUpdates => {
+                self.check_updates = !self.check_updates;
+                let mut s = settings::Settings::load();
+                s.set("check_updates", self.check_updates as u8);
+                s.save();
+            }
             M::Github => update::open_url(update::REPO),
             M::Update => {
                 update::check(&self.update, ctx);
@@ -18181,6 +18287,7 @@ impl eframe::App for PaintApp {
         }
         #[cfg(target_os = "macos")]
         {
+            mac_menu::sync(self);
             if !self.mac_menu_ready {
                 self.mac_menu_ready = true;
                 mac_menu::install(ctx);
