@@ -205,4 +205,79 @@ fn stroke_with_adjust_speed() {
     }
 }
 
+#[test]
+#[ignore = "замер"]
+fn all_adjustments_tile_speed() {
+    use paint_core::adjust::{CurvePoint, Curves, Stop};
+    use paint_core::filters::{BrightnessContrast, HueSaturation, Levels};
+    let (w, h) = (2048u32, 2048u32);
+    let keys: Vec<(i32, i32)> = (0..8).flat_map(|y| (0..8).map(move |x| (x, y))).collect();
+    let mut curves = Curves::default();
+    curves.master = vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(0.5, 0.68), CurvePoint::new(1.0, 1.0)];
+    curves.per_channel[0] = vec![CurvePoint::new(0.0, 0.02), CurvePoint::new(1.0, 0.94)];
+    curves.per_channel[2] = vec![CurvePoint::new(0.0, 0.1), CurvePoint::new(0.5, 0.4), CurvePoint::new(1.0, 1.0)];
+    let cases: Vec<(&str, Option<Adjust>)> = vec![
+        ("без коррекции", None),
+        ("GradientMap", Some(Adjust::GradientMap(vec![Stop { at: 0.0, color: [10, 20, 40] }, Stop { at: 0.5, color: [200, 120, 60] }, Stop { at: 1.0, color: [255, 250, 235] }]))),
+        ("Levels", Some(Adjust::Levels(Levels { in_black: 12, in_white: 240, gamma: 1.35, out_black: 6, out_white: 250 }))),
+        ("HueSaturation", Some(Adjust::HueSaturation(HueSaturation { hue: 25, saturation: 18, luminance: 6, colorize: false }))),
+        ("BrightnessContrast", Some(Adjust::BrightnessContrast(BrightnessContrast { brightness: 18, contrast: 12, depth: 0 }))),
+        ("Invert", Some(Adjust::Invert)),
+        ("Posterize", Some(Adjust::Posterize(6))),
+        ("Threshold", Some(Adjust::Threshold(120))),
+        ("Curves", Some(Adjust::Curves(curves.clone()))),
+        ("ColorBalance", Some(Adjust::ColorBalance(ColorBalance {
+            shadows: paint_core::adjust::ColorBalanceZone { cyan_red: 12, magenta_green: -6, yellow_blue: 4 },
+            midtones: paint_core::adjust::ColorBalanceZone { cyan_red: -3, magenta_green: 8, yellow_blue: -5 },
+            highlights: paint_core::adjust::ColorBalanceZone { cyan_red: 5, magenta_green: 2, yellow_blue: -7 },
+            preserve_luminosity: true,
+            tolerance: 0,
+        }))),
+        ("CMYK", Some(Adjust::CmykScreenPrint(CmykScreen::default()))),
+        ("Halftone", Some(Adjust::Halftone(Halftone::default()))),
+        ("LineArt", Some(Adjust::LineArt(LineArt::default()))),
+        ("Chromatic", Some(Adjust::ChromaticAberration(ChromaticAberration::default()))),
+    ];
+    for (label, extra) in cases {
+        let mut doc = painted(w, h, 4);
+        if let Some(a) = extra {
+            doc.layers.push(adjust_layer(a));
+        }
+        measure(&doc, label, &keys);
+    }
+}
+
+#[test]
+#[ignore = "замер"]
+fn spatial_kernels_speed() {
+    use paint_core::adjust::line_art_field;
+    use paint_core::chromatic_apply;
+    let n = 84usize;
+    let mut px = vec![[0.0f32; 4]; n * n];
+    for y in 0..n {
+        for x in 0..n {
+            let v = ((x * 7 + y * 13) % 200) as f32 / 255.0;
+            let a = if (x / 9 + y / 11) % 5 == 0 { 0.0 } else { 1.0 };
+            px[y * n + x] = [v * a, (1.0 - v) * a, v * 0.5 * a, a];
+        }
+    }
+    let la = LineArt::default();
+    let t = Instant::now();
+    let mut field = Vec::new();
+    for _ in 0..20 {
+        field = line_art_field(&px, n, n, 10, 10, 64, 64, la.thickness);
+    }
+    eprintln!("line_art_field: {:.1} мкс", t.elapsed().as_secs_f64() * 1e6 / 20.0);
+    let ca = ChromaticAberration::default();
+    let pad = ca.reach() as usize;
+    let pw = 64 + pad * 2;
+    let p2 = vec![[0.2f32, 0.4, 0.6, 1.0]; pw * pw];
+    let mut out = vec![[0.2f32, 0.4, 0.6, 1.0]; 4096];
+    let t = Instant::now();
+    for _ in 0..20 {
+        chromatic_apply(&mut out, &p2, pw, pad, (5, 5), (2048, 2048), [0.0, 0.0, 0.0], &ca);
+    }
+    eprintln!("chromatic_apply: {:.1} мкс", t.elapsed().as_secs_f64() * 1e6 / 20.0);
+}
+
 const _: () = assert!(ONE == 32768);

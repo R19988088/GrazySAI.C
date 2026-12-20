@@ -14,7 +14,7 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use paint_core::adjust::{Adjust, ChromaticAberration, CmykScreen, ColorBalance, ColorBalanceZone, Halftone, HalftoneShape, LineArt, LineArtBlend, Stop};
+use paint_core::adjust::{Adjust, ChromaticAberration, CmykScreen, ColorBalance, ColorBalanceZone, CurvePoint, Curves, Halftone, HalftoneShape, LineArt, LineArtBlend, Stop};
 use paint_core::blend::BlendMode;
 use paint_core::document::Document;
 use paint_core::filters::{BrightnessContrast, HueSaturation, Levels};
@@ -527,6 +527,7 @@ fn adjust_from_c3(adjustment: &Value, warnings: &mut Vec<String>) -> (Adjust, Op
             "posterize" => posterize_from_c3(adjustment),
             "gradientMap" => gradient_from_c3(adjustment),
             "cmykScreenPrint" => cmyk_from_c3(adjustment),
+            "curves" => curves_from_c3(adjustment),
             "lineArt" => lineart_from_c3(adjustment),
             "halftone" => halftone_from_c3(adjustment),
             "chromaticAberration" => chromatic_from_c3(adjustment),
@@ -607,6 +608,32 @@ fn gradient_from_c3(adjustment: &Value) -> Option<Adjust> {
     }
     map.sort_by(|a, b| a.at.total_cmp(&b.at));
     Some(Adjust::GradientMap(map))
+}
+
+fn curves_from_c3(adjustment: &Value) -> Option<Adjust> {
+    // C3/PhotoCraft: payload.curves.controlPoints = { rgb, r, g, b }, узлы в шкале 0…255.
+    let p = adjustment.get("payload")?.get("curves")?;
+    let cp = p.get("controlPoints")?;
+    let read = |key: &str| -> Vec<CurvePoint> {
+        let pts: Vec<CurvePoint> = cp
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|pt| {
+                        let x = number(pt, "x")? as f32 / 255.0;
+                        let y = number(pt, "y")? as f32 / 255.0;
+                        Some(CurvePoint::new(x, y))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        paint_core::curves::sanitize(&pts)
+    };
+    Some(Adjust::Curves(Curves {
+        master: read("rgb"),
+        per_channel: [read("r"), read("g"), read("b")],
+    }))
 }
 
 fn cmyk_from_c3(adjustment: &Value) -> Option<Adjust> {
@@ -797,6 +824,28 @@ fn stack_for(layer: &Layer, mut stack: Value) -> Value {
                 );
             }
             Some("gradientMap")
+        }
+        Adjust::Curves(c) => {
+            let pts = |points: &[CurvePoint]| -> Value {
+                Value::Array(
+                    points
+                        .iter()
+                        .map(|pt| json!({ "x": (pt.input * 255.0).round() as i32, "y": (pt.output * 255.0).round() as i32 }))
+                        .collect(),
+                )
+            };
+            payload.insert(
+                "curves".into(),
+                json!({
+                    "controlPoints": {
+                        "rgb": pts(&c.master),
+                        "r": pts(&c.per_channel[0]),
+                        "g": pts(&c.per_channel[1]),
+                        "b": pts(&c.per_channel[2]),
+                    }
+                }),
+            );
+            Some("curves")
         }
         Adjust::CmykScreenPrint(c) => {
             payload.insert("cmykDotSize".into(), json!(c.dot_size));
@@ -1360,6 +1409,53 @@ mod tests {
                 (Adjust::ColorBalance(want), Adjust::ColorBalance(got)) => assert_eq!(*want, got),
                 _ => panic!("тип не совпал: {}", layer.name),
             }
+        }
+    }
+
+    #[test]
+    fn c3_curves_round_trip() {
+        let mut layer = Layer::new("Curves");
+        let master = vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(128.0 / 255.0, 178.0 / 255.0), CurvePoint::new(1.0, 1.0)];
+        let r = vec![CurvePoint::new(0.0, 25.0 / 255.0), CurvePoint::new(1.0, 230.0 / 255.0)];
+        let g = paint_core::curves::identity_points();
+        let b = vec![CurvePoint::new(0.0, 1.0), CurvePoint::new(128.0 / 255.0, 128.0 / 255.0), CurvePoint::new(1.0, 0.0)];
+        layer.adjust = Some(Adjust::Curves(Curves { master: master.clone(), per_channel: [r.clone(), g.clone(), b.clone()] }));
+        let stack = stack_for(&layer, json!({ "kind": "colorAdjust", "payload": {}, "enabledKinds": [], "strengths": {}, "processingOrder": [] }));
+        assert_eq!(stack["kind"], "curves");
+        let cp = &stack["payload"]["curves"]["controlPoints"];
+        assert_eq!(cp["rgb"].as_array().unwrap().len(), 3);
+        assert_eq!(cp["r"].as_array().unwrap().len(), 2);
+        assert_eq!(cp["g"].as_array().unwrap().len(), 2);
+        assert_eq!(cp["b"].as_array().unwrap().len(), 3);
+        let mut warnings = Vec::new();
+        let (read, _) = adjust_from_c3(&stack, &mut warnings);
+        match read {
+            Adjust::Curves(got) => {
+                assert_eq!(got.master, master);
+                assert_eq!(got.per_channel[0], r);
+                assert_eq!(got.per_channel[1], g);
+                assert_eq!(got.per_channel[2], b);
+            }
+            other => panic!("тип не совпал: {other:?}"),
+        }
+        // Файл C3 без части каналов: недостающие — тождественные, узлы в шкале 0…255.
+        let raw = json!({
+            "kind": "curves",
+            "payload": { "curves": { "controlPoints": {
+                "rgb": [{ "x": 0, "y": 0 }, { "x": 128, "y": 180 }, { "x": 255, "y": 255 }],
+                "r": [{ "x": 0, "y": 0 }, { "x": 255, "y": 255 }]
+            } } },
+            "enabledKinds": ["curves"], "strengths": { "curves": 1.0 }, "processingOrder": ["curves"]
+        });
+        let mut warnings = Vec::new();
+        match adjust_from_c3(&raw, &mut warnings).0 {
+            Adjust::Curves(c) => {
+                assert_eq!(c.master.len(), 3);
+                assert!((c.master[1].input - 128.0 / 255.0).abs() < 1e-6);
+                assert!((c.master[1].output - 180.0 / 255.0).abs() < 1e-6);
+                assert_eq!(c.per_channel[1], paint_core::curves::identity_points());
+            }
+            other => panic!("тип не совпал: {other:?}"),
         }
     }
 

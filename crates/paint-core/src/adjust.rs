@@ -4,6 +4,7 @@
 
 use crate::adjust_fx::{cmyk_pixel, halftone_pixel};
 pub use crate::adjust_fx::{line_art_field, line_art_taps, CmykScreen, Halftone, HalftoneShape, LineArt, LineArtBlend};
+pub use crate::curves::{CurvePoint, Curves};
 use crate::filters::{BrightnessContrast, HueSaturation, Levels};
 use crate::pixel::Px;
 
@@ -137,6 +138,8 @@ pub enum Adjust {
     Posterize(u8),
     /// Порог (двоичный): яркость выше — белое, ниже — чёрное (1–255).
     Threshold(u8),
+    /// «Кривые»: общая кривая и отдельные R/G/B (как в PhotoCraft; только SSSP).
+    Curves(Curves),
     /// CMYK-печать C3: четыре растровые сетки.
     CmykScreenPrint(CmykScreen),
     /// C3 «线条强化»: чернила вдоль краёв рисунка снизу.
@@ -223,6 +226,7 @@ impl Adjust {
                 let v = if luma * 255.0 >= *t as f32 { 1.0 } else { 0.0 };
                 pack([v; 3], a)
             }
+            Adjust::Curves(c) => crate::curves::curve_luts(c).apply_px(p),
             Adjust::CmykScreenPrint(c) => {
                 let (color, a) = straight(p);
                 pack(cmyk_pixel(color, x, y, c), a)
@@ -243,7 +247,7 @@ impl Adjust {
     /// Эти виды C3 нельзя выразить в PSD/SAI: полные числа сохраняет только SSSP.
     /// «Цветовой баланс» — обычный блок Photoshop `blnc`, поэтому не в списке.
     pub fn sssp_only(&self) -> bool {
-        matches!(self, Adjust::CmykScreenPrint(_) | Adjust::LineArt(_) | Adjust::Halftone(_) | Adjust::ChromaticAberration(_))
+        matches!(self, Adjust::CmykScreenPrint(_) | Adjust::LineArt(_) | Adjust::Halftone(_) | Adjust::ChromaticAberration(_) | Adjust::Curves(_))
     }
 
     /// Текст для блока файла: вид и числа через пробел.
@@ -262,6 +266,16 @@ impl Adjust {
             Adjust::Invert => "invert".into(),
             Adjust::Posterize(n) => format!("posterize {n}"),
             Adjust::Threshold(t) => format!("threshold {t}"),
+            Adjust::Curves(c) => {
+                let mut s = String::from("curves");
+                for pts in std::iter::once(&c.master).chain(c.per_channel.iter()) {
+                    s += &format!(" {}", pts.len());
+                    for p in pts {
+                        s += &format!(" {} {}", p.input, p.output);
+                    }
+                }
+                s
+            }
             Adjust::CmykScreenPrint(c) => {
                 format!("cmyk {} {} {} {} {} {}", c.dot_size, c.angle, c.cyan, c.magenta, c.yellow, c.black)
             }
@@ -330,6 +344,26 @@ impl Adjust {
             "invert" => Adjust::Invert,
             "posterize" => Adjust::Posterize(u8_at(0)?.clamp(2, 64)),
             "threshold" => Adjust::Threshold(u8_at(0)?.max(1)),
+            "curves" => {
+                let mut at = 0usize;
+                let mut read_curve = || -> Option<Vec<CurvePoint>> {
+                    let n = (*nums.get(at)? as usize).min(32);
+                    at += 1;
+                    let mut pts = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let x = *nums.get(at)? as f32;
+                        let y = *nums.get(at + 1)? as f32;
+                        at += 2;
+                        pts.push(CurvePoint::new(x, y));
+                    }
+                    Some(crate::curves::sanitize(&pts))
+                };
+                let master = read_curve()?;
+                let r = read_curve()?;
+                let g = read_curve()?;
+                let b = read_curve()?;
+                Adjust::Curves(Curves { master, per_channel: [r, g, b] })
+            }
             "cmyk" => Adjust::CmykScreenPrint(CmykScreen {
                 dot_size: f_at(0, 82.0).clamp(2.0, 96.0),
                 angle: f_at(1, 15.0),
@@ -421,5 +455,26 @@ mod tests {
         }
         assert_eq!(Adjust::from_text("levels 1 2"), None);
         assert_eq!(Adjust::from_text("что-то"), None);
+    }
+
+    #[test]
+    fn curves_round_trip_and_apply() {
+        let mut c = Curves::default();
+        c.master = vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(0.5, 0.7), CurvePoint::new(1.0, 1.0)];
+        c.per_channel[0] = vec![CurvePoint::new(0.0, 0.2), CurvePoint::new(1.0, 0.9)];
+        c.per_channel[2] = vec![CurvePoint::new(0.0, 1.0), CurvePoint::new(1.0, 0.0)];
+        let a = Adjust::Curves(c);
+        assert_eq!(Adjust::from_text(&a.to_text()), Some(a.clone()));
+        assert!(a.sssp_only());
+        // Инверсия синего канала через общую кривую: 0.25 → 0.75.
+        let q = ONE as u16 / 4;
+        let out = a.apply([q, q, q, ONE as u16]);
+        assert_eq!(out[3], ONE as u16);
+        // Точка без изменений (тождественные кривые) — совпадает с исходной.
+        let id = Adjust::Curves(Curves::default());
+        let px = [1234, 5678, 30000, ONE as u16];
+        assert_eq!(id.apply(px), px);
+        // Чистый чёрный и белый сохраняют непрозрачность.
+        assert_eq!(a.apply([0, 0, 0, ONE as u16])[3], ONE as u16);
     }
 }

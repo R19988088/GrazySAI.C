@@ -2347,6 +2347,18 @@ impl Document {
                             }
                             out.push(GpuOp::Brightness { brightness: bc.brightness, contrast: bc.contrast });
                         }
+                        crate::adjust::Adjust::Curves(c) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal => {
+                            let luts = crate::curves::curve_luts(c);
+                            if let Some(prev) = out.iter().find_map(|op| match op {
+                                GpuOp::Curves { luts } => Some(luts),
+                                _ => None,
+                            }) {
+                                if !std::sync::Arc::ptr_eq(prev, &luts) {
+                                    return None;
+                                }
+                            }
+                            out.push(GpuOp::Curves { luts });
+                        }
                         _ => return None,
                     }
                     continue;
@@ -2361,7 +2373,7 @@ impl Document {
         }
         let mut out = Vec::new();
         add(&self.layers, &mut out, adjust)?;
-        let isolate = out.iter().any(|op| matches!(op, GpuOp::Brightness { .. }));
+        let isolate = out.iter().any(|op| matches!(op, GpuOp::Brightness { .. } | GpuOp::Curves { .. }));
         Some((self.background_f32(), out, isolate))
     }
 
@@ -2837,6 +2849,17 @@ fn adjust_into(layer: &Layer, a: &crate::adjust::Adjust, key: Key, buf: &mut [[f
     let mask = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
     let x0 = key.0 * TILE;
     let y0 = key.1 * TILE;
+    // Самый частый случай — слой коррекции без маски, режим «Обычный», непрозрачность 100%:
+    // точечные коррекции считаются быстрым путём (тот же 15-битный результат, без общего
+    // пути с делением на альфу и наложением на каждую точку).
+    if layer.mask.is_none()
+        && layer.mode == crate::blend::BlendMode::Normal
+        && layer.opacity == 1.0
+        && !matches!(a, crate::adjust::Adjust::BrightnessContrast(_))
+        && crate::adjust_fast::pointwise(a, buf, x0, y0)
+    {
+        return;
+    }
     // Быстрый путь для самого частого случая: непрозрачный слой «Яркость/Контраст» без
     // маски, depth = 0, режим «Обычный», непрозрачность 100%. Канал не зависит от других,
     // поэтому непрозрачный пиксель — просто таблица 15-битного значения.
@@ -2931,9 +2954,8 @@ fn line_art_into(
     let stamp = std::time::Instant::now();
     // центральная плитка уже сведена в `buf`
     for y in 0..TILE as usize {
-        for x in 0..TILE as usize {
-            padded[(y + PAD) * PW + x + PAD] = buf[y * TILE as usize + x];
-        }
+        padded[(y + PAD) * PW + PAD..(y + PAD) * PW + PAD + TILE as usize]
+            .copy_from_slice(&buf[y * TILE as usize..(y + 1) * TILE as usize]);
     }
     for dy in -1..=1 {
         for dx in -1..=1 {
@@ -2957,18 +2979,20 @@ fn line_art_into(
             };
             let ox = (dx * TILE as i32) as isize;
             let oy = (dy * TILE as i32) as isize;
-            for py in 0..PW {
-                let sy = py as isize - PAD as isize - oy;
-                if !(0..TILE as isize).contains(&sy) {
-                    continue;
-                }
-                for px in 0..PW {
-                    let sx = px as isize - PAD as isize - ox;
-                    if !(0..TILE as isize).contains(&sx) {
-                        continue;
-                    }
-                    padded[py * PW + px] = nb[sy as usize * TILE as usize + sx as usize];
-                }
+            // только пересечение соседней плитки с `padded`, построчно без проверок на точку
+            let x0 = (PAD as isize + ox).max(0) as usize;
+            let x1 = ((PAD as isize + ox + TILE as isize).min(PW as isize)).max(0) as usize;
+            let y0 = (PAD as isize + oy).max(0) as usize;
+            let y1 = ((PAD as isize + oy + TILE as isize).min(PW as isize)).max(0) as usize;
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let len = x1 - x0;
+            let sx0 = (x0 as isize - PAD as isize - ox) as usize;
+            for py in y0..y1 {
+                let sy = (py as isize - PAD as isize - oy) as usize;
+                padded[py * PW + x0..py * PW + x0 + len]
+                    .copy_from_slice(&nb[sy * TILE as usize + sx0..sy * TILE as usize + sx0 + len]);
             }
         }
     }
@@ -2987,6 +3011,10 @@ fn line_art_into(
     };
     if std::env::var_os("PAINT_LA_TIME").is_some() {
         eprintln!("lineart tile {key:?}: соседи {stamp_neighbours:?}, поле+наложение {:?}", stamp.elapsed() - stamp_neighbours);
+    }
+    if layer.mask.is_none() && layer.mode == crate::blend::BlendMode::Normal && layer.opacity == 1.0 {
+        crate::adjust_fx::line_art_apply(buf, &field, la);
+        return;
     }
     let mask = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
     let mut adjusted = buf.to_vec();
@@ -3025,11 +3053,11 @@ fn chromatic_into(
 ) {
     let pad = ca.reach().max(1) as usize;
     let pw = TILE as usize + pad * 2;
+    let ph = pw;
     let mut padded = vec![[0.0f32; 4]; pw * pw];
     for y in 0..TILE as usize {
-        for x in 0..TILE as usize {
-            padded[(y + pad) * pw + x + pad] = buf[y * TILE as usize + x];
-        }
+        padded[(y + pad) * pw + pad..(y + pad) * pw + pad + TILE as usize]
+            .copy_from_slice(&buf[y * TILE as usize..(y + 1) * TILE as usize]);
     }
     let n = pad.div_ceil(TILE as usize) as i32;
     for dy in -n..=n {
@@ -3052,18 +3080,19 @@ fn chromatic_into(
             };
             let ox = (dx * TILE as i32) as isize;
             let oy = (dy * TILE as i32) as isize;
-            for py in 0..pw {
-                let sy = py as isize - pad as isize - oy;
-                if !(0..TILE as isize).contains(&sy) {
-                    continue;
-                }
-                for px in 0..pw {
-                    let sx = px as isize - pad as isize - ox;
-                    if !(0..TILE as isize).contains(&sx) {
-                        continue;
-                    }
-                    padded[py * pw + px] = nb[sy as usize * TILE as usize + sx as usize];
-                }
+            let x0 = (pad as isize + ox).max(0) as usize;
+            let x1 = ((pad as isize + ox + TILE as isize).min(pw as isize)).max(0) as usize;
+            let y0 = (pad as isize + oy).max(0) as usize;
+            let y1 = ((pad as isize + oy + TILE as isize).min(ph as isize)).max(0) as usize;
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let len = x1 - x0;
+            let sx0 = (x0 as isize - pad as isize - ox) as usize;
+            for py in y0..y1 {
+                let sy = (py as isize - pad as isize - oy) as usize;
+                padded[py * pw + x0..py * pw + x0 + len]
+                    .copy_from_slice(&nb[sy * TILE as usize + sx0..sy * TILE as usize + sx0 + len]);
             }
         }
     }
@@ -3085,6 +3114,10 @@ fn chromatic_into(
             crate::adjust_fx::chromatic_apply(&mut a, &padded, pw, pad, key, cx.size, [cx.paper[0], cx.paper[1], cx.paper[2]], ca);
             a
         });
+    if layer.mask.is_none() && layer.mode == crate::blend::BlendMode::Normal && layer.opacity == 1.0 {
+        buf.copy_from_slice(&adjusted);
+        return;
+    }
     let mask = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
     for (i, b) in buf.iter_mut().enumerate() {
         if b[3] <= 0.0 {
@@ -3386,6 +3419,7 @@ fn render_group(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: &Rcx)
 pub enum GpuOp<'a> {
     Layer(&'a Layer, u32, f32),
     Brightness { brightness: i32, contrast: i32 },
+    Curves { luts: std::sync::Arc<crate::curves::CurveLuts> },
 }
 pub type GpuStack<'a> = Vec<GpuOp<'a>>;
 

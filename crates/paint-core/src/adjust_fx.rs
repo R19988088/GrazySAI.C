@@ -3,6 +3,7 @@
 //! (`C2AdjustmentShaders.metal`) — это те же проходы, что C3 считает на GPU.
 
 use crate::adjust::{ChromaticAberration, ColorBalance};
+use crate::pixel::{from_f32, ONE as PX_ONE};
 use crate::tile::TILE;
 
 /// C3 «Хроматическая аберрация» по готовому полю соседей (как `webApplyChromaticAberration`).
@@ -33,24 +34,94 @@ pub fn chromatic_apply(
     let (cos, sin) = (angle.cos(), angle.sin());
     let base_offset = (strength / 100.0 * 12.0).max(0.25);
     let lum = [0.299f32, 0.587, 0.114];
+    let cwm1 = cw.max(1) - 1;
+    let chm1 = ch.max(1) - 1;
+    let half_min = cw.min(ch).max(1) as f32 * 0.5;
+    let has_edge = edge_sharpen > 1e-6;
+    let has_corner = corner_boost > 0.0;
+    let has_blur = dynamic_blur > 1e-6;
+    let fixed_dx = (cos * base_offset).round() as i32;
+    let fixed_dy = (sin * base_offset).round() as i32;
 
+    // Частый случай (по умолчанию включены только сила/угол): три выборки на точку
+    // с постоянным сдвигом. Без замыканий, границ и ветвлений внутри цикла.
+    if !has_edge && !has_corner && !has_blur {
+        let n = pw * ph;
+        let mut sr = vec![paper[0]; n * 2 + 1];
+        let mut sg = vec![paper[1]; n * 2 + 1];
+        let mut sb = vec![paper[2]; n * 2 + 1];
+        for i in 0..n {
+            let p = padded[i];
+            let a = p[3];
+            if a > 1e-6 {
+                if a == 1.0 {
+                    sr[i] = p[0];
+                    sg[i] = p[1];
+                    sb[i] = p[2];
+                } else {
+                    sr[i] = p[0] / a;
+                    sg[i] = p[1] / a;
+                    sb[i] = p[2] / a;
+                }
+            } else {
+                sr[i] = paper[0];
+                sg[i] = paper[1];
+                sb[i] = paper[2];
+            }
+        }
+        // Куда смотрит выборка из каждой колонки/строки плитки (край холста
+        // повторяет крайний пиксель, как в `sample`).
+        let col_map = |cx: i32| -> usize {
+            let p = cx - kx + pad as i32;
+            if p >= 0 && (p as usize) < pw { p as usize } else { n }
+        };
+        let row_map = |cy: i32| -> usize {
+            let p = cy - ky + pad as i32;
+            if p >= 0 && (p as usize) < ph { p as usize * pw } else { n }
+        };
+        let col_c: Vec<usize> = (0..TILE as i32).map(|x| col_map(kx + x)).collect();
+        let col_r: Vec<usize> = (0..TILE as i32).map(|x| col_map((kx + x + fixed_dx).clamp(0, cwm1))).collect();
+        let col_b: Vec<usize> = (0..TILE as i32).map(|x| col_map((kx + x - fixed_dx).clamp(0, cwm1))).collect();
+        let row_r: Vec<usize> = (0..TILE as i32).map(|y| row_map((ky + y + fixed_dy).clamp(0, chm1))).collect();
+        let row_b: Vec<usize> = (0..TILE as i32).map(|y| row_map((ky + y - fixed_dy).clamp(0, chm1))).collect();
+        for y in 0..TILE as usize {
+            let ic = row_map(ky + y as i32);
+            let ir = row_r[y];
+            let ib = row_b[y];
+            let row = y * TILE as usize;
+            for x in 0..TILE as usize {
+                let i = row + x;
+                let alpha = out[i][3];
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let r = sr[ir + col_r[x]];
+                let g = sg[ic + col_c[x]];
+                let b = sb[ib + col_b[x]];
+                out[i] = [r * alpha, g * alpha, b * alpha, alpha];
+            }
+        }
+        return;
+    }
+
+    // Прямые цвета всех точек с запасом считаются один раз: иначе каждая выборка
+    // (а их до десятков на точку) делила бы три канала на альфу.
+    let mut straight = vec![paper; padded.len()];
+    for (dst, p) in straight.iter_mut().zip(padded.iter()) {
+        if p[3] > 1e-6 {
+            *dst = [p[0] / p[3], p[1] / p[3], p[2] / p[3]];
+        }
+    }
     let sample = |ax: i32, ay: i32| -> [f32; 3] {
-        let x = ax.clamp(0, cw.max(1) - 1);
-        let y = ay.clamp(0, ch.max(1) - 1);
+        let x = ax.clamp(0, cwm1);
+        let y = ay.clamp(0, chm1);
         let px = (x + pad as i32 - kx) as usize;
         let py = (y + pad as i32 - ky) as usize;
         if px >= pw || py >= ph {
             return paper;
         }
-        let p = padded[py * pw + px];
-        if p[3] <= 1e-6 {
-            // Прозрачное — это бумага, а не чёрная дыра: иначе на стыке плиток
-            // и по краю мазка появляются тёмные квадраты.
-            return paper;
-        }
-        [p[0] / p[3], p[1] / p[3], p[2] / p[3]]
+        straight[py * pw + px]
     };
-
     for y in 0..TILE as i32 {
         for x in 0..TILE as i32 {
             let i = y as usize * TILE as usize + x as usize;
@@ -61,47 +132,61 @@ pub fn chromatic_apply(
             let ax = kx + x;
             let ay = ky + y;
             let base = sample(ax, ay);
-            let center_luma = base[0] * lum[0] + base[1] * lum[1] + base[2] * lum[2];
-            let mut edge_mask = 0.0;
-            if edge_sharpen > 1e-6 {
-                let l = sample(ax - 1, ay);
-                let r = sample(ax + 1, ay);
-                let u = sample(ax, ay - 1);
-                let d = sample(ax, ay + 1);
-                let gx = (r[0] * lum[0] + r[1] * lum[1] + r[2] * lum[2] - (l[0] * lum[0] + l[1] * lum[1] + l[2] * lum[2])).abs();
-                let gy = (d[0] * lum[0] + d[1] * lum[1] + d[2] * lum[2] - (u[0] * lum[0] + u[1] * lum[1] + u[2] * lum[2])).abs();
-                edge_mask = ((gx + gy) * 1.75).clamp(0.0, 1.0);
+            let (dx, dy);
+            if has_edge || has_corner {
+                let center_luma = base[0] * lum[0] + base[1] * lum[1] + base[2] * lum[2];
+                let mut edge_mask = 0.0;
+                if has_edge {
+                    let l = sample(ax - 1, ay);
+                    let r = sample(ax + 1, ay);
+                    let u = sample(ax, ay - 1);
+                    let d = sample(ax, ay + 1);
+                    let gx = (r[0] * lum[0] + r[1] * lum[1] + r[2] * lum[2] - (l[0] * lum[0] + l[1] * lum[1] + l[2] * lum[2])).abs();
+                    let gy = (d[0] * lum[0] + d[1] * lum[1] + d[2] * lum[2] - (u[0] * lum[0] + u[1] * lum[1] + u[2] * lum[2])).abs();
+                    edge_mask = ((gx + gy) * 1.75).clamp(0.0, 1.0);
+                }
+                let mut offset_scale = 1.0 + edge_mask * edge_sharpen * 1.5;
+                if has_corner {
+                    let edge_distance = ax.min(ay).min((cw - 1 - ax).max(0)).min((ch - 1 - ay).max(0));
+                    let edge_t = 1.0 - (edge_distance as f32 / half_min).clamp(0.0, 1.0);
+                    let edge_norm = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+                    offset_scale += edge_norm * corner_boost * 5.25;
+                }
+                dx = (cos * base_offset * offset_scale).round() as i32;
+                dy = (sin * base_offset * offset_scale).round() as i32;
+            } else {
+                dx = fixed_dx;
+                dy = fixed_dy;
             }
-            let edge_distance = ax.min(ay).min((cw - 1 - ax).max(0)).min((ch - 1 - ay).max(0));
-            let edge_t = 1.0 - (edge_distance as f32 / (cw.min(ch).max(1) as f32 * 0.5)).clamp(0.0, 1.0);
-            let edge_norm = edge_t * edge_t * (3.0 - 2.0 * edge_t);
-            let highlight = ((center_luma - 0.55) / 0.45).clamp(0.0, 1.0);
-            let highlight = highlight * highlight * (3.0 - 2.0 * highlight);
-            let offset_scale = 1.0 + edge_mask * edge_sharpen * 1.5 + edge_norm * corner_boost * 5.25;
-            let dx = (cos * base_offset * offset_scale).round() as i32;
-            let dy = (sin * base_offset * offset_scale).round() as i32;
             let (rx, ry) = (ax + dx, ay + dy);
             let (bx, by) = (ax - dx, ay - dy);
-            let blur_radius = base_offset * dynamic_blur * (0.35 + highlight * 1.85);
             let rgb;
-            if blur_radius <= 0.45 {
+            if !has_blur {
                 rgb = [sample(rx, ry)[0], base[1], sample(bx, by)[2]];
             } else {
-                let bdx = (cos * blur_radius).round() as i32;
-                let bdy = (sin * blur_radius).round() as i32;
-                let tap = |cx: i32, cy: i32, ch: usize| -> f32 {
-                    sample(cx, cy)[ch] * 0.4
-                        + sample(cx + bdx, cy + bdy)[ch] * 0.22
-                        + sample(cx - bdx, cy - bdy)[ch] * 0.22
-                        + sample(cx + bdx * 2, cy + bdy * 2)[ch] * 0.08
-                        + sample(cx - bdx * 2, cy - bdy * 2)[ch] * 0.08
-                };
-                let r = tap(rx, ry, 0);
-                let b = tap(bx, by, 2);
-                let g_blur = tap(ax, ay, 1);
-                let mix = (dynamic_blur * (0.15 + highlight * 0.4)).clamp(0.0, 1.0);
-                let g = base[1] + (g_blur - base[1]) * mix;
-                rgb = [r, g, b];
+                let center_luma = base[0] * lum[0] + base[1] * lum[1] + base[2] * lum[2];
+                let highlight = ((center_luma - 0.55) / 0.45).clamp(0.0, 1.0);
+                let highlight = highlight * highlight * (3.0 - 2.0 * highlight);
+                let blur_radius = base_offset * dynamic_blur * (0.35 + highlight * 1.85);
+                if blur_radius <= 0.45 {
+                    rgb = [sample(rx, ry)[0], base[1], sample(bx, by)[2]];
+                } else {
+                    let bdx = (cos * blur_radius).round() as i32;
+                    let bdy = (sin * blur_radius).round() as i32;
+                    let tap = |cx: i32, cy: i32, ch: usize| -> f32 {
+                        sample(cx, cy)[ch] * 0.4
+                            + sample(cx + bdx, cy + bdy)[ch] * 0.22
+                            + sample(cx - bdx, cy - bdy)[ch] * 0.22
+                            + sample(cx + bdx * 2, cy + bdy * 2)[ch] * 0.08
+                            + sample(cx - bdx * 2, cy - bdy * 2)[ch] * 0.08
+                    };
+                    let r = tap(rx, ry, 0);
+                    let b = tap(bx, by, 2);
+                    let g_blur = tap(ax, ay, 1);
+                    let mix = (dynamic_blur * (0.15 + highlight * 0.4)).clamp(0.0, 1.0);
+                    let g = base[1] + (g_blur - base[1]) * mix;
+                    rgb = [r, g, b];
+                }
             }
             out[i] = [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha];
         }
@@ -546,6 +631,273 @@ pub fn halftone_pixel(rgb: [f32; 3], x: i32, y: i32, p: &Halftone) -> [f32; 3] {
     }
 }
 
+/// Горячие параметры CMYK-сетки на плитку: синусы/косинусы печатных форм и поправки
+/// красок вынесены из цикла по точкам (те же выражения, что в `cmyk_pixel`).
+pub(crate) struct CmykHot {
+    pub(crate) cell: f32,
+    pub(crate) cell_b: f32,
+    pub(crate) inv_cell: f32,
+    pub(crate) inv_cell_b: f32,
+    pub(crate) sin: [f32; 4],
+    pub(crate) cos: [f32; 4],
+    pub(crate) amount: [f32; 4],
+}
+
+impl CmykHot {
+    pub(crate) fn new(p: &CmykScreen) -> Self {
+        let cell = p.dot_size.clamp(2.0, 512.0);
+        let (s0, c0) = sin_cos_deg(p.angle + 15.0);
+        let (s1, c1) = sin_cos_deg(p.angle + 75.0);
+        let (s2, c2) = sin_cos_deg(p.angle);
+        let (s3, c3) = sin_cos_deg(p.angle + 45.0);
+        Self {
+            cell,
+            cell_b: cell * 0.86,
+            inv_cell: 1.0 / cell,
+            inv_cell_b: 1.0 / (cell * 0.86),
+            sin: [s0, s1, s2, s3],
+            cos: [c0, c1, c2, c3],
+            amount: [
+                (p.cyan / 100.0).clamp(-1.0, 1.0),
+                (p.magenta / 100.0).clamp(-1.0, 1.0),
+                (p.yellow / 100.0).clamp(-1.0, 1.0),
+                (p.black / 100.0).clamp(-1.0, 1.0),
+            ],
+        }
+    }
+}
+
+#[inline(always)]
+fn ink_amt(ink: f32, amount: f32) -> f32 {
+    let base = ink.clamp(0.0, 1.0);
+    if amount >= 0.0 {
+        base + (1.0 - base) * (amount * (1.0 - base * 0.35))
+    } else {
+        base * (1.0 + amount)
+    }
+}
+
+#[inline(always)]
+fn cmyk_dot_hot(x: f32, y: f32, sin: f32, cos: f32, inv_cell: f32, ink: f32) -> f32 {
+    let ink = ink.clamp(0.0, 1.0);
+    if ink <= 0.0 {
+        return 0.0;
+    }
+    let rotated = (x * cos - y * sin, x * sin + y * cos);
+    let cx = fract01(rotated.0 * inv_cell) - 0.5;
+    let cy = fract01(rotated.1 * inv_cell) - 0.5;
+    let radius = ink.sqrt() * 0.62;
+    let distance = (cx * cx + cy * cy).sqrt();
+    let edge = radius + 0.055;
+    if distance <= radius {
+        1.0
+    } else if distance >= edge {
+        0.0
+    } else {
+        let t = (distance - radius) / (edge - radius);
+        1.0 - t * t * (3.0 - 2.0 * t)
+    }
+}
+
+#[inline(always)]
+fn cmyk_hot(rgb: [f32; 3], x: i32, y: i32, h: &CmykHot) -> [f32; 3] {
+    let pos = (x as f32 + 0.5, y as f32 + 0.5);
+    let rgb = [rgb[0].clamp(0.0, 1.0), rgb[1].clamp(0.0, 1.0), rgb[2].clamp(0.0, 1.0)];
+    let cmy = [1.0 - rgb[0], 1.0 - rgb[1], 1.0 - rgb[2]];
+    let mut k = cmy[0].min(cmy[1]).min(cmy[2]);
+    let denom = (1.0 - k).max(1e-4);
+    let inv_denom = 1.0 / denom;
+    let cmy_only = [
+        ink_amt((cmy[0] - k) * inv_denom, h.amount[0]),
+        ink_amt((cmy[1] - k) * inv_denom, h.amount[1]),
+        ink_amt((cmy[2] - k) * inv_denom, h.amount[2]),
+    ];
+    k = ink_amt(k.clamp(0.0, 1.0), h.amount[3]);
+    let c = cmyk_dot_hot(pos.0 - 1.0, pos.1 - 1.0, h.sin[0], h.cos[0], h.inv_cell, cmy_only[0]);
+    let m = cmyk_dot_hot(pos.0 + 1.0, pos.1 - 1.0, h.sin[1], h.cos[1], h.inv_cell, cmy_only[1]);
+    let y_ink = cmyk_dot_hot(pos.0 - 1.0, pos.1 + 1.0, h.sin[2], h.cos[2], h.inv_cell, cmy_only[2]);
+    let black = cmyk_dot_hot(pos.0 + 1.0, pos.1 + 1.0, h.sin[3], h.cos[3], h.inv_cell_b, k);
+    let paper = [
+        (1.0 - c * 0.92) * (1.0 - black * 0.94),
+        (1.0 - m * 0.90) * (1.0 - black * 0.94),
+        (1.0 - y_ink * 0.86) * (1.0 - black * 0.94),
+    ];
+    std::array::from_fn(|i| (rgb[i] + (paper[i].clamp(0.0, 1.0) - rgb[i]) * 0.86).clamp(0.0, 1.0))
+}
+
+/// `(x, y)` — координаты пикселя холста для первой точки буфера (обычно `key * TILE`).
+pub(crate) fn cmyk_tile_into(buf: &mut [[f32; 4]], x0: i32, y0: i32, p: &CmykScreen) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::adjust_simd::cmyk_tile_avx2(buf, x0, y0, p) {
+        return;
+    }
+    let hot = CmykHot::new(p);
+    let inv_one = 1.0 / PX_ONE as f32;
+    for (i, b) in buf.iter_mut().enumerate() {
+        if b[3] <= 0.0 {
+            continue;
+        }
+        let q = from_f32(*b);
+        if q[3] == 0 {
+            b[0] = 0.0;
+            b[1] = 0.0;
+            b[2] = 0.0;
+            continue;
+        }
+        let a = q[3] as f32;
+        let c = [q[0] as f32 / a, q[1] as f32 / a, q[2] as f32 / a];
+        let x = x0 + (i % TILE as usize) as i32;
+        let y = y0 + (i / TILE as usize) as i32;
+        let o = cmyk_hot(c, x, y, &hot);
+        let pk = |v: f32| (v.clamp(0.0, 1.0) * a + 0.5) as u16;
+        b[0] = pk(o[0]) as f32 * inv_one;
+        b[1] = pk(o[1]) as f32 * inv_one;
+        b[2] = pk(o[2]) as f32 * inv_one;
+    }
+}
+
+pub(crate) struct HalftoneHot {
+    pub(crate) period: f32,
+    pub(crate) inv_period: f32,
+    pub(crate) contrast: f32,
+    pub(crate) brightness: f32,
+    pub(crate) gain: f32,
+    pub(crate) white: f32,
+    pub(crate) black: f32,
+    pub(crate) cell_area: f32,
+    pub(crate) jitter: f32,
+    pub(crate) shape: HalftoneShape,
+    pub(crate) merge: f32,
+    pub(crate) color: bool,
+    pub(crate) preserve_white: bool,
+    pub(crate) sin: f32,
+    pub(crate) cos: f32,
+    pub(crate) cmyk: CmykHot,
+}
+
+impl HalftoneHot {
+    pub(crate) fn new(p: &Halftone) -> Self {
+        let period = p.size.clamp(1.0, 512.0);
+        let contrast = p.contrast.clamp(-100.0, 100.0) / 100.0;
+        let brightness = p.brightness.clamp(-100.0, 100.0) / 200.0;
+        let white = p.white.clamp(0.0, 100.0) / 100.0;
+        let black = p.black.clamp(0.0, 100.0) / 100.0;
+        let gain = p.density.clamp(0.0, 100.0) / 50.0;
+        let jitter = p.jitter.clamp(0.0, 100.0) / 100.0;
+        // Моно-сетка всегда строит форму по оси 2 (`p.angle + 0.0`).
+        let (sin, cos) = sin_cos_rad((p.angle + 0.0).to_radians());
+        let ink = (p.density.clamp(0.0, 100.0) - 50.0) * 2.0;
+        let cmyk = CmykHot::new(&CmykScreen {
+            dot_size: p.size.clamp(2.0, 512.0),
+            angle: p.angle,
+            cyan: ink,
+            magenta: ink,
+            yellow: ink,
+            black: ink,
+        });
+        Self {
+            period,
+            inv_period: 1.0 / period,
+            contrast,
+            brightness,
+            gain,
+            white,
+            black,
+            cell_area: period * period,
+            jitter,
+            shape: p.shape,
+            merge: merge_at(p.shape),
+            color: p.color,
+            preserve_white: p.preserve_white,
+            sin,
+            cos,
+            cmyk,
+        }
+    }
+}
+
+#[inline(always)]
+fn halftone_dot_hot(tone: f32, x: i32, y: i32, h: &HalftoneHot) -> f32 {
+    let period = h.period;
+    let u = x as f32 * h.cos + y as f32 * h.sin;
+    let v = y as f32 * h.cos - x as f32 * h.sin;
+    let iu = (u * h.inv_period).floor();
+    let iv = (v * h.inv_period).floor();
+    let fu = u - iu * period;
+    let fv = v - iv * period;
+    let (ox, oy) = if h.jitter > 0.0 {
+        let cell = (iu as i32, iv as i32);
+        (
+            (cell_noise(cell.0, cell.1) - 0.5) * h.jitter * period,
+            (cell_noise(cell.0 + 7919, cell.1 + 104_729) - 0.5) * h.jitter * period,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let dx = fu - 0.5 * period - ox;
+    let dy = fv - 0.5 * period - oy;
+    let mut t = ((tone - 0.5) * (1.0 + h.contrast) + 0.5 + h.brightness).clamp(0.0, 1.0);
+    if t >= 1.0 - h.white {
+        t = 1.0;
+    } else if t <= h.black {
+        t = 0.0;
+    }
+    let area = ((1.0 - t) * h.gain).clamp(0.0, 1.0);
+    let (ax, ay) = (dx.abs(), dy.abs());
+    if area <= h.merge {
+        let sd = shape_distance(h.shape, dx, dy, area.max(1e-4), period);
+        return (0.5 - sd).clamp(0.0, 1.0).min(area * h.cell_area);
+    }
+    let paper = 1.0 - area;
+    let r = period * (paper / PI).sqrt();
+    let (cx, cy) = (ax - 0.5 * period, ay - 0.5 * period);
+    let hole = (0.5 - ((cx * cx + cy * cy).sqrt() - r)).clamp(0.0, 1.0).min(paper * h.cell_area);
+    1.0 - hole
+}
+
+pub(crate) fn halftone_tile_into(buf: &mut [[f32; 4]], x0: i32, y0: i32, p: &Halftone) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::adjust_simd::halftone_tile_avx2(buf, x0, y0, p) {
+        return;
+    }
+    const WHITE_MIN: f32 = 252.0 / 255.0;
+    let hot = HalftoneHot::new(p);
+    let inv_one = 1.0 / PX_ONE as f32;
+    for (i, b) in buf.iter_mut().enumerate() {
+        if b[3] <= 0.0 {
+            continue;
+        }
+        let q = from_f32(*b);
+        if q[3] == 0 {
+            b[0] = 0.0;
+            b[1] = 0.0;
+            b[2] = 0.0;
+            continue;
+        }
+        let a = q[3] as f32;
+        let c = [q[0] as f32 / a, q[1] as f32 / a, q[2] as f32 / a];
+        let x = x0 + (i % TILE as usize) as i32;
+        let y = y0 + (i / TILE as usize) as i32;
+        let o = if hot.preserve_white && c.iter().all(|v| *v >= WHITE_MIN) {
+            c
+        } else if hot.color {
+            let tone = c.map(|v| ((v.clamp(0.0, 1.0) - 0.5) * (1.0 + hot.contrast) + 0.5 + hot.brightness).clamp(0.0, 1.0));
+            // `cmyk_pixel` сам заново ограничивает вход — как в общем пути.
+            let cc = [tone[0].clamp(0.0, 1.0), tone[1].clamp(0.0, 1.0), tone[2].clamp(0.0, 1.0)];
+            cmyk_hot(cc, x, y, &hot.cmyk)
+        } else {
+            let cl = [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)];
+            let tone = 0.3 * cl[0] + 0.59 * cl[1] + 0.11 * cl[2];
+            let v = 1.0 - halftone_dot_hot(tone, x, y, &hot);
+            [v; 3]
+        };
+        let pk = |v: f32| (v.clamp(0.0, 1.0) * a + 0.5) as u16;
+        b[0] = pk(o[0]) as f32 * inv_one;
+        b[1] = pk(o[1]) as f32 * inv_one;
+        b[2] = pk(o[2]) as f32 * inv_one;
+    }
+}
+
 fn luma(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
@@ -619,16 +971,30 @@ pub fn line_art_taps(thickness: f32) -> (Vec<[f32; 4]>, f32) {
     (offsets.into_iter().map(|(dx, dy, w)| [dx as f32, dy as f32, w, 0.0]).collect(), sum)
 }
 
-/// Поле `maxDiff` для **центральной** плитки `w×h`, лежащей в `padded` с отступом
-/// `(ox, oy)`. В `padded` должны быть соседи не меньше чем на [`line_radius`] пикселей,
-/// иначе край плитки снова даст шов.
-pub fn line_art_field(padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32) -> Vec<f32> {
-    let (offsets, weight_sum, _radius) = ring(thickness);
-    let luma_all: Vec<f32> = padded.iter().map(|p| luma([p[0], p[1], p[2]])).collect();
-    let mut out = vec![0.0f32; w * h];
+/// Скалярный расчёт поля для точек вне прямоугольника `(x_lo..x_hi, y_lo..y_hi)`
+/// (внутри прямоугольника его считает векторный проход). Формулы — прежние.
+#[allow(clippy::too_many_arguments)]
+fn line_art_field_scalar(
+    padded: &[[f32; 4]],
+    luma_all: &[f32],
+    pw: usize,
+    ph: usize,
+    ox: usize,
+    oy: usize,
+    w: usize,
+    h: usize,
+    offsets: &[(i32, i32, f32)],
+    weight_sum: f32,
+    skip: (usize, usize, usize, usize),
+    out: &mut [f32],
+) {
+    let (sx0, sx1, sy0, sy1) = skip;
     for y in 0..h {
         let py = oy + y;
         for x in 0..w {
+            if y >= sy0 && y < sy1 && x >= sx0 && x < sx1 {
+                continue;
+            }
             let px = ox + x;
             let i = py * pw + px;
             if padded[i][3] <= 0.0 {
@@ -637,7 +1003,7 @@ pub fn line_art_field(padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: 
             let c = [padded[i][0], padded[i][1], padded[i][2]];
             let center_luma = luma_all[i];
             let mut acc = 0.0;
-            for &(dx, dy, weight) in &offsets {
+            for &(dx, dy, weight) in offsets {
                 let nx = px as i32 + dx;
                 let ny = py as i32 + dy;
                 if nx < 0 || ny < 0 || nx >= pw as i32 || ny >= ph as i32 {
@@ -651,6 +1017,165 @@ pub fn line_art_field(padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: 
             out[y * w + x] = clamp01(acc / weight_sum);
         }
     }
+}
+
+/// Векторный (AVX2) расчёт внутреннего прямоугольника: 8 точек за шаг, порядок слагаемых
+/// по кольцу тот же, что в скалярном проходе, поэтому поле совпадает побитово.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+unsafe fn line_art_field_avx2(
+    padded: &[[f32; 4]],
+    luma_all: &[f32],
+    pw: usize,
+    ph: usize,
+    ox: usize,
+    oy: usize,
+    w: usize,
+    h: usize,
+    offsets: &[(i32, i32, f32)],
+    weight_sum: f32,
+    rect: (usize, usize, usize, usize),
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let (x0, x1, y0, y1) = rect;
+    let n = padded.len();
+    let mut pr = Vec::with_capacity(n);
+    let mut pg = Vec::with_capacity(n);
+    let mut pb = Vec::with_capacity(n);
+    let mut pl = Vec::with_capacity(n);
+    let mut pm = Vec::with_capacity(n);
+    for (i, p) in padded.iter().enumerate() {
+        pr.push(p[0]);
+        pg.push(p[1]);
+        pb.push(p[2]);
+        pl.push(luma_all[i]);
+        pm.push(if p[3] > 0.0 { u32::MAX } else { 0 });
+    }
+    let sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let c24 = _mm256_set1_ps(2.4);
+    let c21025 = _mm256_set1_ps(2.1025);
+    let c09999 = _mm256_set1_ps(0.9999);
+    let c145 = _mm256_set1_ps(1.45);
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let wsum = _mm256_set1_ps(weight_sum);
+    // Смещение соседа в плоском массиве не зависит от точки — считаем один раз.
+    let idx_offsets: Vec<(isize, f32)> = offsets
+        .iter()
+        .map(|&(dx, dy, weight)| (dy as isize * pw as isize + dx as isize, weight))
+        .collect();
+    for y in y0..y1 {
+        let py = oy + y;
+        let mut x = x0;
+        while x + 8 <= x1 {
+            let px = ox + x;
+            let ci = py * pw + px;
+            let cr = _mm256_loadu_ps(pr.as_ptr().add(ci));
+            let cg = _mm256_loadu_ps(pg.as_ptr().add(ci));
+            let cb = _mm256_loadu_ps(pb.as_ptr().add(ci));
+            let cl = _mm256_loadu_ps(pl.as_ptr().add(ci));
+            let mut acc = zero;
+            for &(off, weight) in &idx_offsets {
+                let ni = (ci as isize + off) as usize;
+                let nl = _mm256_loadu_ps(pl.as_ptr().add(ni));
+                let nr = _mm256_loadu_ps(pr.as_ptr().add(ni));
+                let ng = _mm256_loadu_ps(pg.as_ptr().add(ni));
+                let nb = _mm256_loadu_ps(pb.as_ptr().add(ni));
+                let diff = _mm256_and_ps(_mm256_sub_ps(nl, cl), sign_mask);
+                let lt = _mm256_mul_ps(diff, c24);
+                let cond_luma = _mm256_cmp_ps(lt, one, _CMP_GE_OQ);
+                let d0 = _mm256_sub_ps(nr, cr);
+                let d1 = _mm256_sub_ps(ng, cg);
+                let d2 = _mm256_sub_ps(nb, cb);
+                let dsq = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(d0, d0), _mm256_mul_ps(d1, d1)),
+                    _mm256_mul_ps(d2, d2),
+                );
+                let lhs = _mm256_mul_ps(dsq, c21025);
+                let rhs = _mm256_mul_ps(_mm256_mul_ps(lt, lt), c09999);
+                let cond_c = _mm256_cmp_ps(lhs, rhs, _CMP_LE_OQ);
+                let sm = _mm256_mul_ps(_mm256_sqrt_ps(dsq), c145);
+                let cval = _mm256_min_ps(_mm256_max_ps(sm, lt), one);
+                let base = _mm256_blendv_ps(cval, lt, cond_c);
+                let val = _mm256_blendv_ps(base, one, cond_luma);
+                let wv = _mm256_mul_ps(val, _mm256_set1_ps(weight));
+                acc = _mm256_add_ps(acc, wv);
+            }
+            let q = _mm256_div_ps(acc, wsum);
+            let clamped = _mm256_min_ps(_mm256_max_ps(q, zero), one);
+            let mask = _mm256_castsi256_ps(_mm256_loadu_si256(pm.as_ptr().add(ci) as *const __m256i));
+            let res = _mm256_blendv_ps(zero, clamped, mask);
+            _mm256_storeu_ps(out.as_mut_ptr().add(y * w + x), res);
+            x += 8;
+        }
+    }
+}
+
+/// Поле `maxDiff` для **центральной** плитки `w×h`, лежащей в `padded` с отступом
+/// `(ox, oy)`. В `padded` должны быть соседи не меньше чем на [`line_radius`] пикселей,
+/// иначе край плитки снова даст шов.
+#[allow(clippy::too_many_arguments)]
+pub fn line_art_field(padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32) -> Vec<f32> {
+    let (offsets, weight_sum, _radius) = ring(thickness);
+    let luma_all: Vec<f32> = padded.iter().map(|p| luma([p[0], p[1], p[2]])).collect();
+    let mut out = vec![0.0f32; w * h];
+    if offsets.is_empty() || w == 0 || h == 0 {
+        return out;
+    }
+    // Прямоугольник, в котором все соседи по кольцу заведомо внутри `padded`.
+    let (mut min_dx, mut max_dx, mut min_dy, mut max_dy) = (0i32, 0i32, 0i32, 0i32);
+    for &(dx, dy, _) in &offsets {
+        min_dx = min_dx.min(dx);
+        max_dx = max_dx.max(dx);
+        min_dy = min_dy.min(dy);
+        max_dy = max_dy.max(dy);
+    }
+    let x_lo = (-(ox as i32 + min_dx)).max(0).min(w as i32) as usize;
+    let x_hi = (pw as i32 - 1 - ox as i32 - max_dx + 1).max(0).min(w as i32) as usize;
+    let y_lo = (-(oy as i32 + min_dy)).max(0).min(h as i32) as usize;
+    let y_hi = (ph as i32 - 1 - oy as i32 - max_dy + 1).max(0).min(h as i32) as usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && x_hi > x_lo && y_hi > y_lo {
+            let x_vec_end = x_lo + ((x_hi - x_lo) / 8) * 8;
+            if x_vec_end > x_lo {
+                unsafe {
+                    line_art_field_avx2(
+                        padded,
+                        &luma_all,
+                        pw,
+                        ph,
+                        ox,
+                        oy,
+                        w,
+                        h,
+                        &offsets,
+                        weight_sum,
+                        (x_lo, x_vec_end, y_lo, y_hi),
+                        &mut out,
+                    );
+                }
+                line_art_field_scalar(
+                    padded,
+                    &luma_all,
+                    pw,
+                    ph,
+                    ox,
+                    oy,
+                    w,
+                    h,
+                    &offsets,
+                    weight_sum,
+                    (x_lo, x_vec_end, y_lo, y_hi),
+                    &mut out,
+                );
+                return out;
+            }
+        }
+    }
+    line_art_field_scalar(padded, &luma_all, pw, ph, ox, oy, w, h, &offsets, weight_sum, (0, 0, 0, 0), &mut out);
     out
 }
 
@@ -872,6 +1397,35 @@ mod tests {
             let t2 = std::time::Instant::now();
             line_art_apply(&mut adj, &field, &la);
             eprintln!("pass {pass}: поле {e1:?}, наложение {:?}", t2.elapsed());
+        }
+    }
+
+    #[test]
+    fn avx2_field_matches_scalar_bits() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !is_x86_feature_detected!("avx2") {
+                return;
+            }
+            for (n, pad) in [(84usize, 10usize), (72, 4), (66, 1)] {
+                let mut px = vec![[0.0f32; 4]; n * n];
+                for y in 0..n {
+                    for x in 0..n {
+                        let v = ((x * 7 + y * 13) % 200) as f32 / 255.0;
+                        let a = if (x / 9 + y / 11) % 5 == 0 { 0.0 } else { if (x + y) % 3 == 0 { 0.5 } else { 1.0 } };
+                        px[y * n + x] = [v * a, (1.0 - v) * a, v * 0.5 * a, a];
+                    }
+                }
+                for thickness in [3.0f32, 13.0, 24.0] {
+                    let (offsets, weight_sum, _) = ring(thickness);
+                    let luma_all: Vec<f32> = px.iter().map(|p| luma([p[0], p[1], p[2]])).collect();
+                    let mut scalar = vec![0.0f32; 64 * 64];
+                    line_art_field_scalar(&px, &luma_all, n, n, pad, pad, 64, 64, &offsets, weight_sum, (0, 0, 0, 0), &mut scalar);
+                    let fast = line_art_field(&px, n, n, pad, pad, 64, 64, thickness);
+                    let worst = scalar.iter().zip(&fast).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert_eq!(worst, 0.0, "n={n} pad={pad} толщина {thickness}: разница {worst}");
+                }
+            }
         }
     }
 

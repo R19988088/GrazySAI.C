@@ -5,7 +5,7 @@
 use crate::i18n::tr;
 use crate::PaintApp;
 use eframe::egui::{self, Color32};
-use paint_core::adjust::{Adjust, ChromaticAberration, CmykScreen, ColorBalance, ColorBalanceZone, Halftone, HalftoneShape, LineArt, LineArtBlend, Stop};
+use paint_core::adjust::{Adjust, ChromaticAberration, CmykScreen, ColorBalance, ColorBalanceZone, CurvePoint, Curves, Halftone, HalftoneShape, LineArt, LineArtBlend, Stop};
 use paint_core::filters::{BrightnessContrast, HueSaturation, Levels};
 use paint_core::style::{Paint, Stroke, StrokePos};
 
@@ -19,6 +19,7 @@ pub(crate) fn adjust_name(a: &Adjust) -> &'static str {
         Adjust::Invert => tr("Инверсия"),
         Adjust::Posterize(_) => tr("Постеризация"),
         Adjust::Threshold(_) => tr("Порог"),
+        Adjust::Curves(_) => tr("Кривые"),
         Adjust::CmykScreenPrint(_) => tr("CMYK"),
         Adjust::LineArt(_) => tr("Line Art"),
         Adjust::Halftone(_) => tr("Halftone"),
@@ -58,6 +59,198 @@ fn gradient_bar(ui: &mut egui::Ui, stops: &[Stop], w: f32) {
         p.rect_filled(egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom())), 0.0, Color32::from_rgb(c[0], c[1], c[2]));
     }
     p.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, Color32::GRAY));
+}
+
+/// Цвет кривой в графике: 0 — общая (RGB), 1–3 — R, G, B.
+fn curve_color(ch: usize) -> Color32 {
+    match ch {
+        0 => Color32::from_rgb(235, 235, 235),
+        1 => Color32::from_rgb(255, 100, 100),
+        2 => Color32::from_rgb(110, 220, 120),
+        _ => Color32::from_rgb(110, 160, 255),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CurvesState {
+    channel: usize,
+    selected: Option<usize>,
+    dragging: bool,
+}
+
+/// График кривых: общая кривая (RGB) и отдельные R, G, B, как в PhotoCraft.
+/// Щелчок по полю добавляет узел, перетаскивание двигает, правый клик или двойной
+/// щелчок по внутреннему узлу убирает его. Концы закреплены по краям шкалы.
+fn curves_editor(ui: &mut egui::Ui, c: &mut Curves, changed: &mut bool) {
+    let id = ui.make_persistent_id("curves_editor");
+    let mut st = ui
+        .data(|d| d.get_temp::<CurvesState>(id))
+        .unwrap_or(CurvesState { channel: 0, selected: None, dragging: false });
+    if st.channel > 3 {
+        st.channel = 0;
+    }
+    ui.horizontal(|ui| {
+        for (i, name) in ["RGB", "R", "G", "B"].iter().enumerate() {
+            let text = egui::RichText::new(*name).color(curve_color(i)).strong();
+            if ui.selectable_label(st.channel == i, text).clicked() && st.channel != i {
+                st.channel = i;
+                st.selected = None;
+                st.dragging = false;
+            }
+        }
+    });
+    let side = ui.available_width().max(120.0);
+    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click_and_drag());
+    let to_uv = |pos: egui::Pos2| -> (f32, f32) {
+        (((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0), (1.0 - (pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0))
+    };
+    let snap = |v: f32| (v * 255.0).round() / 255.0;
+    let nearest = |pts: &[CurvePoint], pos: egui::Pos2| -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, p) in pts.iter().enumerate() {
+            let s = egui::pos2(rect.left() + p.input * rect.width(), rect.bottom() - p.output * rect.height());
+            let d = s.distance(pos);
+            if d <= 12.0 && best.map_or(true, |(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        best.map(|(i, _)| i)
+    };
+    let ptr = ui.input(|i| i.pointer.interact_pos());
+    let pressed = ui.input(|i| i.pointer.primary_pressed());
+    let down = ui.input(|i| i.pointer.primary_down());
+    let released = ui.input(|i| i.pointer.primary_released());
+    let secondary = ui.input(|i| i.pointer.secondary_pressed());
+    let double = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+    let inside = ptr.is_some_and(|p| rect.contains(p));
+    {
+        let points: &mut Vec<CurvePoint> = if st.channel == 0 { &mut c.master } else { &mut c.per_channel[st.channel - 1] };
+        if points.len() < 2 {
+            *points = paint_core::curves::identity_points();
+        }
+        let mut removed_now = false;
+        if (double || secondary) && inside {
+            if let Some(pos) = ptr {
+                if let Some(i) = nearest(points, pos) {
+                    if i > 0 && i + 1 < points.len() {
+                        points.remove(i);
+                        st.selected = None;
+                        st.dragging = false;
+                        *changed = true;
+                        removed_now = true;
+                    }
+                }
+            }
+        }
+        if pressed && inside && !double && !removed_now {
+            if let Some(pos) = ptr {
+                if let Some(i) = nearest(points, pos) {
+                    st.selected = Some(i);
+                    st.dragging = true;
+                } else {
+                    let (u, v) = to_uv(pos);
+                    let y = snap(v);
+                    if let Some(i) = points.iter().position(|p| (p.input - snap(u)).abs() < 1e-4) {
+                        st.selected = Some(i);
+                        st.dragging = true;
+                    } else {
+                        let idx = points.partition_point(|p| p.input < snap(u)).clamp(1, points.len());
+                        let x = snap(u);
+                        let gap = 1.0 / 255.0;
+                        if points.len() < 16 && x > points[idx - 1].input + gap * 0.5 && x < points[idx].input - gap * 0.5 {
+                            points.insert(idx, CurvePoint::new(x, y));
+                            st.selected = Some(idx);
+                            st.dragging = true;
+                            *changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if st.dragging && down {
+            if let (Some(i), Some(pos)) = (st.selected, ptr) {
+                if i < points.len() {
+                    let (u, v) = to_uv(pos);
+                    let len = points.len();
+                    let old = points[i];
+                    let mut next = old;
+                    next.output = snap(v);
+                    if i > 0 && i + 1 < len {
+                        let gap = 1.0 / 255.0;
+                        let lo = points[i - 1].input + gap;
+                        let hi = points[i + 1].input - gap;
+                        if lo <= hi {
+                            next.input = snap(u).clamp(lo, hi);
+                        }
+                    }
+                    if next != old {
+                        points[i] = next;
+                        *changed = true;
+                    }
+                }
+            }
+        }
+        if released || !down {
+            st.dragging = false;
+        }
+        if st.selected.is_some_and(|i| i >= points.len()) {
+            st.selected = None;
+        }
+    }
+    // Рисование: сетка, диагональ, все четыре кривые, узлы выбранной.
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, Color32::from_rgb(22, 24, 28));
+    let grid = Color32::from_rgba_unmultiplied(255, 255, 255, 26);
+    for i in 1..4 {
+        let t = i as f32 / 4.0;
+        let gx = rect.left() + rect.width() * t;
+        let gy = rect.top() + rect.height() * t;
+        painter.line_segment([egui::pos2(gx, rect.top()), egui::pos2(gx, rect.bottom())], egui::Stroke::new(1.0_f32, grid));
+        painter.line_segment([egui::pos2(rect.left(), gy), egui::pos2(rect.right(), gy)], egui::Stroke::new(1.0_f32, grid));
+    }
+    painter.line_segment(
+        [egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), rect.top())],
+        egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 48)),
+    );
+    for ch in 0..4 {
+        let pts: &[CurvePoint] = if ch == 0 { &c.master } else { &c.per_channel[ch - 1] };
+        let col = curve_color(ch);
+        let (col, width) = if ch == st.channel {
+            (col, 2.0_f32)
+        } else {
+            (Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 90), 1.0_f32)
+        };
+        let ys = paint_core::curves::preview_samples(pts);
+        let line: Vec<egui::Pos2> = ys
+            .iter()
+            .enumerate()
+            .map(|(k, v)| egui::pos2(rect.left() + k as f32 / 255.0 * rect.width(), rect.bottom() - v * rect.height()))
+            .collect();
+        painter.add(egui::Shape::line(line, egui::Stroke::new(width, col)));
+    }
+    let active: &[CurvePoint] = if st.channel == 0 { &c.master } else { &c.per_channel[st.channel - 1] };
+    for (i, p) in active.iter().enumerate() {
+        let center = egui::pos2(rect.left() + p.input * rect.width(), rect.bottom() - p.output * rect.height());
+        let selected = st.selected == Some(i);
+        let r = if selected { 5.0 } else { 4.0 };
+        let fill = if selected { Color32::from_rgb(255, 210, 90) } else { curve_color(st.channel) };
+        painter.circle_filled(center, r, fill);
+        painter.circle_stroke(center, r, egui::Stroke::new(1.0_f32, Color32::from_rgb(15, 16, 18)));
+    }
+    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, Color32::from_gray(85)));
+    if let Some(i) = st.selected {
+        if let Some(p) = active.get(i) {
+            ui.label(
+                egui::RichText::new(format!(
+                    "X {}   Y {}",
+                    (p.input * 255.0).round() as i32,
+                    (p.output * 255.0).round() as i32
+                ))
+                .small(),
+            );
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, st));
 }
 
 /// Строка параметра в общем стиле панелей SAI: подпись слева, полоса и число справа.
@@ -200,6 +393,7 @@ fn last_key(a: &Adjust) -> Option<&'static str> {
         Adjust::Halftone(_) => Some("adjust.last.halftone"),
         Adjust::ChromaticAberration(_) => Some("adjust.last.chromatic"),
         Adjust::ColorBalance(_) => Some("adjust.last.balance"),
+        Adjust::Curves(_) => Some("adjust.last.curves"),
         _ => None,
     }
 }
@@ -250,6 +444,7 @@ fn default_adjust(a: &Adjust) -> Option<Adjust> {
         Adjust::LineArt(_) => Adjust::LineArt(LineArt::default()),
         Adjust::ChromaticAberration(_) => Adjust::ChromaticAberration(ChromaticAberration::default()),
         Adjust::ColorBalance(_) => Adjust::ColorBalance(ColorBalance::default()),
+        Adjust::Curves(_) => Adjust::Curves(Curves::default()),
         Adjust::Halftone(_) => {
             let mut h = Halftone::default();
             h.size = h.size.round();
@@ -363,6 +558,13 @@ impl PaintApp {
                     }
                     Adjust::Posterize(n) => changed |= adjust_u8_bar(ui, tr("уровней"), n, 2, 64),
                     Adjust::Threshold(t) => changed |= adjust_u8_bar(ui, tr("порог"), t, 1, 255),
+                    Adjust::Curves(c) => {
+                        curves_editor(ui, c, &mut changed);
+                        ui.separator();
+                        if ui.button(tr("Сбросить")).clicked() {
+                            reset = true;
+                        }
+                    }
                     Adjust::CmykScreenPrint(c) => {
                         changed |= adjust_int_bar(ui, tr("Размер"), &mut c.dot_size, 2.0, 96.0);
                         changed |= adjust_angle_bar(ui, tr("Угол"), &mut c.angle);
@@ -593,6 +795,7 @@ pub(crate) fn kinds() -> Vec<Adjust> {
         Adjust::Invert,
         Adjust::Posterize(4),
         Adjust::Threshold(128),
+        Adjust::Curves(Curves::default()),
         Adjust::CmykScreenPrint(CmykScreen::default()),
         Adjust::LineArt(LineArt::default()),
         Adjust::Halftone({

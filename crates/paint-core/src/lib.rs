@@ -2,10 +2,13 @@
 //! От интерфейса и планшета не зависит — всё проверяется тестами и рендером в файл.
 
 pub mod adjust;
+mod adjust_fast;
 mod adjust_fx;
+mod adjust_simd;
 pub mod anim;
 pub mod colorize;
 pub mod curve;
+pub mod curves;
 pub mod dynamics;
 pub mod blend;
 pub mod brush;

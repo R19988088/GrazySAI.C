@@ -18,6 +18,7 @@ struct P { bg: vec4<f32>, one: f32, pages: u32, isolate: u32, positive: u32, k: 
 @group(0) @binding(3) var<storage, read_write> out: array<u32>;
 @group(0) @binding(4) var<uniform> p: P;
 @group(0) @binding(5) var<storage, read> lut: array<u32>;
+@group(0) @binding(6) var<storage, read> curve_lut: array<u32>;
 
 fn dodge(b: f32, s: f32) -> f32 {
     if (b <= 0.0) { return 0.0; }
@@ -139,6 +140,32 @@ fn apply_bc(cin: vec4<f32>) -> vec4<f32> {
     let v = (floor(u + vec3<f32>(0.5)) * p.one / cin.a) * cin.a;
     return vec4<f32>(v, cin.a);
 }
+// Быстрый путь «Кривых» (без маски, Normal, 100%): 15-битная предумноженная точка →
+// целочисленный индекс прямой составляющей → таблица канала (общая кривая уже в таблице) →
+// обратно в предумноженный вид и обычное наложение. Побитово как `CurveLuts::apply_px`.
+fn apply_curves(cin: vec4<f32>) -> vec4<f32> {
+    if (cin.a <= 0.0) { return cin; }
+    let qa = u32(floor(clamp(cin.a, 0.0, 1.0) * 32768.0 + 0.5));
+    if (qa == 0u) { return cin; }
+    let qr = min(u32(floor(clamp(cin.r, 0.0, 1.0) * 32768.0 + 0.5)), qa);
+    let qg = min(u32(floor(clamp(cin.g, 0.0, 1.0) * 32768.0 + 0.5)), qa);
+    let qb = min(u32(floor(clamp(cin.b, 0.0, 1.0) * 32768.0 + 0.5)), qa);
+    var o = vec3<u32>(0u);
+    if (qa == 32768u) {
+        o = vec3<u32>(curve_lut[qr], curve_lut[32769u + qg], curve_lut[65538u + qb]);
+    } else {
+        let kr = min((qr * 32768u + qa / 2u) / qa, 32768u);
+        let kg = min((qg * 32768u + qa / 2u) / qa, 32768u);
+        let kb = min((qb * 32768u + qa / 2u) / qa, 32768u);
+        o = vec3<u32>(
+            (curve_lut[kr] * qa + 16384u) >> 15u,
+            (curve_lut[32769u + kg] * qa + 16384u) >> 15u,
+            (curve_lut[65538u + kb] * qa + 16384u) >> 15u,
+        );
+    }
+    // Normal, 100%, без маски: эталонный путь возвращает ровно цвет коррекции и прежнюю альфу.
+    return vec4<f32>(f32(o.r) * p.one, f32(o.g) * p.one, f32(o.b) * p.one, cin.a);
+}
 // Один пиксель плитки (lx, ly) по записям `r`: сведение стопки + вывод RGBA8.
 fn shade(r: vec2<u32>, lx: u32, ly: u32) -> u32 {
     var c = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -147,6 +174,10 @@ fn shade(r: vec2<u32>, lx: u32, ly: u32) -> u32 {
         let e = entries[i];
         if (e.slot == 4294967295u) {
             c = apply_bc(c);
+            continue;
+        }
+        if (e.slot == 4294967294u) {
+            c = apply_curves(c);
             continue;
         }
         let at = vec2<u32>((e.slot % 64u) * 64u + lx, ((e.slot / 64u) % 64u) * 64u + ly);
@@ -224,6 +255,9 @@ pub struct Composer {
     /// Таблица «Яркость/Контраст» в виде u32 (15-битные значения) для shader'а.
     lut_buf: wgpu::Buffer,
     lut_key: Option<(i32, i32)>,
+    /// Таблицы «Кривых»: три по 32769 значений u32 (R, G, B).
+    curve_buf: wgpu::Buffer,
+    curve_key: Option<std::sync::Arc<paint_core::curves::CurveLuts>>,
 }
 
 impl Composer {
@@ -231,7 +265,7 @@ impl Composer {
     pub fn new(device: std::sync::Arc<wgpu::Device>, queue: std::sync::Arc<wgpu::Queue>, pages: u32) -> Option<Self> {
         use wgpu::util::DeviceExt;
         let limits = device.limits();
-        if limits.max_texture_dimension_2d < 4096 || limits.max_storage_buffers_per_shader_stage < 4 {
+        if limits.max_texture_dimension_2d < 4096 || limits.max_storage_buffers_per_shader_stage < 5 {
             return None;
         }
         let pages = pages.min(limits.max_texture_array_layers).max(1);
@@ -260,6 +294,7 @@ impl Composer {
                 entry(3, storage(false)),
                 entry(4, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
                 entry(5, storage(true)),
+                entry(6, storage(true)),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gpu_composite"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
@@ -281,7 +316,12 @@ impl Composer {
             contents: &vec![0u8; 32769 * 4],
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        Some(Composer { device, queue, pipeline, layout, atlas, atlas_view, slots: HashMap::new(), free: (0..pages * PER_PAGE).rev().collect(), frame: 0, lut_buf, lut_key: None })
+        let curve_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gpu_composite_curves"),
+            contents: &vec![0u8; 3 * paint_core::curves::LUT_LEN * 4],
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        Some(Composer { device, queue, pipeline, layout, atlas, atlas_view, slots: HashMap::new(), free: (0..pages * PER_PAGE).rev().collect(), frame: 0, lut_buf, lut_key: None, curve_buf, curve_key: None })
     }
 
     /// Загрузить недостающее из `need` (отпечаток → пиксели). `false` — атлас мал, считает процессор.
@@ -381,11 +421,27 @@ impl Composer {
                 if let GpuOp::Brightness { .. } = op {
                     entries.push([u32::MAX, 0, 1.0f32.to_bits(), 0]);
                 }
+                if let GpuOp::Curves { .. } = op {
+                    entries.push([u32::MAX - 1, 0, 1.0f32.to_bits(), 0]);
+                }
             }
             ranges[t][1] = entries.len() as u32 - ranges[t][0];
         }
         if entries.is_empty() {
             entries.push([0; 4]);
+        }
+        if let Some(luts) = stack.iter().find_map(|op| match op {
+            GpuOp::Curves { luts } => Some(luts.clone()),
+            _ => None,
+        }) {
+            if !self.curve_key.as_ref().is_some_and(|k| std::sync::Arc::ptr_eq(k, &luts)) {
+                let mut bytes = Vec::with_capacity(luts.lut.len() * 4);
+                for q in luts.lut.iter() {
+                    bytes.extend_from_slice(&(*q as u32).to_le_bytes());
+                }
+                self.queue.write_buffer(&self.curve_buf, 0, &bytes);
+                self.curve_key = Some(luts);
+            }
         }
         // Один набор параметров «Яркость/Контраст» на пачку (проверено в `gpu_stack_with`).
         let bc = stack.iter().find_map(|op| match op {
@@ -454,6 +510,7 @@ impl Composer {
                     wgpu::BindGroupEntry { binding: 3, resource: obuf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 4, resource: uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: self.lut_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: self.curve_buf.as_entire_binding() },
                 ],
             });
             let mut enc = self.device.create_command_encoder(&Default::default());
@@ -546,6 +603,7 @@ impl Race {
                 .map(|op| match op {
                     GpuOp::Layer(l, _, _) => l.pixels.tiles.len(),
                     GpuOp::Brightness { .. } => 0,
+                    GpuOp::Curves { .. } => 0,
                 })
                 .sum();
             let pages = (tiles as u32 * 3 / 2 / PER_PAGE + 1).min(16);
@@ -738,6 +796,81 @@ mod tests {
                 }
             }
             assert_eq!(got[0].1, want, "уровень {level}");
+        }
+    }
+
+    /// «Кривые» на видеокарте — побитово как процессор, включая полупрозрачные края,
+    /// общую кривую, отдельные каналы и уменьшенный вывод.
+    #[test]
+    fn curves_match_cpu() {
+        let Some(mut c) = composer() else { return };
+        let keys: Vec<Key> = (0..2).flat_map(|y| (0..2).map(move |x| (x, y))).collect();
+        for (i, curve) in [
+            paint_core::adjust::Curves {
+                master: vec![
+                    paint_core::adjust::CurvePoint::new(0.0, 0.02),
+                    paint_core::adjust::CurvePoint::new(0.5, 0.72),
+                    paint_core::adjust::CurvePoint::new(1.0, 0.98),
+                ],
+                per_channel: [paint_core::curves::identity_points(), paint_core::curves::identity_points(), paint_core::curves::identity_points()],
+            },
+            paint_core::adjust::Curves {
+                master: paint_core::curves::identity_points(),
+                per_channel: [
+                    vec![paint_core::adjust::CurvePoint::new(0.0, 0.2), paint_core::adjust::CurvePoint::new(1.0, 0.9)],
+                    vec![
+                        paint_core::adjust::CurvePoint::new(0.0, 1.0),
+                        paint_core::adjust::CurvePoint::new(0.5, 0.5),
+                        paint_core::adjust::CurvePoint::new(1.0, 0.0),
+                    ],
+                    vec![paint_core::adjust::CurvePoint::new(0.0, 0.0), paint_core::adjust::CurvePoint::new(0.25, 0.6), paint_core::adjust::CurvePoint::new(1.0, 0.8)],
+                ],
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut d = Document::new(128, 128);
+            d.set_background(0x01, [255, 255, 255]);
+            d.layers.push(layer(1, 128, 128, BlendMode::Normal, 1.0));
+            d.layers.push(layer(i as i32 + 2, 128, 128, BlendMode::Multiply, 0.8));
+            let mut adj = Layer::new("curves");
+            adj.adjust = Some(paint_core::adjust::Adjust::Curves(curve));
+            d.layers.push(adj);
+            let got = c.render(&d, &keys, None, 0).expect("считается");
+            for (k, px) in &got {
+                let want = d.render_tile(*k);
+                if px != &want {
+                    let worst = px.iter().zip(&want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+                    let idx = px.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(0);
+                    panic!("кривые #{i}, плитка {k:?}: разница {worst} в байте {idx}: {} против {}", px[idx], want[idx]);
+                }
+            }
+            for level in [1u32, 2] {
+                let small = c.render(&d, &keys, None, level).expect("считается");
+                let (kk, cs) = (1usize << level, 64usize >> level);
+                let full = d.render_tile((0, 0));
+                let mut want = Vec::with_capacity(cs * cs * 4);
+                for y in 0..cs {
+                    for x in 0..cs {
+                        let mut acc = [0u32; 3];
+                        for yy in 0..kk {
+                            for xx in 0..kk {
+                                let p = ((y * kk + yy) * 64 + x * kk + xx) * 4;
+                                for ch in 0..3 {
+                                    acc[ch] += full[p + ch] as u32;
+                                }
+                            }
+                        }
+                        let n = (kk * kk) as u32;
+                        for ch in 0..3 {
+                            want.push((acc[ch] / n) as u8);
+                        }
+                        want.push(255);
+                    }
+                }
+                assert_eq!(small[0].1, want, "кривые #{i}, уровень {level}");
+            }
         }
     }
 

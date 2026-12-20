@@ -8877,7 +8877,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             let gpu_ready = doc.gpu_stack().is_some_and(|(_, st, _)| {
-                st.len() >= 6 || st.iter().any(|op| matches!(op, paint_core::document::GpuOp::Brightness { .. }))
+                st.len() >= 6 || st.iter().any(|op| matches!(op, paint_core::document::GpuOp::Brightness { .. } | paint_core::document::GpuOp::Curves { .. }))
             });
             if batch.len() >= 256 && !use_gpu && gpu_ready && gpu_filter::current().is_some() {
                 self.gpu_race.note_cpu(t_batch.elapsed().as_secs_f64() / batch.len() as f64);

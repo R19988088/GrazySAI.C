@@ -127,69 +127,79 @@ fn from_hue(h: f64, chroma: f64, max: f64) -> [f64; 3] {
 
 impl HueSaturation {
     pub fn apply(&self, p: Px) -> Px {
-        let Some((c, a)) = straight(p) else { return p };
-        let h_shift = self.hue as f64 / 60.0;
-        let s = self.saturation as f64 * 0.01;
-        let l = self.luminance as f64 * 0.01;
-        let (r, g, b) = (c[0], c[1], c[2]);
-        // наибольший канал; при равенстве — R, затем G, затем B
-        let imax = if r >= g && r >= b { 0 } else if g >= b { 1 } else { 2 };
-        let max = c[imax];
-        let min = r.min(g).min(b);
-        let mut chroma = max - min;
-        let mut sum = max + min;
-        let mut h = if chroma > 0.0 {
-            let n = [r, g, b, r, g];
-            (n[imax + 1] - n[imax + 2]) / chroma + imax as f64 * 2.0
-        } else {
-            0.0
-        };
-        h += h_shift;
-        if h < 0.0 {
-            h += 6.0;
+        if p[3] == 0 {
+            return p;
         }
-        if h >= 6.0 {
-            h -= 6.0;
-        }
-        if self.colorize {
-            // окрасить: тон задан, насыщенность (s+1)/2, яркость двигает середину
-            let mut sat = (s + 1.0) * 0.5;
-            let mut mid = sum * 0.5;
-            mid += if l >= 0.0 { (1.0 - mid) * l } else { mid * l };
-            let (hi, lo);
-            if mid >= 0.5 {
-                hi = (1.0 - sat) * mid + sat;
-                lo = mid * 2.0 - hi;
-            } else {
-                lo = (1.0 - sat) * mid;
-                hi = mid * 2.0 - lo;
-            }
-            sat = hi - lo;
-            let h = (self.hue as f64 / 60.0).rem_euclid(6.0);
-            return pack(from_hue(h, sat, hi), a);
-        }
-        // яркость: к белому (сумма → 2, размах → 0) или к чёрному
-        if l >= 0.0 {
-            sum += (2.0 - sum) * l;
-            chroma -= chroma * l;
-        } else {
-            sum += sum * l;
-            chroma += chroma * l;
-        }
-        // насыщенность: вверх — к наибольшему размаху при этой яркости, бережнее к уже ярким
-        if s >= 0.0 {
-            let lim = if sum >= 1.0 { 2.0 - sum } else { sum };
-            let w = ((1.0 - chroma) * (1.0 - chroma)).powi(2);
-            let t = ((w * 1.2 + 1.0) * s * (1.0 - w)).min(1.0);
-            let g = ((s - 0.8).max(0.0) * 5.0).powi(3);
-            let k = (chroma * 128.0).min(1.0);
-            chroma += ((t - s) * (1.0 - g) + s) * k * (lim - chroma);
-        } else {
-            chroma += chroma * s;
-        }
-        let max = (chroma + sum) * 0.5;
-        pack(from_hue(h, chroma, max), a)
+        hue_sat_px(self, p)
     }
+}
+
+/// Непрозрачная (p[3] > 0) точка через «Тон и насыщенность»; вынесено для быстрого пути
+/// точечных коррекций — выражения те же, что были в `HueSaturation::apply`.
+#[inline(always)]
+pub fn hue_sat_px(hs: &HueSaturation, p: Px) -> Px {
+    let Some((c, a)) = straight(p) else { return p };
+    let h_shift = hs.hue as f64 / 60.0;
+    let s = hs.saturation as f64 * 0.01;
+    let l = hs.luminance as f64 * 0.01;
+    let (r, g, b) = (c[0], c[1], c[2]);
+    // наибольший канал; при равенстве — R, затем G, затем B
+    let imax = if r >= g && r >= b { 0 } else if g >= b { 1 } else { 2 };
+    let max = c[imax];
+    let min = r.min(g).min(b);
+    let mut chroma = max - min;
+    let mut sum = max + min;
+    let mut h = if chroma > 0.0 {
+        let n = [r, g, b, r, g];
+        (n[imax + 1] - n[imax + 2]) / chroma + imax as f64 * 2.0
+    } else {
+        0.0
+    };
+    h += h_shift;
+    if h < 0.0 {
+        h += 6.0;
+    }
+    if h >= 6.0 {
+        h -= 6.0;
+    }
+    if hs.colorize {
+        // окрасить: тон задан, насыщенность (s+1)/2, яркость двигает середину
+        let mut sat = (s + 1.0) * 0.5;
+        let mut mid = sum * 0.5;
+        mid += if l >= 0.0 { (1.0 - mid) * l } else { mid * l };
+        let (hi, lo);
+        if mid >= 0.5 {
+            hi = (1.0 - sat) * mid + sat;
+            lo = mid * 2.0 - hi;
+        } else {
+            lo = (1.0 - sat) * mid;
+            hi = mid * 2.0 - lo;
+        }
+        sat = hi - lo;
+        let h = (hs.hue as f64 / 60.0).rem_euclid(6.0);
+        return pack(from_hue(h, sat, hi), a);
+    }
+    // яркость: к белому (сумма → 2, размах → 0) или к чёрному
+    if l >= 0.0 {
+        sum += (2.0 - sum) * l;
+        chroma -= chroma * l;
+    } else {
+        sum += sum * l;
+        chroma += chroma * l;
+    }
+    // насыщенность: вверх — к наибольшему размаху при этой яркости, бережнее к уже ярким
+    if s >= 0.0 {
+        let lim = if sum >= 1.0 { 2.0 - sum } else { sum };
+        let w = ((1.0 - chroma) * (1.0 - chroma)).powi(2);
+        let t = ((w * 1.2 + 1.0) * s * (1.0 - w)).min(1.0);
+        let g = ((s - 0.8).max(0.0) * 5.0).powi(3);
+        let k = (chroma * 128.0).min(1.0);
+        chroma += ((t - s) * (1.0 - g) + s) * k * (lim - chroma);
+    } else {
+        chroma += chroma * s;
+    }
+    let max = (chroma + sum) * 0.5;
+    pack(from_hue(h, chroma, max), a)
 }
 
 /// «Заменить цвет» (C3 `replaceColor`): точки рядом с исходным цветом тянутся к цвету,
