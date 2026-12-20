@@ -297,7 +297,10 @@ impl Binding {
         // Ctrl+Plus на большинстве раскладок приходит как Shift+Equals. Для «Приблизить»
         // принимаем и такой вариант, чтобы Ctrl+= и Ctrl++ работали одинаково.
         let plus_alt = self.key == Key::Equals && i.key_pressed(Key::Plus) && m.command && !self.shift && !self.alt;
-        (i.key_pressed(self.key) || plus_alt) && m.command == self.ctrl && (m.shift == self.shift || plus_alt) && m.alt == self.alt
+        // На клавиатуре Apple клавиша с надписью «delete» — это Backspace, а не
+        // forward-delete. Для «Очистить слой (Delete)» принимаем обе.
+        let mac_delete = cfg!(target_os = "macos") && self.key == Key::Delete && i.key_pressed(Key::Backspace);
+        (i.key_pressed(self.key) || plus_alt || mac_delete) && m.command == self.ctrl && (m.shift == self.shift || plus_alt) && m.alt == self.alt
     }
 }
 
