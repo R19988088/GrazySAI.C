@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,6 +18,7 @@ use eframe::egui::{
     self, Align2, Color32, ColorImage, CursorIcon, FontId, Id, Pos2, Rect, Response, Rounding, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 
+use crate::i18n::tr;
 use crate::sai_ui;
 
 /// Ячейки верхнего ряда «недавно изменённых» (как в C3).
@@ -51,6 +52,15 @@ const MAX_CACHED_THUMBS: usize = 256;
 const RAIL_W: f32 = 170.0;
 const RAIL_PAD_X: f32 = 36.0;
 const RAIL_PAD_Y: f32 = 54.0;
+
+/// Окно «Открыть» (弹窗 выбора最近的缩略图): сетка миниатюр по 4 в ряд.
+const PICKER_COLS: usize = 4;
+const PICKER_GAP: f32 = 12.0;
+const PICKER_PAD: f32 = 18.0;
+const PICKER_RAIL_W: f32 = 168.0;
+const PICKER_RAIL_GAP: f32 = 22.0;
+const PICKER_MAX_CELL: f32 = 196.0;
+const PICKER_MIN_CELL: f32 = 48.0;
 
 /// Плавающая полоса дня (геометрия и пружины — как в Photocraft/C3).
 const STRIP_ITEM_W: f32 = 92.0;
@@ -361,6 +371,53 @@ fn grid_metrics(width: f32) -> (f32, f32) {
 /// Все двенадцать месяцев одного года, свежие сверху.
 fn months_for_year() -> Vec<u32> {
     (1..=12).rev().collect()
+}
+
+/// Файлы по месяцам (свежий месяц первым, внутри месяца — свежие правки первыми).
+fn picker_months(data: &CalendarData) -> Vec<((i32, u32), Vec<String>)> {
+    let mut out: Vec<((i32, u32), Vec<String>)> = Vec::new();
+    for (date, files) in data.days.iter().rev() {
+        let key = (date.year, date.month);
+        if let Some((last_key, list)) = out.last_mut() {
+            if *last_key == key {
+                list.extend(files.iter().cloned());
+                continue;
+            }
+        }
+        out.push((key, files.clone()));
+    }
+    out
+}
+
+/// Геометрия сетки окна «Открыть»: ровно 4 колонки, квадратные ячейки, блок по центру.
+#[derive(Clone, Copy)]
+struct PickerGrid {
+    dx: f32,
+    width: f32,
+    cell: f32,
+    gap: f32,
+}
+
+impl PickerGrid {
+    fn new(width: f32) -> Self {
+        let gap = PICKER_GAP;
+        let cell = ((width - gap * (PICKER_COLS - 1) as f32) / PICKER_COLS as f32).clamp(PICKER_MIN_CELL, PICKER_MAX_CELL);
+        let total = PICKER_COLS as f32 * cell + (PICKER_COLS - 1) as f32 * gap;
+        Self { dx: ((width - total) * 0.5).max(0.0), width, cell, gap }
+    }
+
+    /// Заголовок раздела («最近» / «2026年12月»), выровненный по левому краю сетки.
+    fn heading(&self, ui: &mut Ui, title: &str, t: &Tokens) {
+        let (rect, _) = ui.allocate_exact_size(vec2(self.width, 30.0), Sense::hover());
+        ui.painter().text(pos2(rect.left() + self.dx, rect.center().y), Align2::LEFT_CENTER, title, text_font(16.0), t.text);
+    }
+}
+
+/// Общие ссылки для отрисовки сетки: данные календаря, тема и выходной выбор пользователя.
+struct PickerList<'a> {
+    data: &'a CalendarData,
+    t: &'a Tokens,
+    action: &'a mut Option<HomeAction>,
 }
 
 fn alpha(color: Color32, a: u8) -> Color32 {
@@ -696,6 +753,8 @@ impl ThumbPool {
 /// Состояние домашней страницы: вкладка «最近/未保存», каталог, поиск, полоса дня и превью.
 pub struct HomeCalendar {
     folder: String,
+    /// Окно «Открыть» поверх холста: источник — только вкладки «最近/未保存», без каталога.
+    picker: bool,
     folder_dirty: bool,
     folder_picking: bool,
     folder_tx: Sender<Option<String>>,
@@ -741,6 +800,7 @@ impl Default for HomeCalendar {
         let (folder_tx, folder_rx) = mpsc::channel();
         Self {
             folder: String::new(),
+            picker: false,
             folder_dirty: false,
             folder_picking: false,
             folder_tx,
@@ -789,6 +849,7 @@ impl HomeCalendar {
 
     /// Возврат на стартовую страницу: сбросить поиск, превью и кэш миниатюр.
     pub fn reset_for_home(&mut self) {
+        self.picker = false;
         self.query.clear();
         self.format = None;
         self.close_day_strip();
@@ -827,8 +888,12 @@ impl HomeCalendar {
     }
 
     fn choose_tab(&mut self, tab: SourceTab) {
-        let had_folder = !self.folder.trim().is_empty();
+        let had_folder = !self.picker && !self.folder.trim().is_empty();
         if self.tab == tab && !had_folder {
+            // В окне «Открыть» повторный щелчок по активной вкладке возвращает к началу списка.
+            if self.picker {
+                self.reset_source_view();
+            }
             return;
         }
         if had_folder {
@@ -865,7 +930,7 @@ impl HomeCalendar {
             .first()
             .and_then(|p| Path::new(p).parent())
             .map(|d| d.to_string_lossy().into_owned());
-        let source = if !self.folder.trim().is_empty() {
+        let source = if !self.picker && !self.folder.trim().is_empty() {
             SourceKind::Folder(self.folder.trim().to_owned())
         } else {
             match self.tab {
@@ -1084,6 +1149,167 @@ impl HomeCalendar {
         action
     }
 
+    // ── Окно «Открыть» (弹窗: недавние миниатюры, 4 в ряд, прокрутка от «最近» к месяцам) ──
+
+    /// Подготовить состояние к показу окна «Открыть»: вкладка «最近», без поиска и каталога.
+    pub fn reset_for_picker(&mut self) {
+        self.picker = true;
+        self.close_day_strip();
+        self.preview = None;
+        self.press = None;
+        self.query.clear();
+        self.format = None;
+        self.tab = SourceTab::Recent;
+        self.scroll_top = true;
+        self.rail_selected = RailSelection::Auto;
+        self.rail_jump = None;
+    }
+
+    /// Закрыть окно «Открыть»: вернуть домашней странице её источник (каталог/вкладку).
+    pub fn leave_picker(&mut self) {
+        self.picker = false;
+        self.close_day_strip();
+        self.preview = None;
+        self.press = None;
+    }
+
+    /// Открыто ли большое превью (тогда Esc закрывает его, а не окно «Открыть»).
+    pub fn preview_open(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    /// Содержимое окна «Открыть»: слева колонка «新建画布 / 打开… / 最近·未保存 / месяцы»,
+    /// справа поиск и сетка миниатюр по 4 в ряд; прокрутка идёт от «最近» к месяцам.
+    /// `size` — точный внутренний размер окна (без полей рамки): сетка всегда доходит до низа.
+    pub fn picker_ui(&mut self, ui: &mut Ui, data: &CalendarData, size: Vec2) -> Option<HomeAction> {
+        self.pump_thumbs(ui.ctx());
+        let t = Tokens::get();
+        ui.set_min_size(size);
+        let area = Rect::from_min_size(ui.cursor().min, size);
+        let pad = PICKER_PAD;
+        // Нижнего отступа нет: прокрутка доходит до самого низа окна, без пустой полосы.
+        let inner = Rect::from_min_max(pos2(area.left() + pad, area.top() + pad), pos2(area.right() - pad, area.bottom()));
+        let rail_rect = Rect::from_min_size(inner.min, vec2(PICKER_RAIL_W, inner.height()));
+        let content_rect = Rect::from_min_max(pos2(rail_rect.right() + PICKER_RAIL_GAP, inner.top()), inner.max);
+        let mut action: Option<HomeAction> = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rail_rect), |ui| {
+            self.rail_ui(ui, PICKER_RAIL_W, data, &mut action);
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            let width = content_rect.width();
+            self.home_search(ui, width, &t);
+            ui.add_space(14.0);
+            // Высота прокрутки — ровно до низа окна (за вычетом запаса обрезки egui):
+            // тогда сетка упирается в рамку и ничего не вылезает за неё.
+            let clip_margin = ui.visuals().clip_rect_margin.max(0.0);
+            let top = ui.cursor().top();
+            let scroll_h = (area.bottom() - top - clip_margin).max(80.0);
+            egui::ScrollArea::vertical()
+                .id_salt("home_picker_scroll")
+                .max_height(scroll_h)
+                .min_scrolled_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.picker_content(ui, width, data, &mut action);
+                });
+        });
+        action
+    }
+
+    fn picker_content(&mut self, ui: &mut Ui, width: f32, data: &CalendarData, action: &mut Option<HomeAction>) {
+        if self.take_scroll_top() {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        // Поиск по названию/дате/формату заменяет сетку плоским списком результатов.
+        if !self.query.trim().is_empty() || self.format.is_some() {
+            self.show_search_results(ui, width, data, action);
+            return;
+        }
+        let t = Tokens::get();
+        if data.paths.is_empty() {
+            let msg = data.empty_message();
+            let hint = match data.source {
+                SourceKind::Unsaved => "保存失败或崩溃前的作品会以恢复副本出现在这里",
+                SourceKind::Recent | SourceKind::Folder(_) => "打开或保存作品后，最近编辑的作品会出现在这里",
+            };
+            ui.add_space(28.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(msg).size(14.0).color(t.text_dim));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(hint).size(12.0).color(alpha(t.text_dim, 180)));
+            });
+            return;
+        }
+        let grid = PickerGrid::new(width);
+        let section_id = ui.id().with("picker_body");
+        let mut list = PickerList { data, t: &t, action };
+
+        // Раздел «最近»: свежие правки (как верхний ряд календаря).
+        if !data.recent.is_empty() {
+            let title = match data.source {
+                SourceKind::Unsaved => "未保存",
+                _ => "最近",
+            };
+            grid.heading(ui, title, &t);
+            self.picker_grid(ui, grid, section_id.with("recent"), &data.recent, &mut list);
+            ui.add_space(26.0);
+        }
+
+        // Месяцы: свежие сверху; выбранный слева месяц прокручивает к своему разделу.
+        let current_year = data.years.first().copied().unwrap_or(data.today.year);
+        for ((year, month), files) in picker_months(data) {
+            let title_rect = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover()).0;
+            if self.rail_jump == Some(RailSelection::Month(month)) && year == current_year {
+                ui.scroll_to_rect(title_rect, Some(egui::Align::TOP));
+                self.rail_jump = None;
+            }
+            let title = month_title(year, month);
+            ui.painter().text(pos2(title_rect.left() + grid.dx, title_rect.center().y), Align2::LEFT_CENTER, &title, text_font(16.0), t.text);
+            self.picker_grid(ui, grid, section_id.with(("month", year, month)), &files, &mut list);
+            ui.add_space(26.0);
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.press = None;
+        }
+    }
+
+    fn picker_grid(&mut self, ui: &mut Ui, grid: PickerGrid, section_id: Id, paths: &[String], list: &mut PickerList<'_>) {
+        if paths.is_empty() {
+            return;
+        }
+        let rows = paths.len().div_ceil(PICKER_COLS);
+        let grid_h = rows as f32 * grid.cell + rows.saturating_sub(1) as f32 * grid.gap;
+        let (block, _) = ui.allocate_exact_size(vec2(grid.width, grid_h), Sense::hover());
+        for (i, path) in paths.iter().enumerate() {
+            let col = (i % PICKER_COLS) as f32;
+            let row = (i / PICKER_COLS) as f32;
+            let rect = Rect::from_min_size(
+                pos2(block.left() + grid.dx + col * (grid.cell + grid.gap), block.top() + row * (grid.cell + grid.gap)),
+                Vec2::splat(grid.cell),
+            );
+            let name = self.title_of(path);
+            let resp = ui.interact(rect, section_id.with(i), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+            let resp = resp.on_hover_text(path.as_str()).on_hover_cursor(CursorIcon::PointingHand);
+            self.paint_picker_cell(ui, rect, resp.hovered(), path, list.t);
+            match gesture(ui, self, &resp) {
+                Some(Gesture::Long) => open_preview(ui, self, paths.to_vec(), i, String::new(), list.data.removable(), rect),
+                Some(Gesture::Click) => *list.action = Some(action_for_open(list.data.removable(), path)),
+                None => {}
+            }
+            recent_context_menu(&resp, path, list.action, list.data.removable());
+        }
+    }
+
+    fn paint_picker_cell(&mut self, ui: &mut Ui, rect: Rect, hovered: bool, path: &str, t: &Tokens) {
+        let painter = ui.painter().clone();
+        painter.rect_filled(rect, CELL_RADIUS, alpha(t.text, 10));
+        let thumb = if ui.is_rect_visible(rect.expand2(vec2(0.0, rect.height()))) { self.thumb(ui.ctx(), path) } else { None };
+        paint_cover(ui, rect, thumb.as_ref(), t);
+        let stroke = if hovered { Stroke::new(1.5_f32, t.accent) } else { Stroke::new(1.0_f32, cell_border_color(t)) };
+        painter.rect_stroke(rect, CELL_RADIUS, stroke);
+    }
+
     /// Узкая раскладка: две кнопки в ряд над вкладками (в широкой они живут в левой колонке).
     fn actions_row(&mut self, ui: &mut Ui, avail_w: f32, action: &mut Option<HomeAction>) {
         let t = Tokens::get();
@@ -1193,7 +1419,7 @@ impl HomeCalendar {
 
     fn tabs_row(&mut self, ui: &mut Ui, width: f32) {
         let t = Tokens::get();
-        let active_tab = if !self.folder.trim().is_empty() { None } else { Some(self.tab) };
+        let active_tab = if !self.picker && !self.folder.trim().is_empty() { None } else { Some(self.tab) };
         let tab_w = ((width - 6.0) / 2.0).max(40.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -2542,6 +2768,116 @@ fn strip_open_frame(view: Rect, anchor: Rect, settled: Rect, reveal: f32) -> Rec
     let max_left = (view.right() - STRIP_EDGE_INSET - width).max(min_left);
     let x = (center_x - width / 2.0).clamp(min_left, max_left);
     Rect::from_min_size(pos2(x, settled.top()), vec2(width, settled.height()))
+}
+
+impl crate::PaintApp {
+    /// Модальное окно «Открыть»: выбор из недавних миниатюр (4 в ряд, прокрутка от
+    /// «最近» к месяцам), слева — «新建画布», «打开…», вкладки и месяцы.
+    pub(crate) fn open_picker_window(&mut self, ctx: &egui::Context) {
+        if !self.picker_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.home_calendar.preview_open() {
+            self.close_picker();
+            return;
+        }
+        let recent: Vec<String> = self.recent.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let recovery: Vec<(String, String)> = self.recovery.iter().map(|e| (e.file.to_string_lossy().into_owned(), e.title())).collect();
+        let data = self.home_calendar.sync(&recent, &recovery);
+
+        let screen = ctx.screen_rect();
+        let avail = ctx.available_rect();
+        // Внутренний размер содержимого; рамку, заголовок и крестик рисует само окно egui —
+        // стандартное квадратное окно приложения (как «Сохранить как»).
+        let content_w = (avail.width() - 90.0).clamp(740.0, 1016.0);
+        let content_h = (avail.height() - 120.0).clamp(420.0, 610.0);
+        // Затемнение и блокировка кликов под окном — как у окна нового холста.
+        egui::Area::new(Id::new("open_picker_scrim")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            let rect = Rect::from_min_size(screen.min, screen.size());
+            let _ = ui.interact(rect, ui.id().with("block"), Sense::click_and_drag());
+            let a = if sai_ui::is_dark() { 130 } else { 60 };
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(a));
+        });
+        // Центр окна приложения (первый кадр — по центру; дальше egui помнит позицию).
+        let margin = 8.0;
+        let left = avail.left() + ((avail.width() - content_w) * 0.5).max(0.0) - margin;
+        let top = avail.top() + ((avail.height() - content_h) * 0.5).max(0.0) - margin - 12.0;
+        let mut open = true;
+        let mut action: Option<HomeAction> = None;
+        // Та же стандартная квадратная рамка, что у остальных окон приложения,
+        // только без нижнего поля: сетка доходит до самой рамки окна.
+        let wm = ctx.style().spacing.window_margin;
+        let frame = egui::Frame::window(&ctx.style()).inner_margin(egui::Margin { left: wm.left, right: wm.right, top: wm.top, bottom: 0.0 });
+        egui::Window::new(tr("Открыть"))
+            .id(Id::new("open_picker_card"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .frame(frame)
+            .default_pos(pos2(left, top))
+            .min_width(content_w)
+            .max_width(content_w)
+            .min_height(content_h)
+            .max_height(content_h)
+            .show(ctx, |ui| {
+                action = self.home_calendar.picker_ui(ui, &data, vec2(content_w, content_h));
+            });
+        if !open {
+            self.close_picker();
+            return;
+        }
+        if action.is_none() {
+            action = self.home_calendar.show_preview(ctx);
+        }
+        self.apply_picker_action(action);
+    }
+
+    /// Закрыть окно «Открыть» и вернуть домашней странице её источник.
+    fn close_picker(&mut self) {
+        self.picker_open = false;
+        self.home_calendar.leave_picker();
+    }
+
+    fn apply_picker_action(&mut self, action: Option<HomeAction>) {
+        let Some(a) = action else { return };
+        match a {
+            HomeAction::Open(path) => {
+                self.close_picker();
+                self.open(PathBuf::from(path));
+            }
+            HomeAction::Restore(path) => {
+                if let Some(e) = self.recovery.iter().find(|e| e.file.to_string_lossy() == path).cloned() {
+                    self.close_picker();
+                    self.restore_recovery(&e);
+                }
+            }
+            HomeAction::RemoveRecent(path) => {
+                self.recent.retain(|p| p.to_string_lossy() != path);
+                self.save_settings();
+            }
+            HomeAction::ClearRecent => {
+                self.recent.clear();
+                self.save_settings();
+            }
+            HomeAction::RemoveRecovery(path) => {
+                if let Some(i) = self.recovery.iter().position(|e| e.file.to_string_lossy() == path) {
+                    let e = self.recovery.remove(i);
+                    crate::remove_recovery_entry(&e);
+                    self.recovery_strip.forget(&e.file);
+                }
+            }
+            HomeAction::NewCanvas => {
+                self.close_picker();
+                self.show_new = true;
+            }
+            HomeAction::OpenDialog => {
+                self.close_picker();
+                self.ask_open_native();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

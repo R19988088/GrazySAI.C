@@ -2227,6 +2227,8 @@ struct PaintApp {
     /// Область холста на экране в прошлом кадре — для навигатора.
     view: Rect,
     show_open: bool,
+    /// Окно «Открыть» с недавними миниатюрами (弹窗 выбора из最近).
+    picker_open: bool,
     show_new: bool,
     /// Окно нового холста открыто само при запуске: закрыть его без холста нельзя.
     startup_new: bool,
@@ -2707,6 +2709,7 @@ impl PaintApp {
             last_source: tr("мышь"),
             view: Rect::NOTHING,
             show_open: false,
+            picker_open: false,
             show_new: false,
             startup_new,
             new_paper: String::new(),
@@ -2935,6 +2938,10 @@ impl PaintApp {
         match std::env::var("PAINT_SHOW_DIALOG").as_deref() {
             Ok("new") => app.show_new = true,
             Ok("open") => app.show_open = true,
+            Ok("picker") => {
+                app.picker_open = true;
+                app.home_calendar.reset_for_picker();
+            }
             Ok("save_as") => app.show_save_as = true,
             Ok("keys") => app.show_keys = true,
             Ok("about") => app.show_about = true,
@@ -7857,6 +7864,7 @@ app.open_canvas_dialog(d == "resolution")
         self.startup_new = true;
         self.show_new = false;
         self.show_open = false;
+        self.picker_open = false;
         self.file_dialog = None;
         self.show_save_as = false;
         self.recovery = recovery_entries();
@@ -8044,7 +8052,15 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// «Файл → Открыть…» (и Ctrl+O): окно с недавними миниатюрами по 4 в ряд.
+    /// Слева в нём тоже есть «新建画布» и «打开…» (последняя ведёт к системному диалогу).
     fn ask_open(&mut self) {
+        self.picker_open = true;
+        self.home_calendar.reset_for_picker();
+    }
+
+    /// Системный диалог выбора файла (или встроенное окно пути, если он недоступен).
+    fn ask_open_native(&mut self) {
         if self.always_viewer {
             self.open_viewer(file_viewer::Mode::Open);
             return;
@@ -11953,6 +11969,8 @@ app.open_canvas_dialog(d == "resolution")
                     self.show_actions = true;
                     ui.close_menu();
                 }
+                // Кнопка «Плагины» убрана из правого верхнего угла — вход остаётся здесь.
+                ui.menu_button(menu_icons::label("Плагины"), |ui| self.plugins_menu(ui));
                 if ui.add(menu_icons::button("Поиск команд…")).clicked() {
                     self.custom.palette = Some((String::new(), 0, false));
                     ui.close_menu();
@@ -12112,24 +12130,9 @@ app.open_canvas_dialog(d == "resolution")
                 if ui.add(flip).on_hover_text(tr("Зеркало вида (H)")).clicked() {
                     self.view_flip = !self.view_flip;
                 }
-                // плагины и фильтры — выпадающие списки слева от зеркала
-                ui.menu_button(egui::RichText::new(ph::PLUGS).font(icon_font.clone()), |ui| {
-                    self.plugins_menu(ui);
-                })
-                .response
-                .on_hover_text(tr("Плагины"));
-                ui.menu_button(egui::RichText::new(ph::FUNNEL).font(icon_font), |ui| {
-                    self.filters_menu(ui);
-                })
-                .response
-                .on_hover_text(tr("Фильтры"));
-                ui.separator();
-                if ui.add(egui::Button::new(egui::RichText::new("GitHub").weak()).frame(false))
-                    .on_hover_text(update::REPO)
-                    .clicked()
-                {
-                    update::open_url(update::REPO);
-                }
+                // Всё, что было левее зеркала (GitHub, фильтры, плагины), убрано;
+                // показ масштаба перенесён сюда из нижней строки — сразу слева от зеркала.
+                self.zoom_widgets_rtl(ui);
                 // ненавязчиво: одна строка справа в меню, по щелчку — окно обновления
                 let state = self.update.lock().unwrap().clone();
                 let notice = match &state {
@@ -12147,6 +12150,57 @@ app.open_canvas_dialog(d == "resolution")
                 }
             });
         });
+    }
+
+    /// Показ масштаба (显示比例) для правого верхнего угла: раскладка справа налево,
+    /// поэтому элементы добавляются в обратном порядке — слева направо получается
+    /// [масштаб ▼] [−] [+] [по окну / 100%].
+    fn zoom_widgets_rtl(&mut self, ui: &mut egui::Ui) {
+        let b = Vec2::splat(20.0);
+        // Кнопка-переключатель: значок показывает, куда приведёт щелчок, — «по окну»
+        // (четыре стрелки) или «100 %» (квадрат сброса масштаба).
+        let at_fit = self.zoom_is_fit();
+        let (glyph, tip) = if at_fit {
+            ("reset", tr("Масштаб 100%").to_string())
+        } else {
+            ("fit", format!("{} / 100%", tr("По окну")))
+        };
+        if sai_ui::quick_button(ui, b, false, true, false, &tip, |p, r, c| {
+            sai_ui::quick_glyph(p, r, c, glyph)
+        })
+        .clicked()
+        {
+            self.toggle_zoom_fit();
+        }
+        if sai_ui::quick_button(ui, b, false, true, false, tr("Увеличить"), |p, r, c| {
+            sai_ui::quick_glyph(p, r, c, "plus")
+        })
+        .clicked()
+        {
+            self.set_zoom(self.zoom * 1.25);
+        }
+        if sai_ui::quick_button(ui, b, false, true, false, tr("Уменьшить"), |p, r, c| {
+            sai_ui::quick_glyph(p, r, c, "minus")
+        })
+        .clicked()
+        {
+            self.set_zoom(self.zoom / 1.25);
+        }
+        let current = format!("{:.0}%", self.zoom * self.ppp * 100.0);
+        let mut pick = None;
+        egui::ComboBox::from_id_salt("zoom")
+            .selected_text(current)
+            .width(64.0)
+            .show_ui(ui, |ui| {
+                for z in ZOOMS {
+                    if ui.selectable_label(false, format!("{z}%")).clicked() {
+                        pick = Some(z / 100.0);
+                    }
+                }
+            });
+        if let Some(z) = pick {
+            self.set_zoom(z / self.ppp);
+        }
     }
 
     /// Кнопки холста для нижней строки окна: отмена, выделение, масштаб, поворот,
@@ -12193,51 +12247,7 @@ app.open_canvas_dialog(d == "resolution")
         }
         ui.label(tr("Выделение"));
         ui.separator();
-        let current = format!("{:.0}%", self.zoom * self.ppp * 100.0);
-        let mut pick = None;
-        egui::ComboBox::from_id_salt("zoom")
-            .selected_text(current)
-            .width(64.0)
-            .show_ui(ui, |ui| {
-                for z in ZOOMS {
-                    if ui.selectable_label(false, format!("{z}%")).clicked() {
-                        pick = Some(z / 100.0);
-                    }
-                }
-            });
-        if let Some(z) = pick {
-            self.set_zoom(z / self.ppp);
-        }
-        if sai_ui::quick_button(ui, b, false, true, false, tr("Уменьшить"), |p, r, c| {
-            sai_ui::quick_glyph(p, r, c, "minus")
-        })
-        .clicked()
-        {
-            self.set_zoom(self.zoom / 1.25);
-        }
-        if sai_ui::quick_button(ui, b, false, true, false, tr("Увеличить"), |p, r, c| {
-            sai_ui::quick_glyph(p, r, c, "plus")
-        })
-        .clicked()
-        {
-            self.set_zoom(self.zoom * 1.25);
-        }
-        // Кнопка-переключатель: значок показывает, куда приведёт щелчок, — «по окну»
-        // (четыре стрелки) или «100 %» (квадрат сброса масштаба).
-        let at_fit = self.zoom_is_fit();
-        let (glyph, tip) = if at_fit {
-            ("reset", tr("Масштаб 100%").to_string())
-        } else {
-            ("fit", format!("{} / 100%", tr("По окну")))
-        };
-        if sai_ui::quick_button(ui, b, false, true, false, &tip, |p, r, c| {
-            sai_ui::quick_glyph(p, r, c, glyph)
-        })
-        .clicked()
-        {
-            self.toggle_zoom_fit();
-        }
-        ui.separator();
+        // Показ масштаба (显示比例) перенесён в правый верхний угол, слева от зеркала вида.
         let deg = self.view_angle.to_degrees();
         let mut pick_angle = None;
         egui::ComboBox::from_id_salt("angle")
@@ -16819,6 +16829,7 @@ impl PaintApp {
         } else if close {
             self.canvas_dialog = None;
         }
+        self.open_picker_window(ctx);
         if self.show_open {
             let mut open = true;
             egui::Window::new(tr("Открыть"))
@@ -18786,7 +18797,7 @@ impl eframe::App for PaintApp {
                         self.show_new = true;
                         self.home_calendar.close_overlays();
                     }
-                    home_calendar::HomeAction::OpenDialog => self.ask_open(),
+                    home_calendar::HomeAction::OpenDialog => self.ask_open_native(),
                 }
             }
             if self.home_calendar.take_folder_dirty() {
