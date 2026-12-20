@@ -44,7 +44,7 @@ windows-sys = { version = "0.61", features = [
 photocraft-tablet = { path = "../../vendor/photocraft-tablet" }
 ttf-parser = "0.25"
 objc2 = "=0.6.5"
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSMenu", "NSMenuItem", "NSApplication", "NSResponder", "NSControl", "NSButton", "NSView", "NSImage", "NSButtonCell", "NSCell", "NSTitlebarAccessoryViewController", "NSViewController", "NSLayoutConstraint", "NSWindow", "NSEvent", "block2", "objc2-core-foundation"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSMenu", "NSMenuItem", "NSApplication", "NSResponder", "NSControl", "NSButton", "NSView", "NSImage", "NSButtonCell", "NSCell", "NSTitlebarAccessoryViewController", "NSViewController", "NSLayoutConstraint", "NSWindow", "NSEvent", "NSColor", "NSFont", "block2", "objc2-core-foundation"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString"] }
 block2 = "0.6"
 
