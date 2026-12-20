@@ -16,9 +16,11 @@ use std::sync::{Mutex, OnceLock};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSMenu, NSMenuItem,
+    NSApplication, NSAutoresizingMaskOptions, NSButton, NSButtonType, NSCellImagePosition,
+    NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSImage, NSMenu, NSMenuItem,
+    NSView, NSWindow, NSWindowButton,
 };
-use objc2_foundation::{MainThreadMarker, NSObject, NSString};
+use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSRect, NSSize, NSString};
 
 use crate::i18n::tr;
 use crate::keys::{self, Action};
@@ -41,6 +43,11 @@ pub enum Cmd {
     PluginCommand(usize, usize),
     FlipView,
     Fit,
+    /// Кнопки масштаба и зеркала в родной строке заголовка macOS.
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    ZoomPick(u8),
     NewCanvas,
     Recent(String),
     ClearRecent,
@@ -121,10 +128,23 @@ static LAST_SIG: Mutex<Option<String>> = Mutex::new(None);
 static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static TARGET_PTR: std::sync::atomic::AtomicPtr<MenuTarget> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static TITLEBAR: AtomicBool = AtomicBool::new(false);
+
+/// Кнопки масштаба/зеркала, встроенные в строку заголовка окна, и их последнее состояние.
+struct TitlebarUi {
+    zoom_btn: Retained<NSButton>,
+    fit_btn: Retained<NSButton>,
+    flip_btn: Retained<NSButton>,
+    zoom_pct: i32,
+    fit: bool,
+    flip: bool,
+}
 
 thread_local! {
     /// Пункты главного меню, у которых есть состояние (галочка/доступность).
     static MENU_ITEMS: RefCell<Vec<(Retained<NSMenuItem>, Cmd)>> = const { RefCell::new(Vec::new()) };
+    /// Кнопки в строке заголовка (живут, пока живёт окно).
+    static TITLEBAR_UI: RefCell<Option<TitlebarUi>> = const { RefCell::new(None) };
 }
 
 pub fn take() -> Option<Cmd> {
@@ -165,6 +185,59 @@ define_class!(
             let cmd = ITEMS.lock().ok().and_then(|v| v.get(idx as usize).cloned());
             if let Some(cmd) = cmd {
                 push(cmd);
+            }
+        }
+
+        // SAFETY: сигнатура совпадает с target/action AppKit.
+        #[unsafe(method(flipAction:))]
+        fn flip_action(&self, _sender: &NSButton) {
+            push(Cmd::FlipView);
+        }
+
+        // SAFETY: сигнатура совпадает с target/action AppKit.
+        #[unsafe(method(zoomInAction:))]
+        fn zoom_in_action(&self, _sender: &NSButton) {
+            push(Cmd::ZoomIn);
+        }
+
+        // SAFETY: сигнатура совпадает с target/action AppKit.
+        #[unsafe(method(zoomOutAction:))]
+        fn zoom_out_action(&self, _sender: &NSButton) {
+            push(Cmd::ZoomOut);
+        }
+
+        // SAFETY: сигнатура совпадает с target/action AppKit.
+        #[unsafe(method(zoomFitAction:))]
+        fn zoom_fit_action(&self, _sender: &NSButton) {
+            push(Cmd::ZoomFit);
+        }
+
+        // SAFETY: сигнатура совпадает с target/action AppKit.
+        #[unsafe(method(zoomMenuAction:))]
+        fn zoom_menu_action(&self, sender: &NSButton) {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            // SAFETY: главный поток, AppKit.
+            unsafe {
+                let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
+                menu.setAutoenablesItems(false);
+                for (i, z) in crate::ZOOMS.iter().enumerate() {
+                    let item = NSMenuItem::new(mtm);
+                    item.setTitle(&NSString::from_str(&format!("{z}%")));
+                    item.setTag(i as isize);
+                    item.setAction(Some(sel!(zoomPickAction:)));
+                    item.setTarget(Some(self));
+                    menu.addItem(&item);
+                }
+                let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0.0, 0.0), Some(sender));
+            }
+        }
+
+        // SAFETY: сигнатура совпадает с target/action AppKit.
+        #[unsafe(method(zoomPickAction:))]
+        fn zoom_pick_action(&self, sender: &NSMenuItem) {
+            let idx = sender.tag();
+            if idx >= 0 {
+                push(Cmd::ZoomPick(idx as u8));
             }
         }
     }
@@ -407,6 +480,7 @@ fn current_snapshot() -> Snapshot {
 
 /// Обновить состояние меню из приложения. Вызывать каждый кадр на главном потоке.
 pub fn sync(app: &crate::PaintApp) {
+    sync_titlebar(app);
     let snap = Snapshot::of(app);
     if let Ok(mut g) = SNAPSHOT.lock() {
         *g = Some(snap.clone());
@@ -919,6 +993,7 @@ fn label(cmd: &Cmd) -> String {
         Cmd::PluginCommand(..) => String::new(),
         Cmd::FlipView => tr("Зеркало вида").to_string(),
         Cmd::Fit => tr("Вписать в окно").to_string(),
+        Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomFit | Cmd::ZoomPick(_) => String::new(),
         Cmd::NewCanvas => tr("Создать холст…").to_string(),
         Cmd::Recent(_) => String::new(),
         Cmd::ClearRecent => tr("Очистить список").to_string(),
@@ -1192,4 +1267,160 @@ pub fn install(ctx: &eframe::egui::Context) {
     }
     // SAFETY: target живёт до конца процесса (forget выше), главный поток.
     unsafe { install_main(&*ptr, &snap) };
+}
+
+/// Встраивает кнопки масштаба и зеркала в родную строку заголовка окна.
+/// Вызывать каждый кадр: пока окно/заголовок не готовы, пробует снова.
+pub fn ensure_titlebar() {
+    if TITLEBAR.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let ptr = TARGET_PTR.load(Ordering::SeqCst);
+    if ptr.is_null() {
+        return;
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    let ws = app.windows();
+    let mut picked: Option<Retained<NSWindow>> = None;
+    for i in 0..ws.count() {
+        let w = ws.objectAtIndex(i);
+        let t = w.title().to_string();
+        if t.contains("GrazySAI 1.") || t.contains("—") {
+            picked = Some(w);
+            break;
+        }
+    }
+    let Some(window) = picked.or_else(|| app.mainWindow()).or_else(|| app.keyWindow()) else { return };
+    // SAFETY: target живёт до конца процесса (forget в install), главный поток.
+    if unsafe { install_titlebar(mtm, &*ptr, &window) } {
+        TITLEBAR.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Значок SF Symbol (а если системы символов недоступна — текстовый запасной глиф).
+fn set_symbol(btn: &NSButton, name: &str, fallback: &str) {
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        Some(&NSString::from_str(name)),
+    );
+    match image {
+        Some(img) => {
+            btn.setImage(Some(&img));
+            btn.setImagePosition(NSCellImagePosition::ImageOnly);
+            btn.setTitle(&NSString::from_str(""));
+        }
+        None => btn.setTitle(&NSString::from_str(fallback)),
+    }
+}
+
+fn apply_fit(btn: &NSButton, fit: bool) {
+    if fit {
+        set_symbol(btn, "square.fill", "■");
+        btn.setToolTip(Some(&NSString::from_str(tr("Масштаб 100%"))));
+    } else {
+        set_symbol(btn, "arrow.up.left.and.arrow.down.right", "⤢");
+        btn.setToolTip(Some(&NSString::from_str(&format!("{} / 100%", tr("По окну")))));
+    }
+}
+
+fn apply_flip(btn: &NSButton, flip: bool) {
+    if flip {
+        btn.setContentTintColor(Some(&NSColor::controlAccentColor()));
+    } else {
+        btn.setContentTintColor(None);
+    }
+}
+
+/// Синхронизирует подписи/состояние кнопок в заголовке с приложением.
+fn sync_titlebar(app: &crate::PaintApp) {
+    let pct = (app.zoom * app.ppp * 100.0).round() as i32;
+    let fit = app.zoom_is_fit();
+    let flip = app.view_flip;
+    TITLEBAR_UI.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let Some(ui) = g.as_mut() else { return };
+        if ui.zoom_pct != pct {
+            ui.zoom_pct = pct;
+            ui.zoom_btn.setTitle(&NSString::from_str(&format!("{pct}% ▾")));
+        }
+        if ui.fit != fit {
+            ui.fit = fit;
+            apply_fit(&ui.fit_btn, fit);
+        }
+        if ui.flip != flip {
+            ui.flip = flip;
+            apply_flip(&ui.flip_btn, flip);
+        }
+    });
+}
+
+/// Создаёт кнопки в строке заголовка. Возвращает false, если заголовок ещё не готов.
+unsafe fn install_titlebar(mtm: MainThreadMarker, target: &MenuTarget, window: &NSWindow) -> bool {
+    let Some(Some(bar)) = window.standardWindowButton(NSWindowButton::CloseButton).map(|b| b.superview()) else {
+        return false;
+    };
+    let height = 22.0;
+    let w_zoom = 54.0;
+    let w_btn = 26.0;
+    let width = w_zoom + 2.0 + 4.0 * w_btn + 3.0;
+    let container =
+        NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 28.0)));
+    let mk = |sel: objc2::runtime::Sel, x: f64, w: f64| -> Retained<NSButton> {
+        let button = NSButton::buttonWithTitle_target_action(
+            &NSString::from_str(""),
+            Some(target.as_ref()),
+            Some(sel),
+            mtm,
+        );
+        button.setBordered(false);
+        button.setButtonType(NSButtonType::MomentaryPushIn);
+        button.setFrame(NSRect::new(NSPoint::new(x, 0.0), NSSize::new(w, height)));
+        button
+    };
+    let mut x = 0.0;
+    let zoom_btn = mk(sel!(zoomMenuAction:), x, w_zoom);
+    x += w_zoom + 2.0;
+    let minus_btn = mk(sel!(zoomOutAction:), x, w_btn);
+    x += w_btn + 1.0;
+    let plus_btn = mk(sel!(zoomInAction:), x, w_btn);
+    x += w_btn + 1.0;
+    let fit_btn = mk(sel!(zoomFitAction:), x, w_btn);
+    x += w_btn + 1.0;
+    let flip_btn = mk(sel!(flipAction:), x, w_btn);
+
+    zoom_btn.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+    zoom_btn.setTitle(&NSString::from_str("100% ▾"));
+    zoom_btn.setToolTip(Some(&NSString::from_str(tr("Масштаб"))));
+    set_symbol(&minus_btn, "minus", "−");
+    minus_btn.setToolTip(Some(&NSString::from_str(tr("Уменьшить"))));
+    set_symbol(&plus_btn, "plus", "+");
+    plus_btn.setToolTip(Some(&NSString::from_str(tr("Увеличить"))));
+    apply_fit(&fit_btn, false);
+    flip_btn.setTitle(&NSString::from_str("⇄"));
+    flip_btn.setFont(Some(&NSFont::systemFontOfSize(14.0)));
+    flip_btn.setToolTip(Some(&NSString::from_str(tr("Зеркало вида (H)"))));
+
+    container.addSubview(&zoom_btn);
+    container.addSubview(&minus_btn);
+    container.addSubview(&plus_btn);
+    container.addSubview(&fit_btn);
+    container.addSubview(&flip_btn);
+    let bw = bar.frame().size.width;
+    let x = (bw - width - 6.0).max(70.0);
+    container.setFrame(NSRect::new(NSPoint::new(x, 2.0), NSSize::new(width, height)));
+    container.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMinYMargin);
+    bar.addSubview(&container);
+
+    TITLEBAR_UI.with(|cell| {
+        *cell.borrow_mut() = Some(TitlebarUi {
+            zoom_btn,
+            fit_btn,
+            flip_btn,
+            zoom_pct: 100,
+            fit: false,
+            flip: false,
+        });
+    });
+    true
 }

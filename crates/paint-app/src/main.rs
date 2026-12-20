@@ -1958,7 +1958,7 @@ const RECENT_COLORS: usize = 16;
 
 
 /// Масштабы в списке быстрой панели, %.
-const ZOOMS: [f32; 14] = [
+pub(crate) const ZOOMS: [f32; 14] = [
     6.25, 12.5, 25.0, 33.3, 50.0, 66.7, 100.0, 150.0, 200.0, 300.0, 400.0, 800.0, 1600.0, 3200.0,
 ];
 
@@ -12123,9 +12123,8 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     /// Правая часть верхней полосы: зеркало вида, показ масштаба и уведомление об обновлении.
-    /// На Windows она рисуется в конце egui-меню (`menu_bar`), на macOS — в отдельной
-    /// верхней панели: само меню там системное (NSMenu), а зеркало и масштаб должны
-    /// оставаться в правом верхнем углу окна, как на Windows.
+    /// На Windows она рисуется в конце egui-меню (`menu_bar`); на macOS те же элементы
+    /// живут в родной строке заголовка окна (см. `mac_menu::ensure_titlebar`).
     fn top_right_tools(&mut self, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             use egui_phosphor::regular as ph;
@@ -17821,6 +17820,14 @@ impl PaintApp {
             M::Filter(k) => self.open_filter(k),
             M::FlipView => self.view_flip = !self.view_flip,
             M::Fit => self.fit_pending = true,
+            M::ZoomIn => self.set_zoom(self.zoom * 1.25),
+            M::ZoomOut => self.set_zoom(self.zoom / 1.25),
+            M::ZoomFit => self.toggle_zoom_fit(),
+            M::ZoomPick(i) => {
+                if let Some(&z) = crate::ZOOMS.get(i as usize) {
+                    self.set_zoom(z / 100.0 / self.ppp);
+                }
+            }
             M::CanvasResize(resample) => self.open_canvas_dialog(resample),
             M::CanvasGray => self.ask_gray = true,
             M::CanvasFlip(op) => {
@@ -18301,6 +18308,7 @@ impl eframe::App for PaintApp {
                 mac_menu::install(ctx);
                 mac_gesture::install();
             }
+            mac_menu::ensure_titlebar();
             if let Some(cmd) = mac_menu::take() {
                 self.run_mac_menu(ctx, cmd);
             }
@@ -18869,12 +18877,6 @@ impl eframe::App for PaintApp {
         if !self.startup_new {
             #[cfg(not(target_os = "macos"))]
             egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu_bar(ui));
-            // macOS: меню системное (NSMenu), но правая часть верхней полосы — зеркало вида
-            // и показ масштаба — рисуется в окне так же, как на Windows.
-            #[cfg(target_os = "macos")]
-            egui::TopBottomPanel::top("menu").show(ctx, |ui| {
-                egui::menu::bar(ui, |ui| self.top_right_tools(ui));
-            });
         }
         // Пока холст не создан, показывается домашняя страница с календарём работ.
         if self.startup_new {
