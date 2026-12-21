@@ -289,6 +289,28 @@ impl Dab {
         self.inner + self.edge
     }
 
+    /// Табличный профиль края (`profile`), если покрытие считается по таблице, а не по формуле
+    /// (`hard` / `blot`): по нему работает векторный проход покрытия.
+    pub fn table_profile(&self) -> Option<&'static [f32]> {
+        if self.hard.is_some() || self.blot.is_some() {
+            None
+        } else {
+            Some(self.profile)
+        }
+    }
+
+    /// Вид края для видеокарты: `1` — таблица (`profile`), `2` — формула жёсткого края,
+    /// `3` — формула «пятна»; выпуклость `a` и таблица. Совпадает с ветками `coverage`.
+    pub fn analytic_edge(&self) -> (u8, f32, &'static [f32]) {
+        if let Some(a) = self.hard {
+            (2, a, &[])
+        } else if let Some(a) = self.blot {
+            (3, a, &[])
+        } else {
+            (1, 0.0, self.profile)
+        }
+    }
+
     /// Покрытие на расстоянии `dist` от центра (центр пикселя): значение таблицы без
     /// интерполяции, как в `dab_coverage_tile`.
     /// Радиус, внутри которого покрытие постоянно.

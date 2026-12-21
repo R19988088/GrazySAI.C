@@ -136,6 +136,7 @@ fn resident_bench(tip: &Arc<Stamp>, side: i32) {
     let r = side as f32 * 64.0 / 2.0;
     let dabs = vec![TipDab {
         stamp: tip.clone(),
+        analytic: None,
         x: cx,
         y: cy,
         r,

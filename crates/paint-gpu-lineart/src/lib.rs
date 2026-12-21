@@ -6,38 +6,50 @@
 //! `paint-core` не зависит от wgpu: он зовёт [`LineArtFieldGpu`], реализацию ставит окно
 //! через `paint_core::document::set_line_art_field_gpu`. Любая неудача — `None`, считает
 //! процессор. Сведение в файл всегда считает процессор.
+//!
+//! Пакетная схема: задания копятся в очереди, выделенный поток-диспетчер забирает их все
+//! и считает одним проходом. Параметры всех заданий лежат в одном storage-буфере (слот по
+//! 256 байт), поэтому на пачку создаётся ноль bind group'ов, а каждое семейство однотипных
+//! заданий (одинаковые w, h, chunks) уходит на видеокарту ОДНИМ dispatch'ем: задания
+//! раскладываются по оси X сетки. Раньше на 12 заданий было 12 dispatch'ей и 24 bind group.
 
-use wgpu;
 use paint_core::document::LineArtFieldGpu;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use wgpu;
 
 const CHROMA_SHADER: &str = r#"
-struct C {
-    dims: vec4<u32>,    // pw, ph, pad, 0
-    origin: vec4<i32>,  // kx, ky, cw, ch
-    p0: vec4<f32>,      // strength, edge, cos, sin
-    p1: vec4<f32>,      // corner, blur, paper_r, paper_g
-    p2: vec4<f32>,      // paper_b, 0, 0, 0
+struct Head {
+    gx: u32, gy: u32, chunks: u32, n: u32,
+    slot0: u32, pad0: u32, pad1: u32, pad2: u32,
 };
 @group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> taps: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> out: array<vec4<f32>>;
-@group(0) @binding(3) var<uniform> c: C;
+@group(0) @binding(3) var<storage, read> params: array<vec4<u32>>;
+@group(0) @binding(4) var<uniform> head: Head;
+
+var<private> g_dims: vec4<i32>;    // pw, ph, pad, 0
+var<private> g_origin: vec4<i32>;  // kx, ky, cw, ch
+var<private> g_p1: vec4<f32>;      // corner, blur, paper_r, paper_g
+var<private> g_paper_b: f32;
+var<private> g_src_base: u32;
+var<private> g_out_base: u32;
 
 fn luma(v: vec3<f32>) -> f32 { return 0.299 * v.r + 0.587 * v.g + 0.114 * v.b; }
 
 fn sample(ax: i32, ay: i32) -> vec3<f32> {
-    let cw = max(c.origin.z, 1);
-    let ch = max(c.origin.w, 1);
+    let cw = max(g_origin.z, 1);
+    let ch = max(g_origin.w, 1);
     let x = clamp(ax, 0, cw - 1);
     let y = clamp(ay, 0, ch - 1);
-    let px = x + i32(c.dims.z) - c.origin.x;
-    let py = y + i32(c.dims.z) - c.origin.y;
-    if (px < 0 || py < 0 || px >= i32(c.dims.x) || py >= i32(c.dims.y)) {
-        return vec3<f32>(c.p1.z, c.p1.w, c.p2.x);
+    let px = x + g_dims.z - g_origin.x;
+    let py = y + g_dims.z - g_origin.y;
+    if (px < 0 || py < 0 || px >= g_dims.x || py >= g_dims.y) {
+        return vec3<f32>(g_p1.z, g_p1.w, g_paper_b);
     }
-    let p = src[py * i32(c.dims.x) + px];
-    if (p.a <= 1e-6) { return vec3<f32>(c.p1.z, c.p1.w, c.p2.x); }
+    let p = src[g_src_base + u32(py * g_dims.x + px)];
+    if (p.a <= 1e-6) { return vec3<f32>(g_p1.z, g_p1.w, g_paper_b); }
     return p.rgb / p.a;
 }
 
@@ -65,25 +77,42 @@ fn tap_g(cx: i32, cy: i32, bdx: i32, bdy: i32) -> f32 {
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = i32(id.x);
+    let wi = id.x / 16u;
+    let tx = id.x % 16u;
+    let job = wi / head.gx;
+    if (job >= head.n) { return; }
+    let wx = wi - job * head.gx;
+    let x = i32(wx * 16u + tx);
     let y = i32(id.y);
-    let w = i32(c.dims.x) - 2 * i32(c.dims.z);
-    let h = i32(c.dims.y) - 2 * i32(c.dims.z);
+    let slot = head.slot0 + job;
+    let dims = bitcast<vec4<i32>>(params[slot * 16u]);
+    let origin = bitcast<vec4<i32>>(params[slot * 16u + 1u]);
+    let p0 = bitcast<vec4<f32>>(params[slot * 16u + 2u]);
+    let p1 = bitcast<vec4<f32>>(params[slot * 16u + 3u]);
+    let p2 = params[slot * 16u + 4u];
+    let w = dims.x - 2 * dims.z;
+    let h = dims.y - 2 * dims.z;
     if (x >= w || y >= h) { return; }
-    let ax = c.origin.x + x;
-    let ay = c.origin.y + y;
-    let alpha = src[(y + i32(c.dims.z)) * i32(c.dims.x) + (x + i32(c.dims.z))].a;
-    let oi = y * w + x;
+    g_dims = dims;
+    g_origin = origin;
+    g_p1 = p1;
+    g_paper_b = bitcast<f32>(p2.x);
+    g_src_base = p2.y;
+    g_out_base = p2.z;
+    let ax = origin.x + x;
+    let ay = origin.y + y;
+    let alpha = src[g_src_base + u32((y + dims.z) * dims.x + (x + dims.z))].a;
+    let oi = u32(y * w + x);
     if (alpha <= 0.0) {
-        out[oi] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        out[g_out_base + oi] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return;
     }
-    let strength = c.p0.x;
-    let edge_sharpen = c.p0.y;
-    let cos = c.p0.z;
-    let sin = c.p0.w;
-    let corner_boost = c.p1.x;
-    let dynamic_blur = c.p1.y;
+    let strength = p0.x;
+    let edge_sharpen = p0.y;
+    let cos = p0.z;
+    let sin = p0.w;
+    let corner_boost = p1.x;
+    let dynamic_blur = p1.y;
     let base_offset = max(strength / 100.0 * 12.0, 0.25);
 
     let base = sample(ax, ay);
@@ -98,8 +127,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let gy = abs(luma(d) - luma(up));
         edge_mask = clamp((gx + gy) * 1.75, 0.0, 1.0);
     }
-    let cw = max(c.origin.z, 1);
-    let ch = max(c.origin.w, 1);
+    let cw = max(origin.z, 1);
+    let ch = max(origin.w, 1);
     let edge_distance = min(min(ax, ay), min(max(cw - 1 - ax, 0), max(ch - 1 - ay, 0)));
     let edge_t = 1.0 - clamp(f32(edge_distance) / (f32(min(cw, ch)) * 0.5), 0.0, 1.0);
     let edge_norm = edge_t * edge_t * (3.0 - 2.0 * edge_t);
@@ -126,56 +155,231 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let g = base.g + (g_blur - base.g) * mixv;
         rgb = vec3<f32>(r, g, b);
     }
-    out[oi] = vec4<f32>(rgb.r * alpha, rgb.g * alpha, rgb.b * alpha, alpha);
+    out[g_out_base + oi] = vec4<f32>(rgb.r * alpha, rgb.g * alpha, rgb.b * alpha, alpha);
 }
 "#;
-
 const SHADER: &str = r#"
-struct P {
-    pw: i32, ph: i32, ox: i32, oy: i32,
-    w: i32, h: i32, count: u32, pad: u32,
-    weight: f32, pad2: f32, pad3: f32, pad4: f32,
+struct Head {
+    gx: u32, gy: u32, chunks: u32, n: u32,
+    slot0: u32, pad0: u32, pad1: u32, pad2: u32,
 };
 @group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> taps: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> out: array<f32>;
-@group(0) @binding(3) var<uniform> p: P;
+@group(0) @binding(3) var<storage, read> params: array<vec4<u32>>;
+@group(0) @binding(4) var<uniform> head: Head;
 
 fn luma(c: vec3<f32>) -> f32 { return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b; }
 
-fn tap(center_luma: f32, center: vec3<f32>, nl: f32, nc: vec3<f32>, w: f32) -> f32 {
-    let luma_term = abs(nl - center_luma) * 2.4;
-    if (luma_term >= 1.0) { return w; }
-    let d = nc - center;
+// Вклад одного смещения: та же формула, что в процессорном поле, без ветвлений —
+// select'ы дают ровно те же значения на всех трёх ветках исходной формулы, но нет
+// расхождения потоков в warp'е (иначе видеокарта гоняет обе ветки для всех).
+fn contrib(cl: f32, c: vec3<f32>, nc: vec3<f32>, w: f32) -> f32 {
+    let nl = luma(nc);
+    let luma_term = abs(nl - cl) * 2.4;
+    let d = nc - c;
     let chroma_sq = dot(d, d);
-    if (chroma_sq * 2.1025 <= luma_term * luma_term * 0.9999) { return luma_term * w; }
-    return min(max(sqrt(chroma_sq) * 1.45, luma_term), 1.0) * w;
+    let chroma = min(max(sqrt(chroma_sq) * 1.45, luma_term), 1.0);
+    let mid = select(chroma, luma_term, chroma_sq * 2.1025 <= luma_term * luma_term * 0.9999);
+    return select(mid, 1.0, luma_term >= 1.0) * w;
 }
+
+fn contrib_c(cl: f32, c: vec3<f32>, cx: i32, cy: i32, tx: i32, ty: i32, pw: i32, ph: i32, src_base: u32, w: f32) -> f32 {
+    let nx = cx + tx;
+    let ny = cy + ty;
+    let inside = nx >= 0 && ny >= 0 && nx < pw && ny < ph;
+    let kx = clamp(nx, 0, pw - 1);
+    let ky = clamp(ny, 0, ph - 1);
+    let nc = src[src_base + u32(ky * pw + kx)].rgb;
+    return select(0.0, contrib(cl, c, nc, w), inside);
+}
+
+// Каждый поток считает 4 соседних пикселя по X: смещение кольца читается один раз на
+// четверых, загрузки src идут подряд, четыре независимые цепочки прячут задержки sqrt.
+// Задания одного размера и одной доли идут одним dispatch'ем: сетка по X растянута на
+// все задания группы (head.gx рабочая группа на задание, 16 потоков × 4 пикселя = 64).
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let wi = id.x / 16u;
+    let tx = id.x % 16u;
+    let job = wi / head.gx;
+    if (job >= head.n) { return; }
+    let wx = wi - job * head.gx;
+    let x0 = i32(wx * 64u + tx * 4u);
+    let y = i32(id.y);
+    let chunk = i32(id.z);
+    let slot = head.slot0 + job;
+    let a = params[slot * 16u];
+    let b = params[slot * 16u + 1u];
+    let c = params[slot * 16u + 2u];
+    let d = params[slot * 16u + 3u];
+    let pw = i32(a.x);
+    let ph = i32(a.y);
+    let ox = i32(a.z);
+    let oy = i32(a.w);
+    let w = i32(b.x);
+    let h = i32(b.y);
+    if (y >= h || x0 >= w) { return; }
+    let count = i32(b.z);
+    let per = i32(c.x);
+    let k0 = chunk * per;
+    let k1 = min(k0 + per, count);
+    let src_base = c.z;
+    let taps_base = c.w;
+    let part_base = d.x;
+    let store_base = part_base + u32(chunk) * u32(w * h) + u32(y * w + x0);
+    let py = oy + y;
+    let px = ox + x0;
+    let x0c = clamp(px, 0, pw - 1);
+    let x1c = clamp(px + 1, 0, pw - 1);
+    let x2c = clamp(px + 2, 0, pw - 1);
+    let x3c = clamp(px + 3, 0, pw - 1);
+    let q0 = src[src_base + u32(py * pw + x0c)];
+    let q1 = src[src_base + u32(py * pw + x1c)];
+    let q2 = src[src_base + u32(py * pw + x2c)];
+    let q3 = src[src_base + u32(py * pw + x3c)];
+    let col0 = q0.rgb;
+    let col1 = q1.rgb;
+    let col2 = q2.rgb;
+    let col3 = q3.rgb;
+    let cl0 = luma(col0);
+    let cl1 = luma(col1);
+    let cl2 = luma(col2);
+    let cl3 = luma(col3);
+    // по 4 независимых накопителя на пиксель — тот же порядок суммирования, что был у
+    // однопиксельного ядра (k%4 → s0..s3 → (s0+s1)+(s2+s3)), только на 4 пикселя сразу.
+    var a0 = 0.0; var a1 = 0.0; var a2 = 0.0; var a3 = 0.0;
+    var b0 = 0.0; var b1 = 0.0; var b2 = 0.0; var b3 = 0.0;
+    var c0 = 0.0; var c1 = 0.0; var c2 = 0.0; var c3 = 0.0;
+    var e0 = 0.0; var e1 = 0.0; var e2 = 0.0; var e3 = 0.0;
+    var k = k0;
+    if (d.z != 0u) {
+        // внутренняя плитка: все смещения укладываются в поле с запасом 10 px.
+        // Линейное смещение dy*pw+dx уже посчитано в четвёртой доле tap, поэтому
+        // адрес соседа — одно сложение с базовым индексом, без умножения на pw.
+        let base_i = py * pw + px;
+        loop {
+            if (k + 3 < k1) {
+                let t0 = taps[taps_base + u32(k)];
+                let t1 = taps[taps_base + u32(k + 1)];
+                let t2 = taps[taps_base + u32(k + 2)];
+                let t3 = taps[taps_base + u32(k + 3)];
+                let s0 = u32(base_i + i32(t0.w));
+                let s1 = u32(base_i + i32(t1.w));
+                let s2 = u32(base_i + i32(t2.w));
+                let s3 = u32(base_i + i32(t3.w));
+                a0 = a0 + contrib(cl0, col0, src[src_base + s0].rgb, t0.z);
+                b0 = b0 + contrib(cl0, col0, src[src_base + s1].rgb, t1.z);
+                c0 = c0 + contrib(cl0, col0, src[src_base + s2].rgb, t2.z);
+                e0 = e0 + contrib(cl0, col0, src[src_base + s3].rgb, t3.z);
+                a1 = a1 + contrib(cl1, col1, src[src_base + s0 + 1u].rgb, t0.z);
+                b1 = b1 + contrib(cl1, col1, src[src_base + s1 + 1u].rgb, t1.z);
+                c1 = c1 + contrib(cl1, col1, src[src_base + s2 + 1u].rgb, t2.z);
+                e1 = e1 + contrib(cl1, col1, src[src_base + s3 + 1u].rgb, t3.z);
+                a2 = a2 + contrib(cl2, col2, src[src_base + s0 + 2u].rgb, t0.z);
+                b2 = b2 + contrib(cl2, col2, src[src_base + s1 + 2u].rgb, t1.z);
+                c2 = c2 + contrib(cl2, col2, src[src_base + s2 + 2u].rgb, t2.z);
+                e2 = e2 + contrib(cl2, col2, src[src_base + s3 + 2u].rgb, t3.z);
+                a3 = a3 + contrib(cl3, col3, src[src_base + s0 + 3u].rgb, t0.z);
+                b3 = b3 + contrib(cl3, col3, src[src_base + s1 + 3u].rgb, t1.z);
+                c3 = c3 + contrib(cl3, col3, src[src_base + s2 + 3u].rgb, t2.z);
+                e3 = e3 + contrib(cl3, col3, src[src_base + s3 + 3u].rgb, t3.z);
+                k = k + 4;
+            } else if (k < k1) {
+                let t0 = taps[taps_base + u32(k)];
+                let s0 = u32(base_i + i32(t0.w));
+                a0 = a0 + contrib(cl0, col0, src[src_base + s0].rgb, t0.z);
+                a1 = a1 + contrib(cl1, col1, src[src_base + s0 + 1u].rgb, t0.z);
+                a2 = a2 + contrib(cl2, col2, src[src_base + s0 + 2u].rgb, t0.z);
+                a3 = a3 + contrib(cl3, col3, src[src_base + s0 + 3u].rgb, t0.z);
+                k = k + 1;
+            } else {
+                break;
+            }
+        }
+    } else {
+        loop {
+            if (k + 3 < k1) {
+                let t0 = taps[taps_base + u32(k)];
+                let t1 = taps[taps_base + u32(k + 1)];
+                let t2 = taps[taps_base + u32(k + 2)];
+                let t3 = taps[taps_base + u32(k + 3)];
+                a0 = a0 + contrib_c(cl0, col0, px, py, i32(t0.x), i32(t0.y), pw, ph, src_base, t0.z);
+                b0 = b0 + contrib_c(cl0, col0, px, py, i32(t1.x), i32(t1.y), pw, ph, src_base, t1.z);
+                c0 = c0 + contrib_c(cl0, col0, px, py, i32(t2.x), i32(t2.y), pw, ph, src_base, t2.z);
+                e0 = e0 + contrib_c(cl0, col0, px, py, i32(t3.x), i32(t3.y), pw, ph, src_base, t3.z);
+                a1 = a1 + contrib_c(cl1, col1, px + 1, py, i32(t0.x), i32(t0.y), pw, ph, src_base, t0.z);
+                b1 = b1 + contrib_c(cl1, col1, px + 1, py, i32(t1.x), i32(t1.y), pw, ph, src_base, t1.z);
+                c1 = c1 + contrib_c(cl1, col1, px + 1, py, i32(t2.x), i32(t2.y), pw, ph, src_base, t2.z);
+                e1 = e1 + contrib_c(cl1, col1, px + 1, py, i32(t3.x), i32(t3.y), pw, ph, src_base, t3.z);
+                a2 = a2 + contrib_c(cl2, col2, px + 2, py, i32(t0.x), i32(t0.y), pw, ph, src_base, t0.z);
+                b2 = b2 + contrib_c(cl2, col2, px + 2, py, i32(t1.x), i32(t1.y), pw, ph, src_base, t1.z);
+                c2 = c2 + contrib_c(cl2, col2, px + 2, py, i32(t2.x), i32(t2.y), pw, ph, src_base, t2.z);
+                e2 = e2 + contrib_c(cl2, col2, px + 2, py, i32(t3.x), i32(t3.y), pw, ph, src_base, t3.z);
+                a3 = a3 + contrib_c(cl3, col3, px + 3, py, i32(t0.x), i32(t0.y), pw, ph, src_base, t0.z);
+                b3 = b3 + contrib_c(cl3, col3, px + 3, py, i32(t1.x), i32(t1.y), pw, ph, src_base, t1.z);
+                c3 = c3 + contrib_c(cl3, col3, px + 3, py, i32(t2.x), i32(t2.y), pw, ph, src_base, t2.z);
+                e3 = e3 + contrib_c(cl3, col3, px + 3, py, i32(t3.x), i32(t3.y), pw, ph, src_base, t3.z);
+                k = k + 4;
+            } else if (k < k1) {
+                let t0 = taps[taps_base + u32(k)];
+                a0 = a0 + contrib_c(cl0, col0, px, py, i32(t0.x), i32(t0.y), pw, ph, src_base, t0.z);
+                a1 = a1 + contrib_c(cl1, col1, px + 1, py, i32(t0.x), i32(t0.y), pw, ph, src_base, t0.z);
+                a2 = a2 + contrib_c(cl2, col2, px + 2, py, i32(t0.x), i32(t0.y), pw, ph, src_base, t0.z);
+                a3 = a3 + contrib_c(cl3, col3, px + 3, py, i32(t0.x), i32(t0.y), pw, ph, src_base, t0.z);
+                k = k + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let acc0 = (a0 + b0) + (c0 + e0);
+    let acc1 = (a1 + b1) + (c1 + e1);
+    let acc2 = (a2 + b2) + (c2 + e2);
+    let acc3 = (a3 + b3) + (c3 + e3);
+    if (x0 < w) { out[store_base] = select(0.0, acc0, q0.a > 0.0); }
+    if (x0 + 1 < w) { out[store_base + 1u] = select(0.0, acc1, q1.a > 0.0); }
+    if (x0 + 2 < w) { out[store_base + 2u] = select(0.0, acc2, q2.a > 0.0); }
+    if (x0 + 3 < w) { out[store_base + 3u] = select(0.0, acc3, q3.a > 0.0); }
+}
+"#;
+
+const REDUCE_SHADER: &str = r#"
+struct Head {
+    gx: u32, gy: u32, chunks: u32, n: u32,
+    slot0: u32, pad0: u32, pad1: u32, pad2: u32,
+};
+@group(0) @binding(0) var<storage, read> part: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<storage, read> params: array<vec4<u32>>;
+@group(0) @binding(3) var<uniform> head: Head;
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = i32(id.x);
+    let wi = id.x / 16u;
+    let tx = id.x % 16u;
+    let job = wi / head.gx;
+    if (job >= head.n) { return; }
+    let wx = wi - job * head.gx;
+    let x = i32(wx * 16u + tx);
     let y = i32(id.y);
-    if (x >= p.w || y >= p.h) { return; }
-    let px = p.ox + x;
-    let py = p.oy + y;
-    let i = py * p.pw + px;
-    var v = 0.0;
-    if (src[i].a > 0.0) {
-        let c = src[i].rgb;
-        let cl = luma(c);
-        var acc = 0.0;
-        for (var k = 0u; k < p.count; k = k + 1u) {
-            let t = taps[k];
-            let nx = px + i32(t.x);
-            let ny = py + i32(t.y);
-            if (nx < 0 || ny < 0 || nx >= p.pw || ny >= p.ph) { continue; }
-            let ni = ny * p.pw + nx;
-            acc = acc + tap(cl, c, luma(src[ni].rgb), src[ni].rgb, t.z);
-        }
-        v = clamp(acc / p.weight, 0.0, 1.0);
+    let slot = head.slot0 + job;
+    let b = params[slot * 16u + 1u];
+    let c = params[slot * 16u + 2u];
+    let d = params[slot * 16u + 3u];
+    let w = i32(b.x);
+    let h = i32(b.y);
+    if (x >= w || y >= h) { return; }
+    let chunks = i32(b.w);
+    let part_base = d.x;
+    let out_base = d.y;
+    let oi = y * w + x;
+    let stride = w * h;
+    var acc = 0.0;
+    for (var k = 0; k < chunks; k = k + 1) {
+        acc = acc + part[part_base + u32(k * stride + oi)];
     }
-    out[y * p.w + x] = v;
+    out[out_base + u32(oi)] = clamp(acc / bitcast<f32>(c.y), 0.0, 1.0);
 }
 "#;
 
@@ -186,30 +390,777 @@ struct Taps {
     weight: f32,
 }
 
-/// Буферы, которые живут между вызовами: создавать их на плитку дороже самого счёта.
+/// Пакетные буферы: только растут, живут всё время работы устройства. Bind group'ы
+/// создаются один раз вместе с буферами и переиспользуются всеми пачками.
 struct Bufs {
     src: wgpu::Buffer,
     src_cap: u64,
     taps: wgpu::Buffer,
     taps_cap: u64,
     out: wgpu::Buffer,
-    read: wgpu::Buffer,
     out_cap: u64,
-    uniform: wgpu::Buffer,
+    part: wgpu::Buffer,
+    part_cap: u64,
+    read: wgpu::Buffer,
+    read_cap: u64,
+    params: wgpu::Buffer,
+    params_cap: u64,
+    head: wgpu::Buffer,
+    head_cap: u64,
+    bg_field: wgpu::BindGroup,
+    bg_chroma: wgpu::BindGroup,
+    bg_reduce: wgpu::BindGroup,
 }
 
-pub struct Gpu {
+enum Kind {
+    Field { pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32 },
+    Chroma { pw: usize, ph: usize, pad: usize, key: (i32, i32), canvas: (i32, i32), paper: [f32; 3], ca: paint_core::adjust::ChromaticAberration },
+}
+
+enum Out {
+    Field(Vec<f32>),
+    Chroma(Vec<[f32; 4]>),
+    Fail,
+}
+
+/// Вход задания: либо собственный буфер (одиночный вызов), либо заимствованный на время
+/// пакетного вызова (пачка `field_many` ждёт все задания до возврата, поэтому исходные
+/// буферы вызывающего живы и не меняются — копировать 113 КБ на плитку не нужно).
+enum SrcBuf {
+    Owned(Vec<[f32; 4]>),
+    Borrowed { ptr: *const [f32; 4], len: usize },
+}
+
+// SAFETY: заимствованный указатель используется только пока `field_many` не вернулся,
+// а он не возвращается раньше, чем диспетчер закончил все задания пачки.
+unsafe impl Send for SrcBuf {}
+unsafe impl Sync for SrcBuf {}
+
+impl SrcBuf {
+    #[inline]
+    fn as_slice(&self) -> &[[f32; 4]] {
+        match self {
+            SrcBuf::Owned(v) => v.as_slice(),
+            SrcBuf::Borrowed { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+        }
+    }
+}
+
+/// Одно задание: вход либо уже скопирован, либо заимствован до конца пачки; результат
+/// кладёт пакетный проход, забирает вызывающий поток.
+struct Job {
+    kind: Kind,
+    src: SrcBuf,
+    out: Mutex<Option<Out>>,
+    ready: AtomicBool,
+    cv: Condvar,
+}
+
+thread_local! {
+    /// Возврат входных буферов: без него каждая плитка «линий» выделяла бы и отдавала
+    /// системе 113–200 КБ.
+    static POOL: std::cell::RefCell<Vec<Vec<[f32; 4]>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_src(src: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    POOL.with(|p| {
+        let mut pool = p.borrow_mut();
+        let mut v = pool.pop().unwrap_or_default();
+        v.clear();
+        v.extend_from_slice(src);
+        v
+    })
+}
+
+fn give_src(v: Vec<[f32; 4]>) {
+    POOL.with(|p| {
+        let mut pool = p.borrow_mut();
+        if pool.len() < 96 {
+            pool.push(v);
+        }
+    });
+}
+
+/// Очередь заданий, общая для рабочих потоков и потока-диспетчера.
+struct Q {
+    mu: Mutex<Vec<Arc<Job>>>,
+    cv: Condvar,
+    has_jobs: AtomicBool,
+    closed: AtomicBool,
+}
+
+struct GpuInner {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     pipeline: wgpu::ComputePipeline,
     chroma_pipeline: wgpu::ComputePipeline,
+    reduce_pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
-    taps: Mutex<Vec<(u32, Arc<Taps>)>>,
+    reduce_layout: wgpu::BindGroupLayout,
+    taps: Mutex<Vec<(u64, Arc<Taps>)>>,
     bufs: Mutex<Option<Bufs>>,
-    /// Один вызов шейдера за раз: буферы общие на устройство, а параллельные отправки
-    /// только мешают друг другу.
-    busy: Mutex<()>,
+    q: Arc<Q>,
     failed: Mutex<bool>,
+}
+
+pub struct Gpu {
+    inner: Arc<GpuInner>,
+}
+
+const TILE: usize = paint_core::tile::TILE as usize;
+/// Слот параметров задания: 256 байт (16 vec4).
+const SLOT: u32 = 256;
+const SLOT_V4: u32 = 16;
+
+fn align256(v: u64) -> u64 {
+    v.max(16).div_ceil(256) * 256
+}
+
+fn copy_f32(out: &mut [f32], data: &[u8]) {
+    if cfg!(target_endian = "little") {
+        // SAFETY: out и data не пересекаются, data ровно out.len()*4 байт (нарезка буфера).
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), out.as_mut_ptr() as *mut u8, out.len() * 4);
+        }
+    } else {
+        for (o, px) in out.iter_mut().zip(data.as_chunks::<4>().0) {
+            *o = f32::from_le_bytes(*px);
+        }
+    }
+}
+
+fn copy_px(out: &mut [[f32; 4]], data: &[u8]) {
+    if cfg!(target_endian = "little") {
+        // SAFETY: out и data не пересекаются, data ровно out.len()*16 байт.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), out.as_mut_ptr() as *mut u8, out.len() * 16);
+        }
+    } else {
+        for (o, px) in out.iter_mut().zip(data.as_chunks::<16>().0) {
+            for i in 0..4 {
+                o[i] = f32::from_le_bytes([px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]]);
+            }
+        }
+    }
+}
+
+fn put_u32(dst: &mut [u8], at: usize, v: u32) {
+    dst[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+impl GpuInner {
+    fn is_failed(&self) -> bool {
+        *self.failed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn taps_for(&self, thickness: f32, pw: usize) -> Arc<Taps> {
+        let key = ((thickness.to_bits() as u64) << 32) | pw as u64;
+        let build = || {
+            let (offsets, weight) = paint_core::adjust::line_art_taps(thickness);
+            let mut bytes = Vec::with_capacity(offsets.len() * 16);
+            for o in &offsets {
+                // Четвёртая доля — линейное смещение соседа в плоском поле с запасом:
+                // dy * pw + dx. Внутренние плитки (запас ≥ радиуса) складывают его с
+                // базовым индексом и не тратят умножения на каждый tap.
+                let lin = o[1] * pw as f32 + o[0];
+                for v in [o[0], o[1], o[2], lin] {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            Arc::new(Taps { bytes, count: offsets.len() as u32, weight })
+        };
+        if let Ok(mut list) = self.taps.lock() {
+            if let Some((_, t)) = list.iter().find(|(k, _)| *k == key) {
+                return t.clone();
+            }
+            let t = build();
+            list.push((key, t.clone()));
+            if list.len() > 16 {
+                list.remove(0);
+            }
+            return t;
+        }
+        build()
+    }
+
+    fn ualign(&self) -> u64 {
+        256u64.max(self.device.limits().min_uniform_buffer_offset_alignment as u64)
+    }
+
+    /// Отдать задание и дождаться результата. Пачки считает выделенный поток-диспетчер
+    /// (см. `dispatch_loop`), поэтому ожидание — только сам проход видеокарты.
+    fn submit(&self, job: Arc<Job>) -> Out {
+        if self.is_failed() {
+            return Out::Fail;
+        }
+        {
+            let mut q = self.q.mu.lock().unwrap_or_else(|e| e.into_inner());
+            q.push(job.clone());
+            self.q.has_jobs.store(true, Ordering::Release);
+        }
+        self.q.cv.notify_one();
+        self.wait_job(&job)
+    }
+
+    fn wait_job(&self, job: &Job) -> Out {
+        let t0 = std::time::Instant::now();
+        loop {
+            if job.ready.load(Ordering::Acquire) {
+                return job.out.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or(Out::Fail);
+            }
+            if t0.elapsed().as_micros() >= 40 {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        let mut g = job.out.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(o) = g.take() {
+                return o;
+            }
+            if job.ready.load(Ordering::Acquire) {
+                return Out::Fail;
+            }
+            let (ng, _) = job.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
+    }
+
+    /// Отдать сразу много заданий: все они попадают в одну пачку диспетчера и считаются
+    /// одним проходом видеокарты, затем ждём результаты всех.
+    fn submit_many(&self, jobs: &[Arc<Job>]) -> Vec<Out> {
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        if self.is_failed() {
+            return jobs.iter().map(|_| Out::Fail).collect();
+        }
+        {
+            let mut q = self.q.mu.lock().unwrap_or_else(|e| e.into_inner());
+            for job in jobs {
+                q.push(job.clone());
+            }
+            self.q.has_jobs.store(true, Ordering::Release);
+        }
+        self.q.cv.notify_one();
+        jobs.iter().map(|j| self.wait_job(j)).collect()
+    }
+
+    /// Поток-диспетчер: забирает из очереди всё, что накопилось, и считает одним проходом.
+    /// Между пачками крутится на месте ~150 мкс (штрих шлёт волны каждые ~0.5 мс), потом
+    /// засыпает на условной переменной до следующего задания.
+    fn dispatch_loop(self: Arc<Self>) {
+        let weak: Weak<GpuInner> = Arc::downgrade(&self);
+        let q = self.q.clone();
+        drop(self);
+        loop {
+            let mut got: Option<Vec<Arc<Job>>> = None;
+            let spin_until = std::time::Instant::now() + std::time::Duration::from_micros(150);
+            loop {
+                if q.has_jobs.load(Ordering::Acquire) {
+                    let mut g = q.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    if !g.is_empty() {
+                        let batch: Vec<Arc<Job>> = g.drain(..).collect();
+                        q.has_jobs.store(false, Ordering::Release);
+                        got = Some(batch);
+                    }
+                }
+                if got.is_some() || q.closed.load(Ordering::Acquire) || std::time::Instant::now() >= spin_until {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            let mut batch = match got {
+                Some(b) => b,
+                None => {
+                    let mut g = q.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if !g.is_empty() {
+                            let batch: Vec<Arc<Job>> = g.drain(..).collect();
+                            q.has_jobs.store(false, Ordering::Release);
+                            break batch;
+                        }
+                        if q.closed.load(Ordering::Acquire) {
+                            return;
+                        }
+                        g = q.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            };
+            // Сбор пачки: рабочие потоки (12 штриховых) кладут задания не строго в один миг,
+            // поэтому после первого ждём «тишину» 40 мкс (не дольше 200 мкс всего) и
+            // забираем всё, что успело прийти: один проход видеокарты вместо нескольких.
+            {
+                let t0 = std::time::Instant::now();
+                let mut last = t0;
+                loop {
+                    if q.has_jobs.load(Ordering::Acquire) {
+                        let mut g = q.mu.lock().unwrap_or_else(|e| e.into_inner());
+                        if !g.is_empty() {
+                            batch.extend(g.drain(..));
+                            q.has_jobs.store(false, Ordering::Release);
+                            last = std::time::Instant::now();
+                        }
+                    }
+                    if q.closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let now = std::time::Instant::now();
+                    if now.duration_since(last) >= std::time::Duration::from_micros(15)
+                        || now.duration_since(t0) >= std::time::Duration::from_micros(80)
+                    {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+            };
+            let Some(inner) = weak.upgrade() else { return };
+            let results = if inner.is_failed() { None } else { inner.run_batch(&batch) };
+            match results {
+                Some(rs) => {
+                    for (job, r) in batch.into_iter().zip(rs) {
+                        *job.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                        job.ready.store(true, Ordering::Release);
+                        job.cv.notify_all();
+                    }
+                }
+                None => {
+                    if let Ok(mut f) = inner.failed.lock() {
+                        *f = true;
+                    }
+                    for job in batch {
+                        *job.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(Out::Fail);
+                        job.ready.store(true, Ordering::Release);
+                        job.cv.notify_all();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Один общий проход по видеокарте для всей пачки заданий. `None` — отказ устройства
+    /// (тогда все задания пачки получат `Fail`, а вызывающие посчитают процессором).
+    fn run_batch(&self, batch: &[Arc<Job>]) -> Option<Vec<Out>> {
+
+        let n = batch.len();
+        let mut results: Vec<Out> = (0..n).map(|_| Out::Fail).collect();
+        let mut valid = vec![false; n];
+        let mut src_off = vec![0u64; n];
+        let mut out_off = vec![0u64; n];
+        let mut part_off = vec![0u64; n];
+        let mut part_len = vec![0u64; n];
+        let mut fin_len = vec![0u64; n];
+        let mut read_off = vec![0u64; n];
+        let mut chunks_v = vec![0u32; n];
+        let mut per_v = vec![0u32; n];
+        let mut tap_idx: Vec<usize> = vec![0; n];
+        // (биты толщины, смещения кольца, смещение в общем буфере)
+        let mut tap_list: Vec<(u64, Arc<Taps>, u64)> = Vec::new();
+        let (mut src_total, mut out_total, mut part_total, mut read_total, mut taps_total) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        for (i, job) in batch.iter().enumerate() {
+            let sb = (job.src.as_slice().len() * 16) as u64;
+            if sb == 0 {
+                continue;
+            }
+            let mut plen = 0u64;
+            let ok = match &job.kind {
+                Kind::Field { pw, ph, ox, oy, w, h, thickness } => {
+                    if *w == 0 || *h == 0 || *ox + *w > *pw || *oy + *h > *ph || *w > 255 || *h > 255 {
+                        false
+                    } else {
+                        let key = ((thickness.to_bits() as u64) << 32) | *pw as u64;
+                        let j = match tap_list.iter().position(|t| t.0 == key) {
+                            Some(j) => j,
+                            None => {
+                                let t = self.taps_for(*thickness, *pw);
+                                let at = taps_total;
+                                taps_total += align256(t.bytes.len() as u64);
+                                tap_list.push((key, t, at));
+                                tap_list.len() - 1
+                            }
+                        };
+                        tap_idx[i] = j;
+                        let count = tap_list[j].1.count;
+                        if count == 0 {
+                            false
+                        } else {
+                            // 32 доли на пиксель: поток делает ~34 смещения вместо ~68 — меньше зависимая цепочка
+// на поток (задержки загрузок прячутся большим числом потоков), а частичные суммы
+// (32×16 КБ = 512 КБ на плитку) для видеокарты дёшевы.
+                            let chunks = count.div_ceil({
+                                static TAP_CHUNK: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+                                    std::env::var("PAINT_GPU_TAPS").ok().and_then(|v| v.parse().ok()).filter(|&v| (8..=440).contains(&v)).unwrap_or(32)
+                                });
+                                *TAP_CHUNK
+                            }).clamp(1, 32);
+                            let per = count.div_ceil(chunks).max(1);
+                            let real_chunks = count.div_ceil(per);
+                            chunks_v[i] = real_chunks;
+                            per_v[i] = per;
+                            plen = real_chunks as u64 * (*w * *h * 4) as u64;
+                            true
+                        }
+                    }
+                }
+                Kind::Chroma { pw, ph, .. } => *pw > 0 && *ph > 0 && job.src.as_slice().len() == pw * ph,
+            };
+            if !ok {
+                continue;
+            }
+            valid[i] = true;
+            src_off[i] = src_total;
+            src_total += align256(sb);
+            part_len[i] = plen;
+            part_off[i] = part_total;
+            part_total += align256(plen);
+            out_off[i] = out_total;
+            let fl = match &job.kind {
+                Kind::Field { w, h, .. } => (*w * *h * 4) as u64,
+                Kind::Chroma { .. } => (TILE * TILE * 16) as u64,
+            };
+            fin_len[i] = fl;
+            out_total += align256(fl);
+            read_off[i] = read_total;
+            read_total += fl;
+        }
+        if src_total == 0 {
+            return Some(results);
+        }
+        // Группы полевых заданий с одинаковой сеткой (w, h, chunks): одна группа — один
+        // dispatch. Хроматические задания всегда одной сетки — одна группа.
+        let mut groups: Vec<((usize, usize, u32), Vec<usize>)> = Vec::new();
+        let mut chroma_jobs: Vec<usize> = Vec::new();
+        for i in 0..n {
+            if !valid[i] {
+                continue;
+            }
+            match &batch[i].kind {
+                Kind::Field { w, h, .. } => {
+                    let gk = (*w, *h, chunks_v[i]);
+                    match groups.iter_mut().find(|g| g.0 == gk) {
+                        Some(g) => g.1.push(i),
+                        None => groups.push((gk, vec![i])),
+                    }
+                }
+                Kind::Chroma { .. } => chroma_jobs.push(i),
+            }
+        }
+        let mut slot_of = vec![u32::MAX; n];
+        let mut next_slot = 0u32;
+        for (_, js) in &groups {
+            for &i in js {
+                slot_of[i] = next_slot;
+                next_slot += 1;
+            }
+        }
+        let chroma_slot0 = next_slot;
+        for &i in &chroma_jobs {
+            slot_of[i] = next_slot;
+            next_slot += 1;
+        }
+        let n_slots = next_slot;
+        let ualign = self.ualign();
+        // У полевых групп две «головы»: поле (16×16 потоков по 4 пикселя = 64 столбца)
+        // и reduce (16×16 потоков по 1 пикселю). Хроматика — одна голова в конце.
+        let n_heads = groups.len() * 2 + usize::from(!chroma_jobs.is_empty());
+        let head_len = n_heads as u64 * ualign;
+        let params_len = n_slots as u64 * SLOT as u64;
+        // Параметры заданий: слот 256 байт, 4 vec4 (поле) или 5 vec4 (хроматика).
+        let mut params_bytes = vec![0u8; params_len as usize];
+        for i in 0..n {
+            if !valid[i] {
+                continue;
+            }
+            let at = slot_of[i] as usize * SLOT as usize;
+            match &batch[i].kind {
+                Kind::Field { pw, ph, ox, oy, w, h, .. } => {
+                    let t = &tap_list[tap_idx[i]].1;
+                    // Внутренняя плитка: поля с запасом ≥10 px со всех сторон (радиус
+                    // кольца ограничен 10) — смещения гарантированно внутри поля, шейдер
+                    // идёт быстрым путём без ограничений координат.
+                    let interior = (*ox >= 10 && *oy >= 10 && *ox + *w + 10 <= *pw && *oy + *h + 10 <= *ph) as u32;
+                    let p: [u32; 16] = [
+                        *pw as u32,
+                        *ph as u32,
+                        *ox as u32,
+                        *oy as u32,
+                        *w as u32,
+                        *h as u32,
+                        t.count,
+                        chunks_v[i],
+                        per_v[i],
+                        t.weight.to_bits(),
+                        (src_off[i] / 16) as u32,
+                        (tap_list[tap_idx[i]].2 / 16) as u32,
+                        (part_off[i] / 4) as u32,
+                        (out_off[i] / 4) as u32,
+                        interior,
+                        0,
+                    ];
+                    for (k, v) in p.iter().enumerate() {
+                        put_u32(&mut params_bytes, at + k * 4, *v);
+                    }
+                }
+                Kind::Chroma { pw, ph, pad, key, canvas, paper, ca } => {
+                    let bits = |v: f32| v.to_bits();
+                    let p: [u32; 20] = [
+                        *pw as u32,
+                        *ph as u32,
+                        *pad as u32,
+                        0,
+                        (key.0 * paint_core::tile::TILE) as u32,
+                        (key.1 * paint_core::tile::TILE) as u32,
+                        canvas.0.max(1) as u32,
+                        canvas.1.max(1) as u32,
+                        bits(ca.strength.clamp(0.0, 100.0)),
+                        bits(ca.edge_sharpen.clamp(0.0, 100.0) / 100.0),
+                        bits((ca.angle * std::f32::consts::PI / 180.0).cos()),
+                        bits((ca.angle * std::f32::consts::PI / 180.0).sin()),
+                        bits(ca.corner_boost.clamp(0.0, 500.0) / 500.0),
+                        bits(ca.dynamic_blur.clamp(0.0, 100.0) / 100.0),
+                        bits(paper[0]),
+                        bits(paper[1]),
+                        bits(paper[2]),
+                        (src_off[i] / 16) as u32,
+                        (out_off[i] / 16) as u32,
+                        0,
+                    ];
+                    for (k, v) in p.iter().enumerate() {
+                        put_u32(&mut params_bytes, at + k * 4, *v);
+                    }
+                }
+            }
+        }
+        let mut head_bytes = vec![0u8; head_len as usize];
+        let mut put_head = |gi: usize, gx: u32, gy: u32, chunks: u32, nj: u32, slot0: u32| {
+            let at = gi * ualign as usize;
+            for (k, v) in [gx, gy, chunks, nj, slot0, 0, 0, 0].iter().enumerate() {
+                put_u32(&mut head_bytes, at + k * 4, *v);
+            }
+        };
+        for (gi, ((w, h, chunks), js)) in groups.iter().enumerate() {
+            put_head(gi, (*w as u32).div_ceil(64), (*h as u32).div_ceil(16), *chunks, js.len() as u32, slot_of[js[0]]);
+            put_head(groups.len() + gi, (*w as u32).div_ceil(16), (*h as u32).div_ceil(16), *chunks, js.len() as u32, slot_of[js[0]]);
+        }
+        if !chroma_jobs.is_empty() {
+            put_head(groups.len() * 2, (TILE as u32).div_ceil(16), (TILE as u32).div_ceil(16), 1, chroma_jobs.len() as u32, chroma_slot0);
+        }
+        let mut slot = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
+        let fits = slot.as_ref().is_some_and(|b| {
+            b.src_cap >= src_total
+                && b.taps_cap >= taps_total
+                && b.out_cap >= out_total
+                && b.part_cap >= part_total
+                && b.read_cap >= read_total
+                && b.params_cap >= params_len
+                && b.head_cap >= head_len
+        });
+        if !fits {
+            let make = |size: u64, usage| self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu_lineart_batch"), size: size.max(256), usage, mapped_at_creation: false });
+            let sc = align256(src_total);
+            let tc = align256(taps_total);
+            let oc = align256(out_total);
+            let pc = align256(part_total);
+            let rc = align256(read_total);
+            let uc = align256(params_len);
+            let hc = align256(head_len);
+            let src = make(sc, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+            let taps = make(tc, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+            let out = make(oc, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+            let part = make(pc, wgpu::BufferUsages::STORAGE);
+            let read = make(rc, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+            let params = make(uc, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+            let head = make(hc, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+            let nz = |v: u64| std::num::NonZeroU64::new(v.max(16));
+            macro_rules! ent {
+                ($binding:expr, $buffer:expr, $size:expr) => {
+                    wgpu::BindGroupEntry {
+                        binding: $binding,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: $buffer, offset: 0, size: nz($size) }),
+                    }
+                };
+            }
+            let bg_field = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gpu_lineart_field"),
+                layout: &self.layout,
+                entries: &[ent!(0, &src, sc), ent!(1, &taps, tc), ent!(2, &part, pc), ent!(3, &params, uc), ent!(4, &head, 32)],
+            });
+            let bg_chroma = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gpu_lineart_chroma"),
+                layout: &self.layout,
+                entries: &[ent!(0, &src, sc), ent!(1, &taps, tc), ent!(2, &out, oc), ent!(3, &params, uc), ent!(4, &head, 32)],
+            });
+            let bg_reduce = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gpu_lineart_reduce"),
+                layout: &self.reduce_layout,
+                entries: &[ent!(0, &part, pc), ent!(1, &out, oc), ent!(2, &params, uc), ent!(3, &head, 32)],
+            });
+            *slot = Some(Bufs {
+                src,
+                src_cap: sc,
+                taps,
+                taps_cap: tc,
+                out,
+                out_cap: oc,
+                part,
+                part_cap: pc,
+                read,
+                read_cap: rc,
+                params,
+                params_cap: uc,
+                head,
+                head_cap: hc,
+                bg_field,
+                bg_chroma,
+                bg_reduce,
+            });
+        }
+        let b = slot.as_ref()?;
+        let gt0 = std::time::Instant::now();
+
+        // Входные данные — прямо в staging-память очереди, без промежуточной копии.
+        let mut wrote = false;
+        if let Some(mut view) = std::num::NonZeroU64::new(src_total).and_then(|sz| self.queue.write_buffer_with(&b.src, 0, sz)) {
+            let dst: &mut [u8] = &mut view;
+            for (i, job) in batch.iter().enumerate() {
+                if !valid[i] {
+                    continue;
+                }
+                let bytes = job.src.as_slice().len() * 16;
+                // SAFETY: [f32;4] — простые данные без указателей; dst не меньше src_total.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(job.src.as_slice().as_ptr() as *const u8, dst.as_mut_ptr().add(src_off[i] as usize), bytes);
+                }
+            }
+            wrote = true;
+        }
+        if !wrote {
+            let mut src_stage = vec![0u8; src_total as usize];
+            for (i, job) in batch.iter().enumerate() {
+                if !valid[i] {
+                    continue;
+                }
+                let bytes = job.src.as_slice().len() * 16;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(job.src.as_slice().as_ptr() as *const u8, src_stage.as_mut_ptr().add(src_off[i] as usize), bytes);
+                }
+            }
+            self.queue.write_buffer(&b.src, 0, &src_stage);
+        }
+        if taps_total > 0 {
+            let mut taps_stage = vec![0u8; taps_total as usize];
+            for (_, t, at) in &tap_list {
+                taps_stage[*at as usize..*at as usize + t.bytes.len()].copy_from_slice(&t.bytes);
+            }
+            self.queue.write_buffer(&b.taps, 0, &taps_stage);
+        }
+        self.queue.write_buffer(&b.params, 0, &params_bytes);
+        if head_len > 0 {
+            self.queue.write_buffer(&b.head, 0, &head_bytes);
+        }
+        let gt1 = std::time::Instant::now();
+        // Проверку шейдера и нехватку памяти достаточно сделать один раз: каждый
+        // `pop_error_scope` — ещё один синхронный опрос устройства.
+        static CHECKED: AtomicBool = AtomicBool::new(false);
+        let check = !CHECKED.swap(true, Ordering::Relaxed);
+        if check {
+            self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        }
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        if !groups.is_empty() {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipeline);
+            for (gi, ((w, h, chunks), js)) in groups.iter().enumerate() {
+                let gx = (*w as u32).div_ceil(64);
+                let gy = (*h as u32).div_ceil(16);
+                pass.set_bind_group(0, &b.bg_field, &[(gi as u64 * ualign) as u32]);
+                pass.dispatch_workgroups(gx * js.len() as u32, gy, *chunks);
+            }
+        }
+        if !chroma_jobs.is_empty() {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.chroma_pipeline);
+            let hi = groups.len() * 2;
+            pass.set_bind_group(0, &b.bg_chroma, &[(hi as u64 * ualign) as u32]);
+            let g4 = (TILE as u32).div_ceil(16);
+            pass.dispatch_workgroups(g4 * chroma_jobs.len() as u32, g4, 1);
+        }
+        if !groups.is_empty() {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.reduce_pipeline);
+            for (gi, ((w, h, _), js)) in groups.iter().enumerate() {
+                let gx = (*w as u32).div_ceil(16);
+                let gy = (*h as u32).div_ceil(16);
+                pass.set_bind_group(0, &b.bg_reduce, &[((groups.len() + gi) as u64 * ualign) as u32]);
+                pass.dispatch_workgroups(gx * js.len() as u32, gy, 1);
+            }
+        }
+        for i in 0..n {
+            if valid[i] {
+                enc.copy_buffer_to_buffer(&b.out, out_off[i], &b.read, read_off[i], fin_len[i]);
+            }
+        }
+
+        let gt2 = std::time::Instant::now();
+        let sub = self.queue.submit(Some(enc.finish()));
+        let slice = b.read.slice(..read_total);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r.is_ok());
+        });
+        self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+        let mapped = rx.recv().unwrap_or(false);
+        let gt3 = std::time::Instant::now();
+
+        if check {
+            let (e1, e2) = (pollster::block_on(self.device.pop_error_scope()), pollster::block_on(self.device.pop_error_scope()));
+            if let Some(e) = e1.or(e2) {
+                eprintln!("поле контура на видеокарте: {e}");
+                return None;
+            }
+        }
+        if !mapped {
+            return None;
+        }
+        let data = slice.get_mapped_range();
+
+        for (i, job) in batch.iter().enumerate() {
+            if !valid[i] {
+                continue;
+            }
+            let at = read_off[i] as usize;
+            results[i] = match &job.kind {
+                Kind::Field { w, h, .. } => {
+                    let cnt = *w * *h;
+                    let mut out = vec![0.0f32; cnt];
+                    copy_f32(&mut out, &data[at..at + cnt * 4]);
+                    Out::Field(out)
+                }
+                Kind::Chroma { .. } => {
+                    let cnt = TILE * TILE;
+                    let mut out = vec![[0.0f32; 4]; cnt];
+                    copy_px(&mut out, &data[at..at + cnt * 16]);
+                    Out::Chroma(out)
+                }
+            };
+        }
+        drop(data);
+        b.read.unmap();
+        if std::env::var_os("PAINT_GPU_TIME").is_some() {
+            let gt4 = std::time::Instant::now();
+            eprintln!(
+                "gpurb n={n} src={:.2}MB up={:.2}ms enc={:.2}ms wait={:.2}ms copy={:.2}ms",
+                src_total as f64 / 1e6,
+                (gt1 - gt0).as_secs_f64() * 1000.0,
+                (gt2 - gt1).as_secs_f64() * 1000.0,
+                (gt3 - gt2).as_secs_f64() * 1000.0,
+                (gt4 - gt3).as_secs_f64() * 1000.0
+            );
+        }
+        Some(results)
+    }
 }
 
 impl Gpu {
@@ -219,16 +1170,30 @@ impl Gpu {
             label: Some("gpu_chroma"),
             source: wgpu::ShaderSource::Wgsl(CHROMA_SHADER.into()),
         });
+        let reduce_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpu_lineart_reduce"),
+            source: wgpu::ShaderSource::Wgsl(REDUCE_SHADER.into()),
+        });
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
         let storage = |read_only| wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None };
+        let head_u = || wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: std::num::NonZeroU64::new(32),
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gpu_lineart"),
             entries: &[
                 entry(0, storage(true)),
                 entry(1, storage(true)),
                 entry(2, storage(false)),
-                entry(3, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                entry(3, storage(true)),
+                entry(4, head_u()),
             ],
+        });
+        let reduce_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gpu_lineart_reduce"),
+            entries: &[entry(0, storage(true)), entry(1, storage(false)), entry(2, storage(true)), entry(3, head_u())],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gpu_lineart"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -247,257 +1212,64 @@ impl Gpu {
             compilation_options: Default::default(),
             cache: None,
         });
+        let rpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gpu_lineart_reduce"), bind_group_layouts: &[&reduce_layout], push_constant_ranges: &[] });
+        let reduce_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_lineart_reduce"),
+            layout: Some(&rpl),
+            module: &reduce_module,
+            entry_point: "main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let e = pollster::block_on(device.pop_error_scope());
         if let Some(e) = e {
             eprintln!("поле контура на видеокарте: {e}");
             return None;
         }
-        Some(Self { device, queue, pipeline, chroma_pipeline, layout, taps: Mutex::new(Vec::new()), bufs: Mutex::new(None), busy: Mutex::new(()), failed: Mutex::new(false) })
-    }
-
-    /// Буферы нужного размера: пересоздаются только когда выросла плитка.
-    fn ensure(&self, src_bytes: u64, taps_bytes: u64, out_bytes: u64) -> std::sync::MutexGuard<'_, Option<Bufs>> {
-        let mut slot = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
-        let fits = slot.as_ref().is_some_and(|b| b.src_cap >= src_bytes && b.taps_cap >= taps_bytes && b.out_cap >= out_bytes);
-        if !fits {
-            let make = |size, usage| {
-                self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("gpu_lineart"), size, usage, mapped_at_creation: false })
-            };
-            let src_cap = src_bytes.max(1).next_multiple_of(256);
-            let taps_cap = taps_bytes.max(16).next_multiple_of(256);
-            let out_cap = out_bytes.max(4).next_multiple_of(256);
-            *slot = Some(Bufs {
-                src: make(src_cap, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
-                src_cap,
-                taps: make(taps_cap, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
-                taps_cap,
-                out: make(out_cap, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
-                read: make(out_cap, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
-                out_cap,
-                uniform: make(80, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
-            });
-        }
-        slot
-    }
-
-    fn taps_for(&self, thickness: f32) -> Arc<Taps> {
-        let key = thickness.to_bits();
-        if let Ok(mut list) = self.taps.lock() {
-            if let Some((_, t)) = list.iter().find(|(k, _)| *k == key) {
-                return t.clone();
-            }
-            let (offsets, weight) = paint_core::adjust::line_art_taps(thickness);
-            let mut bytes = Vec::with_capacity(offsets.len() * 16);
-            for o in &offsets {
-                for v in o {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            let t = Arc::new(Taps { bytes, count: offsets.len() as u32, weight });
-            list.push((key, t.clone()));
-            if list.len() > 16 {
-                list.remove(0);
-            }
-            return t;
-        }
-        let (offsets, weight) = paint_core::adjust::line_art_taps(thickness);
-        let mut bytes = Vec::with_capacity(offsets.len() * 16);
-        for o in &offsets {
-            for v in o {
-                bytes.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        Arc::new(Taps { bytes, count: offsets.len() as u32, weight })
-    }
-
-    fn field_inner(&self, padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32) -> Option<Vec<f32>> {
-        let timing = std::env::var_os("PAINT_GL_TIMING").is_some();
-        let t0 = std::time::Instant::now();
-        if w == 0 || h == 0 || ox + w > pw || oy + h > ph {
-            return None;
-        }
-        let taps = self.taps_for(thickness);
-        if taps.count == 0 {
-            return None;
-        }
-        // источник — предумноженные f32, как в процессорном буфере
-        let mut src = Vec::with_capacity(pw * ph * 16);
-        for p in padded {
-            for v in p {
-                src.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        let bytes = (w * h * 4) as u64;
-        let params: [u32; 12] = [pw as u32, ph as u32, ox as u32, oy as u32, w as u32, h as u32, taps.count, 0, taps.weight.to_bits(), 0, 0, 0];
-        let uniform_bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let guard = self.ensure(src.len() as u64, taps.bytes.len() as u64, bytes);
-        let Some(b) = guard.as_ref() else { return None };
-        self.queue.write_buffer(&b.src, 0, &src);
-        self.queue.write_buffer(&b.taps, 0, &taps.bytes);
-        self.queue.write_buffer(&b.uniform, 0, &uniform_bytes);
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gpu_lineart"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: b.src.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: b.taps.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: b.out.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: b.uniform.as_entire_binding() },
-            ],
+        let inner = Arc::new(GpuInner {
+            device,
+            queue,
+            pipeline,
+            chroma_pipeline,
+            reduce_pipeline,
+            layout,
+            reduce_layout,
+            taps: Mutex::new(Vec::new()),
+            bufs: Mutex::new(None),
+            q: Arc::new(Q { mu: Mutex::new(Vec::new()), cv: Condvar::new(), has_jobs: AtomicBool::new(false), closed: AtomicBool::new(false) }),
+            failed: Mutex::new(false),
         });
-        // проверку шейдера и нехватку памяти достаточно сделать один раз: каждый
-        // `pop_error_scope` — ещё один синхронный опрос устройства, а поле зовут каждый кадр
-        static CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let check = !CHECKED.swap(true, std::sync::atomic::Ordering::Relaxed);
-        if check {
-            self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let disp = inner.clone();
+        let _ = std::thread::Builder::new().name("gpu-lineart-dispatch".into()).spawn(move || disp.dispatch_loop());
+        Some(Gpu { inner })
+    }
+
+    fn submit_job(&self, kind: Kind, src: &[[f32; 4]]) -> Out {
+        if self.inner.is_failed() {
+            return Out::Fail;
         }
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups((w as u32).div_ceil(16), (h as u32).div_ceil(16), 1);
-        }
-        enc.copy_buffer_to_buffer(&b.out, 0, &b.read, 0, bytes);
-        let sub = self.queue.submit(Some(enc.finish()));
-        let t_submit = t0.elapsed();
-        let slice = b.read.slice(..bytes);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r.is_ok());
+        let job = Arc::new(Job {
+            kind,
+            src: SrcBuf::Owned(take_src(src)),
+            out: Mutex::new(None),
+            ready: AtomicBool::new(false),
+            cv: Condvar::new(),
         });
-        self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
-        let mapped = rx.recv().unwrap_or(false);
-        let t_map = t0.elapsed();
-        if check {
-            let (e1, e2) = (pollster::block_on(self.device.pop_error_scope()), pollster::block_on(self.device.pop_error_scope()));
-            if let Some(e) = e1.or(e2) {
-                eprintln!("поле контура на видеокарте: {e}");
-                return None;
+        let r = self.inner.submit(job.clone());
+        if let Ok(j) = Arc::try_unwrap(job) {
+            if let SrcBuf::Owned(v) = j.src {
+                give_src(v);
             }
         }
-        if !mapped {
-            return None;
-        }
-        let data = slice.get_mapped_range();
-        let mut out = vec![0.0f32; w * h];
-        for (o, px) in out.iter_mut().zip(data.as_chunks::<4>().0) {
-            *o = f32::from_le_bytes(*px);
-        }
-        drop(data);
-        b.read.unmap();
-        if timing {
-            eprintln!("поле контура: буферы+загрузка {t_submit:?}, счёт+ожидание {:?}, чтение {:?}", t_map - t_submit, t0.elapsed() - t_map);
-        }
-        Some(out)
+        r
     }
 }
 
-impl Gpu {
-    #[allow(clippy::too_many_arguments)]
-    fn chromatic_inner(
-        &self,
-        padded: &[[f32; 4]],
-        pw: usize,
-        ph: usize,
-        pad: usize,
-        key: (i32, i32),
-        canvas: (i32, i32),
-        paper: [f32; 3],
-        ca: &paint_core::adjust::ChromaticAberration,
-    ) -> Option<Vec<[f32; 4]>> {
-        let timing = std::env::var_os("PAINT_CA_TIMING").is_some();
-        let t0 = std::time::Instant::now();
-        if pw == 0 || ph == 0 || padded.len() != pw * ph {
-            return None;
-        }
-        let mut src = Vec::with_capacity(padded.len() * 16);
-        for p in padded {
-            for v in p {
-                src.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        let tile = paint_core::tile::TILE as usize;
-        let bytes = (tile * tile * 16) as u64;
-        let (kx, ky) = (key.0 * paint_core::tile::TILE, key.1 * paint_core::tile::TILE);
-        let bits = |v: f32| v.to_bits();
-        let params: [u32; 20] = [
-            pw as u32,
-            ph as u32,
-            pad as u32,
-            0,
-            kx as u32,
-            ky as u32,
-            canvas.0.max(1) as u32,
-            canvas.1.max(1) as u32,
-            bits(ca.strength.clamp(0.0, 100.0)),
-            bits(ca.edge_sharpen.clamp(0.0, 100.0) / 100.0),
-            bits((ca.angle * std::f32::consts::PI / 180.0).cos()),
-            bits((ca.angle * std::f32::consts::PI / 180.0).sin()),
-            bits(ca.corner_boost.clamp(0.0, 500.0) / 500.0),
-            bits(ca.dynamic_blur.clamp(0.0, 100.0) / 100.0),
-            bits(paper[0]),
-            bits(paper[1]),
-            bits(paper[2]),
-            0,
-            0,
-            0,
-        ];
-        let uniform_bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let guard = self.ensure(src.len() as u64, 16, bytes);
-        let Some(b) = guard.as_ref() else { return None };
-        self.queue.write_buffer(&b.src, 0, &src);
-        self.queue.write_buffer(&b.uniform, 0, &uniform_bytes);
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gpu_chroma"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: b.src.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: b.taps.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: b.out.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: b.uniform.as_entire_binding() },
-            ],
-        });
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.chroma_pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups((tile as u32).div_ceil(16), (tile as u32).div_ceil(16), 1);
-        }
-        enc.copy_buffer_to_buffer(&b.out, 0, &b.read, 0, bytes);
-        let sub = self.queue.submit(Some(enc.finish()));
-        let t_submit = t0.elapsed();
-        let slice = b.read.slice(..bytes);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r.is_ok());
-        });
-        self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
-        let mapped = rx.recv().unwrap_or(false);
-        let t_map = t0.elapsed();
-        if timing {
-            eprintln!("色差: буферы+загрузка {t_submit:?}, счёт+ожидание {:?}", t_map - t_submit);
-        }
-        if !mapped {
-            return None;
-        }
-        let data = slice.get_mapped_range();
-        let mut out = vec![[0.0f32; 4]; tile * tile];
-        for (o, px) in out.iter_mut().zip(data.as_chunks::<16>().0) {
-            for i in 0..4 {
-                o[i] = f32::from_le_bytes([px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]]);
-            }
-        }
-        drop(data);
-        b.read.unmap();
-        if timing {
-            eprintln!("色差: чтение {:?}", t0.elapsed() - t_map);
-        }
-        Some(out)
+impl Drop for GpuInner {
+    fn drop(&mut self) {
+        self.q.closed.store(true, Ordering::Release);
+        self.q.cv.notify_all();
     }
 }
 
@@ -513,31 +1285,79 @@ impl LineArtFieldGpu for Gpu {
         paper: [f32; 3],
         ca: &paint_core::adjust::ChromaticAberration,
     ) -> Option<Vec<[f32; 4]>> {
-        if *self.failed.lock().unwrap_or_else(|e| e.into_inner()) {
-            return None;
+        let r = self.submit_job(Kind::Chroma { pw, ph, pad, key, canvas, paper, ca: *ca }, padded);
+        match r {
+            Out::Chroma(v) => Some(v),
+            _ => None,
         }
-        let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
-        let r = self.chromatic_inner(padded, pw, ph, pad, key, canvas, paper, ca);
-        if r.is_none() {
-            if let Ok(mut f) = self.failed.lock() {
-                *f = true;
-            }
+    }
+
+    fn chromatic_many(&self, qs: &[paint_core::document::ChromaQuery<'_>]) -> Vec<Option<Vec<[f32; 4]>>> {
+        if qs.is_empty() {
+            return Vec::new();
         }
-        r
+        if self.inner.is_failed() {
+            return vec![None; qs.len()];
+        }
+        let jobs: Vec<Arc<Job>> = qs
+            .iter()
+            .map(|q| {
+                Arc::new(Job {
+                    kind: Kind::Chroma { pw: q.pw, ph: q.ph, pad: q.pad, key: q.key, canvas: q.canvas, paper: q.paper, ca: q.ca },
+                    // заимствуем на время вызова: submit_many ждёт все задания до возврата
+                    src: SrcBuf::Borrowed { ptr: q.padded.as_ptr(), len: q.padded.len() },
+                    out: Mutex::new(None),
+                    ready: AtomicBool::new(false),
+                    cv: Condvar::new(),
+                })
+            })
+            .collect();
+        let outs = self.inner.submit_many(&jobs);
+        outs.into_iter()
+            .map(|out| match out {
+                Out::Chroma(v) => Some(v),
+                _ => None,
+            })
+            .collect()
     }
 
     fn field(&self, padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32) -> Option<Vec<f32>> {
-        if *self.failed.lock().unwrap_or_else(|e| e.into_inner()) {
-            return None;
+        let r = self.submit_job(Kind::Field { pw, ph, ox, oy, w, h, thickness }, padded);
+        match r {
+            Out::Field(v) => Some(v),
+            _ => None,
         }
-        let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
-        let r = self.field_inner(padded, pw, ph, ox, oy, w, h, thickness);
-        if r.is_none() {
-            if let Ok(mut f) = self.failed.lock() {
-                *f = true;
-            }
+    }
+
+    fn field_many(&self, qs: &[paint_core::document::FieldQuery<'_>]) -> Vec<Option<Vec<f32>>> {
+        if qs.is_empty() {
+            return Vec::new();
         }
-        r
+        if self.inner.is_failed() {
+            return vec![None; qs.len()];
+        }
+        let jobs: Vec<Arc<Job>> = qs
+            .iter()
+            .map(|q| {
+                Arc::new(Job {
+                    kind: Kind::Field { pw: q.pw, ph: q.ph, ox: q.ox, oy: q.oy, w: q.w, h: q.h, thickness: q.thickness },
+                    // заимствуем на время вызова: submit_many ждёт все задания до возврата
+                    src: SrcBuf::Borrowed { ptr: q.padded.as_ptr(), len: q.padded.len() },
+                    out: Mutex::new(None),
+                    ready: AtomicBool::new(false),
+                    cv: Condvar::new(),
+                })
+            })
+            .collect();
+        let outs = self.inner.submit_many(&jobs);
+        let mut res = Vec::with_capacity(jobs.len());
+        for (_job, out) in jobs.into_iter().zip(outs) {
+            res.push(match out {
+                Out::Field(v) => Some(v),
+                _ => None,
+            });
+        }
+        res
     }
 }
 
@@ -603,10 +1423,88 @@ mod tests {
         for thickness in [3.0f32, 13.0, 24.0] {
             let gpu = g.field(&px, n, n, 10, 10, 64, 64, thickness).expect("считается");
             let cpu = paint_core::adjust::line_art_field(&px, n, n, 10, 10, 64, 64, thickness);
-            let worst = gpu.iter().zip(&cpu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            eprintln!("толщина {thickness}: худшая разница {worst}");
+            let (mut worst, mut wi) = (0.0f32, 0usize);
+            for (i, (a, b)) in gpu.iter().zip(&cpu).enumerate() {
+                let d = (a - b).abs();
+                if d > worst {
+                    worst = d;
+                    wi = i;
+                }
+            }
+            eprintln!("толщина {thickness}: худшая разница {worst} в ({}, {}) gpu={} cpu={}", wi % 64, wi / 64, gpu[wi], cpu[wi]);
+
             assert!(worst < 0.002, "толщина {thickness}: разница {worst}");
         }
+    }
+
+    /// Пачка полей (`field_many`) должна давать бит в бит те же поля, что одиночные вызовы.
+    #[test]
+    fn field_many_matches_single() {
+        let Some(g) = device() else { return };
+        let n = 84usize;
+        let px = padded(n);
+        let ths = [3.0f32, 13.0, 24.0, 7.5];
+        let qs: Vec<paint_core::document::FieldQuery<'_>> = ths
+            .iter()
+            .map(|&t| paint_core::document::FieldQuery { padded: &px, pw: n, ph: n, ox: 10, oy: 10, w: 64, h: 64, thickness: t })
+            .collect();
+        let many = g.field_many(&qs);
+        assert_eq!(many.len(), qs.len());
+        for (k, q) in qs.iter().enumerate() {
+            let one = g.field(q.padded, q.pw, q.ph, q.ox, q.oy, q.w, q.h, q.thickness).expect("одиночное поле");
+            let m = many[k].as_ref().expect("поле из пачки");
+            assert_eq!(one.len(), m.len());
+            assert!(one.iter().zip(m).all(|(a, b)| a.to_bits() == b.to_bits()), "поле {k} из пачки отличается");
+        }
+        // Замер: 48 плиток одной пачкой (как кадр большого штриха при уменьшении).
+        let px48: Vec<Vec<[f32; 4]>> = (0..48).map(|i| padded_with_seed(n, i)).collect();
+        let q48: Vec<paint_core::document::FieldQuery<'_>> = px48
+            .iter()
+            .map(|p| paint_core::document::FieldQuery { padded: p, pw: n, ph: n, ox: 10, oy: 10, w: 64, h: 64, thickness: 13.0 })
+            .collect();
+        let _ = g.field_many(&q48); // прогрев
+        for cnt in [1usize, 4, 12, 24, 48] {
+            let t = std::time::Instant::now();
+            let r = g.field_many(&q48[..cnt]);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            assert!(r.iter().all(|x| x.is_some()));
+            eprintln!("field_many {cnt}: {ms:.2} ms ({:.3} ms/плитка)", ms / cnt as f64);
+        }
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let r = g.field_many(&q48);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            assert!(r.iter().all(|x| x.is_some()));
+            eprintln!("field_many 48: {ms:.2} ms ({:.3} ms/плитка)", ms / 48.0);
+        }
+        // Тонкое кольцо (почти нет выборок): сколько стоит сама пачка на плитку.
+        let q_thin: Vec<paint_core::document::FieldQuery<'_>> = px48
+            .iter()
+            .map(|p| paint_core::document::FieldQuery { padded: p, pw: n, ph: n, ox: 10, oy: 10, w: 64, h: 64, thickness: 0.5 })
+            .collect();
+        let _ = g.field_many(&q_thin);
+        for _ in 0..2 {
+            let t = std::time::Instant::now();
+            let r = g.field_many(&q_thin);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            assert!(r.iter().all(|x| x.is_some()));
+            eprintln!("field_many thin 48: {ms:.2} ms ({:.3} ms/плитка)", ms / 48.0);
+        }
+        let taps13 = paint_core::adjust::line_art_taps(13.0).0.len();
+        let taps05 = paint_core::adjust::line_art_taps(0.5).0.len();
+        eprintln!("taps: 13 -> {taps13}, 0.5 -> {taps05}");
+    }
+
+    fn padded_with_seed(n: usize, seed: usize) -> Vec<[f32; 4]> {
+        let mut px = vec![[0.0f32; 4]; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                let v = ((x * (7 + seed % 5) + y * 13 + seed * 31) % 200) as f32 / 255.0;
+                let a = if (x / 9 + y / 11 + seed) % 5 == 0 { 0.0 } else { 1.0 };
+                px[y * n + x] = [v * a, (1.0 - v) * a, v * 0.5 * a, a];
+            }
+        }
+        px
     }
 
     /// Видеокарта считает ту же хроматическую аберрацию, что процессор (без устройства — пропуск).
@@ -818,5 +1716,80 @@ mod tests {
             eprintln!("{label}: первая плитка {first:?}, дальше худшая {worst:.2} мс");
         }
     }
-}
 
+    /// Замер пропускной способности поля «линий» на видеокарте (одиночно и пачкой).
+    #[test]
+    #[ignore]
+    fn field_speed_probe() {
+        let Some(g) = device() else { return };
+        let n = 84usize;
+        let px = padded(n);
+        let thickness = 13.0f32;
+        for _ in 0..3 {
+            let _ = g.field(&px, n, n, 10, 10, 64, 64, thickness);
+        }
+        let reps = 20;
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            let _ = g.field(&px, n, n, 10, 10, 64, 64, thickness);
+        }
+        let single = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    for _ in 0..4 {
+                        let _ = g.field(&px, n, n, 10, 10, 64, 64, thickness);
+                    }
+                });
+            }
+        });
+        let all = t.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("field: одиночно {single:.3} ms/шт; 12 потоков × 4 = 48 шт за {all:.2} ms → {:.3} ms/шт", all / 48.0);
+        // Волна «все разом»: 12 потоков за барьером, затем каждый шлёт 1 задание (одна пачка
+        // из 12) — чистое время одной волны для приложения.
+        let bar = std::sync::Barrier::new(13);
+        let times = std::sync::Mutex::new(Vec::<f64>::new());
+        let tt = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    bar.wait();
+                    for _ in 0..4 {
+                        let t1 = std::time::Instant::now();
+                        let _ = g.field(&px, n, n, 10, 10, 64, 64, thickness);
+                        times.lock().unwrap().push(t1.elapsed().as_secs_f64() * 1000.0);
+                    }
+                });
+            }
+            bar.wait();
+            let _ = &tt;
+        });
+        let wave = tt.elapsed().as_secs_f64() * 1000.0;
+        let mut tv = times.into_inner().unwrap();
+        tv.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let sum: f64 = tv.iter().sum();
+        eprintln!("field sync waves (12×4): {wave:.2} ms → {:.3} ms/шт; calls sum={sum:.2} min={:.3} med={:.3} max={:.3}", wave / 48.0, tv[0], tv[tv.len() / 2], tv[tv.len() - 1]);
+        let ca = paint_core::adjust::ChromaticAberration { strength: 98.0, edge_sharpen: 34.0, angle: 0.0, corner_boost: 32.0, dynamic_blur: 62.0, ..Default::default() };
+        for _ in 0..2 {
+            let _ = g.chromatic(&px, n, n, 10, (0, 0), (64, 64), [1.0, 1.0, 1.0], &ca);
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            let _ = g.chromatic(&px, n, n, 10, (0, 0), (64, 64), [1.0, 1.0, 1.0], &ca);
+        }
+        let single_c = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    for _ in 0..4 {
+                        let _ = g.chromatic(&px, n, n, 10, (0, 0), (64, 64), [1.0, 1.0, 1.0], &ca);
+                    }
+                });
+            }
+        });
+        let all_c = t.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("chroma: одиночно {single_c:.3} ms/шт; 12 потоков × 4 = 48 шт за {all_c:.2} ms → {:.3} ms/шт", all_c / 48.0);
+    }
+}

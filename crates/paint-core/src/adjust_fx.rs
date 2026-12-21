@@ -1181,6 +1181,13 @@ pub fn line_art_field(padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: 
 
 /// Наложить чернила «线条强化» на premultiplied-буфер `buf` (центральная плитка).
 pub fn line_art_apply(buf: &mut [[f32; 4]], field: &[f32], p: &LineArt) {
+    if crate::adjust_simd::line_art_apply_avx2(buf, field, p) {
+        return;
+    }
+    line_art_apply_scalar(buf, field, p);
+}
+
+fn line_art_apply_scalar(buf: &mut [[f32; 4]], field: &[f32], p: &LineArt) {
     let intensity = p.intensity.clamp(0.0, 300.0) / 100.0;
     if intensity <= 1e-6 {
         return;
@@ -1442,5 +1449,223 @@ mod tests {
         line_art_apply(&mut out, &field, &LineArt::default());
         assert!(out[32 * 64 + 31][0] < 0.9);
         assert!((out[0][0] - 1.0).abs() < 1e-6);
+    }
+
+    /// AVX2-наложение «линий» совпадает со скалярным бит в бит (все режимы, зоны, альфы).
+    #[test]
+    fn avx2_line_art_apply_matches_scalar_bits() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !is_x86_feature_detected!("avx2") {
+                return;
+            }
+            let n = 64usize;
+            let mut px = vec![[0.0f32; 4]; n * n];
+            for y in 0..n {
+                for x in 0..n {
+                    let v = ((x * 7 + y * 13) % 200) as f32 / 255.0;
+                    let a = if (x / 9 + y / 11) % 5 == 0 {
+                        0.0
+                    } else if (x + y) % 3 == 0 {
+                        0.5
+                    } else {
+                        1.0
+                    };
+                    px[y * n + x] = [v * a, (1.0 - v) * a, v * 0.5 * a, a];
+                }
+            }
+            let field: Vec<f32> = (0..n * n).map(|i| (((i * 37) % 100) as f32 / 100.0) * 0.25).collect();
+            for blend in [LineArtBlend::Normal, LineArtBlend::Multiply, LineArtBlend::Screen, LineArtBlend::Overlay] {
+                for (intensity, sharpness, shadows, midtones, highlights) in
+                    [(100.0f32, 50.0f32, 70.0f32, 100.0f32, 50.0f32), (260.0, 0.0, 100.0, 0.0, 100.0), (33.0, 100.0, -5.0, 60.0, 250.0)]
+                {
+                    let la = LineArt { intensity, sharpness, shadows, midtones, highlights, blend, ..Default::default() };
+                    let mut a = px.clone();
+                    let mut b = px.clone();
+                    line_art_apply_scalar(&mut a, &field, &la);
+                    let used = crate::adjust_simd::line_art_apply_avx2(&mut b, &field, &la);
+                    assert!(used, "AVX2-путь должен был включиться");
+                    let differ = a.iter().zip(&b).filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.to_bits() != y.to_bits())).count();
+                    assert_eq!(differ, 0, "режим {blend:?} интенсивность {intensity}: {differ} точек разошлись");
+                }
+            }
+        }
+    }
+
+    /// AVX2-перевод плитки в RGBA8 для показа совпадает со скалярным бит в бит.
+    #[test]
+    fn avx2_rgba8_from_f32_matches_scalar_bits() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !is_x86_feature_detected!("avx2") {
+                return;
+            }
+            let mut buf = vec![[0.0f32; 4]; 4096 + 5];
+            let mut s = 0x1234_5678_9abc_def0u64;
+            for (i, px) in buf.iter_mut().enumerate() {
+                let mut last = 0.0f32;
+                for c in 0..4 {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    let v = (s >> 11) as f32 / (1u64 << 53) as f32;
+                    last = v;
+                    px[c] = match (i * 3 + c) % 23 {
+                        0 => 0.0,
+                        2 => (v - 0.5) * 2.0, // выход за [0, 1]
+                        _ => v,
+                    };
+                }
+                // большинство точек непрозрачны (быстрый AVX2-путь), часть — с хитрой альфой
+                px[3] = match i % 9 {
+                    0 => 0.0,
+                    1 => 0.5 * last,
+                    2 => 1.0 + last, // > 1 → clamp к 1, непрозрачный путь
+                    3 => f32::NAN,
+                    _ => 1.0,
+                };
+                if i % 41 == 0 {
+                    px[1] = f32::NAN;
+                    px[3] = 1.0;
+                }
+            }
+            let mut a = vec![0u8; buf.len() * 4];
+            let mut b = vec![0u8; buf.len() * 4];
+            let used = crate::adjust_simd::rgba8_from_f32_tile(&buf, &mut a);
+            assert!(used, "AVX2-путь должен был включиться");
+            for (i, px) in buf.iter().enumerate() {
+                let c = crate::pixel::to_rgba8(crate::pixel::from_f32(*px));
+                b[i * 4..i * 4 + 4].copy_from_slice(&c);
+            }
+            assert!(a == b, "RGBA8 AVX2 разошёлся со скалярным");
+        }
+    }
+
+    /// AVX2-наложение обычного слоя совпадает со скалярным циклом бит в бит.
+    #[test]
+    fn avx2_blend_normal_matches_scalar_bits() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !is_x86_feature_detected!("avx2") {
+                return;
+            }
+            let n = 64usize;
+            let mut s = 0x9e37_79b9_7f4a_7c15u64;
+            let mut rnd = move || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s
+            };
+            let mut src: Vec<crate::pixel::Px> = (0..n).map(|_| {
+                let r = rnd();
+                let mut p = [0u16; 4];
+                for c in 0..4 {
+                    p[c] = ((r >> (c * 16)) & 0x7fff) as u16;
+                }
+                if r % 5 == 0 {
+                    p[3] = 0;
+                }
+                if r % 7 == 0 {
+                    p[3] = 0x7fff;
+                }
+                p
+            }).collect();
+            src[3] = [0, 0, 0, 0];
+            src[4] = [0x7fff, 0x7fff, 0x7fff, 0x7fff];
+            let dst0: Vec<[f32; 4]> = (0..n).map(|i| {
+                let r = rnd();
+                let mut d = [0.0f32; 4];
+                for c in 0..4 {
+                    d[c] = ((r >> (c * 16)) & 0xffff) as f32 / 65536.0 - 0.25;
+                }
+                if i % 11 == 0 {
+                    d[0] = -0.0;
+                    d[3] = 0.0;
+                }
+                d
+            }).collect();
+            for op in [1.0f32, 0.5, 0.37, 0.01] {
+                let mut a = dst0.clone();
+                let mut b = dst0.clone();
+                for (dst, p) in a.iter_mut().zip(src.iter()) {
+                    if p[3] == 0 {
+                        continue;
+                    }
+                    let s = crate::pixel::to_f32(*p);
+                    let sa = s[3] * op;
+                    let inv = 1.0 - sa;
+                    *dst = [s[0] * op + dst[0] * inv, s[1] * op + dst[1] * inv, s[2] * op + dst[2] * inv, sa + dst[3] * inv];
+                }
+                let used = crate::adjust_simd::blend_normal_tile_avx2(&mut b, &src, op);
+                assert!(used, "AVX2-путь должен был включиться");
+                for i in 0..n {
+                    for c in 0..4 {
+                        assert_eq!(a[i][c].to_bits(), b[i][c].to_bits(), "op={op} i={i} c={c}: {} vs {}", a[i][c], b[i][c]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Пачка обычных слоёв одним проходом (`blend_normal_stack_avx2`) должна совпадать
+    /// бит в бит с последовательным наложением тех же слоёв.
+    #[test]
+    fn blend_normal_stack_avx2_bit_exact() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let n = 64usize;
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut dst0 = vec![[0.0f32; 4]; n];
+        for (i, d) in dst0.iter_mut().enumerate() {
+            for c in 0..4 {
+                d[c] = ((rnd() >> (c * 16)) & 0xffff) as f32 / 65536.0 - 0.25;
+            }
+            if i % 13 == 0 {
+                d[3] = 1.0;
+            }
+        }
+        let layers: Vec<(Vec<crate::pixel::Px>, f32)> = (0..6)
+            .map(|l| {
+                let mut t = vec![[0u16; 4]; n];
+                for (i, px) in t.iter_mut().enumerate() {
+                    let a = if (i + l * 3) % 5 == 0 { 0u16 } else { (rnd() % 0xffff) as u16 };
+                    px[0] = ((rnd() % 0x10000) as u16).min(a);
+                    px[1] = ((rnd() % 0x10000) as u16).min(a);
+                    px[2] = ((rnd() % 0x10000) as u16).min(a);
+                    px[3] = a;
+                }
+                t[4] = [0x7fff, 0x7fff, 0x7fff, 0x7fff];
+                (t, [1.0f32, 0.5, 0.37, 0.01, 0.83, 1.0][l])
+            })
+            .collect();
+        let mut a = dst0.clone();
+        for (t, op) in &layers {
+            for (dst, p) in a.iter_mut().zip(t.iter()) {
+                if p[3] == 0 {
+                    continue;
+                }
+                let s = crate::pixel::to_f32(*p);
+                let sa = s[3] * op;
+                let inv = 1.0 - sa;
+                *dst = [s[0] * op + dst[0] * inv, s[1] * op + dst[1] * inv, s[2] * op + dst[2] * inv, sa + dst[3] * inv];
+            }
+        }
+        let mut b = dst0.clone();
+        let refs: Vec<(&[crate::pixel::Px], f32)> = layers.iter().map(|(t, op)| (t.as_slice(), *op)).collect();
+        let used = crate::adjust_simd::blend_normal_stack_avx2(&mut b, &refs);
+        assert!(used, "AVX2-путь должен был включиться");
+        for i in 0..n {
+            for c in 0..4 {
+                assert_eq!(a[i][c].to_bits(), b[i][c].to_bits(), "i={i} c={c}: {} vs {}", a[i][c], b[i][c]);
+            }
+        }
     }
 }

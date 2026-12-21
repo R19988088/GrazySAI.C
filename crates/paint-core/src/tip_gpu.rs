@@ -13,10 +13,46 @@ use crate::stroke::Stamp;
 use crate::tile::{Key, Tile};
 use std::sync::{Arc, Mutex};
 
-/// Один отпечаток-картинка, подготовленный для видеокарты.
+/// Круглый/двоичный отпечаток для видеокарты: те же поля, что у `Placed` и `Shape::Sai`.
+#[derive(Clone)]
+pub struct AnalyticDab {
+    /// 1 — табличный профиль, 2 — жёсткий край, 3 — «пятно», 4 — двоичное перо.
+    pub kind: u8,
+    pub x: f32,
+    pub y: f32,
+    pub inner: f32,
+    pub edge: f32,
+    pub outer: f32,
+    /// Выпуклость формулы `((f³ − f)·a + f)` (для таблицы — 0).
+    pub convex: f32,
+    pub opacity: f32,
+    pub profile: &'static [f32],
+    /// `Shape::Saier.mask` есть — покрытие ограничивается картой жёсткой маски.
+    pub masked: bool,
+    pub group: u32,
+}
+
+/// Жёсткая форма штриха (`MaskDab`) для видеокарты.
+#[derive(Clone, Copy)]
+pub struct HardDab {
+    pub x: f32,
+    pub y: f32,
+    pub inner: f32,
+    pub edge: f32,
+    pub a: f32,
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+    pub group: u32,
+}
+
+/// Один отпечаток-картинка либо круглый отпечаток, подготовленный для видеокарты.
 #[derive(Clone)]
 pub struct TipDab {
     pub stamp: Arc<Stamp>,
+    /// `Some` — аналитический круглый/двоичный отпечаток (текстура `stamp` — пустышка).
+    pub analytic: Option<AnalyticDab>,
     pub x: f32,
     pub y: f32,
     /// Половина ширины кисти в точках холста.
@@ -51,6 +87,14 @@ pub struct MaskJob {
     pub dabs: Vec<usize>,
     /// Был ли хотя бы один пиксель с ненулевым вкладом.
     pub hit: bool,
+    /// Старая карта жёсткой маски (`hard_mask`) плитки; после успеха — новая.
+    pub hard: Option<Tile<u16>>,
+    /// Изменилась ли карта жёсткой маски.
+    pub hard_hit: bool,
+    /// Потолок покрытия плитки (для отслеживания полностью набранных плиток).
+    pub cap: u32,
+    /// Все пиксели плитки после прохода достигли потолка.
+    pub full: bool,
 }
 
 /// Плитка смешивающего штриха: пиксели слоя и карта потолка плотности.
@@ -146,7 +190,7 @@ pub struct VramXiaopInit {
 /// Ускоритель отпечатков-картинок. Реализация — `paint-app::gpu_tip` (wgpu).
 pub trait TipGpu: Send + Sync {
     /// Наложить отпечатки в покрытие. `false` — не смог, нужен путь на CPU.
-    fn mask(&self, dabs: &[TipDab], jobs: &mut [MaskJob]) -> bool;
+    fn mask(&self, dabs: &[TipDab], hard: &[HardDab], jobs: &mut [MaskJob]) -> bool;
     /// Наложить отпечатки смешивающей кисти в пиксели слоя.
     fn lay(&self, dabs: &[TipDab], jobs: &mut [LayJob], paint: [f64; 4], preserve: bool, sel: &Selection) -> bool;
 
@@ -240,6 +284,12 @@ pub fn set(accel: Option<Arc<dyn TipGpu>>) {
 
 pub fn get() -> Option<Arc<dyn TipGpu>> {
     ACCEL.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Пустая текстура-заглушка для аналитических отпечатков (шейдер ветвится по `kind`).
+pub fn empty_stamp() -> Arc<Stamp> {
+    static EMPTY: std::sync::LazyLock<Arc<Stamp>> = std::sync::LazyLock::new(|| Arc::new(Stamp::new(1, 1, vec![0], None)));
+    EMPTY.clone()
 }
 
 /// Включён ли GPU-путь для этого отпечатка: только чистая картинка без текстуры/пятна,

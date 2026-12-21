@@ -28,6 +28,7 @@ mod scene3d;
 mod actions;
 mod gpu_3d;
 mod gpu_composite;
+mod gpu_live;
 mod gpu_device;
 mod gpu_filter;
 mod gpu_wet;
@@ -1168,6 +1169,9 @@ struct FrameStats {
     moves: usize,
     /// Сумма за штрих: пересчёт плиток и подготовка текстур, мс.
     render: f32,
+    /// Пересчёт плиток в последнем кадре (для `renders` — только кадры штриха).
+    last_render: f32,
+    renders: Vec<f32>,
     upload: f32,
     add: f32,
 }
@@ -1191,6 +1195,8 @@ impl Drop for FrameTimer {
         let paint = std::mem::take(&mut s.cur_paint);
         s.frames.push(self.1.elapsed().as_secs_f32() * 1000.0);
         s.paint.push(paint);
+        let last = s.last_render;
+        s.renders.push(last);
     }
 }
 
@@ -1303,19 +1309,31 @@ fn decode_tile_level(bytes: &[u8], level: u32) -> Vec<Color32> {
     } else {
         let (k, cs) = (1usize << level, (TILE >> level) as usize);
         let n = (k * k) as u32;
-        let mut out = Vec::with_capacity(cs * cs);
+        let t = TILE as usize;
+        let mut out = vec![Color32::TRANSPARENT; cs * cs];
+        // Обход построчно: каждая строка исходника читается один раз подряд, суммы
+        // копятся по столбцам выходной строки (целые — порядок сложения на результат не влияет).
+        let mut acc = vec![[0u32; 3]; cs];
         for y in 0..cs {
-            for x in 0..cs {
-                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-                for yy in 0..k {
+            for a in acc.iter_mut() {
+                *a = [0, 0, 0];
+            }
+            for yy in 0..k {
+                let row = &bytes[(y * k + yy) * t * 4..(y * k + yy + 1) * t * 4];
+                for x in 0..cs {
+                    let base = x * k * 4;
+                    let a = &mut acc[x];
                     for xx in 0..k {
-                        let i = ((y * k + yy) * TILE as usize + x * k + xx) * 4;
-                        r += bytes[i] as u32;
-                        g += bytes[i + 1] as u32;
-                        b += bytes[i + 2] as u32;
+                        let i = base + xx * 4;
+                        a[0] += row[i] as u32;
+                        a[1] += row[i + 1] as u32;
+                        a[2] += row[i + 2] as u32;
                     }
                 }
-                out.push(Color32::from_rgb((r / n) as u8, (g / n) as u8, (b / n) as u8));
+            }
+            for x in 0..cs {
+                let a = acc[x];
+                out[y * cs + x] = Color32::from_rgb((a[0] / n) as u8, (a[1] / n) as u8, (a[2] / n) as u8);
             }
         }
         out
@@ -1331,6 +1349,7 @@ fn insert_display_block(map: &mut DisplayMap, level: u32, key: Key, block: &[Col
     let tile = map.entry(dkey).or_insert_with(|| DisplayTile {
         pixels: vec![Color32::TRANSPARENT; (DT * DT) as usize],
         texture: None,
+        gpu: None,
         dirty: 0,
         options: None,
         shown: HashSet::new(),
@@ -2148,6 +2167,9 @@ struct DisplayTile {
     /// Готовые для текстуры точки (перевод из RGBA — в потоках пересчёта, не в кадре).
     pixels: Vec<Color32>,
     texture: Option<egui::TextureHandle>,
+    /// Во время мазка плитку сводит видеокарта; эта текстура рисуется вместо `texture`,
+    /// пока процессор не догонит изменения после поднятия пера.
+    gpu: Option<gpu_live::GpuTileTex>,
     /// Какие кусочки TILE×TILE изменились с прошлой загрузки (бит на кусочек, строками): на
     /// видеокарту идут только они (`set_partial`), а не вся плитка.
     dirty: u64,
@@ -2385,6 +2407,19 @@ struct PaintApp {
     queue: VecDeque<Key>,
     queued: HashSet<Key>,
     gpu_race: gpu_composite::Race,
+    /// Идёт мазок, и показ экранных плиток считает видеокарта (без CPU-сведения и чтения назад).
+    gpu_live_active: bool,
+    /// Мазок закончен: этот кадр ещё рисуем на видеокарте (с финальными плитками), затем CPU догоняет.
+    gpu_live_end_frame: bool,
+    /// Изменённые плитки активного слоя за кадр: uid слоя → ключи.
+    gpu_live_layer_keys: HashMap<u64, HashSet<Key>>,
+    /// Экранные плитки, которые нужно обновить на видеокарте: dk → плитки холста.
+    gpu_live_dirty: HashMap<(i32, i32), HashSet<Key>>,
+    /// Фоновая предзагрузка плиток слоёв в атлас (пока перо не рисует).
+    gpu_prewarm_keys: Vec<Key>,
+    gpu_prewarm_pos: usize,
+    gpu_prewarm_level: u32,
+    gpu_prewarm_displen: usize,
     pen: pen::PenFeed,
     /// Ручка окна (Windows): по ней берётся свежее положение системного курсора для кружка кисти.
     hwnd: isize,
@@ -2888,6 +2923,14 @@ impl PaintApp {
             queue: VecDeque::new(),
             queued: HashSet::new(),
             gpu_race: Default::default(),
+            gpu_live_active: false,
+            gpu_live_end_frame: false,
+            gpu_live_layer_keys: HashMap::new(),
+            gpu_live_dirty: HashMap::new(),
+            gpu_prewarm_keys: Vec::new(),
+            gpu_prewarm_pos: 0,
+            gpu_prewarm_level: u32::MAX,
+            gpu_prewarm_displen: usize::MAX,
             pen,
             hwnd: 0,
             cursor_shown: None,
@@ -8513,6 +8556,8 @@ app.open_canvas_dialog(d == "resolution")
         self.pending_adjust_refresh = false;
         self.render_adjusts = None;
         self.pass_adjust_version = self.adjust_version;
+        self.gpu_live_reset();
+        gpu_live::invalidate_tiles();
         self.display.clear();
         self.clear_full_tiles();
         self.disp_evicted.clear();
@@ -8790,6 +8835,18 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn invalidate(&mut self, keys: impl IntoIterator<Item = Key>) {
+        // Правка вне мазка: атлас слоёв на видеокарте мог устареть целиком; показ из GPU-плиток
+        // снимаем, дальше обычный путь CPU сам пересчитает нужное.
+        if !self.gpu_live_active && !self.gpu_live_end_frame && self.live.is_none() {
+            if self.display.values().any(|t| t.gpu.is_some()) {
+                self.clear_gpu_overlays();
+            }
+            gpu_live::invalidate_tiles();
+            self.gpu_prewarm_keys.clear();
+            self.gpu_prewarm_pos = 0;
+            self.gpu_prewarm_level = u32::MAX;
+            self.gpu_prewarm_displen = usize::MAX;
+        }
         // Содержимое изменилось: готовые карты других уровней LOD устаревают целиком
         // (они перестроятся фоном из обновлённого кэша).
         self.reset_pyramid();
@@ -8871,19 +8928,12 @@ app.open_canvas_dialog(d == "resolution")
         }
         let doc = &self.doc;
         let dr = doc.display_render_with(self.render_adjusts.clone());
-        let parts = keys.len().clamp(1, threads);
-        let done: Vec<(Key, std::sync::Arc<Vec<u8>>)> = if parts <= 1 {
+        let done: Vec<(Key, std::sync::Arc<Vec<u8>>)> = if keys.len() < 2 {
             keys.iter().map(|k| (*k, std::sync::Arc::new(doc.render_tile_with(*k, &dr)))).collect()
         } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = keys
-                    .chunks(keys.len().div_ceil(parts))
-                    .map(|ks| {
-                        let dr = &dr;
-                        scope.spawn(move || ks.iter().map(|k| (*k, std::sync::Arc::new(doc.render_tile_with(*k, dr)))).collect::<Vec<_>>())
-                    })
-                    .collect();
-                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            paint_core::par::collect(keys.len(), |i| {
+                let k = keys[i];
+                (k, std::sync::Arc::new(doc.render_tile_with(k, &dr)))
             })
         };
         for (k, px) in done {
@@ -8955,16 +9005,12 @@ app.open_canvas_dialog(d == "resolution")
                 self.prefetch_pos = 0;
                 return true;
             }
-            let parts = source.len().clamp(1, threads);
-            let blocks: Vec<(Key, Vec<Color32>)> = if parts <= 1 {
+            let blocks: Vec<(Key, Vec<Color32>)> = if source.len() < 2 {
                 source.iter().map(|(k, px)| (*k, decode_tile_level(px, level))).collect()
             } else {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = source
-                        .chunks(source.len().div_ceil(parts))
-                        .map(|part| scope.spawn(move || part.iter().map(|(k, px)| (*k, decode_tile_level(px, level))).collect::<Vec<_>>()))
-                        .collect();
-                    handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                paint_core::par::collect(source.len(), |i| {
+                    let (k, px) = &source[i];
+                    (*k, decode_tile_level(px, level))
                 })
             };
             if level == self.disp_level {
@@ -8986,6 +9032,272 @@ app.open_canvas_dialog(d == "resolution")
         self.pyramid_slot < self.pyramid_plan.len()
     }
 
+    fn clear_gpu_overlays(&mut self) {
+        for t in self.display.values_mut() {
+            t.gpu = None;
+        }
+    }
+
+    fn gpu_live_reset(&mut self) {
+        self.gpu_live_active = false;
+        self.gpu_live_end_frame = false;
+        self.gpu_live_layer_keys.clear();
+        self.gpu_live_dirty.clear();
+        self.gpu_prewarm_keys.clear();
+        self.gpu_prewarm_pos = 0;
+        self.gpu_prewarm_level = u32::MAX;
+        self.gpu_prewarm_displen = usize::MAX;
+    }
+
+    fn gpu_live_eligible(&self, live: &LiveStroke) -> bool {
+        let wet = live.stroke.params.wet.is_some_and(|w| w.active());
+        !wet
+            && !live.stroke.is_mixing()
+            && gpu_live::ready()
+            && std::env::var("PAINT_GPU_LIVE").as_deref() != Ok("off")
+            && self.gpu_prewarm_level == self.disp_level
+            && self.gpu_prewarm_displen == self.display.len()
+            && !self.gpu_prewarm_keys.is_empty()
+            && self.gpu_prewarm_pos >= self.gpu_prewarm_keys.len()
+            && self.doc.gpu_stack_with(self.render_adjusts.as_deref()).is_some()
+    }
+
+    fn gpu_live_note_layer(&mut self, uid: u64, keys: &[Key]) {
+        if !self.gpu_live_active || keys.is_empty() {
+            return;
+        }
+        self.gpu_live_layer_keys.entry(uid).or_default().extend(keys.iter().copied());
+        let mut added = false;
+        for &k in keys {
+            let dk = self.disp_key(k);
+            if self.display.contains_key(&dk) {
+                self.gpu_live_dirty.entry(dk).or_default().insert(k);
+                added = true;
+            }
+        }
+        if added {
+            // Новые данные появятся в prepare callback'е, поэтому нужен кадр.
+            if let Some(c) = &self.ctx {
+                c.request_repaint();
+            }
+        }
+    }
+
+    fn gpu_live_note(&mut self, live: &LiveStroke, keys: &[Key]) {
+        if !self.gpu_live_active {
+            if !self.gpu_live_eligible(live) || !self.view_disp_ready() {
+                return;
+            }
+            if std::env::var("PAINT_GPU_LIVE_DEBUG").as_deref() == Ok("1") {
+                eprintln!("gpu_live: on");
+            }
+            self.gpu_live_active = true;
+        }
+        let Some(uid) = self.doc.layer(&live.path).map(|l| l.uid) else { return };
+        self.gpu_live_note_layer(uid, keys);
+    }
+
+    /// Заранее поднять в атлас плитки слоёв видимой области, пока пользователь не рисует:
+/// тогда первый кадр мазка не тратит время на загрузку неподвижных слоёв.
+    fn gpu_live_prewarm(&mut self) {
+        if self.gpu_live_active
+            || self.live.is_some()
+            || !self.queue.is_empty()
+            || !self.queued.is_empty()
+            || !gpu_live::ready()
+            || std::env::var("PAINT_GPU_LIVE").as_deref() == Ok("off")
+            || self.display.is_empty()
+            || !self.view_disp_ready()
+        {
+            return;
+        }
+        let level = self.disp_level;
+        let dlen = self.display.len();
+        if self.gpu_prewarm_level != level || self.gpu_prewarm_displen != dlen {
+            self.gpu_prewarm_level = level;
+            self.gpu_prewarm_displen = dlen;
+            self.gpu_prewarm_pos = 0;
+            self.gpu_prewarm_keys.clear();
+            let (dtw, dth) = ((self.doc.width as i32 + TILE - 1) / TILE, (self.doc.height as i32 + TILE - 1) / TILE);
+            let per = SUB << level;
+            for &(dx, dy) in self.display.keys() {
+                for j in 0..per {
+                    for i in 0..per {
+                        let k = (dx * per + i, dy * per + j);
+                        if k.0 < 0 || k.1 < 0 || k.0 >= dtw || k.1 >= dth {
+                            continue;
+                        }
+                        self.gpu_prewarm_keys.push(k);
+                    }
+                }
+            }
+        }
+        if self.gpu_prewarm_pos >= self.gpu_prewarm_keys.len() {
+            return;
+        }
+        let Some((_bg, stack, _isolate)) = self.doc.gpu_stack_with(self.render_adjusts.as_deref()) else {
+            return;
+        };
+        let layers = stack.iter().filter(|op| matches!(op, paint_core::document::GpuOp::Layer(..))).count();
+        if layers == 0 {
+            return;
+        }
+        let doc_tiles = gpu_live::doc_tile_count(&self.doc);
+        let keys = &self.gpu_prewarm_keys;
+        let start = self.gpu_prewarm_pos;
+        let t0 = Instant::now();
+        let mut pos = start;
+        let done_all = gpu_live::with_state(|st| {
+            if !st.ensure_atlas(doc_tiles, layers) {
+                return false;
+            }
+            st.step();
+            let layers: Vec<(u64, &paint_core::layer::Layer)> = stack
+                .iter()
+                .filter_map(|op| match op {
+                    paint_core::document::GpuOp::Layer(l, _, _) => Some((l.uid, *l)),
+                    _ => None,
+                })
+                .collect();
+            while pos < keys.len() && t0.elapsed() < Duration::from_millis(10) {
+                let k = keys[pos];
+                for &(uid, l) in &layers {
+                    st.ensure_tile(uid, k, l.pixels.tiles.get(&k));
+                }
+                pos += 1;
+            }
+            pos >= keys.len()
+        })
+        .unwrap_or(false);
+        self.gpu_prewarm_pos = pos;
+        if std::env::var("PAINT_GPU_LIVE_DEBUG").as_deref() == Ok("1") && pos > start {
+            if done_all || pos / 512 != start / 512 {
+                eprintln!("gpu_live prewarm: {}/{} ключей", pos, keys.len());
+            }
+        }
+        if !done_all {
+            if let Some(c) = &self.ctx {
+                c.request_repaint();
+            }
+        }
+    }
+
+    /// Свести изменившиеся экранные плитки мазка силами видеокарты. Возвращает true, если
+    /// в кадр добавлен callback, который выполнит команды до основного прохода egui.
+    fn gpu_live_sync(&mut self, options: egui::TextureOptions) -> bool {
+        let sync_stack0 = Instant::now();
+        let Some((bg, stack, isolate)) = self.doc.gpu_stack_with(self.render_adjusts.as_deref()) else {
+            self.gpu_live_active = false;
+            self.gpu_live_end_frame = false;
+            self.gpu_live_layer_keys.clear();
+            self.gpu_live_dirty.clear();
+            self.clear_gpu_overlays();
+            return false;
+        };
+        let stack_t = sync_stack0.elapsed();
+        let sync_t0 = Instant::now();
+        let dirty = std::mem::take(&mut self.gpu_live_dirty);
+        let layer_keys = std::mem::take(&mut self.gpu_live_layer_keys);
+        let level = self.disp_level;
+        let doc = &self.doc;
+        let display = &mut self.display;
+        let has_pending = gpu_live::with_state(|st| {
+            let layers = stack.iter().filter(|op| matches!(op, paint_core::document::GpuOp::Layer(..))).count();
+            if !st.ensure_atlas(gpu_live::doc_tile_count(doc), layers) {
+                return false;
+            }
+            let t_atlas = sync_t0.elapsed();
+            st.step();
+            let mut n_force = 0usize;
+            for (uid, keys) in &layer_keys {
+                let layer = stack.iter().find_map(|op| match op {
+                    paint_core::document::GpuOp::Layer(l, _, _) if l.uid == *uid => Some(l),
+                    _ => None,
+                });
+                let Some(l) = layer else { continue };
+                for k in keys {
+                    st.force_tile(l.uid, *k, l.pixels.tiles.get(k));
+                    n_force += 1;
+                }
+            }
+            let t_force = sync_t0.elapsed();
+            st.set_params(bg, &stack, isolate);
+            let mut entries: Vec<[u32; 4]> = Vec::new();
+            let mut instances: Vec<[u32; 8]> = Vec::new();
+            let mut passes: Vec<(std::sync::Arc<gpu_live::GpuTileInner>, usize, usize)> = Vec::new();
+            let mut n_new = 0usize;
+            let mut n_ensure = 0usize;
+            let mut n_new_tiles = 0usize;
+            let t_new_tex = std::cell::Cell::new(std::time::Duration::ZERO);
+            let cs = 64i32 >> level;
+            let (w, h) = (doc.width as i32, doc.height as i32);
+            for (dk, keys) in dirty {
+                let Some(tile) = display.get_mut(&dk) else { continue };
+                if tile.gpu.as_ref().is_some_and(|g| g.options != options) {
+                    tile.gpu = None;
+                }
+                if tile.gpu.is_none() {
+                    if tile.texture.is_none() && !Self::tile_ready(tile, dk, level, w, h) {
+                        continue;
+                    }
+                    let tnt = Instant::now();
+                    let Some(gt) = st.new_display_tile(&tile.pixels, options) else { return false };
+                    t_new_tex.set(t_new_tex.get() + tnt.elapsed());
+                    n_new_tiles += 1;
+                    tile.gpu = Some(gt);
+                }
+                let inner = tile.gpu.as_ref().unwrap().inner();
+                let inst_start = instances.len();
+                for &k in &keys {
+                    let start = entries.len();
+                    for op in &stack {
+                        match op {
+                            paint_core::document::GpuOp::Layer(l, mode, oper) => {
+                                if let Some(slot) = st.ensure_tile(l.uid, k, l.pixels.tiles.get(&k)) {
+                                    n_ensure += 1;
+                                    entries.push([slot, *mode, oper.to_bits(), 0]);
+                                }
+                            }
+                            paint_core::document::GpuOp::Brightness { .. } => {
+                                entries.push([u32::MAX, 0, 1.0f32.to_bits(), 0]);
+                            }
+                            paint_core::document::GpuOp::Curves { .. } => {
+                                entries.push([u32::MAX - 1, 0, 1.0f32.to_bits(), 0]);
+                            }
+                        }
+                    }
+                    let count = entries.len() - start;
+                    let (ox, oy) = gpu_live::key_origin(k, dk, level);
+                    if ox < 0 || oy < 0 || ox + cs > 256 || oy + cs > 256 {
+                        continue;
+                    }
+                    instances.push(gpu_live::instance(start, count, ox, oy, level));
+                }
+                let count = instances.len() - inst_start;
+                if count > 0 {
+                    passes.push((inner, inst_start, count));
+                }
+            }
+            let (npass, ninst, nent) = (passes.len(), instances.len(), entries.len());
+            let has = st.submit(entries, instances, passes);
+            let dbg = std::env::var("PAINT_GPU_LIVE_DEBUG").as_deref() == Ok("1");
+            if dbg {
+                let (slots_n, pages_n) = gpu_live::debug_upload_stats(st);
+                eprintln!(
+                    "gpu_live: {} экр.плиток, {} инст., {} записей, has={} | {}x{} слоты={} стр={} стек {:?} atlas {:?} force {:?}({}) ensure {} newtiles {} {:?} total {:?}",
+                    npass, ninst, nent, has, doc.width, doc.height, slots_n, pages_n, stack_t, t_atlas, t_force - t_atlas, n_force, n_ensure, n_new_tiles, t_new_tex.get(), sync_t0.elapsed()
+                );
+            }
+            has
+        })
+        .unwrap_or(false);
+        if self.gpu_live_end_frame {
+            self.gpu_live_active = false;
+            self.gpu_live_end_frame = false;
+        }
+        has_pending
+    }
+
     /// Пересчитывает часть ожидающих плиток, не дольше `budget`.
     fn render_pending(&mut self, budget: Duration) {
         self.render_pending_ex(budget, true);
@@ -8994,6 +9306,14 @@ app.open_canvas_dialog(d == "resolution")
     /// `allow_idle = false` — только очередь видимых/правленых плиток, без фоновой
     /// догрузки всего холста и пирамиды (вызывается прямо в кадре смены масштаба).
     fn render_pending_ex(&mut self, budget: Duration, allow_idle: bool) {
+        // Во время мазка показ ведёт видеокарта; очередь ключей копится для догонки CPU после пера.
+        if self.gpu_live_active {
+            return;
+        }
+        let prof_on = std::env::var_os("PAINT_TILE_PROF").is_some();
+        if prof_on {
+            let _ = paint_core::document::prof::dump(true);
+        }
         let started = Instant::now();
         let dbg_perf = paint_core::debug_timing();
         let (mut dbg_batches, mut dbg_tiles) = (0usize, 0usize);
@@ -9076,6 +9396,11 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             let t_batch = Instant::now();
+            let mut dbg_rp = |tag: &str, extra: &str| {
+                if std::env::var_os("PAINT_RP_TIME").is_some() {
+                    eprintln!("rp {tag}: {} {extra}", t_batch.elapsed().as_secs_f64() * 1000.0);
+                }
+            };
             if !need.is_empty() {
                 let from_gpu = if use_gpu { self.gpu_race.render(doc, &need, self.render_adjusts.as_deref(), 0) } else { None };
                 if let Some(tiles) = from_gpu {
@@ -9090,20 +9415,15 @@ app.open_canvas_dialog(d == "resolution")
                     // Пустые плитки считаются мгновенно — их дешевле сделать одной нитью, чем
                     // 12 раз заводить потоки на пачку.
                     let blank = need.iter().all(|k| dr.blank(doc, *k));
-                    let parts = if blank { 1 } else { need.len().clamp(1, threads) };
-                    let done: Vec<(Key, std::sync::Arc<Vec<u8>>)> = if parts <= 1 {
+                    let done: Vec<(Key, std::sync::Arc<Vec<u8>>)> = if blank || need.len() < 2 {
                         need.iter().map(|k| (*k, std::sync::Arc::new(doc.render_tile_with(*k, &dr)))).collect()
                     } else {
-                        std::thread::scope(|scope| {
-                            let handles: Vec<_> = need
-                                .chunks(need.len().div_ceil(parts))
-                                .map(|keys| {
-                                    let dr = &dr;
-                                    scope.spawn(move || keys.iter().map(|k| (*k, std::sync::Arc::new(doc.render_tile_with(*k, dr)))).collect::<Vec<_>>())
-                                })
-                                .collect();
-                            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-                        })
+                        // Общий пул потоков: собственный `thread::scope` на каждую пачку стоил
+                        // заметную долю кадра (заведение десятка потоков на ОС).
+                        let tiles = doc.render_tiles_with(&need, &dr);
+                        need.iter().copied().zip(tiles.into_iter().map(std::sync::Arc::new)).collect()
+                        // (внутри — параллельный пул; для стопки с одним слоем «линий»
+                        // все поля считаются одной пачкой заданий видеокарте)
                     };
                     for (k, px) in done {
                         self.full_tiles.insert(k, px.clone());
@@ -9114,6 +9434,7 @@ app.open_canvas_dialog(d == "resolution")
             let gpu_ready = doc.gpu_stack().is_some_and(|(_, st, _)| {
                 st.len() >= 6 || st.iter().any(|op| matches!(op, paint_core::document::GpuOp::Brightness { .. } | paint_core::document::GpuOp::Curves { .. }))
             });
+            dbg_rp("render", &format!("batch={} need={} cached={} use_gpu={}", batch.len(), need.len(), batch.len() - need.len(), use_gpu));
             if batch.len() >= 256 && !use_gpu && gpu_ready && gpu_filter::current().is_some() {
                 self.gpu_race.note_cpu(t_batch.elapsed().as_secs_f64() / batch.len() as f64);
             }
@@ -9163,16 +9484,9 @@ app.open_canvas_dialog(d == "resolution")
                 let extra: HashMap<Key, Vec<u8>> = if missing.is_empty() {
                     HashMap::new()
                 } else {
-                    let parts = missing.len().clamp(1, threads);
-                    let pairs: Vec<(Key, Vec<u8>)> = std::thread::scope(|scope| {
-                        let handles: Vec<_> = missing
-                            .chunks(missing.len().div_ceil(parts))
-                            .map(|keys| {
-                                let dr = &dr;
-                                scope.spawn(move || keys.iter().map(|k| (*k, doc.render_tile_with(*k, dr))).collect::<Vec<_>>())
-                            })
-                            .collect();
-                        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                    let pairs: Vec<(Key, Vec<u8>)> = paint_core::par::collect(missing.len(), |i| {
+                        let k = missing[i];
+                        (k, doc.render_tile_with(k, &dr))
                     });
                     pairs.into_iter().collect()
                 };
@@ -9212,42 +9526,36 @@ app.open_canvas_dialog(d == "resolution")
                             shown.insert(k);
                         }
                     }
-                    self.display.insert(dk, DisplayTile { pixels, texture: None, dirty: (1 << (SUB * SUB)) - 1, options: None, shown });
+                    self.display.insert(dk, DisplayTile { pixels, texture: None, gpu: None, dirty: (1 << (SUB * SUB)) - 1, options: None, shown });
                 }
             }
             // Преобразование байтов RGBA в Color32 и усреднение уменьшенного уровня —
             // самая тяжёлая часть сборки кадра на потоке интерфейса. Раскладываем её по
             // плиткам на рабочие потоки (результат побитово прежний), а здесь только копируем
             // готовые куски в экранные плитки.
-            let decoded: Vec<(Key, Vec<Color32>)> = {
-                let parts = rendered.len().clamp(1, threads);
-                if parts <= 1 {
-                    rendered
-                        .into_iter()
-                        .map(|(k, r)| match r {
-                            Rendered::Full(bytes) => (k, decode_tile_level(&bytes, level)),
-                        })
-                        .collect()
-                } else {
-                    let chunk = rendered.len().div_ceil(parts);
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = rendered
-                            .chunks_mut(chunk)
-                            .map(|part| {
-                                scope.spawn(move || {
-                                    part.iter_mut()
-                                        .map(|(k, r)| {
-                                            let Rendered::Full(bytes) = r;
-                                            (*k, decode_tile_level(bytes, level))
-                                        })
-                                        .collect::<Vec<_>>()
-                                })
-                            })
-                            .collect();
-                        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            let t_dec0 = Instant::now();
+            // Небольшую пачку (одна волна штриха — 48 плиток) быстрее разобрать прямо здесь:
+// пробуждение пула потоков на 12 задач дороже самой работы (усреднение 64×64 — микросекунды
+// на плитку), а на редуцированном уровне — ещё и меньше.
+            let decoded: Vec<(Key, Vec<Color32>)> = if rendered.len() <= 64 {
+                rendered
+                    .iter()
+                    .map(|(k, r)| {
+                        let Rendered::Full(bytes) = r;
+                        (*k, decode_tile_level(bytes, level))
                     })
-                }
+                    .collect()
+            } else {
+                paint_core::par::collect(rendered.len(), |i| {
+                    let (k, r) = &rendered[i];
+                    let Rendered::Full(bytes) = r;
+                    (*k, decode_tile_level(bytes, level))
+                })
             };
+            let dec_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+            dbg_rp("decode", &format!("n={} par={dec_ms:.2}", decoded.len()));
+            let t_cp0 = Instant::now();
+            let mut new_tiles = 0usize;
             for (key, block) in decoded {
                 let dkey = self.disp_key(key);
                 self.disp_evicted.remove(&dkey);
@@ -9256,9 +9564,13 @@ app.open_canvas_dialog(d == "resolution")
                 if level > 0 && !self.display.contains_key(&dkey) {
                     self.hold = Some(self.hold.unwrap_or_else(Instant::now));
                 }
+                if !self.display.contains_key(&dkey) {
+                    new_tiles += 1;
+                }
                 let tile = self.display.entry(dkey).or_insert_with(|| DisplayTile {
                     pixels: vec![Color32::TRANSPARENT; (DT * DT) as usize],
                     texture: None,
+                    gpu: None,
                     dirty: 0,
                     options: None,
                     shown: HashSet::new(),
@@ -9275,9 +9587,16 @@ app.open_canvas_dialog(d == "resolution")
                 tile.shown.insert(key);
                 self.nav_dirty.insert(key);
             }
+            dbg_rp("copy", &format!("loop={:.2} new={new_tiles} disp={}", t_cp0.elapsed().as_secs_f64() * 1000.0, self.display.len()));
             if started.elapsed() > budget {
                 break;
             }
+        }
+        if std::env::var_os("PAINT_RP_TIME").is_some() {
+            eprintln!("rp total: {:.2} batches={} tiles={}", started.elapsed().as_secs_f64() * 1000.0, dbg_batches, dbg_tiles);
+        }
+        if prof_on {
+            eprintln!("tileprof: {}", paint_core::document::prof::dump(false));
         }
         // Видимое готово — в простое догружаем остальной холст в кэш, чтобы быстрое
         // уменьшение масштаба не открывало пустые области за пределами прежнего окна.
@@ -9448,7 +9767,7 @@ app.open_canvas_dialog(d == "resolution")
 
     fn disp_tile_ready(&self, dk: (i32, i32), level: u32) -> bool {
         let Some(t) = self.display.get(&dk) else { return false };
-        Self::tile_ready(t, dk, level, self.doc.width as i32, self.doc.height as i32) && t.texture.is_some()
+        Self::tile_ready(t, dk, level, self.doc.width as i32, self.doc.height as i32) && (t.texture.is_some() || t.gpu.is_some())
     }
 
     /// Все экранные плитки, пересекающие окно, готовы (для снятия подложки прежнего вида).
@@ -9797,6 +10116,7 @@ app.open_canvas_dialog(d == "resolution")
             live.stroke.add_point(q);
         }
         let keys = self.doc.live_update(&mut live);
+        self.gpu_live_note(&live, &keys);
         self.invalidate(keys);
         self.live = Some(live);
     }
@@ -9805,7 +10125,13 @@ app.open_canvas_dialog(d == "resolution")
     /// нажима в начале к текущему).
     fn straight_to(&mut self, p: InputPoint) {
         let (Some((a, eraser)), Some(old)) = (self.line_from, self.live.take()) else { return };
+        let old_uid = self.doc.layer(&old.path).map(|l| l.uid);
         let keys = self.doc.live_cancel(old);
+        if self.gpu_live_active {
+            if let Some(uid) = old_uid {
+                self.gpu_live_note_layer(uid, &keys);
+            }
+        }
         self.invalidate(keys);
         let mut params = self.brushes[if eraser { self.eraser_index() } else { self.brush }].params;
         if self.transparent && !eraser {
@@ -9824,6 +10150,7 @@ app.open_canvas_dialog(d == "resolution")
             live.stroke.add_point(p);
         }
         let keys = self.doc.live_update(&mut live);
+        self.gpu_live_note(&live, &keys);
         self.invalidate(keys);
         self.live = Some(live);
     }
@@ -9950,8 +10277,10 @@ app.open_canvas_dialog(d == "resolution")
         };
         let started = Instant::now();
         // смешивающей кисти — после каждой точки, как прежде (маска жёсткости зависит от того,
-        // сколько отпечатков уже известно); обычной — пачкой, плитки накладываются один раз
-        let per = if live.stroke.is_mixing() { 1 } else { 8 };
+        // сколько отпечатков уже известно); обычной — крупной пачкой на кадр: раньше резали по
+        // 8 точек и каждый кусок заново считал покрытие, превью и GPU-залп. На толстой кисти
+        // это давало несколько синхронных залпов и пересборок одних и тех же плиток за кадр.
+        let per = if live.stroke.is_mixing() { 1 } else { 256 };
         let mut keys = Vec::new();
         while !self.pending_points.is_empty() {
             let t0 = Instant::now();
@@ -9966,7 +10295,9 @@ app.open_canvas_dialog(d == "resolution")
                 live.stroke.add_points(&batch);
             }
             let t = Instant::now();
-            keys.extend(self.doc.live_update(&mut live));
+            let batch_keys = self.doc.live_update(&mut live);
+            self.gpu_live_note(&live, &batch_keys);
+            keys.extend(batch_keys);
             if let Some(s) = &self.frame_stats {
                 let mut s = s.borrow_mut();
                 s.add += (t - t0).as_secs_f32() * 1000.0;
@@ -10090,13 +10421,14 @@ app.open_canvas_dialog(d == "resolution")
         let avg = f.iter().sum::<f32>() / n as f32;
         let paint = s.paint.iter().sum::<f32>() / n as f32;
         let slow = f.iter().filter(|v| **v > 33.0).count();
+        let render = s.renders.iter().sum::<f32>() / n as f32;
+        let render_max = s.renders.iter().cloned().fold(0.0, f32::max);
         eprintln!(
-            "FRAMES n={n} moves={} avg={avg:.1} p95={:.1} max={:.1} >33ms={slow} paint_avg={paint:.1} paint_max={:.1} render_avg={:.1} upload_avg={:.1} add_avg={:.1}",
+            "FRAMES n={n} moves={} avg={avg:.1} p95={:.1} max={:.1} >33ms={slow} paint_avg={paint:.1} paint_max={:.1} render_avg={render:.1} render_max={render_max:.1} upload_avg={:.1} add_avg={:.1}",
             s.moves,
             f[(n * 95 / 100).min(n - 1)],
             f[n - 1],
             s.paint.iter().cloned().fold(0.0, f32::max),
-            s.render / n as f32,
             s.upload / n as f32,
             s.add / n as f32
         );
@@ -10192,7 +10524,14 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         self.last_end = self.last_point;
+        let live_uid = self.doc.layer(&live.path).map(|l| l.uid);
         let keys = self.doc.live_finish(live);
+        if self.gpu_live_active {
+            if let Some(uid) = live_uid {
+                self.gpu_live_note_layer(uid, &keys);
+            }
+            self.gpu_live_end_frame = true;
+        }
         self.invalidate(keys);
     }
 
@@ -15744,6 +16083,27 @@ app.open_canvas_dialog(d == "resolution")
                 self.disp_evicted.insert(dk);
             }
         }
+        if level_changed && self.gpu_live_active {
+            // Смена LOD посреди мазка — редкий случай: возвращаемся к обычному пути.
+            self.gpu_live_reset();
+            self.clear_gpu_overlays();
+            self.fill_view_queue();
+        }
+        let gpu_cb = if self.gpu_live_active {
+            self.gpu_live_sync(options)
+        } else {
+            self.gpu_live_prewarm();
+            false
+        };
+        if gpu_cb {
+            painter.add(gpu_live::callback_shape());
+        }
+        let gpu_clear_overlays = !self.gpu_live_active
+            && !self.gpu_live_end_frame
+            && !gpu_cb
+            && self.live.is_none()
+            && self.queue.is_empty()
+            && self.queued.is_empty();
         // бесшовный режим — холст и восемь его копий вокруг
         let copies: Vec<(f32, f32)> = if self.wrap_around {
             [-1.0, 0.0, 1.0].into_iter().flat_map(|kx| [-1.0, 0.0, 1.0].map(|ky| (kx * w, ky * h))).collect()
@@ -15858,10 +16218,10 @@ app.open_canvas_dialog(d == "resolution")
             // Новая экранная плитка (текстуры ещё нет) на любом уровне показывается только
             // целиком: иначе на экране видны прозрачные куски и «загрузка по плиткам».
             // Уже показанная плитка при обновлении остаётся на экране старой текстурой.
-            if tile.texture.is_none() && !Self::tile_ready(tile, (dx, dy), draw_level, doc_w, doc_h) {
+            if tile.texture.is_none() && tile.gpu.is_none() && !Self::tile_ready(tile, (dx, dy), draw_level, doc_w, doc_h) {
                 continue;
             }
-            if tile.texture.is_none() && defer_uploads && new_tex_uploads >= MAX_NEW_TILE_TEXTURES {
+            if tile.texture.is_none() && tile.gpu.is_none() && defer_uploads && new_tex_uploads >= MAX_NEW_TILE_TEXTURES {
                 continue;
             }
             // больше половины кусочков изменилось — одна загрузка целиком дешевле многих мелких
@@ -15910,13 +16270,17 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 }
             }
-            if let Some(t) = &tile.texture {
+            if gpu_clear_overlays && tile.gpu.is_some() && tile.texture.is_some() && tile.dirty == 0 {
+                tile.gpu = None;
+            }
+            let tex_id = if let Some(g) = &tile.gpu { Some(g.id) } else { tile.texture.as_ref().map(|t| t.id()) };
+            if let Some(tex_id) = tex_id {
                 // Край холста внутри плитки: показываем только часть до границы.
                 let part = Vec2::new((w - tx).min(span), (h - ty).min(span));
                 let (u, v) = (part.x / span, part.y / span);
                 for &(x0, y0) in &shown_at {
                     let (x0, y0) = (tx + x0, ty + y0);
-                    let mut mesh = egui::Mesh::with_texture(t.id());
+                    let mut mesh = egui::Mesh::with_texture(tex_id);
                     for (a, b) in [(0.0, 0.0), (u, 0.0), (u, v), (0.0, v)] {
                         mesh.vertices.push(egui::epaint::Vertex {
                             pos: xf.to_screen(Vec2::new(x0 + a * span, y0 + b * span)),
@@ -18195,6 +18559,7 @@ impl eframe::App for PaintApp {
             gpu_wet::set_current(&rs.device, &rs.queue);
             gpu_tip::set_current(&rs.device, &rs.queue);
             paint_gpu_lineart::set_current(&rs.device, &rs.queue);
+            gpu_live::set_current(&rs.device, &rs.queue, rs.renderer.clone());
         } else if gpu_filter::current().is_none() || gpu_wet::current().is_none() || paint_gpu_lineart::current().is_none() {
             // окно рисуется через glow: вычисления всё равно должны получить wgpu-устройство
             if let Some((device, queue)) = gpu_device::device() {
@@ -19097,7 +19462,10 @@ impl eframe::App for PaintApp {
         // его положение назад на кадр. Фигура добавляется в тот же кадр поверх интерфейса.
         self.paint_cursor_end(ctx);
         if let Some(s) = &self.frame_stats {
-            s.borrow_mut().render += t.elapsed().as_secs_f32() * 1000.0;
+            let dt = t.elapsed().as_secs_f32() * 1000.0;
+            let mut s = s.borrow_mut();
+            s.render += dt;
+            s.last_render = dt;
         }
         if !self.queue.is_empty() {
             ctx.request_repaint();

@@ -275,19 +275,26 @@ pub(crate) fn cmyk_tile_avx2(buf: &mut [[f32; 4]], x0: i32, y0: i32, p: &CmykScr
 #[target_feature(enable = "avx2")]
 unsafe fn cmyk_tile_avx2_impl(buf: *mut [f32; 4], x0: i32, y0: i32, hot: &CmykHot) {
     const TILE: usize = 64;
+    // Координаты столбцов постоянны по плитке: готовим один раз, дальше только загрузка.
+    let mut xa = [0.0f32; TILE];
+    for (k, slot) in xa.iter_mut().enumerate() {
+        *slot = (x0 + k as i32) as f32 + 0.5;
+    }
     for row in 0..TILE {
         let y = y0 + row as i32;
         let ys = _mm256_set1_ps(y as f32 + 0.5);
-        for col in (0..TILE).step_by(8) {
-            let p = buf.add(row * TILE + col) as *mut f32;
-            let px = load_px8(p, false);
-            let mut xa = [0.0f32; 8];
-            for (k, slot) in xa.iter_mut().enumerate() {
-                *slot = (x0 + (col + k) as i32) as f32 + 0.5;
-            }
-            let xs = _mm256_loadu_ps(xa.as_ptr());
-            let (r, g, b) = cmyk8(&px, xs, ys, hot);
-            store_px8(p, &px, r, g, b);
+        // Две независимые восьмёрки разом: длинные цепочки sqrt/div двух точек перекрываются.
+        for col in (0..TILE).step_by(16) {
+            let p0 = buf.add(row * TILE + col) as *mut f32;
+            let p1 = buf.add(row * TILE + col + 8) as *mut f32;
+            let px0 = load_px8(p0, false);
+            let px1 = load_px8(p1, false);
+            let xs0 = _mm256_loadu_ps(xa.as_ptr().add(col));
+            let xs1 = _mm256_loadu_ps(xa.as_ptr().add(col + 8));
+            let (r0, g0, b0) = cmyk8(&px0, xs0, ys, hot);
+            let (r1, g1, b1) = cmyk8(&px1, xs1, ys, hot);
+            store_px8(p0, &px0, r0, g0, b0);
+            store_px8(p1, &px1, r1, g1, b1);
         }
     }
 }
@@ -434,42 +441,48 @@ pub(crate) fn halftone_tile_avx2(buf: &mut [[f32; 4]], x0: i32, y0: i32, p: &cra
 unsafe fn halftone_tile_avx2_impl(buf: *mut [f32; 4], x0: i32, y0: i32, hot: &HalftoneHot) {
     const TILE: usize = 64;
     const WHITE_MIN: f32 = 252.0 / 255.0;
-    let zero = _mm256_setzero_ps();
-    let one = _mm256_set1_ps(1.0);
+    let mut xr = [0.0f32; TILE];
+    let mut xp = [0.0f32; TILE];
+    for k in 0..TILE {
+        let xf = (x0 + k as i32) as f32;
+        xr[k] = xf;
+        xp[k] = xf + 0.5;
+    }
     for row in 0..TILE {
         let y = y0 + row as i32;
         let ys_raw = _mm256_set1_ps(y as f32);
         let ys_pos = _mm256_set1_ps(y as f32 + 0.5);
-        for col in (0..TILE).step_by(8) {
-            let p = buf.add(row * TILE + col) as *mut f32;
-            let px = load_px8(p, false);
-            let mut xr = [0.0f32; 8];
-            let mut xp = [0.0f32; 8];
-            for k in 0..8 {
-                let xf = (x0 + (col + k) as i32) as f32;
-                xr[k] = xf;
-                xp[k] = xf + 0.5;
-            }
-            let xs_raw = _mm256_loadu_ps(xr.as_ptr());
-            let xs_pos = _mm256_loadu_ps(xp.as_ptr());
-            let proc = process_hot(hot, &px, xs_raw, ys_raw, xs_pos, ys_pos);
-            let (r, g, b) = if hot.preserve_white {
-                let white = _mm256_set1_ps(WHITE_MIN);
-                let m = _mm256_and_ps(
-                    _mm256_and_ps(_mm256_cmp_ps(px.r, white, _CMP_GE_OQ), _mm256_cmp_ps(px.g, white, _CMP_GE_OQ)),
-                    _mm256_cmp_ps(px.b, white, _CMP_GE_OQ),
-                );
-                (
-                    _mm256_blendv_ps(proc.0, px.r, m),
-                    _mm256_blendv_ps(proc.1, px.g, m),
-                    _mm256_blendv_ps(proc.2, px.b, m),
-                )
-            } else {
-                proc
+        let white = _mm256_set1_ps(WHITE_MIN);
+        for col in (0..TILE).step_by(16) {
+            let p0 = buf.add(row * TILE + col) as *mut f32;
+            let p1 = buf.add(row * TILE + col + 8) as *mut f32;
+            let px0 = load_px8(p0, false);
+            let px1 = load_px8(p1, false);
+            let xs_raw0 = _mm256_loadu_ps(xr.as_ptr().add(col));
+            let xs_pos0 = _mm256_loadu_ps(xp.as_ptr().add(col));
+            let xs_raw1 = _mm256_loadu_ps(xr.as_ptr().add(col + 8));
+            let xs_pos1 = _mm256_loadu_ps(xp.as_ptr().add(col + 8));
+            let proc0 = process_hot(hot, &px0, xs_raw0, ys_raw, xs_pos0, ys_pos);
+            let proc1 = process_hot(hot, &px1, xs_raw1, ys_raw, xs_pos1, ys_pos);
+            let pick = |px: &Px8, proc: (__m256, __m256, __m256)| -> (__m256, __m256, __m256) {
+                if hot.preserve_white {
+                    let m = _mm256_and_ps(
+                        _mm256_and_ps(_mm256_cmp_ps(px.r, white, _CMP_GE_OQ), _mm256_cmp_ps(px.g, white, _CMP_GE_OQ)),
+                        _mm256_cmp_ps(px.b, white, _CMP_GE_OQ),
+                    );
+                    (
+                        _mm256_blendv_ps(proc.0, px.r, m),
+                        _mm256_blendv_ps(proc.1, px.g, m),
+                        _mm256_blendv_ps(proc.2, px.b, m),
+                    )
+                } else {
+                    proc
+                }
             };
-            let _ = zero;
-            let _ = one;
-            store_px8(p, &px, r, g, b);
+            let (r0, g0, b0) = pick(&px0, proc0);
+            let (r1, g1, b1) = pick(&px1, proc1);
+            store_px8(p0, &px0, r0, g0, b0);
+            store_px8(p1, &px1, r1, g1, b1);
         }
     }
 }
@@ -1315,5 +1328,327 @@ unsafe fn gradient_tile_avx2_impl(buf: *mut [f32; 4], tr: &[f32], tg: &[f32], tb
         let g = interp(tg);
         let b = interp(tb);
         store_px8(p, &px, r, g, b);
+    }
+}
+
+/// «Линии» (наложение поля на плитку): 8 точек за шаг, тот же порядок операций, что в
+/// скалярном `adjust_fx::line_art_apply` (результат совпадает бит в бит).
+pub(crate) fn line_art_apply_avx2(buf: &mut [[f32; 4]], field: &[f32], p: &crate::adjust::LineArt) -> bool {
+    if buf.len() % 8 != 0 || field.len() < buf.len() || !is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    let intensity = p.intensity.clamp(0.0, 300.0) / 100.0;
+    if intensity <= 1e-6 {
+        return true;
+    }
+    let sharpness = p.sharpness.clamp(0.0, 100.0) / 100.0;
+    let zone = [
+        (p.shadows / 100.0).clamp(0.0, 1.0),
+        (p.midtones / 100.0).clamp(0.0, 1.0),
+        (p.highlights / 100.0).clamp(0.0, 1.0),
+    ];
+    let lc = [p.color[0] as f32 / 255.0, p.color[1] as f32 / 255.0, p.color[2] as f32 / 255.0];
+    let edge_soft = (0.085 - sharpness.powf(1.35) * 0.082).max(1e-5);
+    unsafe {
+        line_art_apply_avx2_impl(buf.as_mut_ptr(), buf.len(), field.as_ptr(), p.blend, intensity, zone, lc, 0.06f32, 0.06f32 + edge_soft);
+    }
+    true
+}
+
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn line_art_apply_avx2_impl(
+    buf: *mut [f32; 4],
+    len: usize,
+    field: *const f32,
+    blend: crate::adjust::LineArtBlend,
+    intensity: f32,
+    zone: [f32; 3],
+    lc: [f32; 3],
+    e0: f32,
+    e1: f32,
+) {
+    use crate::adjust::LineArtBlend;
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let half = _mm256_set1_ps(0.5);
+    let two = _mm256_set1_ps(2.0);
+    let three = _mm256_set1_ps(3.0);
+    let tiny = _mm256_set1_ps(1e-6);
+    let k0 = _mm256_set1_ps(0.2126);
+    let k1 = _mm256_set1_ps(0.7152);
+    let k2 = _mm256_set1_ps(0.0722);
+    let zv = [_mm256_set1_ps(zone[0]), _mm256_set1_ps(zone[1]), _mm256_set1_ps(zone[2])];
+    let lcv = [_mm256_set1_ps(lc[0]), _mm256_set1_ps(lc[1]), _mm256_set1_ps(lc[2])];
+    let inten = _mm256_set1_ps(intensity);
+    let e0v = _mm256_set1_ps(e0);
+    // как в скалярном smoothstep: (edge1 - edge0) в f32
+    let de = _mm256_set1_ps(e1 - e0);
+    let c12 = _mm256_set1_ps(1.2);
+    for i in (0..len).step_by(8) {
+        let p = buf.add(i) as *mut f32;
+        let (r, g, b, a) = load_soa(p);
+        let c = [_mm256_div_ps(r, a), _mm256_div_ps(g, a), _mm256_div_ps(b, a)];
+        let lum = _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(k0, c[0]), _mm256_mul_ps(k1, c[1])),
+            _mm256_mul_ps(k2, c[2]),
+        );
+        let t = clamp01(lum);
+        let w0 = clamp01(_mm256_mul_ps(_mm256_sub_ps(half, t), two));
+        let d = _mm256_sub_ps(t, half);
+        let abs_d = _mm256_andnot_ps(_mm256_set1_ps(-0.0), d);
+        let w1 = clamp01(_mm256_sub_ps(one, _mm256_mul_ps(abs_d, two)));
+        let w2 = clamp01(_mm256_mul_ps(d, two));
+        let opacity = clamp01(_mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(w0, zv[0]), _mm256_mul_ps(w1, zv[1])),
+            _mm256_mul_ps(w2, zv[2]),
+        ));
+        let md = _mm256_loadu_ps(field.add(i));
+        let tt = clamp01(_mm256_div_ps(_mm256_sub_ps(md, e0v), de));
+        let edge_mask = _mm256_mul_ps(_mm256_mul_ps(tt, tt), _mm256_sub_ps(three, _mm256_mul_ps(two, tt)));
+        let clamped_md = clamp01(_mm256_mul_ps(md, c12));
+        let alpha = clamp01(_mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(edge_mask, clamped_md), inten), opacity));
+        let live = _mm256_and_ps(
+            _mm256_cmp_ps(a, zero, _CMP_GT_OQ),
+            _mm256_and_ps(_mm256_cmp_ps(opacity, tiny, _CMP_GT_OQ), _mm256_cmp_ps(alpha, zero, _CMP_GT_OQ)),
+        );
+        let orig = [r, g, b];
+        let mut out = [zero; 3];
+        for ch in 0..3 {
+            let cv = c[ch];
+            let lch = lcv[ch];
+            let bl = match blend {
+                LineArtBlend::Normal => lch,
+                LineArtBlend::Multiply => _mm256_mul_ps(cv, lch),
+                LineArtBlend::Screen => _mm256_sub_ps(one, _mm256_mul_ps(_mm256_sub_ps(one, cv), _mm256_sub_ps(one, lch))),
+                LineArtBlend::Overlay => {
+                    let hi = _mm256_sub_ps(one, _mm256_mul_ps(_mm256_mul_ps(two, _mm256_sub_ps(one, cv)), _mm256_sub_ps(one, lch)));
+                    let lo = _mm256_mul_ps(_mm256_mul_ps(two, cv), lch);
+                    _mm256_blendv_ps(lo, hi, _mm256_cmp_ps(cv, half, _CMP_GE_OQ))
+                }
+            };
+            let blended = clamp01(_mm256_add_ps(cv, _mm256_mul_ps(_mm256_sub_ps(bl, cv), alpha)));
+            let nv = _mm256_mul_ps(blended, a);
+            out[ch] = _mm256_blendv_ps(orig[ch], nv, live);
+        }
+        store_soa(p, out[0], out[1], out[2], a);
+    }
+}
+
+/// Перевод сведённой плитки `[f32; 4]` в RGBA8 для показа — тот же результат, что
+/// `to_rgba8(from_f32(px))` поточечно, но пачками по 8 точек на AVX2. Непрозрачные точки
+/// (обычный случай: фон, бумага, слои без дыр) считаются вектором; блок, где встретилась
+/// полупрозрачная или пустая точка, добирается скалярно (там деление на альфу).
+/// `false` — AVX2 нет, вызывающий считает всё сам.
+pub(crate) fn rgba8_from_f32_tile(buf: &[[f32; 4]], out: &mut [u8]) -> bool {
+    if out.len() != buf.len() * 4 || !is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    // SAFETY: avx2 проверен, длины buf и out согласованы, буферы не пересекаются.
+    unsafe { rgba8_from_f32_tile_avx2(buf, out) };
+    true
+}
+
+#[inline]
+fn rgba8_scalar_range(buf: &[[f32; 4]], out: &mut [u8], from: usize, to: usize) {
+    for i in from..to {
+        let c = crate::pixel::to_rgba8(crate::pixel::from_f32(buf[i]));
+        out[i * 4..i * 4 + 4].copy_from_slice(&c);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn rgba8_from_f32_tile_avx2(buf: &[[f32; 4]], out: &mut [u8]) {
+    let n = buf.len();
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let k32 = _mm256_set1_ps(32768.0);
+    let half = _mm256_set1_ps(0.5);
+    let m255 = _mm256_set1_epi32(255);
+    let bias = _mm256_set1_epi32(16384);
+    let cap = _mm256_set1_epi32(32768);
+    let order = _mm256_setr_epi32(0, 4, 2, 6, 1, 5, 3, 7);
+    let base = buf.as_ptr();
+    let dst = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let mut v = [_mm256_setzero_si256(); 4];
+        let mut alpha_partial = false;
+        for (j, slot) in v.iter_mut().enumerate() {
+            let x = _mm256_loadu_ps(base.add(i + j * 2) as *const f32);
+            let c = _mm256_min_ps(_mm256_max_ps(x, zero), one);
+            // alpha стоит в долях 3 и 7 каждой восьмёрки; всё, что < 1.0 (и NaN → 0), — скалярно
+            let lt = _mm256_cmp_ps(c, one, _CMP_LT_OQ);
+            if _mm256_movemask_ps(lt) & 0x88 != 0 {
+                alpha_partial = true;
+                break;
+            }
+            let q = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(c, k32), half));
+            let q = _mm256_min_epi32(q, cap);
+            *slot = _mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(q, m255), bias), 15);
+        }
+        if alpha_partial {
+            rgba8_scalar_range(buf, out, i, i + 8);
+            i += 8;
+            continue;
+        }
+        let p01 = _mm256_packus_epi32(v[0], v[1]);
+        let p23 = _mm256_packus_epi32(v[2], v[3]);
+        let packed = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(p01, p23), order);
+        _mm256_storeu_si256(dst.add(i * 4) as *mut __m256i, packed);
+        i += 8;
+    }
+    if i < n {
+        rgba8_scalar_range(buf, out, i, n);
+    }
+}
+
+/// Обычный слой поверх подложки: `s = to_f32(p); sa = s[3]*op; inv = 1-sa; dst = s*op + dst*inv`
+/// для непрозрачных отпечатков, точки с нулевой альфой не трогаются. AVX2, по 4 точки;
+/// арифметика в том же порядке и с теми же округлениями, что в скалярном цикле (бит в бит).
+/// `false` — AVX2 нет или размеры не подходят (вызывающий считает скалярно).
+pub(crate) fn blend_normal_tile_avx2(dst: &mut [[f32; 4]], src: &[crate::pixel::Px], op: f32) -> bool {
+    if dst.len() != src.len() || dst.len() % 4 != 0 || !is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    // SAFETY: avx2 проверен; длины совпадают и кратны 4; буферы не пересекаются.
+    unsafe { blend_normal_tile_avx2_impl(dst.as_mut_ptr(), src.as_ptr(), dst.len(), op) };
+    true
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn blend_normal_tile_avx2_impl(dst: *mut [f32; 4], src: *const crate::pixel::Px, n: usize, op: f32) {
+    let kop = _mm_set1_ps(op);
+    let one = _mm_set1_ps(1.0);
+    let k = _mm_set1_ps(1.0 / 32768.0);
+    let zero = _mm_setzero_ps();
+    // pshufb-маски (256 бит): 4 точки Px = 32 байта грузятся одним _mm256_loadu_si256;
+    // в каждом 128-битном половинке маска берёт пары байт канала c у двух точек подряд
+    // в младшие 8 байт, остальное обнуляется.
+    let mk = |c: i8| {
+        _mm256_setr_epi8(
+            c, c + 1, c + 8, c + 9, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, c, c + 1, c + 8, c + 9, -128, -128, -128, -128, -128, -128, -128, -128,
+            -128, -128, -128, -128,
+        )
+    };
+    let masks = [mk(0), mk(2), mk(4), mk(6)];
+    let mut i = 0usize;
+    while i < n {
+        let t = _mm256_loadu_si256(src.add(i) as *const __m256i);
+        let mut ch = [zero; 4];
+        for (c, slot) in ch.iter_mut().enumerate() {
+            let sh = _mm256_shuffle_epi8(t, masks[c]);
+            // младшие 4 байта каждой половинки — два значения u16 (точки 0,1 и 2,3);
+            // складываем их подряд: [p0c, p1c, p2c, p3c] как 4 × u16
+            let packed = _mm_unpacklo_epi32(_mm256_castsi256_si128(sh), _mm256_extracti128_si256(sh, 1));
+            *slot = _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepu16_epi32(packed)), k);
+        }
+        let p0 = dst.add(i) as *const f32;
+        let d0 = _mm_loadu_ps(p0);
+        let d1 = _mm_loadu_ps(p0.add(4));
+        let d2 = _mm_loadu_ps(p0.add(8));
+        let d3 = _mm_loadu_ps(p0.add(12));
+        let t0 = _mm_unpacklo_ps(d0, d1); // r0,r1,g0,g1
+        let t1 = _mm_unpackhi_ps(d0, d1); // b0,b1,a0,a1
+        let t2 = _mm_unpacklo_ps(d2, d3); // r2,r3,g2,g3
+        let t3 = _mm_unpackhi_ps(d2, d3); // b2,b3,a2,a3
+        let dr = _mm_movelh_ps(t0, t2);
+        let dg = _mm_movehl_ps(t2, t0);
+        let db = _mm_movelh_ps(t1, t3);
+        let da = _mm_movehl_ps(t3, t1);
+        let sa = _mm_mul_ps(ch[3], kop);
+        let inv = _mm_sub_ps(one, sa);
+        let nz = _mm_cmpgt_ps(sa, zero);
+        let rr = _mm_blendv_ps(dr, _mm_add_ps(_mm_mul_ps(ch[0], kop), _mm_mul_ps(dr, inv)), nz);
+        let rg = _mm_blendv_ps(dg, _mm_add_ps(_mm_mul_ps(ch[1], kop), _mm_mul_ps(dg, inv)), nz);
+        let rb = _mm_blendv_ps(db, _mm_add_ps(_mm_mul_ps(ch[2], kop), _mm_mul_ps(db, inv)), nz);
+        let ra = _mm_blendv_ps(da, _mm_add_ps(sa, _mm_mul_ps(da, inv)), nz);
+        let u0 = _mm_unpacklo_ps(rr, rg);
+        let u1 = _mm_unpackhi_ps(rr, rg);
+        let u2 = _mm_unpacklo_ps(rb, ra);
+        let u3 = _mm_unpackhi_ps(rb, ra);
+        let w = dst.add(i) as *mut f32;
+        _mm_storeu_ps(w, _mm_movelh_ps(u0, u2));
+        _mm_storeu_ps(w.add(4), _mm_movehl_ps(u2, u0));
+        _mm_storeu_ps(w.add(8), _mm_movelh_ps(u1, u3));
+        _mm_storeu_ps(w.add(12), _mm_movehl_ps(u3, u1));
+        i += 4;
+    }
+}
+
+/// Пачка обычных слоёв поверх подложки за один проход: подложка читается и пишется
+/// один раз, арифметика по каждому слою — ровно та же, что в `blend_normal_tile_avx2`
+/// (те же операции в том же порядке), поэтому результат совпадает бит в бит с
+/// последовательным наложением.
+pub(crate) fn blend_normal_stack_avx2(dst: &mut [[f32; 4]], tiles: &[(&[crate::pixel::Px], f32)]) -> bool {
+    if dst.len() % 4 != 0 || !is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    if tiles.iter().any(|(s, _)| s.len() != dst.len()) {
+        return false;
+    }
+    if tiles.is_empty() {
+        return true;
+    }
+    // SAFETY: avx2 проверен; длины всех плиток равны длине dst и кратны 4; буферы не пересекаются.
+    unsafe { blend_normal_stack_avx2_impl(dst.as_mut_ptr(), tiles.as_ptr(), tiles.len(), dst.len()) };
+    true
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn blend_normal_stack_avx2_impl(dst: *mut [f32; 4], tiles: *const (&[crate::pixel::Px], f32), nt: usize, n: usize) {
+    let one = _mm_set1_ps(1.0);
+    let k = _mm_set1_ps(1.0 / 32768.0);
+    let zero = _mm_setzero_ps();
+    let mk = |c: i8| {
+        _mm256_setr_epi8(
+            c, c + 1, c + 8, c + 9, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, c, c + 1, c + 8, c + 9, -128, -128, -128, -128, -128, -128, -128, -128,
+            -128, -128, -128, -128,
+        )
+    };
+    let masks = [mk(0), mk(2), mk(4), mk(6)];
+    let mut i = 0usize;
+    while i < n {
+        let p0 = dst.add(i) as *const f32;
+        let d0 = _mm_loadu_ps(p0);
+        let d1 = _mm_loadu_ps(p0.add(4));
+        let d2 = _mm_loadu_ps(p0.add(8));
+        let d3 = _mm_loadu_ps(p0.add(12));
+        let t0 = _mm_unpacklo_ps(d0, d1);
+        let t1 = _mm_unpackhi_ps(d0, d1);
+        let t2 = _mm_unpacklo_ps(d2, d3);
+        let t3 = _mm_unpackhi_ps(d2, d3);
+        let mut dr = _mm_movelh_ps(t0, t2);
+        let mut dg = _mm_movehl_ps(t2, t0);
+        let mut db = _mm_movelh_ps(t1, t3);
+        let mut da = _mm_movehl_ps(t3, t1);
+        for ti in 0..nt {
+            let (src, op) = *tiles.add(ti);
+            let kop = _mm_set1_ps(op);
+            let t = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+            let mut ch = [zero; 4];
+            for (c, slot) in ch.iter_mut().enumerate() {
+                let sh = _mm256_shuffle_epi8(t, masks[c]);
+                let packed = _mm_unpacklo_epi32(_mm256_castsi256_si128(sh), _mm256_extracti128_si256(sh, 1));
+                *slot = _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepu16_epi32(packed)), k);
+            }
+            let sa = _mm_mul_ps(ch[3], kop);
+            let inv = _mm_sub_ps(one, sa);
+            let nz = _mm_cmpgt_ps(sa, zero);
+            dr = _mm_blendv_ps(dr, _mm_add_ps(_mm_mul_ps(ch[0], kop), _mm_mul_ps(dr, inv)), nz);
+            dg = _mm_blendv_ps(dg, _mm_add_ps(_mm_mul_ps(ch[1], kop), _mm_mul_ps(dg, inv)), nz);
+            db = _mm_blendv_ps(db, _mm_add_ps(_mm_mul_ps(ch[2], kop), _mm_mul_ps(db, inv)), nz);
+            da = _mm_blendv_ps(da, _mm_add_ps(sa, _mm_mul_ps(da, inv)), nz);
+        }
+        let u0 = _mm_unpacklo_ps(dr, dg);
+        let u1 = _mm_unpackhi_ps(dr, dg);
+        let u2 = _mm_unpacklo_ps(db, da);
+        let u3 = _mm_unpackhi_ps(db, da);
+        let w = dst.add(i) as *mut f32;
+        _mm_storeu_ps(w, _mm_movelh_ps(u0, u2));
+        _mm_storeu_ps(w.add(4), _mm_movehl_ps(u2, u0));
+        _mm_storeu_ps(w.add(8), _mm_movelh_ps(u1, u3));
+        _mm_storeu_ps(w.add(12), _mm_movehl_ps(u3, u1));
+        i += 4;
     }
 }

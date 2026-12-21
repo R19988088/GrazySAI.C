@@ -152,8 +152,38 @@ pub struct LiveOver {
 /// стоит 10 мс на плитку — при штрихе это заметная задержка. Шейдер считает то же поле,
 /// чтобы плитка под кистью появлялась сразу. `paint-core` не зависит от wgpu: реализацию
 /// ставит окно, без неё считается процессор.
+/// Запрос поля «линий» для пачки плиток (см. [`LineArtFieldGpu::field_many`]).
+pub struct FieldQuery<'a> {
+    pub padded: &'a [[f32; 4]],
+    pub pw: usize,
+    pub ph: usize,
+    pub ox: usize,
+    pub oy: usize,
+    pub w: usize,
+    pub h: usize,
+    pub thickness: f32,
+}
+
+/// Запрос «色差» (хроматической аберрации) для пачки плиток.
+pub struct ChromaQuery<'a> {
+    pub padded: &'a [[f32; 4]],
+    pub pw: usize,
+    pub ph: usize,
+    pub pad: usize,
+    pub key: Key,
+    pub canvas: (i32, i32),
+    pub paper: [f32; 3],
+    pub ca: crate::adjust::ChromaticAberration,
+}
+
 pub trait LineArtFieldGpu: Send + Sync {
     fn field(&self, padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32) -> Option<Vec<f32>>;
+
+    /// Несколько полей за один проход устройства (одна пачка заданий). Порядок ответов —
+    /// как в запросах; `None` на месте — это поле посчитать не удалось (считаем процессором).
+    fn field_many(&self, qs: &[FieldQuery<'_>]) -> Vec<Option<Vec<f32>>> {
+        qs.iter().map(|q| self.field(q.padded, q.pw, q.ph, q.ox, q.oy, q.w, q.h, q.thickness)).collect()
+    }
 
     /// «色差» по готовому полю соседей. По умолчанию — `None`, считается процессором.
     #[allow(clippy::too_many_arguments)]
@@ -170,6 +200,13 @@ pub trait LineArtFieldGpu: Send + Sync {
     ) -> Option<Vec<[f32; 4]>> {
         None
     }
+
+    /// Несколько «色差» за один проход устройства.
+    fn chromatic_many(&self, qs: &[ChromaQuery<'_>]) -> Vec<Option<Vec<[f32; 4]>>> {
+        qs.iter()
+            .map(|q| self.chromatic(q.padded, q.pw, q.ph, q.pad, q.key, q.canvas, q.paper, &q.ca))
+            .collect()
+    }
 }
 
 static LINE_ART_GPU: std::sync::RwLock<Option<std::sync::Arc<dyn LineArtFieldGpu>>> = std::sync::RwLock::new(None);
@@ -177,113 +214,410 @@ static LINE_ART_GPU: std::sync::RwLock<Option<std::sync::Arc<dyn LineArtFieldGpu
 /// Сведённая нижняя часть стопки по плитке: «линиям» нужны восемь соседей, а при штрихе
 /// меняется только плитка под краской. Ключ — отпечаток содержимого (пиксели, режимы,
 /// коррекции, цвет бумаги), поэтому устаревшая запись невозможна.
-static LINE_ART_BELOW: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(Key, u64), std::sync::Arc<Vec<[f32; 4]>>>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static LINE_ART_BELOW: std::sync::LazyLock<Sharded<(Key, u64), std::sync::Arc<Vec<[f32; 4]>>>> =
+    std::sync::LazyLock::new(|| Sharded::new(1536));
+/// Предел числа записей «нижней стопки» (запись — сведение плитки, 64 КБ). Ёмкость с запасом
+/// на весь видимый экран при уменьшении, чтобы штрих не вымывал кэш соседей целиком.
 
 fn below_get(key: Key, hash: u64) -> Option<std::sync::Arc<Vec<[f32; 4]>>> {
-    LINE_ART_BELOW.lock().ok()?.get(&(key, hash)).cloned()
+    LINE_ART_BELOW.get(&(key, hash))
 }
 
-fn below_put(key: Key, hash: u64, buf: &[[f32; 4]]) {
-    if let Ok(mut map) = LINE_ART_BELOW.lock() {
-        if map.len() > 256 {
-            map.clear();
+fn below_put(key: Key, hash: u64, buf: std::sync::Arc<Vec<[f32; 4]>>) {
+    LINE_ART_BELOW.put((key, hash), buf);
+}
+
+/// Кто прямо сейчас считает нижнюю стопку для (плитка, отпечаток): соседние плитки
+/// запрашивают одни и те же ключи одновременно с разных потоков — считает один, остальные
+/// ждут готовое вместо того, чтобы сводить те же 6–8 слоёв параллельно и впустую.
+type WaitCell = (std::sync::Mutex<bool>, std::sync::Condvar);
+static LINE_ART_PROGRESS: std::sync::LazyLock<Sharded<(Key, u64), std::sync::Arc<WaitCell>>> =
+    std::sync::LazyLock::new(|| Sharded::new(1 << 17));
+
+fn below_neighbor<F: FnOnce() -> std::sync::Arc<Vec<[f32; 4]>>>(key: Key, hash: u64, compute: F) -> std::sync::Arc<Vec<[f32; 4]>> {
+    if let Some(v) = below_get(key, hash) {
+        return v;
+    }
+    let tag = (key, hash);
+    let cell: std::sync::Arc<WaitCell> = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    if LINE_ART_PROGRESS.put_if_absent(tag, cell.clone()) {
+        let v = compute();
+        below_put(key, hash, v.clone());
+        let (m, cv) = &*cell;
+        if let Ok(mut done) = m.lock() {
+            *done = true;
+            cv.notify_all();
         }
-        map.insert((key, hash), std::sync::Arc::new(buf.to_vec()));
+        LINE_ART_PROGRESS.remove(&tag);
+        return v;
+    }
+    let Some(existing) = LINE_ART_PROGRESS.get(&tag) else {
+        // владелец уже закончил и убрал запись
+        if let Some(v) = below_get(key, hash) {
+            return v;
+        }
+        let v = compute();
+        below_put(key, hash, v.clone());
+        return v;
+    };
+    let (m, cv) = &*existing;
+    let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !*done {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (g, _) = cv.wait_timeout(done, deadline - now).unwrap_or_else(|e| e.into_inner());
+        done = g;
+    }
+    drop(done);
+    if let Some(v) = below_get(key, hash) {
+        return v;
+    }
+    // считающий не донёс результат (паника/таймаут) — считаем сами
+    let v = compute();
+    below_put(key, hash, v.clone());
+    v
+}
+
+/// Отметка «эту нижнюю стопку считаю я» из быстрого входа `render_group_over_base`.
+/// Снимается в точке записи `below_put` (после неё), а если стопка так и не дошла до
+/// слоя «линий» — по выходу из функции (ожидающие тогда просто пересчитают сами).
+struct BelowOwner {
+    tag: (Key, u64),
+    cell: std::sync::Arc<WaitCell>,
+    finished: bool,
+}
+
+fn finish_wait_cell(tag: (Key, u64), cell: &WaitCell) {
+    let (m, cv) = cell;
+    if let Ok(mut done) = m.lock() {
+        *done = true;
+        cv.notify_all();
+    }
+    LINE_ART_PROGRESS.remove(&tag);
+}
+
+impl BelowOwner {
+    fn finish(mut self) {
+        self.finished = true;
+        finish_wait_cell(self.tag, &self.cell);
+    }
+}
+
+impl Drop for BelowOwner {
+    fn drop(&mut self) {
+        if !self.finished {
+            finish_wait_cell(self.tag, &self.cell);
+        }
     }
 }
 
 /// Поле «линий» по отпечатку заполнения с запасом: у соседней плитки, которую пересчитали
 /// только ради влажного края, содержимое не изменилось — поле берём готовое.
-static LINE_ART_FIELDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(u64, u32, Key, u64), std::sync::Arc<Vec<f32>>>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static LINE_ART_FIELDS: std::sync::LazyLock<Sharded<(u64, u32, Key, u64), std::sync::Arc<Vec<f32>>>> =
+    std::sync::LazyLock::new(|| Sharded::new(3072));
 
 fn field_get(uid: u64, thickness: f32, key: Key, hash: u64) -> Option<std::sync::Arc<Vec<f32>>> {
-    LINE_ART_FIELDS.lock().ok()?.get(&(uid, thickness.to_bits(), key, hash)).cloned()
+    LINE_ART_FIELDS.get(&(uid, thickness.to_bits(), key, hash))
 }
 
-fn field_put(uid: u64, thickness: f32, key: Key, hash: u64, field: &[f32]) {
-    if let Ok(mut map) = LINE_ART_FIELDS.lock() {
-        if map.len() > 512 {
-            map.clear();
+fn field_put(uid: u64, thickness: f32, key: Key, hash: u64, field: std::sync::Arc<Vec<f32>>) {
+    LINE_ART_FIELDS.put((uid, thickness.to_bits(), key, hash), field);
+}
+
+/// Готовый результат «色差» по отпечатку заполнения с запасом и параметрам слоя. Без этого
+/// каждая перерисовка плитки (каждый кадр штриха, каждая соседняя плитка «линий») заново
+/// гоняла бы синхронный проход по видеокарте; повторные показы берут готовое.
+type ChromaKey = (u64, [u32; 5], Key, (i32, i32), [u32; 3], u64);
+static CHROMA_ADJUSTED: std::sync::LazyLock<Sharded<ChromaKey, std::sync::Arc<Vec<[f32; 4]>>>> =
+    std::sync::LazyLock::new(|| Sharded::new(768));
+
+fn chroma_get(k: &ChromaKey) -> Option<std::sync::Arc<Vec<[f32; 4]>>> {
+    CHROMA_ADJUSTED.get(k)
+}
+
+fn chroma_put(k: ChromaKey, v: std::sync::Arc<Vec<[f32; 4]>>) {
+    CHROMA_ADJUSTED.put(k, v);
+}
+
+/// Кэш, разложенный по корзинам: потоки плиток бьют в него одновременно, и один общий
+/// замок (внутри которого ещё и копировалась запись) выстраивал их в очередь.
+struct Sharded<K, V> {
+    shards: Vec<std::sync::Mutex<ClockMap<K, V>>>,
+    per: usize,
+}
+
+const SHARDS: usize = 32;
+
+impl<K: std::hash::Hash + Eq + Clone, V: Clone> Sharded<K, V> {
+    fn new(cap: usize) -> Self {
+        Self { shards: (0..SHARDS).map(|_| std::sync::Mutex::new(ClockMap::new())).collect(), per: (cap / SHARDS).max(4) }
+    }
+    #[inline]
+    fn shard(k: &K) -> usize {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut h);
+        (h.finish() as usize) % SHARDS
+    }
+    fn get(&self, k: &K) -> Option<V> {
+        self.shards[Self::shard(k)].lock().ok()?.get(k)
+    }
+    fn put(&self, k: K, v: V) {
+        let s = Self::shard(&k);
+        if let Ok(mut m) = self.shards[s].lock() {
+            m.put(k, v, self.per);
         }
-        map.insert((uid, thickness.to_bits(), key, hash), std::sync::Arc::new(field.to_vec()));
+    }
+    /// Вставить, только если ключа ещё нет. `true` — вставили мы (значит, и работа наша).
+    fn put_if_absent(&self, k: K, v: V) -> bool {
+        let s = Self::shard(&k);
+        match self.shards[s].lock() {
+            Ok(mut m) => {
+                if m.map.contains_key(&k) {
+                    return false;
+                }
+                m.put(k, v, self.per);
+                true
+            }
+            Err(_) => true,
+        }
+    }
+    fn remove(&self, k: &K) {
+        if let Ok(mut m) = self.shards[Self::shard(k)].lock() {
+            m.map.remove(k);
+        }
     }
 }
 
-#[inline(never)]
+/// Временная диагностика стоимости плитки по участкам (PAINT_TILE_PROF=1).
+pub mod prof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub const N: usize = 24;
+    pub const NAMES: [&str; N] = [
+        "tiles", "total", "stack", "la_total", "la_nb", "la_hash", "la_pad", "la_field", "la_apply", "adj", "ch_total", "ch_nb", "ch_hash", "ch_pad",
+        "ch_field", "ch_apply", "rgba", "basecopy", "nb_get", "nb_miss", "nb_copy", "nb_misses", "field_misses", "hpadded",
+    ];
+    pub static V: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    #[inline(always)]
+    pub fn on() -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("PAINT_TILE_PROF").is_some());
+        *ON
+    }
+    #[inline(always)]
+    pub fn add(i: usize, t: std::time::Instant) {
+        V[i].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    }
+    #[inline(always)]
+    pub fn add_dur(i: usize, d: std::time::Duration) {
+        V[i].fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+    pub fn dump(reset: bool) -> String {
+        let mut s = String::new();
+        let tiles = V[0].load(Relaxed).max(1);
+        for (i, name) in NAMES.iter().enumerate() {
+            let v = V[i].load(Relaxed);
+            if i == 0 || i >= 21 {
+                s.push_str(&format!("{name}={v} "));
+            } else if v > 0 {
+                s.push_str(&format!("{name}={:.1}us ", v as f64 / tiles as f64 / 1000.0));
+            }
+            if reset {
+                V[i].store(0, Relaxed);
+            }
+        }
+        s
+    }
+}
+
+/// HashMap с грубым «часами»: при переполнении выбрасывает четверть самых старых записей,
+/// а не весь кэш (иначе на 4K-холсте при уменьшении таблица вымывается каждый кадр).
+struct ClockMap<K, V> {
+    map: HashMap<K, (u64, V)>,
+    clock: u64,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V: Clone> ClockMap<K, V> {
+    fn new() -> Self {
+        Self { map: HashMap::new(), clock: 0 }
+    }
+    fn get(&mut self, k: &K) -> Option<V> {
+        self.clock = self.clock.wrapping_add(1);
+        let c = self.clock;
+        let e = self.map.get_mut(k)?;
+        e.0 = c;
+        Some(e.1.clone())
+    }
+    fn put(&mut self, k: K, v: V, cap: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        let c = self.clock;
+        self.map.insert(k, (c, v));
+        if self.map.len() > cap {
+            let mut age: Vec<(u64, K)> = self.map.iter().map(|(k, (c, _))| (*c, k.clone())).collect();
+            age.sort_unstable_by_key(|e| e.0);
+            let drop = self.map.len().saturating_sub(cap * 7 / 8);
+            for (_, k) in age.into_iter().take(drop) {
+                self.map.remove(&k);
+            }
+        }
+    }
+}
+
+/// Множитель FNV-1a (64 бита).
+const HK: u64 = 0x0000_0100_0000_01b3;
+
+#[inline(always)]
+fn hword(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(HK)
+}
+
+/// Быстрый отпечаток среза: четыре независимые цепочки по 8 байт за шаг (32 байта за
+/// итерацию). Прежний вариант звал `#[inline(never)] fn hword` на каждый пиксель — на плитку
+/// 32 КБ это сотни тысяч вызовов, из-за них отпечаток соседей занимал больше, чем всё
+/// остальное сведение.
+#[inline]
+fn hbytes(h: u64, b: &[u8]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if b.len() >= 128 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: набор команд проверен выше.
+        return unsafe { hbytes_avx2(h, b) };
+    }
+    hbytes_scalar(h, b)
+}
+
+/// Отпечаток на AVX2: 128 байт за итерацию четырьмя независимыми цепочками
+/// `acc = (acc ^ блок) * K` по 32-битным долям, в конце доли сворачиваются в 64 бита.
+/// До 4–5 раз быстрее скалярного: отпечаток соседей «линий» — это мегабайты на плитку.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hbytes_avx2(h: u64, b: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+    let n = b.len();
+    let p = b.as_ptr();
+    let k = _mm256_set1_epi32(0x9e37_79b1u32 as i32);
+    let a0 = _mm256_setr_epi32(
+        h as u32 as i32,
+        (h >> 32) as u32 as i32,
+        0x27d4_eb2d,
+        0x1656_67b1,
+        0x9e37_79b9u32 as i32,
+        0x85eb_ca6bu32 as i32,
+        0x1,
+        0x2,
+    );
+    let mut a0 = a0;
+    let mut a1 = _mm256_xor_si256(a0, _mm256_set1_epi32(0x3c6e_f372u32 as i32));
+    let mut a2 = _mm256_xor_si256(a0, _mm256_set1_epi32(0x7f4a_7c15u32 as i32));
+    let mut a3 = _mm256_xor_si256(a0, _mm256_set1_epi32(0x1ce4_e5b7u32 as i32));
+    let mut i = 0usize;
+    while i + 128 <= n {
+        let v0 = _mm256_loadu_si256(p.add(i) as *const __m256i);
+        let v1 = _mm256_loadu_si256(p.add(i + 32) as *const __m256i);
+        let v2 = _mm256_loadu_si256(p.add(i + 64) as *const __m256i);
+        let v3 = _mm256_loadu_si256(p.add(i + 96) as *const __m256i);
+        a0 = _mm256_mullo_epi32(_mm256_xor_si256(a0, v0), k);
+        a1 = _mm256_mullo_epi32(_mm256_xor_si256(a1, v1), k);
+        a2 = _mm256_mullo_epi32(_mm256_xor_si256(a2, v2), k);
+        a3 = _mm256_mullo_epi32(_mm256_xor_si256(a3, v3), k);
+        i += 128;
+    }
+    let s = _mm256_xor_si256(_mm256_xor_si256(a0, a1), _mm256_xor_si256(a2, a3));
+    let mut lanes = [0u32; 8];
+    _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, s);
+    let mut r = h ^ (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for v in lanes {
+        r = (r ^ v as u64).wrapping_mul(HK);
+        r ^= r >> 31;
+    }
+    for &x in &b[i..] {
+        r = hword(r, x as u64);
+    }
+    r
+}
+
+#[inline]
+fn hbytes_scalar(h: u64, b: &[u8]) -> u64 {
+    let (mut a, mut b2, mut c, mut d) = (h, h.rotate_left(21) ^ 0x9e37_79b9, h.rotate_left(42) ^ 0x51ed_270b, h.rotate_left(63) ^ 0xc2b2_ae3d);
+    let mut it = b.chunks_exact(32);
+    for ch in &mut it {
+        let w = |o: usize| u64::from_le_bytes([ch[o], ch[o + 1], ch[o + 2], ch[o + 3], ch[o + 4], ch[o + 5], ch[o + 6], ch[o + 7]]);
+        a = hword(a, w(0));
+        b2 = hword(b2, w(8));
+        c = hword(c, w(16));
+        d = hword(d, w(24));
+    }
+    let tail = it.remainder();
+    let mut r = tail.len() as u64;
+    for &x in tail {
+        r = hword(r, x as u64);
+    }
+    b2 = hword(b2, r);
+    let x = a ^ b2.rotate_left(13) ^ c.rotate_left(29) ^ d.rotate_left(47);
+    let x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^ (x >> 32)
+}
+
+#[inline]
 fn hpadded(padded: &[[f32; 4]]) -> u64 {
-    let (mut a, mut b, mut c, mut d) = (0xcbf2_9ce4_8422_2325u64, 1, 2, 3);
-    let mut i = 0;
-    while i + 4 <= padded.len() {
-        let w = |p: &[f32; 4]| {
-            (p[0].to_bits() as u64) ^ ((p[1].to_bits() as u64).rotate_left(16)) ^ ((p[2].to_bits() as u64).rotate_left(32)) ^ ((p[3].to_bits() as u64).rotate_left(48))
-        };
-        a = hword(a, w(&padded[i]));
-        b = hword(b, w(&padded[i + 1]));
-        c = hword(c, w(&padded[i + 2]));
-        d = hword(d, w(&padded[i + 3]));
-        i += 4;
-    }
-    while i < padded.len() {
-        let p = &padded[i];
-        a = hword(a, (p[0].to_bits() as u64) ^ ((p[1].to_bits() as u64).rotate_left(16)) ^ ((p[2].to_bits() as u64).rotate_left(32)) ^ ((p[3].to_bits() as u64).rotate_left(48)));
-        i += 1;
-    }
-    hword(hword(a, b), hword(c, d))
+    // SAFETY: [f32; 4] — 16 байт простых данных без указателей; срез байт покрывает весь массив.
+    let b = unsafe { std::slice::from_raw_parts(padded.as_ptr() as *const u8, std::mem::size_of_val(padded)) };
+    hbytes(0xcbf2_9ce4_8422_2325, b)
 }
 
-#[inline(never)]
-fn hword(mut h: u64, v: u64) -> u64 {
-    h ^= v;
-    h.wrapping_mul(0x0000_0100_0000_01b3)
-}
-
-#[inline(never)]
-fn hbytes(mut h: u64, b: &[u8]) -> u64 {
-    for &x in b {
-        h ^= x as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-#[inline(never)]
+#[inline]
 fn htile(h: u64, t: &[Px]) -> u64 {
-    // четыре независимые цепочки: у FNV зависимость по данным, в одну нить он упирается
-    // в задержку умножения — на плитку в 32 КБ это заметно
-    let (mut a, mut b, mut c, mut d) = (h, h ^ 1, h ^ 2, h ^ 3);
-    let mut i = 0;
-    while i + 4 <= t.len() {
-        let w = |p: &Px| (p[0] as u64) | ((p[1] as u64) << 16) | ((p[2] as u64) << 32) | ((p[3] as u64) << 48);
-        a = hword(a, w(&t[i]));
-        b = hword(b, w(&t[i + 1]));
-        c = hword(c, w(&t[i + 2]));
-        d = hword(d, w(&t[i + 3]));
-        i += 4;
-    }
-    while i < t.len() {
-        let p = &t[i];
-        a = hword(a, (p[0] as u64) | ((p[1] as u64) << 16) | ((p[2] as u64) << 32) | ((p[3] as u64) << 48));
-        i += 1;
-    }
-    hword(hword(a, b), hword(c, d))
+    // SAFETY: Px = [u16; 4] — 8 байт простых данных; срез байт покрывает ровно t.len()*8.
+    let b = unsafe { std::slice::from_raw_parts(t.as_ptr() as *const u8, std::mem::size_of_val(t)) };
+    hbytes(h, b)
 }
 
-#[inline(never)]
+#[inline]
 fn hmask(h: u64, t: &[u16]) -> u64 {
-    let mut h = h;
-    for &v in t {
-        h = hword(h, v as u64);
+    // SAFETY: u16 — простое число; срез байт покрывает ровно t.len()*2.
+    let b = unsafe { std::slice::from_raw_parts(t.as_ptr() as *const u8, std::mem::size_of_val(t)) };
+    hbytes(h, b)
+}
+
+/// Параметры коррекции, которые `below_hash` умеет описать: без строк и форматирования.
+fn hash_adjust(h: u64, a: &crate::adjust::Adjust) -> Option<u64> {
+    use crate::adjust::Adjust;
+    match a {
+        Adjust::CmykScreenPrint(c) => {
+            let mut h = hword(h, 1);
+            for v in [c.dot_size, c.angle, c.cyan, c.magenta, c.yellow, c.black] {
+                h = hword(h, v.to_bits() as u64);
+            }
+            Some(h)
+        }
+        Adjust::Halftone(p) => {
+            let mut h = hword(h, 2);
+            for v in [p.size, p.angle, p.density, p.contrast, p.brightness, p.jitter, p.white, p.black] {
+                h = hword(h, v.to_bits() as u64);
+            }
+            let shape = crate::adjust_fx::HalftoneShape::ALL.iter().position(|s| *s == p.shape)? as u64;
+            h = hword(h, shape | (u64::from(p.color) << 8) | (u64::from(p.preserve_white) << 9));
+            Some(h)
+        }
+        Adjust::ColorBalance(c) => {
+            let mut h = hword(h, 3);
+            for z in [c.shadows, c.midtones, c.highlights] {
+                for v in [z.cyan_red, z.magenta_green, z.yellow_blue] {
+                    h = hword(h, v as i64 as u64);
+                }
+            }
+            h = hword(h, u64::from(c.preserve_luminosity) | (u64::from(c.tolerance) << 1));
+            Some(h)
+        }
+        _ => None,
     }
-    h
 }
 
 /// Отпечаток того, что лежит ниже слоя «линий» в плитке `key`: пиксели слоёв (и предпросмотра
 /// штриха), их режимы и непрозрачность, параметры печатных коррекций, цвет бумаги. `None` —
 /// в стопке есть то, что так просто не описать (стили, эффекты, маски, папки, обтравка):
 /// такую плитку считаем целиком, без кэша.
-#[inline(never)]
 fn below_hash(layers: &[Layer], key: Key, base: &[[f32; 4]], over: Option<&LiveOver>) -> Option<u64> {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for v in base[0] {
@@ -326,16 +660,9 @@ fn below_hash(layers: &[Layer], key: Key, base: &[[f32; 4]], over: Option<&LiveO
                     }
                 }
             }
-            Some(a) if matches!(
-                a,
-                crate::adjust::Adjust::CmykScreenPrint(_)
-                    | crate::adjust::Adjust::Halftone(_)
-                    | crate::adjust::Adjust::ColorBalance(_)
-            ) =>
-            {
-                h = hbytes(h, format!("{a:?}").as_bytes());
+            Some(a) => {
+                h = hash_adjust(h, a)?;
             }
-            Some(_) => return None,
         }
     }
     Some(h)
@@ -386,6 +713,114 @@ pub struct Document {
     redo: Vec<HistoryEntry>,
     /// Плитки-заместители для показа штриха с «влажным краем» (см. [`LiveOver`]).
     live_over: Option<LiveOver>,
+    /// uid слоя, который последним изменялся живым штрихом. Нижняя стопка под ним
+    /// не меняется от мазка к мазку — кэшируем её отдельно (проверка по отпечатку).
+    last_live_uid: Option<u64>,
+}
+
+/// Подготовленная (до поля «линий») плитка для двухфазного показа пачки плиток:
+/// нижняя стопка сведена, буфер с запасом собран; поле либо уже в кеше, либо ждёт
+/// общей пачки заданий видеокарте (`render_tiles_with`).
+struct LineArtPrep {
+    li: usize,
+    uid: u64,
+    thickness: f32,
+    ph: u64,
+    buf: Vec<[f32; 4]>,
+    base: Vec<[f32; 4]>,
+    field: Option<std::sync::Arc<Vec<f32>>>,
+    padded: Option<PadBuf>,
+    t_start: std::time::Instant,
+}
+
+/// Подготовленная плитка для пачечного показа слоя «色差».
+struct ChromaPrep {
+    li: usize,
+    key: Key,
+    ca: crate::adjust::ChromaticAberration,
+    ckey: ChromaKey,
+    pad: usize,
+    pw: usize,
+    buf: Vec<[f32; 4]>,
+    base: Vec<[f32; 4]>,
+    result: Option<std::sync::Arc<Vec<[f32; 4]>>>,
+    padded: Option<PadBuf>,
+    ring_sig: Option<u64>,
+}
+
+struct ChromaSlot {
+    key: Key,
+    prep: Option<ChromaPrep>,
+    out: Option<Vec<u8>>,
+}
+
+struct TileSlot {
+    key: Key,
+    prep: Option<LineArtPrep>,
+    out: Option<Vec<u8>>,
+}
+
+/// Свести нижнюю стопку плитки: из кеша `LINE_ART_BELOW`, или посчитать самому (заявив
+/// права в `LINE_ART_PROGRESS`, чтобы соседи ждали результат, а не считали то же самое),
+/// или дождаться соседа, который уже считает эту плитку.
+#[allow(clippy::too_many_arguments)]
+fn fill_below_for_tile(
+    layers: &[Layer],
+    index: usize,
+    key: Key,
+    base: &[[f32; 4]],
+    buf: &mut [[f32; 4]],
+    cx: &Rcx,
+    over: Option<&LiveOver>,
+    gpu: Option<&dyn LineArtFieldGpu>,
+) {
+    let hash = cx.below_hash_memo(&layers[..index], key, base, over);
+    if let Some(h) = hash {
+        if let Some(cached) = below_get(key, h) {
+            if cached.len() == buf.len() {
+                buf.copy_from_slice(&cached);
+                return;
+            }
+        }
+        let tag = (key, h);
+        let cell: std::sync::Arc<WaitCell> = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        if LINE_ART_PROGRESS.put_if_absent(tag, cell.clone()) {
+            let owner = BelowOwner { tag, cell, finished: false };
+            render_group_over_base(&layers[..index], key, buf, cx, over, Some(base), gpu);
+            below_put(key, h, std::sync::Arc::new(buf.to_vec()));
+            owner.finish();
+            return;
+        }
+        if let Some(existing) = LINE_ART_PROGRESS.get(&tag) {
+            let (m, cv) = &*existing;
+            let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            let mut spins = 0u32;
+            while !*done {
+                if spins < 400 {
+                    spins += 1;
+                    drop(done);
+                    std::hint::spin_loop();
+                    done = m.lock().unwrap_or_else(|e| e.into_inner());
+                } else {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (g, _) = cv.wait_timeout(done, deadline - now).unwrap_or_else(|e| e.into_inner());
+                    done = g;
+                }
+            }
+            drop(done);
+        }
+        if let Some(cached) = below_get(key, h) {
+            if cached.len() == buf.len() {
+                buf.copy_from_slice(&cached);
+                return;
+            }
+        }
+    }
+    render_group_over_base(&layers[..index], key, buf, cx, over, Some(base), gpu);
 }
 
 impl Document {
@@ -407,6 +842,7 @@ impl Document {
             pushes: 0,
             redo: Vec::new(),
             live_over: None,
+            last_live_uid: None,
         }
     }
 
@@ -429,6 +865,7 @@ impl Document {
             pushes: 0,
             redo: Vec::new(),
             live_over: None,
+            last_live_uid: self.last_live_uid,
         }
     }
 
@@ -550,6 +987,9 @@ impl Document {
     }
 
     fn live_paint(&mut self, live: &mut LiveStroke, finish: bool) -> Vec<Key> {
+        if let Some(l) = self.layer(&live.path) {
+            self.last_live_uid = Some(l.uid);
+        }
         let dbg = crate::debug_timing();
         let t_all = std::time::Instant::now();
         // пока перо не поднято, плитки под ним пересчитываются каждый кадр — «линиям» выгоднее
@@ -2120,6 +2560,7 @@ impl Document {
             frame: self.timeline.enabled.then_some(self.timeline.frame),
             onion: None,
             adjust: None,
+            memo: None,
         }
     }
 
@@ -2381,7 +2822,7 @@ impl Document {
     /// каждую плитку (обход всех слоёв) дорого на больших холстах — берём один раз на пачку.
     pub fn display_render(&self) -> DisplayRender {
         DisplayRender {
-            cx: self.rcx_display(),
+            cx: Rcx { memo: Some(std::sync::Arc::new(HashMemo::default())), ..self.rcx_display() },
             isolate_adjust: self.has_adjust(),
             paper: self.paper_backdrop(),
             display_paper: self.paper_display(),
@@ -2447,48 +2888,520 @@ impl Document {
         }
         TILE_BUF.with(|slot| {
             let mut buf = std::mem::take(&mut *slot.borrow_mut());
-            buf.clear();
-            buf.resize(TILE_LEN, [0.0; 4]);
-            if r.isolate_adjust {
-                buf.fill(r.paper.unwrap_or([0.0; 4]));
+            self.init_display_buf(key, r, &mut buf);
+            let pt = prof::on();
+            let t_tile = std::time::Instant::now();
+            if r.line_art || self.prefix_split(self.layers.len()).is_some() {
+                BASE_SCRATCH.with(|cell| {
+                    let mut b = cell.borrow_mut();
+                    b.clear();
+                    b.extend_from_slice(&buf);
+                    let t1 = std::time::Instant::now();
+                    if pt {
+                        prof::add(17, t1);
+                    }
+                    if r.line_art {
+                        render_group_over_base(&self.layers, key, &mut buf, &r.cx, self.live_over.as_ref(), Some(&b[..]), r.gpu.as_deref());
+                    } else {
+                        self.render_stack_with_prefix(key, r, &b[..], &mut buf, self.live_over.as_ref(), r.gpu.as_deref());
+                    }
+                    if pt {
+                        prof::add(2, t1);
+                    }
+                });
             } else {
-                buf.fill(self.background_f32());
-                if self.background.is_none() {
-                    // прозрачный холст: под печатными коррекциями это бумага, а не шашка —
-                    // иначе «линии» считали бы край по клеткам и рисовали бы их в холсте
-                    match self.paper_backdrop() {
-                        Some(p) => buf.fill(p),
-                        None => {
-                            for (i, b) in buf.iter_mut().enumerate() {
-                                *b = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+                let t1 = std::time::Instant::now();
+                render_group_over_base(&self.layers, key, &mut buf, &r.cx, self.live_over.as_ref(), None, r.gpu.as_deref());
+                if pt {
+                    prof::add(2, t1);
+                }
+            }
+            let out = self.finish_display_tile(key, r, &mut buf);
+            if pt {
+                prof::V[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                prof::add_dur(1, t_tile.elapsed());
+            }
+            *slot.borrow_mut() = buf;
+            out
+        })
+    }
+
+    /// Исходное содержимое плитки до сведения: фон холста, бумага или прозрачная шашка.
+    fn init_display_buf(&self, key: Key, r: &DisplayRender, buf: &mut Vec<[f32; 4]>) {
+        buf.clear();
+        buf.resize(TILE_LEN, [0.0; 4]);
+        if r.isolate_adjust {
+            buf.fill(r.paper.unwrap_or([0.0; 4]));
+        } else {
+            buf.fill(self.background_f32());
+            if self.background.is_none() {
+                // прозрачный холст: под печатными коррекциями это бумага, а не шашка —
+                // иначе «линии» считали бы край по клеткам и рисовали бы их в холсте
+                match self.paper_backdrop() {
+                    Some(p) => buf.fill(p),
+                    None => {
+                        for (i, b) in buf.iter_mut().enumerate() {
+                            *b = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Хвост показа плитки: бумага под изолированной коррекцией и вывод RGBA по 8 бит.
+    fn finish_display_tile(&self, key: Key, r: &DisplayRender, buf: &mut [[f32; 4]]) -> Vec<u8> {
+        if r.isolate_adjust {
+            // Коррекция уже применена к рисунку; бумага ложится под него и не печатается.
+            // Цветовой баланс не должен тонировать сам лист, поэтому бумага для показа
+            // отделена от бумаги, которую видит краска (`r.paper`).
+            match r.display_paper.or(r.paper) {
+                Some(paper) => composite_background(buf, paper),
+                None => {
+                    for (i, b) in buf.iter_mut().enumerate() {
+                        let bg = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+                        composite_background(std::slice::from_mut(b), bg);
+                    }
+                }
+            }
+        }
+        let mut out = vec![0u8; TILE_LEN * 4];
+        let pt = prof::on();
+        let t0 = std::time::Instant::now();
+        #[cfg(target_arch = "x86_64")]
+        let simd_done = crate::adjust_simd::rgba8_from_f32_tile(buf, &mut out);
+        #[cfg(not(target_arch = "x86_64"))]
+        let simd_done = false;
+        if !simd_done {
+            for (px, o) in buf.iter().zip(out.as_chunks_mut::<4>().0) {
+                *o = to_rgba8(from_f32(*px));
+            }
+        }
+        if pt {
+            prof::add(16, t0);
+        }
+        out
+    }
+
+    /// Показать пачку плиток. Если в стопке ровно один слой «линий» и есть видеокарта,
+    /// работа идёт в три шага: (1) потоки сводят нижние стопки и собирают буферы с запасом,
+    /// (2) все недостающие поля считаются ОДНОЙ пачкой на видеокарте, (3) потоки накладывают
+    /// поля, досчитывают слои выше и выводят RGBA. Иначе — обычный `render_tile_with`.
+    pub fn render_tiles_with(&self, keys: &[Key], r: &DisplayRender) -> Vec<Vec<u8>> {
+        let t_all = std::time::Instant::now();
+        let tp_time = std::env::var_os("PAINT_TP_TIME").is_some();
+        let gpu = r.gpu.as_deref();
+        let mut li_opt: Option<(usize, bool)> = None;
+        if gpu.is_some() {
+            let mut positions = self.layers.iter().enumerate().filter(|(_, l)| is_line_like(&r.cx, l)).map(|(i, _)| i);
+            if let (Some(li), None) = (positions.next(), positions.next()) {
+                let layer = &self.layers[li];
+                match r.cx.adjust.as_ref().and_then(|m| m.get(&layer.uid)).or(layer.adjust.as_ref()) {
+                    Some(crate::adjust::Adjust::LineArt(_)) => li_opt = Some((li, true)),
+                    Some(crate::adjust::Adjust::ChromaticAberration(_)) => li_opt = Some((li, false)),
+                    _ => {}
+                }
+            }
+        }
+        let Some((li, is_line_art)) = li_opt else {
+            return crate::par::collect(keys.len(), |i| self.render_tile_with(keys[i], r));
+        };
+        let gpu = gpu.unwrap();
+        if !is_line_art {
+            return self.render_chroma_tiles(keys, r, li, gpu);
+        }
+        let t_p1 = std::time::Instant::now();
+        let mut slots: Vec<TileSlot> = crate::par::collect(keys.len(), |i| TileSlot {
+            key: keys[i],
+            prep: self.prepare_line_art(keys[i], r, li),
+            out: None,
+        });
+        let d_p1 = t_p1.elapsed();
+        let t_p2 = std::time::Instant::now();
+        let use_gpu_batch = std::env::var_os("PAINT_FIELD_CPU").is_none();
+        let pending: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.prep.as_ref().and_then(|p| p.field.is_none().then_some(i)))
+            .collect();
+        if use_gpu_batch && !pending.is_empty() {
+            let queries: Vec<FieldQuery<'_>> = pending
+                .iter()
+                .map(|&i| {
+                    let p = slots[i].prep.as_ref().unwrap();
+                    let padded = &p.padded.as_ref().expect("поле без буфера с запасом").0;
+                    FieldQuery { padded, pw: LA_PW, ph: LA_PW, ox: LA_PAD, oy: LA_PAD, w: TILE as usize, h: TILE as usize, thickness: p.thickness }
+                })
+                .collect();
+            let mut res = gpu.field_many(&queries);
+            for (k, &i) in pending.iter().enumerate() {
+                if let Some(f) = res.get_mut(k).and_then(|x| x.take()) {
+                    if f.len() == TILE_LEN {
+                        let f = std::sync::Arc::new(f);
+                        let key = slots[i].key;
+                        if let Some(p) = slots[i].prep.as_mut() {
+                            field_put(p.uid, p.thickness, key, p.ph, f.clone());
+                            p.field = Some(f);
+                            p.padded = None;
+                        }
+                    }
+                }
+            }
+        }
+        let d_p2 = t_p2.elapsed();
+        let n_pending = pending.len();
+        let t_p3 = std::time::Instant::now();
+        crate::par::for_each(&mut slots, |s| {
+            s.out = Some(match s.prep.take() {
+                Some(p) => self.finish_line_art(s.key, r, p),
+                None => self.render_tile_with(s.key, r),
+            });
+        });
+        if tp_time {
+            let d_all = t_all.elapsed();
+            eprintln!(
+                "twophase tiles={} pend={} p1={:.2}ms p2={:.2}ms p3={:.2}ms all={:.2}ms",
+                keys.len(),
+                n_pending,
+                d_p1.as_secs_f64() * 1000.0,
+                d_p2.as_secs_f64() * 1000.0,
+                t_p3.elapsed().as_secs_f64() * 1000.0,
+                d_all.as_secs_f64() * 1000.0
+            );
+        }
+        slots.into_iter().map(|s| s.out.unwrap_or_default()).collect()
+    }
+
+    /// Пачечный показ для слоя «色差»: (1) параллельно собираем буферы с запасом (нижние
+    /// стопки и соседи берутся из кэша по отпечатку), (2) все недостающие результаты
+    /// считаются ОДНОЙ пачкой на видеокарте, (3) параллельно накладываем результат,
+    /// досчитываем слои выше и выводим RGBA.
+    fn render_chroma_tiles(&self, keys: &[Key], r: &DisplayRender, li: usize, gpu: &dyn LineArtFieldGpu) -> Vec<Vec<u8>> {
+        let t_all = std::time::Instant::now();
+        let tp_time = std::env::var_os("PAINT_TP_TIME").is_some();
+        let t_p1 = std::time::Instant::now();
+        let mut slots: Vec<ChromaSlot> = crate::par::collect(keys.len(), |i| ChromaSlot {
+            key: keys[i],
+            prep: self.prepare_chroma(keys[i], r, li),
+            out: None,
+        });
+        let d_p1 = t_p1.elapsed();
+        let t_p2 = std::time::Instant::now();
+        let pending: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.prep.as_ref().and_then(|p| p.result.is_none().then_some(i)))
+            .collect();
+        if !pending.is_empty() {
+            let queries: Vec<ChromaQuery<'_>> = pending
+                .iter()
+                .map(|&i| {
+                    let p = slots[i].prep.as_ref().unwrap();
+                    let padded = &p.padded.as_ref().expect("色差 без буфера с запасом").0;
+                    ChromaQuery {
+                        padded,
+                        pw: p.pw,
+                        ph: p.pw,
+                        pad: p.pad,
+                        key: p.key,
+                        canvas: r.cx.size,
+                        paper: [r.cx.paper[0], r.cx.paper[1], r.cx.paper[2]],
+                        ca: p.ca,
+                    }
+                })
+                .collect();
+            let mut res = gpu.chromatic_many(&queries);
+            drop(queries);
+            for (k, &i) in pending.iter().enumerate() {
+                if let Some(v) = res.get_mut(k).and_then(|x| x.take()) {
+                    if v.len() == TILE_LEN {
+                        let arc = std::sync::Arc::new(v);
+                        if let Some(p) = slots[i].prep.as_mut() {
+                            chroma_put(p.ckey, arc.clone());
+                            p.result = Some(arc);
+                            if let Some(sig) = p.ring_sig {
+                                if let Some(pad) = p.padded.take() {
+                                    chroma_ring_put(p.key, sig, pad);
+                                }
+                            } else {
+                                p.padded = None;
                             }
                         }
                     }
                 }
             }
-            let base = r.line_art.then(|| buf.to_vec());
-            render_group_over_base(&self.layers, key, &mut buf, &r.cx, self.live_over.as_ref(), base.as_deref(), r.gpu.as_deref());
-            if r.isolate_adjust {
-                // Коррекция уже применена к рисунку; бумага ложится под него и не печатается.
-                // Цветовой баланс не должен тонировать сам лист, поэтому бумага для показа
-                // отделена от бумаги, которую видит краска (`r.paper`).
-                match r.display_paper.or(r.paper) {
-                    Some(paper) => composite_background(&mut buf, paper),
-                    None => {
-                        for (i, b) in buf.iter_mut().enumerate() {
-                            let bg = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
-                            composite_background(std::slice::from_mut(b), bg);
-                        }
+        }
+        let d_p2 = t_p2.elapsed();
+        let n_pending = pending.len();
+        let t_p3 = std::time::Instant::now();
+        crate::par::for_each(&mut slots, |s| {
+            s.out = Some(match s.prep.take() {
+                Some(p) => self.finish_chroma(s.key, r, p),
+                None => self.render_tile_with(s.key, r),
+            });
+        });
+        if tp_time {
+            eprintln!(
+                "chromabatch tiles={} pend={} p1={:.2}ms p2={:.2}ms p3={:.2}ms all={:.2}ms",
+                keys.len(),
+                n_pending,
+                d_p1.as_secs_f64() * 1000.0,
+                d_p2.as_secs_f64() * 1000.0,
+                t_p3.elapsed().as_secs_f64() * 1000.0,
+                t_all.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        slots.into_iter().map(|s| s.out.unwrap_or_default()).collect()
+    }
+
+    fn prepare_chroma(&self, key: Key, r: &DisplayRender, li: usize) -> Option<ChromaPrep> {
+        if r.blank(self, key) {
+            return None;
+        }
+        let layer = &self.layers[li];
+        let ca = match r.cx.adjust.as_ref().and_then(|m| m.get(&layer.uid)).or(layer.adjust.as_ref()) {
+            Some(crate::adjust::Adjust::ChromaticAberration(ca)) => *ca,
+            _ => return None,
+        };
+        let pt = prof::on();
+        let mut base: Vec<[f32; 4]> = Vec::with_capacity(TILE_LEN);
+        self.init_display_buf(key, r, &mut base);
+        let over = self.live_over.as_ref();
+        let gpu = r.gpu.as_deref();
+        let buf = self.lower_stack_for_tile(key, r, li, &base, over, gpu);
+        let split = self.prefix_split(li);
+        let (padbuf, pad, pw, ring_sig) = chroma_padded(&self.layers, li, split, key, &buf, &base, &ca, &r.cx, over, gpu, pt);
+        let t_ph = std::time::Instant::now();
+        let ph = hpadded(&padbuf.0);
+        if pt {
+            prof::add(13, t_ph);
+        }
+        let ckey = chroma_key_of(layer.uid, &ca, key, &r.cx, ph);
+        if let Some(v) = chroma_get(&ckey) {
+            if let Some(s) = ring_sig {
+                chroma_ring_put(key, s, padbuf);
+            }
+            return Some(ChromaPrep { li, key, ca, ckey, pad, pw, buf, base, result: Some(v), padded: None, ring_sig: None });
+        }
+        Some(ChromaPrep { li, key, ca, ckey, pad, pw, buf, base, result: None, padded: Some(padbuf), ring_sig })
+    }
+
+    fn finish_chroma(&self, key: Key, r: &DisplayRender, mut p: ChromaPrep) -> Vec<u8> {
+        let pt = prof::on();
+        let layer = &self.layers[p.li];
+        let adjusted = match p.result.take() {
+            Some(v) => v,
+            None => {
+                let padded = p.padded.take().expect("色差 без буфера с запасом");
+                let mut a = p.buf.clone();
+                crate::adjust_fx::chromatic_apply(
+                    &mut a,
+                    &padded.0,
+                    p.pw,
+                    p.pad,
+                    key,
+                    r.cx.size,
+                    [r.cx.paper[0], r.cx.paper[1], r.cx.paper[2]],
+                    &p.ca,
+                );
+                if let Some(sig) = p.ring_sig {
+                    chroma_ring_put(key, sig, padded);
+                }
+                let v = std::sync::Arc::new(a);
+                chroma_put(p.ckey, v.clone());
+                v
+            }
+        };
+        apply_chroma_layer(layer, key, &mut p.buf, &adjusted, pt);
+        render_group_over_base(
+            &self.layers[p.li + 1..],
+            key,
+            &mut p.buf,
+            &r.cx,
+            self.live_over.as_ref(),
+            Some(&p.base),
+            r.gpu.as_deref(),
+        );
+        self.finish_display_tile(key, r, &mut p.buf)
+    }
+
+    /// Нижняя стопка плитки до пространственной коррекции (слоя «линий»/«色差»).
+    /// Сначала смотрим готовое в кэше по отпечатку содержимого: соседняя плитка могла
+    /// быть уже сведена в прошлой пачке, тогда не пересчитываем 6–8 слоёв заново.
+    fn lower_stack_for_tile(
+        &self,
+        key: Key,
+        r: &DisplayRender,
+        li: usize,
+        base: &[[f32; 4]],
+        over: Option<&LiveOver>,
+        gpu: Option<&dyn LineArtFieldGpu>,
+    ) -> Vec<[f32; 4]> {
+        // Слой, который сейчас меняет штрих, исключаем из кэшируемой нижней части:
+        // всё, что под ним, от мазка к мазку не меняется и берётся готовым по отпечатку.
+        if let Some(k) = self.prefix_split(li) {
+            if let Some(mut b) = self.cached_prefix_stack(key, r, k, base, over, gpu) {
+                render_group_over_base(&self.layers[k..li], key, &mut b, &r.cx, over, None, gpu);
+                if let Some(h) = r.cx.below_hash_memo(&self.layers[..li], key, base, over) {
+                    if below_get(key, h).is_none() {
+                        below_put(key, h, std::sync::Arc::new(b.clone()));
                     }
                 }
+                return b;
             }
-            let mut out = vec![0u8; TILE_LEN * 4];
-            for (px, o) in buf.iter().zip(out.as_chunks_mut::<4>().0) {
-                *o = to_rgba8(from_f32(*px));
+        }
+        let own_hash = r.cx.below_hash_memo(&self.layers[..li], key, base, over);
+        let cached = own_hash.and_then(|h| below_get(key, h));
+        match cached {
+            Some(v) => {
+                let mut b = Vec::with_capacity(TILE_LEN);
+                b.extend_from_slice(&v);
+                b
             }
-            *slot.borrow_mut() = buf;
-            out
-        })
+            None => {
+                let mut b = base.to_vec();
+                fill_below_for_tile(&self.layers, li, key, base, &mut b, &r.cx, over, gpu);
+                if let Some(h) = own_hash {
+                    below_put(key, h, std::sync::Arc::new(b.clone()));
+                }
+                b
+            }
+        }
+    }
+
+    /// Индекс слоя, который сейчас меняется живым штрихом (и который можно не
+    /// включать в кэшируемую нижнюю часть стопки `layers[..limit]`).
+    fn prefix_split(&self, limit: usize) -> Option<usize> {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if std::env::var_os("PAINT_CACHE_DBG").is_some() {
+            ONCE.call_once(|| {
+                eprintln!("cache_dbg layers={} limit={} live_uid={:?}", self.layers.len(), limit, self.last_live_uid);
+                for (i, l) in self.layers.iter().enumerate() {
+                    eprintln!(
+                        "cache_dbg L{i} uid={} vis={} op={} adj={} clip={} child={} style={} fx={} paper={} vec={} mask={}",
+                        l.uid, l.visible, l.opacity, l.adjust.is_some(), l.clipping, l.children.is_some(), l.styles.is_some(), l.effect.is_some(), l.paper.is_some(), l.vector.is_some(), l.mask.is_some()
+                    );
+                }
+            });
+        }
+        let uid = self.last_live_uid?;
+        let k = self.layers.iter().position(|l| l.uid == uid)?;
+        (k > 0 && k < limit).then_some(k)
+    }
+
+    /// Готовая нижняя стопка `layers[..k]` по отпечатку (кэш общий с нижележащими
+    /// стопками слоёв «линий»/«色差»; ключ — отпечаток содержимого).
+    fn cached_prefix_stack(
+        &self,
+        key: Key,
+        r: &DisplayRender,
+        k: usize,
+        base: &[[f32; 4]],
+        over: Option<&LiveOver>,
+        gpu: Option<&dyn LineArtFieldGpu>,
+    ) -> Option<Vec<[f32; 4]>> {
+        let phash = r.cx.below_hash_memo(&self.layers[..k], key, base, over)?;
+        let arc = match below_get(key, phash) {
+            Some(v) => v,
+            None => {
+                let compute = || -> std::sync::Arc<Vec<[f32; 4]>> {
+                    let mut fresh = base.to_vec();
+                    render_group_over_base(&self.layers[..k], key, &mut fresh, &r.cx, over, None, gpu);
+                    std::sync::Arc::new(fresh)
+                };
+                below_neighbor(key, phash, compute)
+            }
+        };
+        let mut b = Vec::with_capacity(TILE_LEN);
+        b.extend_from_slice(&arc);
+        Some(b)
+    }
+
+    /// Сведение обычной стопки (без пространственных коррекций) с кэшем нижней части
+    /// под слоем, который меняет текущий штрих.
+    fn render_stack_with_prefix(
+        &self,
+        key: Key,
+        r: &DisplayRender,
+        base: &[[f32; 4]],
+        buf: &mut [[f32; 4]],
+        over: Option<&LiveOver>,
+        gpu: Option<&dyn LineArtFieldGpu>,
+    ) {
+        if let Some(k) = self.prefix_split(self.layers.len()) {
+            if let Some(b) = self.cached_prefix_stack(key, r, k, base, over, gpu) {
+                buf.copy_from_slice(&b);
+                render_group_over_base(&self.layers[k..], key, buf, &r.cx, over, None, gpu);
+                return;
+            }
+        }
+        render_group_over_base(&self.layers, key, buf, &r.cx, over, None, gpu);
+    }
+
+    /// Шаг 1 двухфазного показа: нижняя стопка плитки, буфер с запасом и (если уже в кеше)
+    /// готовое поле. `None` — плитку считает обычный `render_tile_with` (пустая и т. п.).
+    fn prepare_line_art(&self, key: Key, r: &DisplayRender, li: usize) -> Option<LineArtPrep> {
+        if r.blank(self, key) {
+            return None;
+        }
+        let layer = &self.layers[li];
+        let la = match r.cx.adjust.as_ref().and_then(|m| m.get(&layer.uid)).or(layer.adjust.as_ref()) {
+            Some(crate::adjust::Adjust::LineArt(la)) => la,
+            _ => return None,
+        };
+        let t_start = std::time::Instant::now();
+        let pt = prof::on();
+        let mut base: Vec<[f32; 4]> = Vec::with_capacity(TILE_LEN);
+        self.init_display_buf(key, r, &mut base);
+        let over = self.live_over.as_ref();
+        let gpu = r.gpu.as_deref();
+        let t1 = std::time::Instant::now();
+        let buf = self.lower_stack_for_tile(key, r, li, &base, over, gpu);
+        if pt {
+            prof::add(2, t1);
+        }
+        let split = self.prefix_split(li);
+        let (padbuf, ph) = line_art_padded(&self.layers, li, split, key, &buf, &base, &r.cx, over, gpu, pt);
+        let field = field_get(layer.uid, la.thickness, key, ph);
+        let padded = if field.is_some() { None } else { Some(padbuf) };
+        Some(LineArtPrep { li, uid: layer.uid, thickness: la.thickness, ph, buf, base, field, padded, t_start })
+    }
+
+    /// Шаг 3 двухфазного показа: наложить поле «линий», досчитать слои выше и вывести RGBA.
+    fn finish_line_art(&self, key: Key, r: &DisplayRender, mut p: LineArtPrep) -> Vec<u8> {
+        let pt = prof::on();
+        let layer = &self.layers[p.li];
+        let la = match r.cx.adjust.as_ref().and_then(|m| m.get(&layer.uid)).or(layer.adjust.as_ref()) {
+            Some(crate::adjust::Adjust::LineArt(la)) => la,
+            _ => return self.render_tile_with(key, r),
+        };
+        let field = match p.field.take() {
+            Some(f) => f,
+            None => {
+                let padded = p.padded.take().expect("поле «линий» без буфера с запасом");
+                let t_f = std::time::Instant::now();
+                let f = crate::adjust_fx::line_art_field(&padded.0, LA_PW, LA_PW, LA_PAD, LA_PAD, TILE as usize, TILE as usize, la.thickness);
+                let f = std::sync::Arc::new(f);
+                field_put(p.uid, la.thickness, key, p.ph, f.clone());
+                if pt {
+                    prof::V[22].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    prof::add(7, t_f);
+                }
+                f
+            }
+        };
+        apply_line_art_layer(layer, la, key, &mut p.buf, &field, pt);
+        let t1 = std::time::Instant::now();
+        render_group_over_base(&self.layers[p.li + 1..], key, &mut p.buf, &r.cx, self.live_over.as_ref(), Some(&p.base), r.gpu.as_deref());
+        if pt {
+            prof::add(2, t1);
+        }
+        let out = self.finish_display_tile(key, r, &mut p.buf);
+        if pt {
+            prof::V[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            prof::add_dur(1, p.t_start.elapsed());
+        }
+        out
     }
 
     /// Точка фона прозрачного холста — RGBA по 8 бит, как её выводит `render_tile`.
@@ -2657,6 +3570,43 @@ pub struct Rcx {
     pub onion: Option<crate::anim::Onion>,
     /// Снимок параметров коррекций на время прохода показа (см. `display_render_with`).
     pub adjust: Option<std::sync::Arc<HashMap<u64, crate::adjust::Adjust>>>,
+    /// Памятка отпечатков `below_hash` на один проход показа: соседние плитки пачки просят
+    /// отпечатки одних и тех же плиток по 4–8 раз, и каждая просьба заново хэшировала
+    /// 6–8 плиток слоёв (до 1.5 МБ на плитку). Живёт ровно столько, сколько `DisplayRender`.
+    pub memo: Option<std::sync::Arc<HashMemo>>,
+}
+
+/// Памятка отпечатков нижней стопки в пределах одного прохода показа. Содержимое холста
+/// во время прохода не меняется, поэтому отпечаток по (срез слоёв, плитка) неизменен.
+#[derive(Default)]
+pub struct HashMemo {
+    map: std::sync::Mutex<HashMap<(usize, usize, Key), Option<u64>>>,
+}
+
+impl HashMemo {
+    fn get(&self, tag: (usize, usize, Key)) -> Option<Option<u64>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).get(&tag).copied()
+    }
+
+    fn put(&self, tag: (usize, usize, Key), v: Option<u64>) {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(tag, v);
+    }
+}
+
+impl Rcx {
+    #[inline]
+    fn below_hash_memo(&self, layers: &[Layer], key: Key, base: &[[f32; 4]], over: Option<&LiveOver>) -> Option<u64> {
+        let Some(m) = &self.memo else {
+            return below_hash(layers, key, base, over);
+        };
+        let tag = (layers.as_ptr() as usize, layers.len(), key);
+        if let Some(v) = m.get(tag) {
+            return v;
+        }
+        let v = below_hash(layers, key, base, over);
+        m.put(tag, v);
+        v
+    }
 }
 
 /// Предрасчёт показа одной пачки плиток: одинаковые для всех плиток флаги стопки.
@@ -2705,6 +3655,78 @@ thread_local! {
     /// Буфер сведения плитки: 64 КБ на вызов на поток. Без него большие холсты тратят
     /// заметную часть времени на выделение и освобождение памяти под каждую плитку.
     static TILE_BUF: RefCell<Vec<[f32; 4]>> = const { RefCell::new(Vec::new()) };
+    /// Подложка под стопкой для слоёв «линий»/«色差»: та же плитка до сведения. Держим
+    /// отдельным буфером на поток, чтобы не выделять 64 КБ на каждую плитку.
+    static BASE_SCRATCH: RefCell<Vec<[f32; 4]>> = const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    static PAD_BUF: RefCell<Vec<[f32; 4]>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Буфер с запасом под «линии»/«色差»: берётся из запаса потока и возвращается обратно,
+/// чтобы не выделять и не освобождать 113–200 КБ на каждую плитку (на Windows выделение
+/// таких блоков из кучи под нагрузкой стоит десятки микросекунд).
+struct PadBuf(Vec<[f32; 4]>);
+
+impl PadBuf {
+    fn zeroed(len: usize) -> Self {
+        let mut v = PAD_BUF.with(|c| {
+            let mut b = c.borrow_mut();
+            if b.capacity() >= len {
+                std::mem::take(&mut *b)
+            } else {
+                Vec::new()
+            }
+        });
+        v.clear();
+        v.resize(len, [0.0f32; 4]);
+        PadBuf(v)
+    }
+
+    /// Буфер под полное заполнение: вызывающий обязан записать все `len` пикселей
+    /// (буфер «色差» покрывается центральной плиткой и пересечениями соседей целиком).
+    fn blank(len: usize) -> Self {
+        let mut v = PAD_BUF.with(|c| {
+            let mut b = c.borrow_mut();
+            if b.capacity() >= len {
+                std::mem::take(&mut *b)
+            } else {
+                Vec::with_capacity(len)
+            }
+        });
+        v.clear();
+        if v.capacity() < len {
+            v.reserve_exact(len);
+        }
+        // SAFETY: все элементы будут записаны копированием до любого чтения.
+        unsafe {
+            v.set_len(len);
+        }
+        PadBuf(v)
+    }
+}
+
+
+fn chroma_ring_take(_key: Key, _sig: u64) -> Option<PadBuf> {
+    // Кольцо меняется на каждом мазке большой кистью (соседи сами под кистью),
+    // поэтому хранить многомегабайтные буферы между кадрами смысла нет.
+    None
+}
+
+fn chroma_ring_put(_key: Key, _sig: u64, _pad: PadBuf) {}
+
+impl Drop for PadBuf {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        PAD_BUF.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if v.capacity() > b.capacity() {
+                    *b = v;
+                }
+            }
+        });
+    }
 }
 
 /// Есть ли в этом месте холста хоть что-то от слоя (для папки — от любого вложенного).
@@ -2936,27 +3958,72 @@ fn adjust_into(layer: &Layer, a: &crate::adjust::Adjust, key: Key, buf: &mut [[f
 /// линии не рвутся на стыках плиток. Соседние плитки рисуются тем же стеком ниже
 /// слоя; для обычной папки базой служит её фон, для сквозной — то, что уже под папкой.
 #[allow(clippy::too_many_arguments)]
-fn line_art_into(
-    layer: &Layer,
-    la: &crate::adjust::LineArt,
+const LA_PAD: usize = 10;
+const LA_PW: usize = TILE as usize + LA_PAD * 2;
+
+/// Буфер с запасом 10 px вокруг плитки: центр — `buf`, вокруг — нижние стопки восьми
+/// соседей (из кеша `LINE_ART_BELOW` или считаются и кладутся туда). Возвращает буфер
+/// и его отпечаток (`hpadded`).
+#[allow(clippy::too_many_arguments)]
+/// Свести нижнюю стопку `layers[..index]` для соседней плитки. Если известен слой,
+/// который меняет текущий штрих (`split`), нижняя часть под ним берётся из кэша по
+/// отпечатку — от мазка к мазку она не меняется.
+#[allow(clippy::too_many_arguments)]
+fn compute_below_with_split(
     layers: &[Layer],
     index: usize,
+    split: Option<usize>,
     key: Key,
-    buf: &mut [[f32; 4]],
+    base: &[[f32; 4]],
     cx: &Rcx,
     over: Option<&LiveOver>,
-    base: &[[f32; 4]],
     gpu: Option<&dyn LineArtFieldGpu>,
-) {
-    const PAD: usize = 10;
-    const PW: usize = TILE as usize + PAD * 2;
-    let mut padded = vec![[0.0f32; 4]; PW * PW];
-    let stamp = std::time::Instant::now();
+) -> std::sync::Arc<Vec<[f32; 4]>> {
+    if let Some(k) = split {
+        if k > 0 && k < index {
+            if let Some(ph) = cx.below_hash_memo(&layers[..k], key, base, over) {
+                let pref = match below_get(key, ph) {
+                    Some(v) => v,
+                    None => {
+                        let compute = || -> std::sync::Arc<Vec<[f32; 4]>> {
+                            let mut fresh = base.to_vec();
+                            render_group_over_base(&layers[..k], key, &mut fresh, cx, over, None, gpu);
+                            std::sync::Arc::new(fresh)
+                        };
+                        below_neighbor(key, ph, compute)
+                    }
+                };
+                let mut fresh = pref.to_vec();
+                render_group_over_base(&layers[k..index], key, &mut fresh, cx, over, None, gpu);
+                return std::sync::Arc::new(fresh);
+            }
+        }
+    }
+    let mut fresh = base.to_vec();
+    render_group_over_base(&layers[..index], key, &mut fresh, cx, over, Some(base), gpu);
+    std::sync::Arc::new(fresh)
+}
+
+fn line_art_padded(
+    layers: &[Layer],
+    index: usize,
+    split: Option<usize>,
+    key: Key,
+    buf: &[[f32; 4]],
+    base: &[[f32; 4]],
+    cx: &Rcx,
+    over: Option<&LiveOver>,
+    gpu: Option<&dyn LineArtFieldGpu>,
+    pt: bool,
+) -> (PadBuf, u64) {
+    let t0 = std::time::Instant::now();
+    let mut padbuf = PadBuf::zeroed(LA_PW * LA_PW);
+    let padded: &mut [[f32; 4]] = &mut padbuf.0;
     // центральная плитка уже сведена в `buf`
     for y in 0..TILE as usize {
-        padded[(y + PAD) * PW + PAD..(y + PAD) * PW + PAD + TILE as usize]
-            .copy_from_slice(&buf[y * TILE as usize..(y + 1) * TILE as usize]);
+        padded[(y + LA_PAD) * LA_PW + LA_PAD..(y + LA_PAD) * LA_PW + LA_PAD + TILE as usize].copy_from_slice(&buf[y * TILE as usize..(y + 1) * TILE as usize]);
     }
+    let t_nb = std::time::Instant::now();
     for dy in -1..=1 {
         for dx in -1..=1 {
             if dx == 0 && dy == 0 {
@@ -2965,60 +4032,81 @@ fn line_art_into(
             let nk = (key.0 + dx, key.1 + dy);
             // нижняя часть стопки по соседу не меняется от кадра к кадру — держим её по
             // отпечатку содержимого; при штрихе считается заново только плитка под краской
-            let hash = below_hash(&layers[..index], nk, base, over);
-            let nb = match hash.and_then(|h| below_get(nk, h)) {
+            let t_h = std::time::Instant::now();
+            let hash = cx.below_hash_memo(&layers[..index], nk, base, over);
+            if pt {
+                prof::add(5, t_h);
+            }
+            let t_g = std::time::Instant::now();
+            let cached = hash.and_then(|h| below_get(nk, h));
+            if pt {
+                prof::add(18, t_g);
+            }
+            let nb = match cached {
                 Some(v) => v,
                 None => {
-                    let mut fresh = base.to_vec();
-                    render_group_over_base(&layers[..index], nk, &mut fresh, cx, over, Some(base), gpu);
-                    if let Some(h) = hash {
-                        below_put(nk, h, &fresh);
+                    let t_m = std::time::Instant::now();
+                    let compute = || -> std::sync::Arc<Vec<[f32; 4]>> {
+                        compute_below_with_split(layers, index, split, nk, base, cx, over, gpu)
+                    };
+                    let arc = match hash {
+                        Some(h) => below_neighbor(nk, h, compute),
+                        None => compute(),
+                    };
+                    if pt {
+                        prof::add(19, t_m);
+                        prof::V[21].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    std::sync::Arc::new(fresh)
+                    arc
                 }
             };
             let ox = (dx * TILE as i32) as isize;
             let oy = (dy * TILE as i32) as isize;
             // только пересечение соседней плитки с `padded`, построчно без проверок на точку
-            let x0 = (PAD as isize + ox).max(0) as usize;
-            let x1 = ((PAD as isize + ox + TILE as isize).min(PW as isize)).max(0) as usize;
-            let y0 = (PAD as isize + oy).max(0) as usize;
-            let y1 = ((PAD as isize + oy + TILE as isize).min(PW as isize)).max(0) as usize;
+            let x0 = (LA_PAD as isize + ox).max(0) as usize;
+            let x1 = ((LA_PAD as isize + ox + TILE as isize).min(LA_PW as isize)).max(0) as usize;
+            let y0 = (LA_PAD as isize + oy).max(0) as usize;
+            let y1 = ((LA_PAD as isize + oy + TILE as isize).min(LA_PW as isize)).max(0) as usize;
             if x1 <= x0 || y1 <= y0 {
                 continue;
             }
             let len = x1 - x0;
-            let sx0 = (x0 as isize - PAD as isize - ox) as usize;
+            let sx0 = (x0 as isize - LA_PAD as isize - ox) as usize;
+            let t_c = std::time::Instant::now();
             for py in y0..y1 {
-                let sy = (py as isize - PAD as isize - oy) as usize;
-                padded[py * PW + x0..py * PW + x0 + len]
-                    .copy_from_slice(&nb[sy * TILE as usize + sx0..sy * TILE as usize + sx0 + len]);
+                let sy = (py as isize - LA_PAD as isize - oy) as usize;
+                padded[py * LA_PW + x0..py * LA_PW + x0 + len].copy_from_slice(&nb[sy * TILE as usize + sx0..sy * TILE as usize + sx0 + len]);
+            }
+            if pt {
+                prof::add(20, t_c);
             }
         }
     }
-    let stamp_neighbours = stamp.elapsed();
-    let ph = hpadded(&padded);
-    let field = match field_get(layer.uid, la.thickness, key, ph) {
-        Some(f) => f,
-        None => {
-            let f = gpu
-                .and_then(|g| g.field(&padded, PW, PW, PAD, PAD, TILE as usize, TILE as usize, la.thickness))
-                .filter(|f| f.len() == TILE_LEN)
-                .unwrap_or_else(|| crate::adjust_fx::line_art_field(&padded, PW, PW, PAD, PAD, TILE as usize, TILE as usize, la.thickness));
-            field_put(layer.uid, la.thickness, key, ph, &f);
-            std::sync::Arc::new(f)
-        }
-    };
-    if std::env::var_os("PAINT_LA_TIME").is_some() {
-        eprintln!("lineart tile {key:?}: соседи {stamp_neighbours:?}, поле+наложение {:?}", stamp.elapsed() - stamp_neighbours);
+    if pt {
+        prof::add(4, t_nb);
+        prof::add(6, t0);
     }
+    let t_ph = std::time::Instant::now();
+    let ph = hpadded(padded);
+    if pt {
+        prof::add(23, t_ph);
+    }
+    (padbuf, ph)
+}
+
+/// Наложить готовое поле «линий» на плитку (с учётом маски/режима/непрозрачности слоя).
+fn apply_line_art_layer(layer: &Layer, la: &crate::adjust::LineArt, key: Key, buf: &mut [[f32; 4]], field: &[f32], pt: bool) {
+    let t_a = std::time::Instant::now();
     if layer.mask.is_none() && layer.mode == crate::blend::BlendMode::Normal && layer.opacity == 1.0 {
-        crate::adjust_fx::line_art_apply(buf, &field, la);
+        crate::adjust_fx::line_art_apply(buf, field, la);
+        if pt {
+            prof::add(8, t_a);
+        }
         return;
     }
     let mask = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
     let mut adjusted = buf.to_vec();
-    crate::adjust_fx::line_art_apply(&mut adjusted, &field, la);
+    crate::adjust_fx::line_art_apply(&mut adjusted, field, la);
     for (i, b) in buf.iter_mut().enumerate() {
         if b[3] <= 0.0 {
             continue;
@@ -3036,12 +4124,9 @@ fn line_art_into(
     }
 }
 
-/// C3 «Хроматическая аберрация»: как «линии», читает соседей, но запас шире — по параметрам
-/// слоя (до нескольких плиток). Нижняя стопка в соседях считается тем же стеком и кэшируется.
-#[allow(clippy::too_many_arguments)]
-fn chromatic_into(
+fn line_art_into(
     layer: &Layer,
-    ca: &crate::adjust::ChromaticAberration,
+    la: &crate::adjust::LineArt,
     layers: &[Layer],
     index: usize,
     key: Key,
@@ -3051,31 +4136,83 @@ fn chromatic_into(
     base: &[[f32; 4]],
     gpu: Option<&dyn LineArtFieldGpu>,
 ) {
+    let pt = prof::on();
+    let (mut padbuf, ph) = line_art_padded(layers, index, None, key, buf, base, cx, over, gpu, pt);
+    let padded: &mut [[f32; 4]] = &mut padbuf.0;
+    let t_f = std::time::Instant::now();
+    let field = match field_get(layer.uid, la.thickness, key, ph) {
+        Some(f) => f,
+        None => {
+            let f = gpu
+                .and_then(|g| g.field(padded, LA_PW, LA_PW, LA_PAD, LA_PAD, TILE as usize, TILE as usize, la.thickness))
+                .filter(|f| f.len() == TILE_LEN)
+                .unwrap_or_else(|| crate::adjust_fx::line_art_field(padded, LA_PW, LA_PW, LA_PAD, LA_PAD, TILE as usize, TILE as usize, la.thickness));
+            let f = std::sync::Arc::new(f);
+            field_put(layer.uid, la.thickness, key, ph, f.clone());
+            if pt {
+                prof::V[22].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            f
+        }
+    };
+    if pt {
+        prof::add(7, t_f);
+    }
+    apply_line_art_layer(layer, la, key, buf, &field, pt);
+}
+
+/// C3 «Хроматическая аберрация»: как «линии», читает соседей, но запас шире — по параметрам
+/// слоя (до нескольких плиток). Нижняя стопка в соседях считается тем же стеком и кэшируется.
+#[allow(clippy::too_many_arguments)]
+/// Собрать буфер «色差» с запасом вокруг плитки: сама плитка и кэшированные нижние
+/// стопки соседей (считаются через `below_neighbor`, если ещё не готовы).
+#[allow(clippy::too_many_arguments)]
+fn chroma_padded(
+    layers: &[Layer],
+    index: usize,
+    split: Option<usize>,
+    key: Key,
+    buf: &[[f32; 4]],
+    base: &[[f32; 4]],
+    ca: &crate::adjust::ChromaticAberration,
+    cx: &Rcx,
+    over: Option<&LiveOver>,
+    gpu: Option<&dyn LineArtFieldGpu>,
+    pt: bool,
+) -> (PadBuf, usize, usize, Option<u64>) {
     let pad = ca.reach().max(1) as usize;
     let pw = TILE as usize + pad * 2;
     let ph = pw;
-    let mut padded = vec![[0.0f32; 4]; pw * pw];
+    let n = pad.div_ceil(TILE as usize) as i32;
+    let t0 = std::time::Instant::now();
+    let mut padbuf = PadBuf::blank(pw * pw);
+    let padded: &mut [[f32; 4]] = &mut padbuf.0;
     for y in 0..TILE as usize {
         padded[(y + pad) * pw + pad..(y + pad) * pw + pad + TILE as usize]
             .copy_from_slice(&buf[y * TILE as usize..(y + 1) * TILE as usize]);
     }
-    let n = pad.div_ceil(TILE as usize) as i32;
+    let t_nb = std::time::Instant::now();
     for dy in -n..=n {
         for dx in -n..=n {
             if dx == 0 && dy == 0 {
                 continue;
             }
             let nk = (key.0 + dx, key.1 + dy);
-            let hash = below_hash(&layers[..index], nk, base, over);
+            let t_h = std::time::Instant::now();
+            let hash = cx.below_hash_memo(&layers[..index], nk, base, over);
+            if pt {
+                prof::add(12, t_h);
+            }
             let nb = match hash.and_then(|h| below_get(nk, h)) {
                 Some(v) => v,
                 None => {
-                    let mut fresh = base.to_vec();
-                    render_group_over_base(&layers[..index], nk, &mut fresh, cx, over, Some(base), gpu);
-                    if let Some(h) = hash {
-                        below_put(nk, h, &fresh);
+                    let compute = || -> std::sync::Arc<Vec<[f32; 4]>> {
+                        compute_below_with_split(layers, index, split, nk, base, cx, over, gpu)
+                    };
+                    match hash {
+                        Some(h) => below_neighbor(nk, h, compute),
+                        None => compute(),
                     }
-                    std::sync::Arc::new(fresh)
                 }
             };
             let ox = (dx * TILE as i32) as isize;
@@ -3096,26 +4233,32 @@ fn chromatic_into(
             }
         }
     }
-    let adjusted = gpu
-        .and_then(|g| {
-            g.chromatic(
-                &padded,
-                pw,
-                pw,
-                pad,
-                key,
-                cx.size,
-                [cx.paper[0], cx.paper[1], cx.paper[2]],
-                ca,
-            )
-        })
-        .unwrap_or_else(|| {
-            let mut a = buf.to_vec();
-            crate::adjust_fx::chromatic_apply(&mut a, &padded, pw, pad, key, cx.size, [cx.paper[0], cx.paper[1], cx.paper[2]], ca);
-            a
-        });
+    if pt {
+        prof::add(11, t_nb);
+        prof::add(13, t0);
+    }
+    (padbuf, pad, pw, None)
+}
+
+fn chroma_key_of(uid: u64, ca: &crate::adjust::ChromaticAberration, key: Key, cx: &Rcx, ph: u64) -> ChromaKey {
+    (
+        uid,
+        [ca.strength.to_bits(), ca.edge_sharpen.to_bits(), ca.angle.to_bits(), ca.corner_boost.to_bits(), ca.dynamic_blur.to_bits()],
+        key,
+        cx.size,
+        [cx.paper[0].to_bits(), cx.paper[1].to_bits(), cx.paper[2].to_bits()],
+        ph,
+    )
+}
+
+/// Наложить готовый результат «色差» на плитку с учётом маски/режима/непрозрачности слоя.
+fn apply_chroma_layer(layer: &Layer, key: Key, buf: &mut [[f32; 4]], adjusted: &[[f32; 4]], pt: bool) {
+    let t_a = std::time::Instant::now();
     if layer.mask.is_none() && layer.mode == crate::blend::BlendMode::Normal && layer.opacity == 1.0 {
-        buf.copy_from_slice(&adjusted);
+        buf.copy_from_slice(adjusted);
+        if pt {
+            prof::add(15, t_a);
+        }
         return;
     }
     let mask = layer.mask.as_ref().and_then(|m| m.hide.tiles.get(&key));
@@ -3133,6 +4276,69 @@ fn chromatic_into(
         let top = [adj[0] / al, adj[1] / al, adj[2] / al, 1.0];
         let mixed = composite(layer.mode, opaque, top, k);
         *b = [mixed[0] * al, mixed[1] * al, mixed[2] * al, al];
+    }
+    if pt {
+        prof::add(15, t_a);
+    }
+}
+
+fn chromatic_into(
+    layer: &Layer,
+    ca: &crate::adjust::ChromaticAberration,
+    layers: &[Layer],
+    index: usize,
+    key: Key,
+    buf: &mut [[f32; 4]],
+    cx: &Rcx,
+    over: Option<&LiveOver>,
+    base: &[[f32; 4]],
+    gpu: Option<&dyn LineArtFieldGpu>,
+) {
+    let pt = prof::on();
+    let (padbuf, pad, pw, ring_sig) = chroma_padded(layers, index, None, key, buf, base, ca, cx, over, gpu, pt);
+    let padded: &[[f32; 4]] = &padbuf.0;
+    // Готовый результат по отпечатку заполнения с запасом: соседние плитки «линий» и
+    // повторные показы той же плитки не гоняют синхронный проход по видеокарте заново.
+    let t_ph = std::time::Instant::now();
+    let ph = hpadded(padded);
+    if pt {
+        prof::add(13, t_ph);
+    }
+    let ckey = chroma_key_of(layer.uid, ca, key, cx, ph);
+    let t_f = std::time::Instant::now();
+    let adjusted: std::sync::Arc<Vec<[f32; 4]>> = match chroma_get(&ckey) {
+        Some(v) => v,
+        None => {
+            let v = gpu
+                .and_then(|g| {
+                    g.chromatic(
+                        padded,
+                        pw,
+                        pw,
+                        pad,
+                        key,
+                        cx.size,
+                        [cx.paper[0], cx.paper[1], cx.paper[2]],
+                        ca,
+                    )
+                })
+                .filter(|v| v.len() == TILE_LEN)
+                .unwrap_or_else(|| {
+                    let mut a = buf.to_vec();
+                    crate::adjust_fx::chromatic_apply(&mut a, padded, pw, pad, key, cx.size, [cx.paper[0], cx.paper[1], cx.paper[2]], ca);
+                    a
+                });
+            let v = std::sync::Arc::new(v);
+            chroma_put(ckey, v.clone());
+            v
+        }
+    };
+    if pt {
+        prof::add(14, t_f);
+    }
+    apply_chroma_layer(layer, key, buf, &adjusted, pt);
+    if let Some(sig) = ring_sig {
+        chroma_ring_put(key, sig, padbuf);
     }
 }
 
@@ -3287,6 +4493,18 @@ fn render_group_over(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: 
     render_group_over_base(layers, key, backdrop, cx, over, base.as_deref(), None)
 }
 
+fn is_line_like(cx: &Rcx, l: &Layer) -> bool {
+    l.visible
+        && l.opacity > 0.0
+        && l.children.is_none()
+        && cx
+            .adjust
+            .as_ref()
+            .and_then(|m| m.get(&l.uid))
+            .or(l.adjust.as_ref())
+            .is_some_and(|a| matches!(a, crate::adjust::Adjust::LineArt(_) | crate::adjust::Adjust::ChromaticAberration(_)))
+}
+
 fn render_group_over_base(
     layers: &[Layer],
     key: Key,
@@ -3296,7 +4514,63 @@ fn render_group_over_base(
     base: Option<&[[f32; 4]]>,
     gpu: Option<&dyn LineArtFieldGpu>,
 ) {
-    let mut i = 0;
+    let mut i = 0usize;
+    let mut own_owner: Option<BelowOwner> = None;
+    // Быстрый вход для плитки, над которой стоит слоем «линий» (или хроматической
+    // аберрацией — что первое в стопке): нижняя стопка этой плитки могла быть уже
+    // сосчитана — как соседняя для чужого контура (в этом кадре, `below_neighbor`) или
+    // как своя в прошлом кадре (`below_put`). Тогда не сводим её заново (6–8 слоёв,
+    // в том числе CMYK/растр), а берём готовое и продолжаем с этого слоя.
+    if let Some(base_buf) = base {
+        if let Some(li) = layers.iter().position(|l| is_line_like(cx, l)) {
+            if li > 0 {
+                if let Some(h) = cx.below_hash_memo(&layers[..li], key, base_buf, over) {
+                    let mut got = below_get(key, h);
+                    if got.is_none() {
+                        // Нижнюю стопку прямо сейчас может считать сосед (`below_neighbor`)
+                        // или эта же плитка ниже по стопке. Заявляем права первыми: соседи
+                        // дождутся нашу запись вместо повторного сведения 6–8 слоёв.
+                        let tag = (key, h);
+                        let cell: std::sync::Arc<WaitCell> = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                        if LINE_ART_PROGRESS.put_if_absent(tag, cell.clone()) {
+                            own_owner = Some(BelowOwner { tag, cell, finished: false });
+                        } else {
+                            let existing = LINE_ART_PROGRESS.get(&tag);
+                            if let Some(existing) = existing {
+                                let (m, cv) = &*existing;
+                                let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
+                                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                                let mut spins = 0u32;
+                                while !*done {
+                                    if spins < 400 {
+                                        spins += 1;
+                                        drop(done);
+                                        std::hint::spin_loop();
+                                        done = m.lock().unwrap_or_else(|e| e.into_inner());
+                                    } else {
+                                        let now = std::time::Instant::now();
+                                        if now >= deadline {
+                                            break;
+                                        }
+                                        let (g, _) = cv.wait_timeout(done, deadline - now).unwrap_or_else(|e| e.into_inner());
+                                        done = g;
+                                    }
+                                }
+                                drop(done);
+                            }
+                            got = below_get(key, h);
+                        }
+                    }
+                    if let Some(cached) = got {
+                        if cached.len() == backdrop.len() {
+                            backdrop.copy_from_slice(&cached);
+                            i = li;
+                        }
+                    }
+                }
+            }
+        }
+    }
     while i < layers.len() {
         let base_layer = &layers[i];
         let base_index = i;
@@ -3329,18 +4603,101 @@ fn render_group_over_base(
         }
         let adj = cx.adjust.as_ref().and_then(|m| m.get(&base_layer.uid)).or(base_layer.adjust.as_ref());
         if let (Some(a), None) = (adj, &base_layer.children) {
+            let pt = prof::on();
+            let t0 = std::time::Instant::now();
             if let crate::adjust::Adjust::LineArt(la) = a {
-                // «База» нужна только слою контура — здесь, до его наложения. Копию 64 КБ
-                // на каждую плитку ради редкого случая больше не делаем.
-                let base_before = base.expect("LineArt needs the backdrop before the stack").to_vec();
-                line_art_into(base_layer, la, layers, base_index, key, backdrop, cx, over, &base_before, gpu);
+                // «База» нужна только слою контура — здесь, до его наложения; копию 64 КБ на
+                // каждую плитку не делаем, берём исходную подложку как есть.
+                let base_before = base.expect("LineArt needs the backdrop before the stack");
+                // Своя плитка уже сведена до слоя «линий» — это ровно та нижняя стопка,
+                // которую просят соседи. Без этой записи каждая новая плитка штриха
+                // заставала соседей без кэша и сводила те же слои заново по 2–3 раза.
+                if let Some(h) = cx.below_hash_memo(&layers[..base_index], key, base_before, over) {
+                    if below_get(key, h).is_none() {
+                        below_put(key, h, std::sync::Arc::new(backdrop.to_vec()));
+                    }
+                }
+                if let Some(owner) = own_owner.take() {
+                    owner.finish();
+                }
+                line_art_into(base_layer, la, layers, base_index, key, backdrop, cx, over, base_before, gpu);
+                if pt {
+                    prof::add(3, t0);
+                }
             } else if let crate::adjust::Adjust::ChromaticAberration(ca) = a {
-                let base_before = base.expect("ChromaticAberration needs the backdrop before the stack").to_vec();
-                chromatic_into(base_layer, ca, layers, base_index, key, backdrop, cx, over, &base_before, gpu);
+                let base_before = base.expect("ChromaticAberration needs the backdrop before the stack");
+                // как и у «линий»: своя плитка уже сведена до этого слоя — это ровно та
+                // нижняя стопка, которую просят соседи; кладём в кэш, чтобы не сводить её
+                // заново ни в этом кадре, ни в следующих.
+                if let Some(h) = cx.below_hash_memo(&layers[..base_index], key, base_before, over) {
+                    if below_get(key, h).is_none() {
+                        below_put(key, h, std::sync::Arc::new(backdrop.to_vec()));
+                    }
+                }
+                if let Some(owner) = own_owner.take() {
+                    owner.finish();
+                }
+                chromatic_into(base_layer, ca, layers, base_index, key, backdrop, cx, over, base_before, gpu);
+                if pt {
+                    prof::add(10, t0);
+                }
             } else {
                 adjust_into(base_layer, a, key, backdrop);
+                if pt {
+                    prof::add(9, t0);
+                }
             }
             continue;
+        }
+        // Пачка подряд идущих простых обычных слоёв — одним проходом по подложке
+        // (одно чтение и одна запись 64 КБ на всю пачку вместо N проходов).
+        if clips.is_empty() {
+            let mut fx_tiles: Vec<(&[crate::pixel::Px], f32)> = Vec::new();
+            let mut fj = base_index;
+            while fj < layers.len() {
+                let l = &layers[fj];
+                if !l.visible
+                    || l.opacity <= 0.0
+                    || l.clipping
+                    || l.adjust.is_some()
+                    || l.children.is_some()
+                    || l.mask.is_some()
+                    || l.effect.is_some()
+                    || l.paper.is_some()
+                    || l.styles.is_some()
+                    || l.mode != crate::blend::BlendMode::Normal
+                    || over.is_some_and(|o| o.uid == l.uid)
+                    || (fj + 1 < layers.len() && layers[fj + 1].clipping)
+                {
+                    break;
+                }
+                if let Some(t) = l.pixels.tiles.get(&key) {
+                    fx_tiles.push((&t.0, l.opacity));
+                }
+                fj += 1;
+            }
+            if fx_tiles.len() >= 2 {
+                #[cfg(target_arch = "x86_64")]
+                let fast = crate::adjust_simd::blend_normal_stack_avx2(backdrop, &fx_tiles);
+                #[cfg(not(target_arch = "x86_64"))]
+                let fast = false;
+                if !fast {
+                    for (tile, op) in &fx_tiles {
+                        let op = *op;
+                        for (dst, p) in backdrop.iter_mut().zip(tile.iter()) {
+                            if p[3] == 0 {
+                                continue;
+                            }
+                            let s = to_f32(*p);
+                            let sa = s[3] * op;
+                            let inv = 1.0 - sa;
+                            *dst = [s[0] * op + dst[0] * inv, s[1] * op + dst[1] * inv, s[2] * op + dst[2] * inv, sa + dst[3] * inv];
+                        }
+                    }
+                }
+                i = fj;
+                continue;
+            }
         }
         // обычный слой без маски, эффекта, бумаги, стиля и прикреплённых — прямо из плитки,
         // без промежуточного буфера (самый частый случай: на 4K с десятками слоёв — основное время)
@@ -3354,14 +4711,20 @@ fn render_group_over_base(
             };
             let op = base_layer.opacity;
             if base_layer.mode == crate::blend::BlendMode::Normal {
-                for (dst, p) in backdrop.iter_mut().zip(tile.0.iter()) {
-                    if p[3] == 0 {
-                        continue;
+                #[cfg(target_arch = "x86_64")]
+                let fast = crate::adjust_simd::blend_normal_tile_avx2(backdrop, &tile.0, op);
+                #[cfg(not(target_arch = "x86_64"))]
+                let fast = false;
+                if !fast {
+                    for (dst, p) in backdrop.iter_mut().zip(tile.0.iter()) {
+                        if p[3] == 0 {
+                            continue;
+                        }
+                        let s = to_f32(*p);
+                        let sa = s[3] * op;
+                        let inv = 1.0 - sa;
+                        *dst = [s[0] * op + dst[0] * inv, s[1] * op + dst[1] * inv, s[2] * op + dst[2] * inv, sa + dst[3] * inv];
                     }
-                    let s = to_f32(*p);
-                    let sa = s[3] * op;
-                    let inv = 1.0 - sa;
-                    *dst = [s[0] * op + dst[0] * inv, s[1] * op + dst[1] * inv, s[2] * op + dst[2] * inv, sa + dst[3] * inv];
                 }
             } else {
                 for (dst, p) in backdrop.iter_mut().zip(tile.0.iter()) {
@@ -3446,6 +4809,86 @@ pub(crate) fn blend_paint(px: Px, rgb: [u8; 3], m: u32, preserve: bool) -> Px {
 #[cfg(test)]
 mod smoke_tests {
     use super::*;
+
+    /// Фиктивное «устройство»: поле считается тем же CPU-ядром, что и в запасе.
+    struct CpuFieldMock;
+    impl LineArtFieldGpu for CpuFieldMock {
+        fn field(&self, padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32) -> Option<Vec<f32>> {
+            Some(crate::adjust_fx::line_art_field(padded, pw, ph, ox, oy, w, h, thickness))
+        }
+        fn field_many(&self, qs: &[FieldQuery<'_>]) -> Vec<Option<Vec<f32>>> {
+            qs.iter().map(|q| self.field(q.padded, q.pw, q.ph, q.ox, q.oy, q.w, q.h, q.thickness)).collect()
+        }
+    }
+
+    /// Двухфазный показ пачки (`render_tiles_with`: одна пачка полей + наложение) обязан
+    /// давать тот же результат, что и поштучный `render_tile_with`.
+    #[test]
+    fn two_phase_tiles_match_single_tile_render() {
+        fn build() -> Document {
+            let mut doc = Document::new(192, 128);
+            doc.layers.clear();
+            let mut bottom = Layer::new("bottom");
+            let mut px = vec![from_f32([0.7, 0.5, 0.3, 1.0]); 192 * 128];
+            for y in 0..128 {
+                for x in 0..192 {
+                    if (x / 24 + y / 16) % 3 == 0 {
+                        px[y * 192 + x] = from_f32([0.05, 0.08, 0.12, 1.0]);
+                    }
+                }
+            }
+            bottom.pixels.write_rect(0, 0, 192, 128, &px);
+            let mut mid = Layer::new("mid");
+            mid.opacity = 0.65;
+            let mut px2 = vec![[0u16; 4]; 192 * 128];
+            for y in 20..110 {
+                for x in 10..180 {
+                    if (x * 3 + y * 5) % 7 != 0 {
+                        px2[y * 192 + x] = from_f32([0.1, 0.8, 0.2, 1.0]);
+                    }
+                }
+            }
+            mid.pixels.write_rect(0, 0, 192, 128, &px2);
+            let mut cmyk = Layer::new("cmyk");
+            cmyk.adjust = Some(crate::adjust::Adjust::CmykScreenPrint(Default::default()));
+            let mut halftone = Layer::new("halftone");
+            halftone.adjust = Some(crate::adjust::Adjust::Halftone(Default::default()));
+            let mut line = Layer::new("line");
+            let mut la = crate::adjust::LineArt::default();
+            la.thickness = 9.0;
+            line.adjust = Some(crate::adjust::Adjust::LineArt(la));
+            let mut top = Layer::new("top");
+            top.opacity = 0.5;
+            let mut px3 = vec![[0u16; 4]; 192 * 128];
+            for y in 0..128 {
+                for x in 0..192 {
+                    if x > 100 && y % 5 < 2 {
+                        px3[y * 192 + x] = from_f32([0.9, 0.1, 0.6, 1.0]);
+                    }
+                }
+            }
+            top.pixels.write_rect(0, 0, 192, 128, &px3);
+            doc.layers.push(bottom);
+            doc.layers.push(mid);
+            doc.layers.push(cmyk);
+            doc.layers.push(halftone);
+            doc.layers.push(line);
+            doc.layers.push(top);
+            doc
+        }
+        let keys: Vec<Key> = (0..2).flat_map(|y| (0..3).map(move |x| (x, y))).collect();
+        let batch_doc = build();
+        set_line_art_field_gpu(Some(std::sync::Arc::new(CpuFieldMock)));
+        let batch_r = batch_doc.display_render();
+        set_line_art_field_gpu(None);
+        let batch = batch_doc.render_tiles_with(&keys, &batch_r);
+        let single_doc = build();
+        let single_r = single_doc.display_render();
+        for (i, k) in keys.iter().enumerate() {
+            let one = single_doc.render_tile_with(*k, &single_r);
+            assert_eq!(batch[i], one, "плитка {k:?} двухфазного показа отличается");
+        }
+    }
 
     #[test]
     fn history_tile_compression_roundtrips_pixels() {

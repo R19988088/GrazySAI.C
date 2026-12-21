@@ -781,6 +781,207 @@ struct Placed {
     flat_r2: f32,
     flat_a: u32,
     grain: Option<DabGrain>,
+    /// Номер группы наложения: отпечатки одной точки пера (с маской формы) накладываются
+    /// вместе, между точками маска штриха успевает вырасти — группы идут по порядку.
+    group: u32,
+}
+
+/// `floor` в i32 без вызова libm: на цели без SSE4.1 `f32::floor` — это вызов функции
+/// (~15–25 нс), а в построчных циклах отпечатка он был на каждой строке и съедал больше,
+/// чем сам проход по точкам. Здесь — усечение к нулю и поправка на единицу.
+#[inline]
+fn floor_i(v: f32) -> i32 {
+    let t = v as i32;
+    if (t as f32) > v {
+        t - 1
+    } else {
+        t
+    }
+}
+
+/// `ceil` в i32 без вызова libm (см. [`floor_i`]).
+#[inline]
+fn ceil_i(v: f32) -> i32 {
+    let t = v as i32;
+    if (t as f32) < v {
+        t + 1
+    } else {
+        t
+    }
+}
+
+/// Параметры строки для векторного прохода по табличному профилю (`Shape::Sai` без
+/// `hard`/`blot`, без зерна). Значения ровно те же, что берёт `paint_row_scalar`.
+struct ProfRow {
+    px: f32,
+    flat_r2: f32,
+    flat_a: i32,
+    inner: f32,
+    edge: f32,
+    outer: f32,
+    /// `(n − 1) + 0.001` — как в `Dab::coverage`.
+    k: f32,
+    prof: *const f32,
+    /// `n − 1` — предел индекса таблицы.
+    pn: i32,
+    opacity: f32,
+    cap: i32,
+    masked: bool,
+}
+
+/// Проход по отрезку строки без плоской середины (край отпечатка, мягкие кисти): 8 точек за шаг.
+/// Покрытие — по таблице профиля (`vgatherdps`), ограничение маской штриха, плоские точки
+/// (`d2 < flat_r2`) берут готовое `flat_a`, накопление — та же целая формула, что в
+/// `paint_row_scalar`; порядок и округление всех f32-операций совпадают с ним.
+/// Возвращает `(что-то изменилось, есть точки ниже потолка)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn paint_row_prof_avx2(r: &ProfRow, dst: *mut u16, mptr: *const u16, n: usize, x_from: i32, cy: f32) -> (bool, bool) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let zero_i = _mm256_setzero_si256();
+    let one = _mm256_set1_epi32(ONE as i32);
+    let half = _mm256_set1_epi32((ONE / 2) as i32);
+    let capv = _mm256_set1_epi32(r.cap);
+    let pxv = _mm256_set1_ps(r.px);
+    let half_f = _mm256_set1_ps(0.5);
+    let cy2 = _mm256_set1_ps(cy * cy);
+    let flat_r2 = _mm256_set1_ps(r.flat_r2);
+    let flat_a = _mm256_set1_epi32(r.flat_a);
+    let inner = _mm256_set1_ps(r.inner);
+    let edge = _mm256_set1_ps(r.edge);
+    let outer = _mm256_set1_ps(r.outer);
+    let kv = _mm256_set1_ps(r.k);
+    let opv = _mm256_set1_ps(r.opacity);
+    let one_f = _mm256_set1_ps(ONE as f32);
+    let inv = _mm256_set1_ps(1.0 / 16384.0);
+    let pn = _mm256_set1_epi32(r.pn);
+    let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let mut ch = zero_i;
+    let mut lt = zero_i;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let xv = _mm256_add_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_set1_epi32(x_from + i as i32), lanes)), half_f);
+        let cx = _mm256_sub_ps(xv, pxv);
+        let d2 = _mm256_add_ps(_mm256_mul_ps(cx, cx), cy2);
+        // покрытие: dist = √d²; u = max(min(dist, outer) − inner, 0); idx = (u·k)/edge; prof[idx]
+        let dist = _mm256_sqrt_ps(d2);
+        let u = _mm256_max_ps(_mm256_sub_ps(_mm256_min_ps(dist, outer), inner), zero);
+        let t = _mm256_div_ps(_mm256_mul_ps(u, kv), edge);
+        let idx = _mm256_cvttps_epi32(t);
+        let idx = _mm256_min_epi32(_mm256_max_epi32(idx, zero_i), pn);
+        let mut cov = _mm256_i32gather_ps::<4>(r.prof, idx);
+        if r.masked {
+            let m = if mptr.is_null() {
+                zero
+            } else {
+                let raw = _mm_loadu_si128(mptr.add(i) as *const __m128i);
+                _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(raw)), inv)
+            };
+            cov = _mm256_min_ps(cov, m);
+        }
+        let is_flat = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LT_OQ>(d2, flat_r2));
+        let anon = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(cov, opv), one_f), half_f));
+        let a = _mm256_blendv_epi8(anon, flat_a, is_flat);
+        let old = _mm256_cvtepu16_epi32(_mm_loadu_si128(dst.add(i) as *const __m128i));
+        let inc = _mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(one, old), a), half), 15);
+        let lim = _mm256_max_epi32(capv, old);
+        let sum = _mm256_min_epi32(_mm256_add_epi32(old, inc), lim);
+        ch = _mm256_or_si256(ch, _mm256_cmpgt_epi32(sum, old));
+        lt = _mm256_or_si256(lt, _mm256_cmpgt_epi32(capv, sum));
+        let packed = _mm_packus_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
+        _mm_storeu_si128(dst.add(i) as *mut __m128i, packed);
+        i += 8;
+    }
+    (_mm256_testz_si256(ch, ch) == 0, _mm256_testz_si256(lt, lt) == 0)
+}
+
+/// Плоский отрезок строки плитки: покрытие отпечатка в нём постоянно, поэтому
+/// `old → min(old + ((ONE − old)·a + ONE/2)/ONE, cap)`. Возвращает
+/// `(что-то изменилось, есть точки ниже потолка)`. Побитово совпадает с построчным проходом.
+#[inline]
+fn paint_flat_segment(dst: &mut [u16], flat_a: u32, cap: u32) -> (bool, bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if dst.len() >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: поддержка avx2 проверена, срез длиной не меньше 16.
+            return unsafe { paint_flat_avx2(dst.as_mut_ptr(), dst.len(), flat_a, cap) };
+        }
+    }
+    let mut changed = false;
+    let mut not_full = false;
+    for v in dst.iter_mut() {
+        let old = *v as u32;
+        if old >= cap {
+            continue;
+        }
+        let sum = (old + ((ONE - old) * flat_a + ONE / 2) / ONE).min(cap);
+        if sum < cap {
+            not_full = true;
+        }
+        if sum > old {
+            *v = sum as u16;
+            changed = true;
+        }
+    }
+    (changed, not_full)
+}
+
+/// Векторный (AVX2) проход по плоскому отрезку: 16 точек за шаг, чистые целые.
+/// Формула та же, что в `paint_flat_segment`: `(ONE − old)·a` — произведение ≤ 2^30,
+/// поэтому хватает знакового `mullo_epi32`; `old > cap` не понижается (`lim = max(cap, old)`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn paint_flat_avx2(p: *mut u16, n: usize, flat_a: u32, cap: u32) -> (bool, bool) {
+    use std::arch::x86_64::*;
+    let one = _mm256_set1_epi32(ONE as i32);
+    let a = _mm256_set1_epi32(flat_a as i32);
+    let half = _mm256_set1_epi32((ONE / 2) as i32);
+    let capv = _mm256_set1_epi32(cap as i32);
+    let mut ch = _mm256_setzero_si256();
+    let mut lt = _mm256_setzero_si256();
+    let step = |old: __m256i| -> (__m256i, __m256i, __m256i) {
+        let d = _mm256_sub_epi32(one, old);
+        let prod = _mm256_add_epi32(_mm256_mullo_epi32(d, a), half);
+        let inc = _mm256_srli_epi32(prod, 15);
+        let lim = _mm256_max_epi32(capv, old);
+        let sum = _mm256_min_epi32(_mm256_add_epi32(old, inc), lim);
+        let gt = _mm256_cmpgt_epi32(sum, old);
+        let l = _mm256_cmpgt_epi32(capv, sum);
+        (sum, gt, l)
+    };
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let raw = _mm256_loadu_si256(p.add(i) as *const __m256i);
+        let lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(raw));
+        let hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(raw));
+        let (slo, g0, l0) = step(lo);
+        let (shi, g1, l1) = step(hi);
+        // packus работает внутри 128-битных половин: [lo0..3, hi0..3 | lo4..7, hi4..7]
+        let packed = _mm256_packus_epi32(slo, shi);
+        let packed = _mm256_permute4x64_epi64::<0xD8>(packed);
+        _mm256_storeu_si256(p.add(i) as *mut __m256i, packed);
+        ch = _mm256_or_si256(ch, _mm256_or_si256(g0, g1));
+        lt = _mm256_or_si256(lt, _mm256_or_si256(l0, l1));
+        i += 16;
+    }
+    let mut changed = _mm256_testz_si256(ch, ch) == 0;
+    let mut not_full = _mm256_testz_si256(lt, lt) == 0;
+    while i < n {
+        let old = *p.add(i) as u32;
+        if old < cap {
+            let sum = (old + ((ONE - old) * flat_a + ONE / 2) / ONE).min(cap);
+            if sum < cap {
+                not_full = true;
+            }
+            if sum > old {
+                *p.add(i) = sum as u16;
+                changed = true;
+            }
+        }
+        i += 1;
+    }
+    (changed, not_full)
 }
 
 impl Placed {
@@ -815,39 +1016,105 @@ impl Placed {
             flat_r2,
             flat_a: (flat_cov * opacity * ONE as f32 + 0.5) as u32,
             shape,
+            group: 0,
         }
     }
 
-    /// Отпечаток для видеокарты, если он чистый: картинка без текстуры/пятна и без своих
-    /// цветов. Маски формы у картинки нет, поэтому она сюда подходит.
+    /// Отпечаток для видеокарты, если он чистый: аналитический круг/двоичное перо без зерна
+    /// либо картинка без текстуры/пятна и без своих цветов.
     fn gpu_dab(&self) -> Option<tip_gpu::TipDab> {
-        let Shape::Stamp(s) = &self.shape else { return None };
-        if s.st.color.is_some() {
+        // 实验开关：圆形/двоичный отпечаток на GPU по умолчанию выключен — синхронное
+        // чтение результата из GPU (карта покрытия) на каждый залп медленнее AVX2-пути
+        // CPU на этой машине. Картиночные отпечатки идут на GPU как и раньше.
+        if !matches!(self.shape, Shape::Stamp(_)) && std::env::var_os("PAINT_GPU_CIRCLE").is_none() {
             return None;
         }
-        let mut proc = None;
-        if let Some(g) = &self.grain {
-            if g.blot.is_some() || g.tex.is_some() {
-                return None;
+        let analytic = match &self.shape {
+            Shape::Sai(d, _) => {
+                if self.grain.is_some() {
+                    return None;
+                }
+                let (kind, convex, profile) = d.analytic_edge();
+                tip_gpu::AnalyticDab {
+                    kind,
+                    x: self.p.x,
+                    y: self.p.y,
+                    inner: d.inner,
+                    edge: d.edge,
+                    outer: d.outer(),
+                    convex,
+                    opacity: self.opacity,
+                    profile,
+                    masked: d.mask.is_some(),
+                    group: self.group,
+                }
             }
-            proc = g.proc.as_ref().map(|(r, _)| *r);
-        }
+            Shape::Binary(r, opacity) => {
+                if self.grain.is_some() {
+                    return None;
+                }
+                tip_gpu::AnalyticDab {
+                    kind: 4,
+                    x: self.p.x,
+                    y: self.p.y,
+                    inner: 0.0,
+                    edge: 0.0,
+                    outer: *r,
+                    convex: 0.0,
+                    opacity: *opacity,
+                    profile: &[],
+                    masked: false,
+                    group: self.group,
+                }
+            }
+            Shape::Stamp(s) => {
+                if s.st.color.is_some() {
+                    return None;
+                }
+                let mut proc = None;
+                if let Some(g) = &self.grain {
+                    if g.blot.is_some() || g.tex.is_some() {
+                        return None;
+                    }
+                    proc = g.proc.as_ref().map(|(r, _)| *r);
+                }
+                return Some(tip_gpu::TipDab {
+                    stamp: s.st.clone(),
+                    analytic: None,
+                    x: self.p.x,
+                    y: self.p.y,
+                    r: s.r,
+                    cos: s.cos,
+                    sin: s.sin,
+                    ratio: s.ratio,
+                    opacity: self.opacity,
+                    cap: self.cap,
+                    clip_r: s.clip_r,
+                    x0: self.x0,
+                    y0: self.y0,
+                    x1: self.x1,
+                    y1: self.y1,
+                    grain: proc,
+                });
+            }
+        };
         Some(tip_gpu::TipDab {
-            stamp: s.st.clone(),
+            stamp: tip_gpu::empty_stamp(),
+            analytic: Some(analytic),
             x: self.p.x,
             y: self.p.y,
-            r: s.r,
-            cos: s.cos,
-            sin: s.sin,
-            ratio: s.ratio,
+            r: 0.0,
+            cos: 1.0,
+            sin: 0.0,
+            ratio: 1.0,
             opacity: self.opacity,
             cap: self.cap,
-            clip_r: s.clip_r,
+            clip_r: 0.0,
             x0: self.x0,
             y0: self.y0,
             x1: self.x1,
             y1: self.y1,
-            grain: proc,
+            grain: None,
         })
     }
 
@@ -861,13 +1128,87 @@ impl Placed {
     /// полностью и ни одна точка не осталась ниже потолка — повторять по ней перебор незачем.
     fn paint_tile_full(&self, key: Key, tile: &mut Option<Tile<u16>>, mask: Option<&Tile<u16>>) -> (bool, bool) {
         let masked = self.shape.mask().is_some();
-        let p = self.p;
         let (tx, ty) = key;
         let (ya, yb) = ((ty * TILE).max(self.y0), (ty * TILE + TILE - 1).min(self.y1));
         let (xa, xb) = ((tx * TILE).max(self.x0), (tx * TILE + TILE - 1).min(self.x1));
         // отпечаток накрывает плитку целиком — только тогда она может стать «набранной»
-        let mut full = ya == ty * TILE && yb == ty * TILE + TILE - 1 && xa == tx * TILE && xb == tx * TILE + TILE - 1;
+        let full = ya == ty * TILE && yb == ty * TILE + TILE - 1 && xa == tx * TILE && xb == tx * TILE + TILE - 1;
+        if ya > yb || xa > xb {
+            return (false, false);
+        }
+        // Дальше работаем с материализованной плиткой (без `Option` на каждой точке); если
+        // отпечаток её так и не задел — вернём `None`, как было.
+        let was_none = tile.is_none();
+        if was_none {
+            *tile = Some(Tile::filled(0));
+        }
+        self.paint_tile_full_impl(key, tile, mask, masked, ya, yb, xa, xb, full, was_none)
+    }
+
+    /// Внутренняя часть [`Self::paint_tile_full`]: плитка уже материализована.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_tile_full_impl(
+        &self,
+        key: Key,
+        tile: &mut Option<Tile<u16>>,
+        mask: Option<&Tile<u16>>,
+        masked: bool,
+        ya: i32,
+        yb: i32,
+        xa: i32,
+        xb: i32,
+        mut full: bool,
+        was_none: bool,
+    ) -> (bool, bool) {
+        let p = self.p;
+        let (tx, ty) = key;
+        let cap = self.cap;
+        let flat_r2 = self.flat_r2;
+        let flat_ok = self.flat_cov > 0.0 && flat_r2 > 0.0;
+        // Векторный проход по краю возможен для табличного профиля без зерна и при непустой
+        // плоской середине (`flat_cov > 0`): тогда плоские точки берут готовое `flat_a`.
+        let prof: Option<ProfRow> = if self.grain.is_none() && self.flat_cov > 0.0 {
+            match &self.shape {
+                Shape::Sai(d, _) => d.table_profile().map(|pr| ProfRow {
+                    px: p.x,
+                    flat_r2,
+                    flat_a: self.flat_a as i32,
+                    inner: d.inner,
+                    edge: d.edge,
+                    outer: d.outer(),
+                    k: (pr.len() - 1) as f32 + 0.001,
+                    prof: pr.as_ptr(),
+                    pn: (pr.len() - 1) as i32,
+                    opacity: self.opacity,
+                    cap: cap as i32,
+                    masked,
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(t) = tile.as_mut() else { return (false, false) };
+        let dst = &mut t.0;
         let mut changed = false;
+        // Плитка целиком внутри плоского круга (и, значит, внутри круга отсечения): покрытие
+        // постоянно во всех 4096 точках — один целочисленный проход по всей плите без
+        // построчных корней и границ. Это большая часть плиток крупного отпечатка.
+        if full && flat_ok {
+            let cxa = (xa as f32 + 0.5 - p.x).abs();
+            let cxb = (xb as f32 + 0.5 - p.x).abs();
+            let cya = (ya as f32 + 0.5 - p.y).abs();
+            let cyb = (yb as f32 + 0.5 - p.y).abs();
+            let cx = cxa.max(cxb);
+            let cyy = cya.max(cyb);
+            if cx * cx + cyy * cyy < flat_r2 {
+                let (ch, nf) = paint_flat_segment(&mut dst[0..(TILE * TILE) as usize], self.flat_a, cap);
+                if was_none && !ch {
+                    *tile = None;
+                }
+                return (ch, full && !nf);
+            }
+        }
         for y in ya..=yb {
             let cy = y as f32 + 0.5 - p.y;
             let (mut ra, mut rb) = (xa, xb);
@@ -878,54 +1219,185 @@ impl Placed {
                     continue;
                 }
                 let w = w2.sqrt() + 1.0;
-                ra = ra.max((p.x - 0.5 - w).floor() as i32);
-                rb = rb.min((p.x - 0.5 + w).ceil() as i32);
+                ra = ra.max(floor_i(p.x - 0.5 - w));
+                rb = rb.min(ceil_i(p.x - 0.5 + w));
                 full &= ra <= xa && rb >= xb;
             }
+            if ra > rb {
+                continue;
+            }
             let row = (y - ty * TILE) * TILE - tx * TILE;
-            for x in ra..=rb {
-                let i = (row + x) as usize;
-                let old = tile.as_ref().map_or(0, |t| t.0[i] as u32);
-                if old >= self.cap {
-                    continue; // уже набрано до плотности этого отпечатка — не изменится
-                }
-                // Центр пикселя — в (x + 0.5, y + 0.5).
-                let cx = x as f32 + 0.5 - p.x;
-                let d2 = cx * cx + cy * cy;
-                let a = if d2 < self.flat_r2 {
-                    if self.flat_cov <= 0.0 {
-                        full = false;
-                        continue;
+            // Плоский внутренний отрезок строки: там `d2 < flat_r2` заведомо (запас 1 px на
+            // округление), покрытие постоянно — целочисленный цикл без корня и ветвей.
+            let (mut f0, mut f1) = (ra, ra - 1);
+            if flat_ok {
+                let s2 = flat_r2 - cy * cy;
+                if s2 > 0.0 {
+                    let s = s2.sqrt() - 1.0;
+                    if s > 0.0 {
+                        let a0 = ceil_i(p.x - 0.5 - s).max(ra);
+                        let a1 = floor_i(p.x - 0.5 + s).min(rb);
+                        if a0 <= a1 {
+                            f0 = a0;
+                            f1 = a1;
+                        }
                     }
-                    self.flat_a
-                } else {
-                    let mut cov = self.shape.coverage_at(cx, cy, d2);
-                    if masked {
-                        // не больше маски штриха (в 1/16384)
-                        let m = mask.map_or(0, |t| t.0[(row + x) as usize]) as f32 / 16384.0;
-                        cov = cov.min(m);
-                    }
-                    if let Some(g) = &self.grain {
-                        cov = g.apply(cov, x, y);
-                    }
-                    if cov <= 0.0 {
-                        full = false;
-                        continue;
-                    }
-                    (cov * self.opacity * ONE as f32 + 0.5) as u32
-                };
-                // Наложение «поверх», но не выше плотности этого отпечатка и не ниже уже набранного.
-                let sum = (old + ((ONE - old) * a + ONE / 2) / ONE).min(self.cap);
-                if sum < self.cap {
-                    full = false;
-                }
-                if sum > old {
-                    tile.get_or_insert_with(|| Tile::filled(0)).0[i] = sum as u16;
-                    changed = true;
                 }
             }
+            if ra < f0 {
+                self.paint_span(prof.as_ref(), dst, mask, masked, row, ra, f0 - 1, cy, y, &mut full, &mut changed);
+            }
+            if f0 <= f1 {
+                let i0 = (row + f0) as usize;
+                let n = (f1 - f0 + 1) as usize;
+                let (ch, nf) = paint_flat_segment(&mut dst[i0..i0 + n], self.flat_a, cap);
+                changed |= ch;
+                if nf {
+                    full = false;
+                }
+            }
+            let tail = (f1 + 1).max(ra);
+            if tail <= rb {
+                self.paint_span(prof.as_ref(), dst, mask, masked, row, tail, rb, cy, y, &mut full, &mut changed);
+            }
+        }
+        if was_none && !changed {
+            *tile = None;
         }
         (changed, full)
+    }
+
+    /// Отрезок строки: сначала векторная часть (кратно 8 точкам, если есть `ProfRow` и AVX2),
+    /// остаток — обычным построчным проходом.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_span(
+        &self,
+        prof: Option<&ProfRow>,
+        dst: &mut [u16],
+        mask: Option<&Tile<u16>>,
+        masked: bool,
+        row: i32,
+        x_from: i32,
+        x_to: i32,
+        cy: f32,
+        y: i32,
+        full: &mut bool,
+        changed: &mut bool,
+    ) {
+        let mut x = x_from;
+        #[cfg(target_arch = "x86_64")]
+        if prof.is_some() {
+            let n = (x_to - x_from + 1) as usize;
+            if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+                let pr = prof.unwrap();
+                let m = n & !7;
+                let off = (row + x_from) as usize;
+                let mptr = match mask {
+                    Some(t) => t.0[off..].as_ptr(),
+                    None => std::ptr::null(),
+                };
+                // SAFETY: avx2 проверен; off + m ≤ TILE*TILE (отрезок внутри плитки).
+                let (ch, nf) = unsafe { paint_row_prof_avx2(pr, dst[off..].as_mut_ptr(), mptr, m, x_from, cy) };
+                *changed |= ch;
+                if nf {
+                    *full = false;
+                }
+                x += m as i32;
+            }
+        }
+        let _ = prof;
+        if x <= x_to {
+            // Хвост короче восьми точек тоже считаем векторно: копируем его в буфер на 8 точек
+            // (лишние — со значением 65535, для которого сумма не меняется и флаг «не полон»
+            // не поднимается), прогоняем тот же проход и возвращаем посчитанные точки.
+            #[cfg(target_arch = "x86_64")]
+            if let Some(pr) = prof {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let r = (x_to - x + 1) as usize;
+                    if r > 0 && r < 8 {
+                        let off = (row + x) as usize;
+                        let mut tmp = [u16::MAX; 8];
+                        tmp[..r].copy_from_slice(&dst[off..off + r]);
+                        let mut mt = [0u16; 8];
+                        let mp = match mask {
+                            Some(t) => {
+                                mt[..r].copy_from_slice(&t.0[off..off + r]);
+                                mt.as_ptr()
+                            }
+                            None => std::ptr::null(),
+                        };
+                        // SAFETY: avx2 проверен; tmp/mt — по 8 элементов, off + r внутри плитки.
+                        let (ch, nf) = unsafe { paint_row_prof_avx2(pr, tmp.as_mut_ptr(), mp, 8, x, cy) };
+                        dst[off..off + r].copy_from_slice(&tmp[..r]);
+                        *changed |= ch;
+                        if nf {
+                            *full = false;
+                        }
+                        return;
+                    }
+                }
+            }
+            self.paint_row_scalar(dst, mask, masked, row, x, x_to, cy, y, full, changed);
+        }
+    }
+
+    /// Обычный (краевой / с маской / с зерном) проход по отрезку строки плитки.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_row_scalar(
+        &self,
+        dst: &mut [u16],
+        mask: Option<&Tile<u16>>,
+        masked: bool,
+        row: i32,
+        x_from: i32,
+        x_to: i32,
+        cy: f32,
+        y: i32,
+        full: &mut bool,
+        changed: &mut bool,
+    ) {
+        let p = self.p;
+        for x in x_from..=x_to {
+            let i = (row + x) as usize;
+            let old = dst[i] as u32;
+            if old >= self.cap {
+                continue; // уже набрано до плотности этого отпечатка — не изменится
+            }
+            // Центр пикселя — в (x + 0.5, y + 0.5).
+            let cx = x as f32 + 0.5 - p.x;
+            let d2 = cx * cx + cy * cy;
+            let a = if d2 < self.flat_r2 {
+                if self.flat_cov <= 0.0 {
+                    *full = false;
+                    continue;
+                }
+                self.flat_a
+            } else {
+                let mut cov = self.shape.coverage_at(cx, cy, d2);
+                if masked {
+                    // не больше маски штриха (в 1/16384)
+                    let m = mask.map_or(0, |t| t.0[i]) as f32 / 16384.0;
+                    cov = cov.min(m);
+                }
+                if let Some(g) = &self.grain {
+                    cov = g.apply(cov, x, y);
+                }
+                if cov <= 0.0 {
+                    *full = false;
+                    continue;
+                }
+                (cov * self.opacity * ONE as f32 + 0.5) as u32
+            };
+            // Наложение «поверх», но не выше плотности этого отпечатка и не ниже уже набранного.
+            let sum = (old + ((ONE - old) * a + ONE / 2) / ONE).min(self.cap);
+            if sum < self.cap {
+                *full = false;
+            }
+            if sum > old {
+                dst[i] = sum as u16;
+                *changed = true;
+            }
+        }
     }
 
     /// Накладывает отпечаток на карту `stroke.a` по формуле C3 V1:
@@ -1040,6 +1512,7 @@ impl Pending {
         let reach = self.shape.outer() + 1.0;
         Some(tip_gpu::TipDab {
             stamp: s.st.clone(),
+            analytic: None,
             x: self.x,
             y: self.y,
             r: s.r,
@@ -1105,6 +1578,12 @@ pub struct Stroke {
     level_cache: HashMap<(u32, Key), Box<[[f64; 4]]>>,
     /// Самая жёсткая ступень от 20 px: максимум «жёстких» форм отпечатков (0..=16384).
     hard_mask: MaskMap,
+    /// Отпечатки обычной кисти, чью «жёсткую» форму ещё надо положить в `hard_mask`.
+    /// Кладутся пачкой в начале `flush_dabs` (параллельно по плиткам): по одному отпечатку
+    /// на потоке интерфейса это ~1,5 мс на отпечаток у большой кисти.
+    pending_mask: Vec<MaskDab>,
+    /// Счётчик групп наложения: растёт на каждый `flush`/точку пера с маской формы.
+    flush_gen: u32,
     /// Плитки `mask`, набранные до потолка отпечатка целиком: следующий отпечаток их не изменит,
     /// и перебирать 4096 точек на каждый отпечаток незачем (большая кисть задевает сотни плиток,
     /// а внутренние набираются за первые отпечатки).
@@ -1183,8 +1662,37 @@ struct VramStroke {
     xiaop_r: Option<i32>,
 }
 
+static T_PREP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_PAINT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_POST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_MASK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_ABS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_DABS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static JOB_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FLUSH_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DABS_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PX_FLAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PX_SCALAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ROW_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_PNT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PAIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PAINT_FLUSH_SPLIT").is_some())
+}
+
 impl Drop for Stroke {
     fn drop(&mut self) {
+        use std::sync::atomic::Ordering as O;
+        if split_on() {
+            let f = |a: &std::sync::atomic::AtomicU64| a.load(O::Relaxed) as f64 / 1e6;
+            eprintln!(
+                "FLUSH_SPLIT: flushes {} dabs {} | prep {:.1} paint {:.1} post {:.1} ms | jobs {} mask {:.1} dabs {:.1} ms | flat_px {} scalar_px {} rows {} | absorb {:.1} pnt {:.1} pairs {}",
+                FLUSH_N.load(O::Relaxed), DABS_SUM.load(O::Relaxed), f(&T_PREP_NS), f(&T_PAINT_NS), f(&T_POST_NS), JOB_N.load(O::Relaxed), f(&T_MASK_NS), f(&T_DABS_NS),
+                PX_FLAT.load(O::Relaxed), PX_SCALAR.load(O::Relaxed), ROW_N.load(O::Relaxed), f(&T_ABS_NS), f(&T_PNT_NS), PAIRS.load(O::Relaxed)
+            );
+        }
         if self.vram.is_some() {
             if let Some(g) = crate::tip_gpu::get() {
                 g.vram_end();
@@ -1261,6 +1769,8 @@ impl Stroke {
             proc_cache: HashMap::new(),
             level_cache: HashMap::new(),
             hard_mask: MaskMap::new(),
+            pending_mask: Vec::new(),
+            flush_gen: 0,
             mask_full: HashMap::new(),
             wet_cov: MaskMap::new(),
             wet_full: HashMap::new(),
@@ -1561,7 +2071,10 @@ impl Stroke {
         for p in points {
             self.add_point_one(*p);
             if self.masked_dabs {
-                self.flush_dabs();
+                // Граница группы: отпечатки этой точки лягут вместе, со своей маской, до
+                // отпечатков следующей. Красим одной пачкой в конце — залп пула на всю пачку
+                // точек, а не на каждую точку.
+                self.flush_gen = self.flush_gen.wrapping_add(1);
             }
         }
         self.flush_dabs();
@@ -1743,7 +2256,27 @@ impl Stroke {
         };
         for q in self.mirror.images(p, shape.outer() + 1.0) {
             if need_hard {
-                add_to_hard_mask(&mut self.hard_mask, q.x, q.y, &shape, self.bounds);
+                if self.wet_active() || self.is_mixing() {
+                    // этим путям маска нужна прямо сейчас (краска/вода читают её на месте)
+                    add_to_hard_mask(&mut self.hard_mask, q.x, q.y, &shape, self.bounds);
+                } else if let Some((inner, edge, a)) = shape.mask() {
+                    // обычной кисти маска нужна только при наложении покрытия — копим и
+                    // кладём пачкой в `flush_dabs` (порядок максимумов не важен)
+                    let reach = inner + edge + 1.0;
+                    self.pending_mask.push(MaskDab {
+                        x: q.x,
+                        y: q.y,
+                        inner,
+                        edge,
+                        a,
+                        reach,
+                        x0: (q.x - reach).floor() as i32,
+                        x1: (q.x + reach).ceil() as i32,
+                        y0: (q.y - reach).floor() as i32,
+                        y1: (q.y + reach).ceil() as i32,
+                        group: self.flush_gen,
+                    });
+                }
             }
             self.dab_count += 1;
             let grain = if with_grain { self.dab_grain(q, diameter, shape.outer() + 1.0) } else { None };
@@ -1784,7 +2317,9 @@ impl Stroke {
             if self.is_mixing() {
                 self.pending.push(Pending { x: q.x, y: q.y, pressure: q.pressure, shape: shape.clone(), grain, color, opacity });
             } else {
-                self.queued.push(Placed::new(q, shape.clone(), density, grain));
+                let mut pl = Placed::new(q, shape.clone(), density, grain);
+                pl.group = self.flush_gen;
+                self.queued.push(pl);
             }
         }
     }
@@ -1959,15 +2494,21 @@ impl Stroke {
         self.ensure_cpu_mask();
     }
 
+    /// Кладёт в `hard_mask` отложенные формы отпечатков (см. [`MaskDab`]).
+    fn apply_pending_mask(&mut self) {
+        if self.pending_mask.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_mask);
+        apply_hard_masks(&mut self.hard_mask, &pending, self.bounds);
+    }
+
     fn flush_dabs(&mut self) {
         self.flush_dabs_with(true);
     }
 
     fn flush_dabs_with(&mut self, allow_defer: bool) {
-        let dabs = std::mem::take(&mut self.queued);
-        if dabs.is_empty() {
-            return;
-        }
+        let t_split0 = std::time::Instant::now();
         if allow_defer
             && self.params.mix.is_none()
             && self.wet_active()
@@ -1975,10 +2516,26 @@ impl Stroke {
             && self.bounds.is_some()
             && Self::vram_enabled()
             && crate::tip_gpu::get().is_some()
-            && dabs.iter().all(|d| d.gpu_dab().is_some())
+            && self.queued.iter().all(|d| d.gpu_dab().is_some())
+            && !self.queued.is_empty()
         {
+            self.apply_pending_mask();
+            let dabs = std::mem::take(&mut self.queued);
+            self.flush_gen = self.flush_gen.wrapping_add(1);
             self.mask_deferred = true;
             self.gpu_mask_pending.extend(dabs);
+            return;
+        }
+        // Формы отпечатков этой пачки кладутся в `hard_mask` здесь же (внутри заданий по
+        // плиткам), а не отдельным залпом до покраски: так на точку пера приходится один
+        // залп пула, а не два.
+        let pending = std::mem::take(&mut self.pending_mask);
+        let dabs = std::mem::take(&mut self.queued);
+        self.flush_gen = self.flush_gen.wrapping_add(1);
+        if dabs.is_empty() {
+            if !pending.is_empty() {
+                apply_hard_masks(&mut self.hard_mask, &pending, self.bounds);
+            }
             return;
         }
 
@@ -2000,32 +2557,60 @@ impl Stroke {
         // кисти внутренние плитки набираются первыми, а отпечатков по ним сотни.
         let skip = mask_skip();
         let mut skipped = 0usize;
-        let jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>)> = per_tile
-            .into_iter()
-            .filter_map(|(k, list)| {
-                let need = list.iter().map(|&n| dabs[n].cap).max().unwrap_or(0);
-                if skip && self.mask_full.get(&k).is_some_and(|&v| u32::from(v) >= need) {
-                    skipped += 1;
-                    return None;
-                }
-                Some((k, self.mask.tiles.remove(&k), list))
-            })
-            .collect();
-        let mut jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>, bool, bool, u32)> = jobs
-            .into_iter()
-            .map(|(k, t, l)| {
-                let need = l.iter().map(|&n| dabs[n].cap).max().unwrap_or(0);
-                (k, t, l, false, true, need)
-            })
-            .collect();
-        // Отпечатки-картинки — на видеокарту; всё остальное и любой сбой — на CPU.
+        let use_local_mask = !pending.is_empty();
+        // (ключ, плитка из `mask` (None — не трогать/скипнута), номера отпечатков, была ли
+        //  запись, полна ли, нужный потолок, прежняя маска плитки, новая маска плитки)
+        let mut jobs: Vec<(Key, Option<Tile<u16>>, Vec<usize>, bool, bool, u32, Option<Tile<u16>>, Option<Tile<u16>>)> = Vec::with_capacity(per_tile.len());
+        for (k, list) in per_tile {
+            let need = list.iter().map(|&n| dabs[n].cap).max().unwrap_or(0);
+            if skip && self.mask_full.get(&k).is_some_and(|&v| u32::from(v) >= need) {
+                // не красим, но новую форму в `hard_mask` кладём (плитка в `mask` остаётся)
+                skipped += 1;
+                let mbase = if use_local_mask { self.hard_mask.tiles.remove(&k) } else { None };
+                jobs.push((k, None, Vec::new(), false, true, need, mbase, None));
+                continue;
+            }
+            let mbase = if use_local_mask { self.hard_mask.tiles.remove(&k) } else { None };
+            jobs.push((k, self.mask.tiles.remove(&k), list, false, true, need, mbase, None));
+        }
+        // Отпечатки-картинки и аналитические круглые — на видеокарту; любой сбой — на CPU.
         if let Some(accel) = tip_gpu::get() {
             if let Some(gpu_dabs) = dabs.iter().map(Placed::gpu_dab).collect::<Option<Vec<_>>>() {
-                let mut gpu_jobs: Vec<tip_gpu::MaskJob> = jobs
-                    .iter_mut()
-                    .map(|(key, tile, list, _, _, _)| tip_gpu::MaskJob { key: *key, tile: tile.take(), dabs: list.clone(), hit: false })
+                let hard_dabs: Vec<tip_gpu::HardDab> = pending
+                    .iter()
+                    .map(|d| tip_gpu::HardDab {
+                        x: d.x,
+                        y: d.y,
+                        inner: d.inner,
+                        edge: d.edge,
+                        a: d.a,
+                        x0: d.x0,
+                        y0: d.y0,
+                        x1: d.x1,
+                        y1: d.y1,
+                        group: d.group,
+                    })
                     .collect();
-                if accel.mask(&gpu_dabs, &mut gpu_jobs) {
+                let mut gpu_jobs: Vec<tip_gpu::MaskJob> = Vec::new();
+                let mut gpu_idx: Vec<usize> = Vec::new();
+                for (i, (key, tile, list, _, _, need, mbase, _)) in jobs.iter_mut().enumerate() {
+                    // Полностью набранная плитка без новой жёсткой маскиGPU не нужна.
+                    if list.is_empty() && mbase.is_none() {
+                        continue;
+                    }
+                    gpu_idx.push(i);
+                    gpu_jobs.push(tip_gpu::MaskJob {
+                        key: *key,
+                        tile: tile.take(),
+                        dabs: list.clone(),
+                        hit: false,
+                        hard: mbase.take(),
+                        hard_hit: false,
+                        cap: *need,
+                        full: list.is_empty(),
+                    });
+                }
+                if accel.mask(&gpu_dabs, &hard_dabs, &mut gpu_jobs) {
                     for job in gpu_jobs {
                         if let Some(t) = job.tile {
                             self.mask.tiles.insert(job.key, t);
@@ -2033,27 +2618,74 @@ impl Stroke {
                         if job.hit {
                             self.touched.insert(job.key);
                         }
+                        if let Some(m) = job.hard {
+                            self.hard_mask.tiles.insert(job.key, m);
+                        }
+                        if job.full {
+                            self.mask_full.insert(job.key, job.cap.min(u32::from(u16::MAX)) as u16);
+                        }
                     }
                     return;
                 }
-                for (job, (_, tile, _, _, _, _)) in gpu_jobs.into_iter().zip(jobs.iter_mut()) {
+                for (job, &i) in gpu_jobs.into_iter().zip(gpu_idx.iter()) {
+                    let (_, tile, _, _, _, _, mbase, _) = &mut jobs[i];
                     *tile = job.tile;
+                    *mbase = job.hard;
                 }
             }
         }
         let hard_mask = &self.hard_mask;
+        let t_split1 = std::time::Instant::now();
         // Плитки независимы: покрытие каждой считается своим потоком пула.
-        let paint = |job: &mut (Key, Option<Tile<u16>>, Vec<usize>, bool, bool, u32)| {
-            let (key, tile, list, hit, full, _) = job;
+        let paint = |job: &mut (Key, Option<Tile<u16>>, Vec<usize>, bool, bool, u32, Option<Tile<u16>>, Option<Tile<u16>>)| {
+            let tm0 = std::time::Instant::now();
+            let (key, tile, list, hit, full, _, mbase, mrow) = job;
             let mut h = false;
             let mut f = true;
-            for &n in list.iter() {
-                let (changed, tile_full) = dabs[n].paint_tile_full(*key, tile, hard_mask.tiles.get(key));
-                h |= changed;
-                f &= tile_full;
+            let tm1 = std::time::Instant::now();
+            if use_local_mask {
+                let mut m = mbase.take();
+                let mut pi = 0usize;
+                for &n in list.iter() {
+                    // маска штриха на момент этой группы: максимум форм всех отпечатков,
+                    // выпущенных к этому flush'у (в одной группе — все её отпечатки)
+                    let g = dabs[n].group;
+                    let ta = std::time::Instant::now();
+                    while pi < pending.len() && pending[pi].group <= g {
+                        absorb_mask(&mut m, &pending[pi], *key);
+                        pi += 1;
+                    }
+                    let ta2 = std::time::Instant::now();
+                    let (changed, tile_full) = dabs[n].paint_tile_full(*key, tile, m.as_ref());
+                    if split_on() {
+                        T_ABS_NS.fetch_add(ta2.duration_since(ta).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        T_PNT_NS.fetch_add(ta2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        PAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    h |= changed;
+                    f &= tile_full;
+                }
+                if list.is_empty() {
+                    // плитка пропущена (набрана до потолка), но маску пачки ей обновить надо
+                    for d in pending.iter() {
+                        absorb_mask(&mut m, d, *key);
+                    }
+                }
+                *mrow = m;
+            } else {
+                for &n in list.iter() {
+                    let (changed, tile_full) = dabs[n].paint_tile_full(*key, tile, hard_mask.tiles.get(key));
+                    h |= changed;
+                    f &= tile_full;
+                }
             }
             *hit = h;
             *full = f;
+            if split_on() {
+                T_MASK_NS.fetch_add(tm1.duration_since(tm0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                T_DABS_NS.fetch_add(tm1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                JOB_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         };
         let threads = crate::threads();
         let dbg = crate::debug_timing();
@@ -2069,9 +2701,13 @@ impl Stroke {
         if dbg {
             eprintln!("flush_dabs: paint {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
         }
-        for (key, tile, _, hit, full, need) in jobs {
+        let t_split2 = std::time::Instant::now();
+        for (key, tile, _, hit, full, need, _, mrow) in jobs {
             if let Some(t) = tile {
                 self.mask.tiles.insert(key, t);
+            }
+            if let Some(m) = mrow {
+                self.hard_mask.tiles.insert(key, m);
             }
             if hit {
                 self.touched.insert(key);
@@ -2079,6 +2715,13 @@ impl Stroke {
             if full {
                 self.mask_full.insert(key, need.min(u32::from(u16::MAX)) as u16);
             }
+        }
+        if split_on() {
+            T_PREP_NS.fetch_add(t_split1.duration_since(t_split0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            T_PAINT_NS.fetch_add(t_split2.duration_since(t_split1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            T_POST_NS.fetch_add(t_split2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            FLUSH_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            DABS_SUM.fetch_add(dabs.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -4814,6 +5457,391 @@ fn add_to_wet_cov(mask: &mut MaskMap, hard: &MaskMap, placed: &Placed, full: &mu
         }
     }
     touched_keys
+}
+
+/// Отложенная «жёсткая» форма отпечатка: куда и какую дугу положить в `hard_mask`.
+#[derive(Clone, Copy)]
+struct MaskDab {
+    x: f32,
+    y: f32,
+    inner: f32,
+    edge: f32,
+    a: f32,
+    /// `inner + edge + 1.0` — радиус отсечения.
+    reach: f32,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    /// Номер группы наложения (см. [`Placed::group`]).
+    group: u32,
+}
+
+/// Кладёт пачку отложенных форм в `hard_mask` (максимумом) — параллельно по плиткам.
+/// Раньше каждая форма растрировалась отдельно и последовательно прямо в `emit`; для
+/// обычного жёсткого пера это была основная доля времени штриха большой кистью.
+fn apply_hard_masks(mask: &mut MaskMap, dabs: &[MaskDab], bounds: Option<(i32, i32)>) {
+    if dabs.is_empty() {
+        return;
+    }
+    let mut per_tile: HashMap<Key, Vec<u32>> = HashMap::new();
+    for (i, d) in dabs.iter().enumerate() {
+        for ty in d.y0.div_euclid(TILE)..=d.y1.div_euclid(TILE) {
+            for tx in d.x0.div_euclid(TILE)..=d.x1.div_euclid(TILE) {
+                if let Some((w, h)) = bounds {
+                    if tx * TILE >= w || (tx + 1) * TILE <= 0 || ty * TILE >= h || (ty + 1) * TILE <= 0 {
+                        continue;
+                    }
+                }
+                per_tile.entry((tx, ty)).or_default().push(i as u32);
+            }
+        }
+    }
+    let mut jobs: Vec<(Key, Option<Tile<u16>>, bool, Vec<u32>)> =
+        per_tile.into_iter().map(|(k, l)| { let t = mask.tiles.remove(&k); let had = t.is_some(); (k, t, had, l) }).collect();
+    let paint = |job: &mut (Key, Option<Tile<u16>>, bool, Vec<u32>)| {
+        let (key, tile, keep, list) = job;
+        let t = tile.get_or_insert_with(|| Tile::filled(0));
+        let mut hit = false;
+        for &i in list.iter() {
+            if mask_dab_tile(&dabs[i as usize], *key, t) {
+                hit = true;
+            }
+        }
+        *keep |= hit;
+    };
+    let threads = crate::threads();
+    if jobs.len() < 4 || threads < 2 {
+        for job in jobs.iter_mut() {
+            paint(job);
+        }
+    } else {
+        crate::par::for_each(&mut jobs, |job| paint(job));
+    }
+    for (key, tile, keep, _) in jobs {
+        if let Some(t) = tile.filter(|_| keep) {
+            mask.tiles.insert(key, t);
+        }
+    }
+}
+
+/// Влить форму отпечатка в маску плитки (максимумом; при необходимости завести плитку).
+#[inline]
+fn absorb_mask(m: &mut Option<Tile<u16>>, d: &MaskDab, key: Key) {
+    match m.as_mut() {
+        Some(t) => {
+            mask_dab_tile(d, key, t);
+        }
+        None => {
+            if mask_dab_hits_key(d, key) {
+                let mut t = Tile::filled(0);
+                if mask_dab_tile(d, key, &mut t) {
+                    *m = Some(t);
+                }
+            }
+        }
+    }
+}
+
+/// Временный замер внутренних путей (нс/пиксель): (плоский AVX2, край маски AVX2).
+#[doc(hidden)]
+pub fn bench_stroke_paths(iters: usize) -> (f64, f64) {
+    let mut buf = vec![0u16; 4096];
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        paint_flat_segment(&mut buf, 27000, 32768);
+    }
+    let flat = t0.elapsed().as_nanos() as f64 / (iters * 4096) as f64;
+    for v in buf.iter_mut() {
+        *v = 0;
+    }
+    let t1 = std::time::Instant::now();
+    for _ in 0..iters {
+        for r in 0..64 {
+            mask_row(&mut buf[r * 64..r * 64 + 64], 100, 150.0, r as f32 + 0.5 - 20.0, 200.0, 2.0, 0.5);
+        }
+    }
+    let mask = t1.elapsed().as_nanos() as f64 / (iters * 4096) as f64;
+    (flat, mask)
+}
+
+/// Временный замер путей по плитке 64×64 (нс/пиксель): (форма в маску — внутренняя плитка,
+/// покраска внутренней плитки, покраска краевой плитки, покраска мягкого края без маски).
+#[doc(hidden)]
+pub fn bench_tile_paths(iters: usize) -> (f64, f64, f64, f64) {
+    let mut params = BrushParams::default();
+    params.size = 400.0;
+    params.size_by_pressure = false;
+    let mut st = Stroke::new(params);
+    let d = st.sai_dab_sized(1.0, 400.0);
+    let o = d.opacity(st.step_at(1.0, 400.0));
+    let (inner, edge) = (d.inner, d.edge);
+    let reach = inner + edge + 1.0;
+    let md = MaskDab {
+        x: 500.0,
+        y: 500.0,
+        inner,
+        edge,
+        a: 0.5,
+        reach,
+        x0: (500.0 - reach).floor() as i32,
+        x1: (500.0 + reach).ceil() as i32,
+        y0: (500.0 - reach).floor() as i32,
+        y1: (500.0 + reach).ceil() as i32,
+        group: 0,
+    };
+    let mut t = Tile::<u16>::filled(0);
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(mask_dab_tile(&md, (7, 7), &mut t));
+    }
+    let mask = t0.elapsed().as_nanos() as f64 / (iters * (TILE as usize) * (TILE as usize)) as f64;
+    let shape = Shape::Sai(d, o);
+    let pl = Placed::new(InputPoint { x: 500.0, y: 500.0, pressure: 1.0 }, shape, 1.0, None);
+    let zero = Tile::<u16>::filled(0);
+    let mut tile = Some(Tile::<u16>::filled(0));
+    let t1 = std::time::Instant::now();
+    for _ in 0..iters {
+        tile.as_mut().unwrap().0.copy_from_slice(&zero.0);
+        std::hint::black_box(pl.paint_tile_full((7, 7), &mut tile, None));
+    }
+    let interior = t1.elapsed().as_nanos() as f64 / (iters * (TILE as usize) * (TILE as usize)) as f64;
+    let t2 = std::time::Instant::now();
+    for _ in 0..iters {
+        tile.as_mut().unwrap().0.copy_from_slice(&zero.0);
+        std::hint::black_box(pl.paint_tile_full((11, 7), &mut tile, None));
+    }
+    let edge_t = t2.elapsed().as_nanos() as f64 / (iters * (TILE as usize) * (TILE as usize)) as f64;
+    let t3 = std::time::Instant::now();
+    for _ in 0..iters {
+        fill_mask_full(&mut t.0[0..(TILE * TILE) as usize]);
+    }
+    let ff = t3.elapsed().as_nanos() as f64 / (iters * (TILE as usize) * (TILE as usize)) as f64;
+    let t4 = std::time::Instant::now();
+    for _ in 0..iters {
+        for r in 0..64 {
+            let i0 = r * 64;
+            fill_mask_full(&mut t.0[i0..i0 + 64]);
+        }
+    }
+    let ff64 = t4.elapsed().as_nanos() as f64 / (iters * (TILE as usize) * (TILE as usize)) as f64;
+    let t5 = std::time::Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(mask_dab_tile(&md, (0, 0), &mut t));
+    }
+    let outside_us = t5.elapsed().as_nanos() as f64 / iters as f64 / 1000.0;
+    let t6 = std::time::Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(mask_dab_tile(&md, (7, 7), &mut t));
+    }
+    let inside_us = t6.elapsed().as_nanos() as f64 / iters as f64 / 1000.0;
+    eprintln!("bench_tile: inner {inner} edge {edge} reach {reach}; ff64 {ff64:.3}; mask call outside {outside_us:.2} us, inside {inside_us:.2} us");
+    (mask, interior, edge_t, ff)
+}
+
+/// Пересекается ли рамка формы с плиткой `key`.
+#[inline]
+fn mask_dab_hits_key(d: &MaskDab, key: Key) -> bool {
+    let (bx, by) = (key.0 * TILE, key.1 * TILE);
+    d.x1 >= bx && d.x0 <= bx + TILE - 1 && d.y1 >= by && d.y0 <= by + TILE - 1
+}
+
+/// Форма одного отпечатка в плитку `hard_mask`; `true`, если хоть одна точка поднялась.
+#[inline]
+fn mask_dab_tile(d: &MaskDab, key: Key, t: &mut Tile<u16>) -> bool {
+    let (bx, by) = (key.0 * TILE, key.1 * TILE);
+    if !mask_dab_hits_key(d, key) {
+        return false;
+    }
+    let xa = d.x0.max(bx);
+    let xb = d.x1.min(bx + TILE - 1);
+    let mut hit = false;
+    let outer2 = (d.reach + 1.0) * (d.reach + 1.0);
+    let inner2 = d.inner * d.inner;
+    let ya = d.y0.max(by);
+    let yb = d.y1.min(by + TILE - 1);
+    // Вся плитка в середине формы (`f = 1` с запасом в пару пикселей) — кладём разом.
+    if d.inner > 2.0 {
+        let cxa = (xa as f32 + 0.5 - d.x).abs();
+        let cxb = (xb as f32 + 0.5 - d.x).abs();
+        let cya = (ya as f32 + 0.5 - d.y).abs();
+        let cyb = (yb as f32 + 0.5 - d.y).abs();
+        let cx = cxa.max(cxb) + 0.01;
+        let cyy = cya.max(cyb) + 0.01;
+        let lim = d.inner - 2.0;
+        if cx * cx + cyy * cyy <= lim * lim {
+            fill_mask_full(&mut t.0[..]);
+            return true;
+        }
+    }
+    for y in ya..=yb {
+        let cy = y as f32 + 0.5 - d.y;
+        let w2 = outer2 - cy * cy;
+        if w2 < 0.0 {
+            continue;
+        }
+        let w = w2.sqrt() + 1.0;
+        let ra = xa.max(floor_i(d.x - w));
+        let rb = xb.min(ceil_i(d.x + w));
+        if ra > rb {
+            continue;
+        }
+        let row = ((y - by) * TILE) as usize;
+        // Середина формы: `sqrt(d2) <= inner` с запасом в полтора пикселя — там `f = 1`
+        // точно, значение формы всегда 16384, и вся широкая часть строки кладётся
+        // максимумом с константой (16 точек за такт) без корня и деления.
+        let (mut mid0, mut mid1) = (ra, ra - 1);
+        if d.inner > 1.0 {
+            let s2 = inner2 - cy * cy;
+            if s2 > 0.0 {
+                let s = s2.sqrt() - 1.5;
+                if s > 0.0 {
+                    let a0 = ceil_i(d.x - 0.5 - s).max(ra);
+                    let a1 = floor_i(d.x - 0.5 + s).min(rb);
+                    if a0 <= a1 {
+                        mid0 = a0;
+                        mid1 = a1;
+                    }
+                }
+            }
+        }
+        if ra < mid0 {
+            let i0 = row + (ra - bx) as usize;
+            let n = (mid0 - ra) as usize;
+            if mask_row(&mut t.0[i0..i0 + n], ra, d.x, cy, d.inner, d.edge, d.a) {
+                hit = true;
+            }
+        }
+        if mid0 <= mid1 {
+            let i0 = row + (mid0 - bx) as usize;
+            let n = (mid1 - mid0 + 1) as usize;
+            fill_mask_full(&mut t.0[i0..i0 + n]);
+            hit = true;
+        }
+        if mid1 < rb {
+            let x1 = (mid1 + 1).max(ra);
+            let i0 = row + (x1 - bx) as usize;
+            let n = (rb - x1 + 1) as usize;
+            if mask_row(&mut t.0[i0..i0 + n], x1, d.x, cy, d.inner, d.edge, d.a) {
+                hit = true;
+            }
+        }
+    }
+    hit
+}
+
+/// Полная форма штриха (`f = 1`): значение 16384. Кладёт максимумом, 16 точек за шаг.
+#[inline]
+fn fill_mask_full(dst: &mut [u16]) {
+    const FULL: u16 = 16384;
+    let n = dst.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if n >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: avx2 проверен; функция пишет только внутрь [0, n).
+        i = unsafe { fill_mask_full_avx2(dst.as_mut_ptr(), n) };
+    }
+    for v in &mut dst[i..] {
+        if *v < FULL {
+            *v = FULL;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_mask_full_avx2(p: *mut u16, n: usize) -> usize {
+    use std::arch::x86_64::*;
+    let vv = _mm256_set1_epi16(16384);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let old = _mm256_loadu_si256(p.add(i) as *const __m256i);
+        _mm256_storeu_si256(p.add(i) as *mut __m256i, _mm256_max_epu16(old, vv));
+        i += 16;
+    }
+    i
+}
+
+/// Строка формы: `v = (((f³ − f)·a + f)·16384) as i32`, `f = max(0, 1 − max(0, √d² − inner)/edge)`;
+/// значение поднимает плитку максимумом. AVX2 считает те же операции IEEE-754 в том же порядке.
+#[inline]
+fn mask_row(dst: &mut [u16], x_from: i32, px: f32, cy: f32, inner: f32, edge: f32, a: f32) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if dst.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: поддержка avx2 проверена, срез длиной не меньше 8.
+            return unsafe { mask_row_avx2(dst.as_mut_ptr(), dst.len(), x_from, px, cy, inner, edge, a) };
+        }
+    }
+    let mut hit = false;
+    for (k, v) in dst.iter_mut().enumerate() {
+        let x = x_from + k as i32;
+        let cx = x as f32 + 0.5 - px;
+        let e = ((cx * cx + cy * cy).sqrt() - inner).max(0.0);
+        let f = (1.0 - e / edge).max(0.0);
+        let val = (((f * f * f - f) * a + f) * 16384.0) as i32;
+        if val > 0 {
+            if (val as u16) > *v {
+                *v = val as u16;
+            }
+            hit = true;
+        }
+    }
+    hit
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mask_row_avx2(p: *mut u16, n: usize, x_from: i32, px: f32, cy: f32, inner: f32, edge: f32, a: f32) -> bool {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let zero_i = _mm256_setzero_si256();
+    let one = _mm256_set1_ps(1.0);
+    let half = _mm256_set1_ps(0.5);
+    let pxv = _mm256_set1_ps(px);
+    let cy2 = _mm256_setr_ps(cy * cy, cy * cy, cy * cy, cy * cy, cy * cy, cy * cy, cy * cy, cy * cy);
+    let inner_v = _mm256_set1_ps(inner);
+    let edge_v = _mm256_set1_ps(edge);
+    let a_v = _mm256_set1_ps(a);
+    let scale = _mm256_set1_ps(16384.0);
+    let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let mut hitv = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let xv = _mm256_add_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_set1_epi32(x_from + i as i32), lanes)), half);
+        let cx = _mm256_sub_ps(xv, pxv);
+        let d2 = _mm256_add_ps(_mm256_mul_ps(cx, cx), cy2);
+        let dist = _mm256_sqrt_ps(d2);
+        let e = _mm256_max_ps(_mm256_sub_ps(dist, inner_v), zero);
+        let f = _mm256_max_ps(_mm256_sub_ps(one, _mm256_div_ps(e, edge_v)), zero);
+        let f3 = _mm256_mul_ps(_mm256_mul_ps(f, f), f);
+        let prof = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(f3, f), a_v), f);
+        let val = _mm256_cvttps_epi32(_mm256_mul_ps(prof, scale));
+        let pos = _mm256_cmpgt_epi32(val, zero_i);
+        hitv = _mm256_or_si256(hitv, pos);
+        let old = _mm256_cvtepu16_epi32(_mm_loadu_si128(p.add(i) as *const __m128i));
+        let nw = _mm256_max_epi32(old, _mm256_and_si256(val, pos));
+        let packed = _mm_packus_epi32(_mm256_castsi256_si128(nw), _mm256_extracti128_si256::<1>(nw));
+        _mm_storeu_si128(p.add(i) as *mut __m128i, packed);
+        i += 8;
+    }
+    let mut hit = _mm256_testz_si256(hitv, hitv) == 0;
+    while i < n {
+        let x = x_from + i as i32;
+        let cx = x as f32 + 0.5 - px;
+        let e = ((cx * cx + cy * cy).sqrt() - inner).max(0.0);
+        let f = (1.0 - e / edge).max(0.0);
+        let val = (((f * f * f - f) * a + f) * 16384.0) as i32;
+        if val > 0 {
+            let v = *p.add(i);
+            if (val as u16) > v {
+                *p.add(i) = val as u16;
+            }
+            hit = true;
+        }
+        i += 1;
+    }
+    hit
 }
 
 /// Самая жёсткая ступень от 20 px: форма отпечатка в маску штриха — максимумом.

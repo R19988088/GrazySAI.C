@@ -139,25 +139,29 @@ pub fn for_each<T: Send + 'static>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
         return;
     }
     let len = items.len();
-    let chunk = len.div_ceil(n);
-    let count = len.div_ceil(chunk);
     let f_ref: &(dyn Fn(&mut T) + Sync) = &f;
-    // SAFETY: run_jobs ниже ждёт все задачи, поэтому заимствование f переживает их;
+    // SAFETY: run_jobs ниже ждёт все задачи, поэтому заимствования f переживают их;
     // трейт-объект хранит только ссылку на f и не переживает вызов.
     let fp: &'static (dyn Fn(&mut T) + Sync) = unsafe { std::mem::transmute(f_ref) };
     let base = Ptr(items.as_mut_ptr());
+    // Динамическая раздача по индексу: плитки одной пачки стоят очень по-разному
+    // (попадание в кэш — микросекунды, промах — сотни), и статичные куски оставляли
+    // часть потоков простаивать на лёгких кусках, пока другие досчитывали тяжёлые.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // SAFETY: run_jobs ждёт все задачи до возврата, next живёт дольше.
+    let next_ref: &'static std::sync::atomic::AtomicUsize = unsafe { std::mem::transmute(&next) };
+    let count = n.min(len);
     let mut jobs: Vec<Job> = Vec::with_capacity(count);
-    for k in 0..count {
-        let start = k * chunk;
-        let end = (start + chunk).min(len);
-        jobs.push(Box::new(move || {
-            // SAFETY: куски [start, end) не пересекаются и покрывают items; items и f живут
-            // дольше run_jobs, T: Send.
+    for _ in 0..count {
+        jobs.push(Box::new(move || loop {
+            let i = next_ref.fetch_add(1, Ordering::Relaxed);
+            if i >= len {
+                break;
+            }
+            // SAFETY: индексы выдаются атомарно по одному, куски не пересекаются, items и
+            // f живут дольше run_jobs, T: Send.
             unsafe {
-                let p = base.at(start);
-                for i in 0..(end - start) {
-                    fp(&mut *p.add(i));
-                }
+                fp(&mut *base.at(i));
             }
         }));
     }
@@ -173,8 +177,6 @@ pub fn collect<R: Send + 'static>(n: usize, f: impl Fn(usize) -> R + Sync) -> Ve
     if workers < 2 || n < 2 {
         return (0..n).map(f).collect();
     }
-    let chunk = n.div_ceil(workers);
-    let count = n.div_ceil(chunk);
     let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
     // SAFETY: см. for_each — run_jobs ждёт выполнения всех задач до возврата.
     let f_ref: &(dyn Fn(usize) -> R + Sync) = &f;
@@ -182,18 +184,21 @@ pub fn collect<R: Send + 'static>(n: usize, f: impl Fn(usize) -> R + Sync) -> Ve
     // трейт-объект хранит только ссылку на f и не переживает вызов.
     let fp: &'static (dyn Fn(usize) -> R + Sync) = unsafe { std::mem::transmute(f_ref) };
     let base = Ptr(out.as_mut_ptr());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // SAFETY: run_jobs ждёт все задачи до возврата, next живёт дольше.
+    let next_ref: &'static std::sync::atomic::AtomicUsize = unsafe { std::mem::transmute(&next) };
+    let count = workers.min(n);
     let mut jobs: Vec<Job> = Vec::with_capacity(count);
-    for k in 0..count {
-        let start = k * chunk;
-        let end = (start + chunk).min(n);
-        jobs.push(Box::new(move || {
-            // SAFETY: каждый кусок [start, end) пишется одним потоком и не пересекается с
-            // другими; out и f живут дольше run_jobs, R: Send.
+    for _ in 0..count {
+        jobs.push(Box::new(move || loop {
+            let i = next_ref.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            // SAFETY: каждый индекс пишется одним потоком, out и f живут дольше run_jobs,
+            // R: Send.
             unsafe {
-                let p = base.at(start);
-                for i in 0..(end - start) {
-                    std::ptr::write(p.add(i), Some(fp(start + i)));
-                }
+                std::ptr::write(base.at(i), Some(fp(i)));
             }
         }));
     }
