@@ -119,37 +119,32 @@ impl PaperTexture {
         b
     }
 
-    fn at(&self, x: i64, y: i64) -> u32 {
-        let x = x.rem_euclid(self.width as i64) as usize;
-        let y = y.rem_euclid(self.height as i64) as usize;
-        self.gray[y * self.width + x] as u32
-    }
-
-    /// Среднее по площади прямоугольника; координаты в 1/256 точки.
-    fn area(&self, u0: i64, v0: i64, u1: i64, v1: i64) -> u32 {
-        let (mut sum, mut total) = (0u64, 0u64);
-        for j in v0.div_euclid(256)..(v1 + 255).div_euclid(256) {
-            let wy = (v1.min((j + 1) * 256) - v0.max(j * 256)).max(0) as u64;
-            for i in u0.div_euclid(256)..(u1 + 255).div_euclid(256) {
-                let wx = (u1.min((i + 1) * 256) - u0.max(i * 256)).max(0) as u64;
-                sum += self.at(i, j) as u64 * wx * wy;
-                total += wx * wy;
-            }
-        }
-        sum.checked_div(total).unwrap_or(0) as u32
-    }
-
     /// Двулинейно, веса по 14 бит с отбрасыванием дробной части; координаты в 1/65536 точки.
+    /// Координаты неотрицательны (так их дают `sample` и `sample_rot`), поэтому `rem_euclid` — `%`.
     fn bilinear(&self, u: i64, v: i64) -> u32 {
-        let (x, y) = (u >> 16, v >> 16);
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 || self.gray.len() < w * h {
+            return 0;
+        }
         let (fx, fy) = ((u & 0xffff) as u32 >> 2, (v & 0xffff) as u32 >> 2);
-        let row = |y| (self.at(x, y) * (0x4000 - fx) + self.at(x + 1, y) * fx) >> 14;
-        (row(y) * (0x4000 - fy) + row(y + 1) * fy) >> 14
+        let (x, y) = ((u >> 16) as u64, (v >> 16) as u64);
+        let x0 = (x % w as u64) as usize;
+        let y0 = (y % h as u64) as usize;
+        let x1 = if x0 + 1 == w { 0 } else { x0 + 1 };
+        let y1 = if y0 + 1 == h { 0 } else { y0 + 1 };
+        let g = &self.gray;
+        let (r0, r1) = (&g[y0 * w..y0 * w + w], &g[y1 * w..y1 * w + w]);
+        let top = (r0[x0] as u32 * (0x4000 - fx) + r0[x1] as u32 * fx) >> 14;
+        let bot = (r1[x0] as u32 * (0x4000 - fx) + r1[x1] as u32 * fx) >> 14;
+        (top * (0x4000 - fy) + bot * fy) >> 14
     }
 }
 
 /// Значения текстуры (0–255) для области холста `x0..x0+w`, `y0..y0+h` при масштабе `scale` %.
 /// Текстура привязана к началу холста; шаг считается от начала каждого блока 32 точки, как в SAI.
+/// Арифметика целая и повторяет прежний построчный `area`/`bilinear` бит в бит (деления на
+/// точку убраны: строка текстуры и её веса считаются раз на строку вывода, индексы текселей
+/// заворачиваются приращением).
 pub fn sample(tex: &PaperTexture, scale: u16, x0: i32, y0: i32, w: usize, h: usize) -> Vec<u8> {
     let s = scale.clamp(10, 500) as f64 / 100.0;
     let axis = |size: usize| {
@@ -168,22 +163,130 @@ pub fn sample(tex: &PaperTexture, scale: u16, x0: i32, y0: i32, w: usize, h: usi
         (block, u.rem_euclid(size as i64 * 256))
     };
     let mut out = vec![0u8; w * h];
+    let (tw, th) = (tex.width, tex.height);
+    let gray = &tex.gray;
+    if tw == 0 || th == 0 || gray.len() < tw * th {
+        return out;
+    }
+    let step_u = (rx * 256.0) as i64;
+    let step_up = (rx * 65536.0) as i64;
+    let step_v = (ry * 256.0) as i64;
+    let step_vup = (ry * 65536.0) as i64;
+    if up || up_y {
+        // при увеличении: двулинейно, шаг в 1/65536; строка `v` постоянна на всю строку вывода
+        for row in 0..h {
+            let y = y0 + row as i32;
+            let (by0, v0) = start(y, ry, by, tex.height);
+            let sv = v0 * 256 + (y - by0) as i64 * step_vup;
+            let fy = ((sv & 0xffff) as u32) >> 2;
+            let y_i = ((sv >> 16) as u64 % th as u64) as usize;
+            let y1 = if y_i + 1 == th { 0 } else { y_i + 1 };
+            let (r0, r1) = (y_i * tw, y1 * tw);
+            let mut col = 0usize;
+            while col < w {
+                let x = x0 + col as i32;
+                let (bx0, u0) = start(x, rx, bx, tex.width);
+                let n = ((bx0 + 32 - x) as usize).min(w - col);
+                let mut su = u0 * 256 + (x - bx0) as i64 * step_up;
+                let mut xcur = su >> 16;
+                let mut xi = (xcur as u64 % tw as u64) as usize;
+                for k in 0..n {
+                    let fx = ((su & 0xffff) as u32) >> 2;
+                    let x1 = if xi + 1 == tw { 0 } else { xi + 1 };
+                    let top = (gray[r0 + xi] as u32 * (0x4000 - fx) + gray[r0 + x1] as u32 * fx) >> 14;
+                    let bot = (gray[r1 + xi] as u32 * (0x4000 - fx) + gray[r1 + x1] as u32 * fx) >> 14;
+                    out[row * w + col + k] = ((top * (0x4000 - fy) + bot * fy) >> 14) as u8;
+                    su += step_up;
+                    let nx = su >> 16;
+                    if nx != xcur {
+                        xi += (nx - xcur) as usize;
+                        xcur = nx;
+                        if xi >= tw {
+                            xi %= tw;
+                        }
+                    }
+                }
+                col += n;
+            }
+        }
+        return out;
+    }
+    // уменьшение/100 %: среднее по площади прямоугольника; веса строк — раз на строку вывода
+    let bw = (bx * 256.0) as i64;
+    let bh = (by * 256.0) as i64;
+    let one_to_one = bw == 256 && bh == 256;
+    let mut rows: Vec<(usize, u64)> = Vec::new();
     for row in 0..h {
         let y = y0 + row as i32;
         let (by0, v0) = start(y, ry, by, tex.height);
-        let v = v0 + (y - by0) as i64 * (ry * 256.0) as i64;
-        for col in 0..w {
+        let v = v0 + (y - by0) as i64 * step_v;
+        let v1 = v + bh;
+        rows.clear();
+        let mut j = v >> 8;
+        let j_end = (v1 + 255) >> 8;
+        let mut yj = (j as u64 % th as u64) as usize;
+        let mut sum_wy = 0u64;
+        while j < j_end {
+            let wy = (v1.min((j + 1) << 8) - v.max(j << 8)).max(0) as u64;
+            if wy != 0 {
+                rows.push((yj * tw, wy));
+                sum_wy += wy;
+            }
+            j += 1;
+            yj += 1;
+            if yj == th {
+                yj = 0;
+            }
+        }
+        // 100 % и ровное попадание в тексель: один столбец и одна строка с весом 256 —
+        // среднее равно самому значению текселя.
+        let single = one_to_one && rows.len() == 1 && rows[0].1 == 256;
+        let mut col = 0usize;
+        while col < w {
             let x = x0 + col as i32;
             let (bx0, u0) = start(x, rx, bx, tex.width);
-            let u = u0 + (x - bx0) as i64 * (rx * 256.0) as i64;
-            out[row * w + col] = if up || up_y {
-                // при увеличении: двулинейно, шаг в 1/65536
-                let su = u0 * 256 + (x - bx0) as i64 * (rx * 65536.0) as i64;
-                let sv = v0 * 256 + (y - by0) as i64 * (ry * 65536.0) as i64;
-                tex.bilinear(su, sv)
-            } else {
-                tex.area(u, v, u + (bx * 256.0) as i64, v + (by * 256.0) as i64)
-            } as u8;
+            let n = ((bx0 + 32 - x) as usize).min(w - col);
+            let mut u = u0 + (x - bx0) as i64 * step_u;
+            let mut i = u >> 8;
+            let mut xi = (i as u64 % tw as u64) as usize;
+            for k in 0..n {
+                if single && (u & 255) == 0 {
+                    out[row * w + col + k] = gray[rows[0].0 + xi];
+                } else {
+                    let u1 = u + bw;
+                    let mut i2 = i;
+                    let i_end = (u1 + 255) >> 8;
+                    let mut xi2 = xi;
+                    let (mut sum, mut total) = (0u64, 0u64);
+                    while i2 < i_end {
+                        let wx = (u1.min((i2 + 1) << 8) - u.max(i2 << 8)).max(0) as u64;
+                        if wx != 0 {
+                            for &(roff, wy) in rows.iter() {
+                                sum += gray[roff + xi2] as u64 * wx * wy;
+                            }
+                            total += wx * sum_wy;
+                        }
+                        i2 += 1;
+                        xi2 += 1;
+                        if xi2 == tw {
+                            xi2 = 0;
+                        }
+                    }
+                    out[row * w + col + k] = sum.checked_div(total).unwrap_or(0) as u8;
+                }
+                if k + 1 < n {
+                    u += step_u;
+                    let ni = u >> 8;
+                    if ni != i {
+                        xi += (ni - i) as usize;
+                        i = ni;
+                        if xi >= tw {
+                            xi %= tw;
+                        }
+                    }
+                }
+            }
+            col += n;
         }
     }
     out
@@ -815,6 +918,89 @@ mod tests {
         let turned = sample_rot(&t, 100, 90.0, 0, 0, 4, 4);
         for row in turned.chunks(4) {
             assert!(row.iter().all(|&v| (v as i32 - row[0] as i32).abs() <= 1), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn sample_matches_reference_for_all_scales() {
+        // Эталон — прежняя построчная `area`/`bilinear` (целая арифметика 1/256 и 1/65536).
+        fn at(tex: &PaperTexture, x: i64, y: i64) -> u32 {
+            let x = x.rem_euclid(tex.width as i64) as usize;
+            let y = y.rem_euclid(tex.height as i64) as usize;
+            tex.gray[y * tex.width + x] as u32
+        }
+        fn area(tex: &PaperTexture, u0: i64, v0: i64, u1: i64, v1: i64) -> u32 {
+            let (mut sum, mut total) = (0u64, 0u64);
+            for j in v0.div_euclid(256)..(v1 + 255).div_euclid(256) {
+                let wy = (v1.min((j + 1) * 256) - v0.max(j * 256)).max(0) as u64;
+                for i in u0.div_euclid(256)..(u1 + 255).div_euclid(256) {
+                    let wx = (u1.min((i + 1) * 256) - u0.max(i * 256)).max(0) as u64;
+                    sum += at(tex, i, j) as u64 * wx * wy;
+                    total += wx * wy;
+                }
+            }
+            sum.checked_div(total).unwrap_or(0) as u32
+        }
+        fn bilinear(tex: &PaperTexture, u: i64, v: i64) -> u32 {
+            let (x, y) = (u >> 16, v >> 16);
+            let (fx, fy) = ((u & 0xffff) as u32 >> 2, (v & 0xffff) as u32 >> 2);
+            let row = |y| (at(tex, x, y) * (0x4000 - fx) + at(tex, x + 1, y) * fx) >> 14;
+            (row(y) * (0x4000 - fy) + row(y + 1) * fy) >> 14
+        }
+        fn reference(tex: &PaperTexture, scale: u16, x0: i32, y0: i32, w: usize, h: usize) -> Vec<u8> {
+            let s = scale.clamp(10, 500) as f64 / 100.0;
+            let axis = |size: usize| {
+                let scaled = ((size as f64 * s) as i64).max(1);
+                let ratio = size as f64 / scaled as f64;
+                (scaled, ratio, ratio.max(1.0))
+            };
+            let (sw, rx, bx) = axis(tex.width);
+            let (sh, ry, by) = axis(tex.height);
+            let up = (tex.width as i64) < sw;
+            let up_y = (tex.height as i64) < sh;
+            let start = |p: i32, ratio: f64, boxw: f64, size: usize| {
+                let block = p.div_euclid(32) * 32;
+                let u = (((block as f64 + 0.5) * ratio - boxw * 0.5) * 256.0) as i64;
+                (block, u.rem_euclid(size as i64 * 256))
+            };
+            let mut out = vec![0u8; w * h];
+            for row in 0..h {
+                let y = y0 + row as i32;
+                let (by0, v0) = start(y, ry, by, tex.height);
+                let v = v0 + (y - by0) as i64 * (ry * 256.0) as i64;
+                for col in 0..w {
+                    let x = x0 + col as i32;
+                    let (bx0, u0) = start(x, rx, bx, tex.width);
+                    let u = u0 + (x - bx0) as i64 * (rx * 256.0) as i64;
+                    out[row * w + col] = if up || up_y {
+                        let su = u0 * 256 + (x - bx0) as i64 * (rx * 65536.0) as i64;
+                        let sv = v0 * 256 + (y - by0) as i64 * (ry * 65536.0) as i64;
+                        bilinear(tex, su, sv)
+                    } else {
+                        area(tex, u, v, u + (bx * 256.0) as i64, v + (by * 256.0) as i64)
+                    } as u8;
+                }
+            }
+            out
+        }
+        let tex = PaperTexture {
+            width: 37,
+            height: 29,
+            gray: (0..37 * 29).map(|i| ((i * 53 + 17) % 256) as u8).collect(),
+        };
+        for &scale in &[10u16, 13, 37, 75, 99, 100, 101, 133, 250, 400, 500] {
+            for &(x0, y0, w, h) in &[(0, 0, 64, 48), (-45, -17, 64, 48), (110, 205, 70, 33)] {
+                let got = sample(&tex, scale, x0, y0, w, h);
+                let want = reference(&tex, scale, x0, y0, w, h);
+                assert_eq!(got, want, "scale={scale} rect=({x0},{y0},{w},{h})");
+            }
+        }
+        // квадратная текстура 256×256 и нечётные размеры
+        let sq = PaperTexture { width: 64, height: 64, gray: (0..4096).map(|i| ((i * 7 + 3) % 256) as u8).collect() };
+        for &scale in &[10u16, 50, 100, 200, 500] {
+            let got = sample(&sq, scale, -13, 29, 40, 40);
+            let want = reference(&sq, scale, -13, 29, 40, 40);
+            assert_eq!(got, want, "sq scale={scale}");
         }
     }
 

@@ -230,7 +230,9 @@ impl StampPad {
             return Self { w2: w + 2, alpha: Vec::new(), color: None, radius: 0.0 };
         }
         let w2 = w + 2;
-        let mut alpha = vec![0u8; w2 * (h + 2)];
+        // 4 запасных байта в хвосте: векторная выборка (AVX2) читает 4 байта разом с начала
+        // текселя и с начала нижнего текселя; на последнем столбце это задевает хвост буфера.
+        let mut alpha = vec![0u8; w2 * (h + 2) + 4];
         for y in 0..h {
             alpha[(y + 1) * w2 + 1..(y + 1) * w2 + 1 + w].copy_from_slice(&st.alpha[y * w..(y + 1) * w]);
         }
@@ -728,10 +730,22 @@ struct GrainTiles {
 }
 
 impl GrainTiles {
+    #[inline]
     fn at(&self, x: i32, y: i32) -> u32 {
-        let (tx, ty) = (x.div_euclid(TILE) - self.tx0, y.div_euclid(TILE) - self.ty0);
+        // TILE = 64: деление/остаток — сдвиги и маска (для отрицательных тоже верно).
+        let (tx, ty) = ((x >> 6) - self.tx0, (y >> 6) - self.ty0);
         let t = &self.tiles[(ty * self.nx + tx) as usize];
-        t[(y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize] as u32
+        t[(((y & 63) << 6) | (x & 63)) as usize] as u32
+    }
+
+    /// Байты поля одной плитки (64×64, построчно) — для векторного построчного прохода.
+    /// `key` — ключ плитки холста (уже в плитках, не в точках).
+    fn tile_bytes(&self, key: Key) -> Option<&[u8]> {
+        let (tx, ty) = (key.0 - self.tx0, key.1 - self.ty0);
+        if tx < 0 || ty < 0 || tx >= self.nx {
+            return None;
+        }
+        self.tiles.get((ty * self.nx + tx) as usize).map(|t| &t[..])
     }
 }
 
@@ -798,7 +812,7 @@ impl DabGrain {
             cov = crate::grain::apply_grain(cov, t.at(x, y), r);
         }
         let thresholds = self.blot.is_some() || self.noise.is_some();
-        if thresholds {
+        if thresholds && ramp != 1.0 {
             cov *= ramp;
         }
         // «渗化», затем «杂色» — два независимых порога одной формулы, каждый со своей силой.
@@ -955,6 +969,304 @@ unsafe fn paint_row_prof_avx2(r: &ProfRow, dst: *mut u16, mptr: *const u16, n: u
         i += 8;
     }
     (_mm256_testz_si256(ch, ch) == 0, _mm256_testz_si256(lt, lt) == 0)
+}
+
+/// Параметры строки быстрого прохода «渗化» (AVX2) по плитке: форма отпечатка + один порог
+/// «пятна» (без шума, текстуры и зерна C3). Значения и порядок f32-операций — как в `paint_row_scalar`.
+struct BlotRow {
+    px: f32,
+    opacity: f32,
+    cap: i32,
+    ta: f32,
+    tb: f32,
+    tc: f32,
+    flip: bool,
+    flip_alpha: bool,
+    sharpen: bool,
+}
+
+/// Отпечаток-картинка для быстрого прохода: отображение на холст и альфа с рамкой.
+struct BlotStamp<'a> {
+    alpha: &'a [u8],
+    w: f32,
+    h: f32,
+    w2: usize,
+    cos: f32,
+    sin: f32,
+    k: f32,
+    ky: f32,
+    hw: f32,
+    hh: f32,
+    ramp_r: f32,
+}
+
+/// Готовый быстрый проход по одной плитке: поле «пятна» этой плитки уже взято.
+struct BlotFast<'a> {
+    grain: &'a [u8],
+    row: BlotRow,
+    /// `(1/edge, выпуклость)` круглого отпечатка в ветке «пятна».
+    round: Option<(f32, f32)>,
+    stamp: Option<BlotStamp<'a>>,
+}
+
+/// Круглый отпечаток в ветке «пятна» + порог «渗化» за один векторный проход, 8 точек за шаг.
+/// Побитово совпадает с `paint_row_scalar` (порядок f32-операций и целочисленное накопление те же).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn paint_row_blot_round_avx2(
+    r: &BlotRow,
+    inv_edge: f32,
+    conv: f32,
+    dst: *mut u16,
+    grain: *const u8,
+    n: usize,
+    x_from: i32,
+    cy: f32,
+) -> (bool, bool) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let zero_i = _mm256_setzero_si256();
+    let one = _mm256_set1_epi32(ONE as i32);
+    let half = _mm256_set1_epi32((ONE / 2) as i32);
+    let capv = _mm256_set1_epi32(r.cap);
+    let pxv = _mm256_set1_ps(r.px);
+    let half_f = _mm256_set1_ps(0.5);
+    let one_f = _mm256_set1_ps(1.0);
+    let two = _mm256_set1_ps(2.0);
+    let onei = _mm256_set1_ps(ONE as f32);
+    let cy2 = _mm256_set1_ps(cy * cy);
+    let inv_edge = _mm256_set1_ps(inv_edge);
+    let conv = _mm256_set1_ps(conv);
+    let opv = _mm256_set1_ps(r.opacity);
+    let tb = _mm256_set1_ps(r.tb);
+    let ta = _mm256_set1_ps(r.ta);
+    let tc = _mm256_set1_ps(r.tc);
+    let c255 = _mm256_set1_ps(255.0);
+    let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let mut ch = zero_i;
+    let mut nf = zero_i;
+    // Шаг на 8 точек; в теле цикла два шага подряд — два независимых потока данных, чтобы
+    // конвейер не простаивал на длинной цепочке sqrt → порог → накопление.
+    macro_rules! step8 {
+        ($off:expr) => {{
+            let i = $off;
+            let xv = _mm256_add_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_set1_epi32(x_from + i as i32), lanes)), half_f);
+            let cx = _mm256_sub_ps(xv, pxv);
+            let d2 = _mm256_add_ps(_mm256_mul_ps(cx, cx), cy2);
+            // f = max(1 − d/edge, 0); cov = (f³ − f)·a + f
+            let dist = _mm256_sqrt_ps(d2);
+            let f = _mm256_max_ps(_mm256_sub_ps(one_f, _mm256_mul_ps(dist, inv_edge)), zero);
+            let f2 = _mm256_mul_ps(f, f);
+            let f3 = _mm256_mul_ps(f2, f);
+            let mut cov = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(f3, f), conv), f);
+            // порог «пятна»: поле плитки (байты) → f32
+            let gb = _mm256_cvtepu8_epi32(_mm_loadl_epi64(grain.add(i) as *const __m128i));
+            let mut g = _mm256_cvtepi32_ps(gb);
+            if r.flip {
+                g = _mm256_sub_ps(c255, g);
+            }
+            if r.flip_alpha {
+                cov = _mm256_sub_ps(_mm256_sub_ps(_mm256_mul_ps(cov, tb), _mm256_mul_ps(g, ta)), tc);
+                cov = _mm256_min_ps(_mm256_max_ps(cov, zero), one_f);
+            } else {
+                let k = _mm256_sub_ps(one_f, _mm256_div_ps(_mm256_mul_ps(g, ta), tb));
+                let k = _mm256_min_ps(_mm256_max_ps(k, zero), one_f);
+                cov = _mm256_mul_ps(cov, k);
+            }
+            if r.sharpen {
+                cov = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(cov, half_f), two), half_f);
+                cov = _mm256_min_ps(_mm256_max_ps(cov, zero), one_f);
+            }
+            // a = (max(cov, 0)·opacity·ONE + 0.5) как u32; накопление — та же целая формула
+            let covp = _mm256_max_ps(cov, zero);
+            let af = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(covp, opv), onei), half_f);
+            let a = _mm256_cvttps_epi32(af);
+            let old = _mm256_cvtepu16_epi32(_mm_loadu_si128(dst.add(i) as *const __m128i));
+            let inc = _mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(one, old), a), half), 15);
+            let lim = _mm256_max_epi32(capv, old);
+            let sum = _mm256_min_epi32(_mm256_add_epi32(old, inc), lim);
+            ch = _mm256_or_si256(ch, _mm256_cmpgt_epi32(sum, old));
+            // ниже потолка и сумма всё ещё ниже потолка — (old < cap) && (sum < cap)
+            let nfb = _mm256_and_si256(_mm256_cmpgt_epi32(capv, old), _mm256_cmpgt_epi32(capv, sum));
+            nf = _mm256_or_si256(nf, nfb);
+            let packed = _mm_packus_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
+            _mm_storeu_si128(dst.add(i) as *mut __m128i, packed);
+        }};
+    }
+    let mut i = 0usize;
+    while i + 16 <= n {
+        step8!(i);
+        step8!(i + 8);
+        i += 16;
+    }
+    if i + 8 <= n {
+        step8!(i);
+    }
+    (_mm256_testz_si256(ch, ch) == 0, _mm256_testz_si256(nf, nf) == 0)
+}
+
+/// Отпечаток-картинка + порог «渗化» за один векторный проход, 8 точек за шаг: билинейная
+/// выборка (сбор двух пар текселей `vgatherdd`), радиальная рампа в центре, порог, накопление.
+/// Побитово совпадает с `paint_row_scalar`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn paint_row_blot_stamp_avx2(
+    r: &BlotRow,
+    s: &BlotStamp,
+    dst: *mut u16,
+    grain: *const u8,
+    n: usize,
+    x_from: i32,
+    cy: f32,
+) -> (bool, bool) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let zero_i = _mm256_setzero_si256();
+    let one = _mm256_set1_epi32(ONE as i32);
+    let half = _mm256_set1_epi32((ONE / 2) as i32);
+    let capv = _mm256_set1_epi32(r.cap);
+    let pxv = _mm256_set1_ps(r.px);
+    let half_f = _mm256_set1_ps(0.5);
+    let one_f = _mm256_set1_ps(1.0);
+    let two = _mm256_set1_ps(2.0);
+    let onei = _mm256_set1_ps(ONE as f32);
+    let cy2 = _mm256_set1_ps(cy * cy);
+    let cyf = _mm256_set1_ps(cy);
+    let opv = _mm256_set1_ps(r.opacity);
+    let tb = _mm256_set1_ps(r.tb);
+    let ta = _mm256_set1_ps(r.ta);
+    let tc = _mm256_set1_ps(r.tc);
+    let c255 = _mm256_set1_ps(255.0);
+    let cosv = _mm256_set1_ps(s.cos);
+    let sinv = _mm256_set1_ps(s.sin);
+    let kv = _mm256_set1_ps(s.k);
+    let kyv = _mm256_set1_ps(s.ky);
+    let hwv = _mm256_set1_ps(s.hw);
+    let hhv = _mm256_set1_ps(s.hh);
+    let wv = _mm256_set1_ps(s.w);
+    let hv = _mm256_set1_ps(s.h);
+    let minus_one = _mm256_set1_ps(-1.0);
+    let sign = _mm256_set1_ps(-0.0);
+    let inv255 = _mm256_set1_ps(1.0 / 255.0);
+    let c055 = _mm256_set1_ps(0.55);
+    let rrv = _mm256_set1_ps(s.ramp_r);
+    let w2v = _mm256_set1_epi32(s.w2 as i32);
+    let one_i = _mm256_set1_epi32(1);
+    let ff = _mm256_set1_epi32(0xff);
+    let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let mut ch = zero_i;
+    let mut nf = zero_i;
+    macro_rules! step8 {
+        ($off:expr) => {{
+            let i = $off;
+            let xv = _mm256_add_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_set1_epi32(x_from + i as i32), lanes)), half_f);
+            let cx = _mm256_sub_ps(xv, pxv);
+            let d2 = _mm256_add_ps(_mm256_mul_ps(cx, cx), cy2);
+            // u = (cx·cos + cy·sin)·k + hw; v = (−cx·sin + cy·cos)·ky + hh
+            let negcx = _mm256_xor_ps(cx, sign);
+            let u = _mm256_add_ps(_mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(cx, cosv), _mm256_mul_ps(cyf, sinv)), kv), hwv);
+            let v = _mm256_add_ps(_mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(negcx, sinv), _mm256_mul_ps(cyf, cosv)), kyv), hhv);
+            let xs = _mm256_sub_ps(u, half_f);
+            let ys = _mm256_sub_ps(v, half_f);
+            // за краем картинки покрытие 0 (как в Stamp::sample)
+            let valid = _mm256_and_ps(
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(xs, minus_one), _mm256_cmp_ps::<_CMP_GE_OQ>(ys, minus_one)),
+                _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(xs, wv), _mm256_cmp_ps::<_CMP_LT_OQ>(ys, hv)),
+            );
+            let valid_i = _mm256_castps_si256(valid);
+            let x0f = _mm256_floor_ps(xs);
+            let y0f = _mm256_floor_ps(ys);
+            let fx = _mm256_sub_ps(xs, x0f);
+            let fy = _mm256_sub_ps(ys, y0f);
+            let x0i = _mm256_cvttps_epi32(x0f);
+            let y0i = _mm256_cvttps_epi32(y0f);
+            // i = (y0 + 1)·w2 + (x0 + 1); вне картинки индекс 0 — он в буфере заведомо есть
+            let idx = _mm256_add_epi32(
+                _mm256_mullo_epi32(_mm256_add_epi32(y0i, one_i), w2v),
+                _mm256_add_epi32(x0i, one_i),
+            );
+            let idx = _mm256_and_si256(idx, valid_i);
+            // Скалярные 32-битные чтения вместо `vgatherdd`: на Zen 2 сборка дорогая.
+            let mut ix = [0i32; 8];
+            _mm256_storeu_si256(ix.as_mut_ptr() as *mut __m256i, idx);
+            let lp = s.alpha.as_ptr();
+            let rd = |off: i32| -> i32 { std::ptr::read_unaligned(lp.add(off as usize) as *const i32) };
+            let top4 = _mm256_setr_epi32(rd(ix[0]), rd(ix[1]), rd(ix[2]), rd(ix[3]), rd(ix[4]), rd(ix[5]), rd(ix[6]), rd(ix[7]));
+            let w2i = s.w2 as i32;
+            let bot4 = _mm256_setr_epi32(rd(ix[0] + w2i), rd(ix[1] + w2i), rd(ix[2] + w2i), rd(ix[3] + w2i), rd(ix[4] + w2i), rd(ix[5] + w2i), rd(ix[6] + w2i), rd(ix[7] + w2i));
+            let a00 = _mm256_cvtepi32_ps(_mm256_and_si256(top4, ff));
+            let a10 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(top4, 8), ff));
+            let a01 = _mm256_cvtepi32_ps(_mm256_and_si256(bot4, ff));
+            let a11 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(bot4, 8), ff));
+            let top = _mm256_add_ps(a00, _mm256_mul_ps(_mm256_sub_ps(a10, a00), fx));
+            let bottom = _mm256_add_ps(a01, _mm256_mul_ps(_mm256_sub_ps(a11, a01), fx));
+            let mut cov = _mm256_mul_ps(_mm256_add_ps(top, _mm256_mul_ps(_mm256_sub_ps(bottom, top), fy)), inv255);
+            cov = _mm256_and_ps(cov, valid);
+            // радиальная рампа отпечатка-картинки (form_ramp)
+            if s.ramp_r > 0.0 {
+                let dist = _mm256_sqrt_ps(d2);
+                let q = _mm256_min_ps(_mm256_div_ps(dist, rrv), one_f);
+                let rr = _mm256_max_ps(_mm256_sub_ps(one_f, _mm256_mul_ps(_mm256_mul_ps(c055, q), q)), zero);
+                cov = _mm256_mul_ps(cov, rr);
+            }
+            // порог «пятна»: поле плитки (байты) → f32
+            let gb = _mm256_cvtepu8_epi32(_mm_loadl_epi64(grain.add(i) as *const __m128i));
+            let mut g = _mm256_cvtepi32_ps(gb);
+            if r.flip {
+                g = _mm256_sub_ps(c255, g);
+            }
+            if r.flip_alpha {
+                cov = _mm256_sub_ps(_mm256_sub_ps(_mm256_mul_ps(cov, tb), _mm256_mul_ps(g, ta)), tc);
+                cov = _mm256_min_ps(_mm256_max_ps(cov, zero), one_f);
+            } else {
+                let k = _mm256_sub_ps(one_f, _mm256_div_ps(_mm256_mul_ps(g, ta), tb));
+                let k = _mm256_min_ps(_mm256_max_ps(k, zero), one_f);
+                cov = _mm256_mul_ps(cov, k);
+            }
+            if r.sharpen {
+                cov = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(cov, half_f), two), half_f);
+                cov = _mm256_min_ps(_mm256_max_ps(cov, zero), one_f);
+            }
+            let covp = _mm256_max_ps(cov, zero);
+            let af = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(covp, opv), onei), half_f);
+            let a = _mm256_cvttps_epi32(af);
+            let old = _mm256_cvtepu16_epi32(_mm_loadu_si128(dst.add(i) as *const __m128i));
+            let inc = _mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(one, old), a), half), 15);
+            let lim = _mm256_max_epi32(capv, old);
+            let sum = _mm256_min_epi32(_mm256_add_epi32(old, inc), lim);
+            ch = _mm256_or_si256(ch, _mm256_cmpgt_epi32(sum, old));
+            let nfb = _mm256_and_si256(_mm256_cmpgt_epi32(capv, old), _mm256_cmpgt_epi32(capv, sum));
+            nf = _mm256_or_si256(nf, nfb);
+            let packed = _mm_packus_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
+            _mm_storeu_si128(dst.add(i) as *mut __m128i, packed);
+        }};
+    }
+    let mut i = 0usize;
+    while i + 16 <= n {
+        step8!(i);
+        step8!(i + 8);
+        i += 16;
+    }
+    if i + 8 <= n {
+        step8!(i);
+    }
+    (_mm256_testz_si256(ch, ch) == 0, _mm256_testz_si256(nf, nf) == 0)
+}
+
+impl BlotFast<'_> {
+    /// Векторный проход по `m` точкам (кратно 8) одной строки плитки.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn paint_avx2(&self, dst: &mut [u16], off: usize, m: usize, x_from: i32, cy: f32) -> (bool, bool) {
+        let g = &self.grain[off..off + m];
+        let dptr = dst.as_mut_ptr().add(off);
+        if let Some((inv_edge, conv)) = self.round {
+            paint_row_blot_round_avx2(&self.row, inv_edge, conv, dptr, g.as_ptr(), m, x_from, cy)
+        } else if let Some(s) = &self.stamp {
+            paint_row_blot_stamp_avx2(&self.row, s, dptr, g.as_ptr(), m, x_from, cy)
+        } else {
+            (false, false)
+        }
+    }
 }
 
 /// Плоский отрезок строки плитки: покрытие отпечатка в нём постоянно, поэтому
@@ -1249,6 +1561,11 @@ impl Placed {
         } else {
             None
         };
+        // Быстрый путь «渗化» (AVX2): форма (круг-пятно или картинка) + один порог «пятна»
+        // одним векторным проходом по строке. Маска штриха, «杂色», текстура и зерно C3 —
+        // обычный скалярный проход.
+        #[cfg(target_arch = "x86_64")]
+        let blot_fast = self.blot_fast(key, masked);
         let Some(t) = tile.as_mut() else { return (false, false) };
         let dst = &mut t.0;
         let mut changed = false;
@@ -1288,6 +1605,26 @@ impl Placed {
                 continue;
             }
             let row = (y - ty * TILE) * TILE - tx * TILE;
+            #[cfg(target_arch = "x86_64")]
+            if let Some(bf) = &blot_fast {
+                let n = (rb - ra + 1) as usize;
+                if n >= 8 {
+                    let m = n & !7;
+                    let off = (row + ra) as usize;
+                    // SAFETY: avx2 проверен в `blot_fast`; `ra..=rb` и `row` внутри плитки,
+                    // поле `bf.grain` — вся плитка 64×64.
+                    let (ch, nf) = unsafe { bf.paint_avx2(dst, off, m, ra, cy) };
+                    changed |= ch;
+                    if nf {
+                        full = false;
+                    }
+                    if m == n {
+                        continue;
+                    }
+                    self.paint_row_scalar(dst, mask, masked, row, ra + m as i32, rb, cy, y, &mut full, &mut changed);
+                    continue;
+                }
+            }
             // Плоский внутренний отрезок строки: там `d2 < flat_r2` заведомо (запас 1 px на
             // округление), покрытие постоянно — целочисленный цикл без корня и ветвей.
             let (mut f0, mut f1) = (ra, ra - 1);
@@ -1326,6 +1663,77 @@ impl Placed {
             *tile = None;
         }
         (changed, full)
+    }
+
+    /// Готовит быстрый векторный проход «渗化» для плитки `key`, если сочетание формы и зерна
+    /// ему соответствует: без маски штриха, без «杂色»/текстуры/зерна C3; форма — круг в ветке
+    /// «пятна» или картинка (не цветная).
+    #[cfg(target_arch = "x86_64")]
+    fn blot_fast(&self, key: Key, masked: bool) -> Option<BlotFast<'_>> {
+        #[cfg(test)]
+        if FORCE_SCALAR_BLOT.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        if masked || !std::arch::is_x86_feature_detected!("avx2") {
+            return None;
+        }
+        let dg = self.grain.as_ref()?;
+        if dg.noise.is_some() || dg.tex.is_some() || dg.proc.is_some() {
+            return None;
+        }
+        let (tiles, k) = dg.blot.as_ref()?;
+        let grain = tiles.tile_bytes(key)?;
+        if grain.len() != (TILE * TILE) as usize {
+            return None;
+        }
+        let row = BlotRow {
+            px: self.p.x,
+            opacity: self.opacity,
+            cap: self.cap as i32,
+            ta: k[0],
+            tb: k[1],
+            tc: k[2],
+            flip: dg.blot_flip,
+            flip_alpha: dg.blot_flip_alpha,
+            sharpen: dg.sharpen,
+        };
+        match &self.shape {
+            Shape::Sai(d, _) => {
+                if d.has_hard_edge() {
+                    return None;
+                }
+                let conv = d.blot_amount()?;
+                Some(BlotFast { grain, row, round: Some((1.0 / d.edge, conv)), stamp: None })
+            }
+            Shape::Stamp(s) => {
+                if s.st.color.is_some() {
+                    return None;
+                }
+                let pad = s.st.pad();
+                if pad.alpha.is_empty() {
+                    return None;
+                }
+                Some(BlotFast {
+                    grain,
+                    row,
+                    round: None,
+                    stamp: Some(BlotStamp {
+                        alpha: pad.alpha.as_slice(),
+                        w: s.st.width as f32,
+                        h: s.st.height as f32,
+                        w2: pad.w2,
+                        cos: s.cos,
+                        sin: s.sin,
+                        k: s.k,
+                        ky: s.ky,
+                        hw: s.hw,
+                        hh: s.hh,
+                        ramp_r: s.r,
+                    }),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Отрезок строки: сначала векторная часть (кратно 8 точкам, если есть `ProfRow` и AVX2),
@@ -1808,6 +2216,13 @@ static PX_SCALAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 static ROW_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static T_PNT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PAIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Только для тестов: заставить «渗化» считать обычным скалярным путём (эталон сверки AVX2).
+#[cfg(test)]
+static FORCE_SCALAR_BLOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static T_GRAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_PTS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_FLUSH_ALL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_SHAPE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn split_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1820,8 +2235,8 @@ impl Drop for Stroke {
         if split_on() {
             let f = |a: &std::sync::atomic::AtomicU64| a.load(O::Relaxed) as f64 / 1e6;
             eprintln!(
-                "FLUSH_SPLIT: flushes {} dabs {} | prep {:.1} paint {:.1} post {:.1} ms | jobs {} mask {:.1} dabs {:.1} ms | flat_px {} scalar_px {} rows {} | absorb {:.1} pnt {:.1} pairs {}",
-                FLUSH_N.load(O::Relaxed), DABS_SUM.load(O::Relaxed), f(&T_PREP_NS), f(&T_PAINT_NS), f(&T_POST_NS), JOB_N.load(O::Relaxed), f(&T_MASK_NS), f(&T_DABS_NS),
+                "FLUSH_SPLIT: flushes {} dabs {} | pts {:.1} shape {:.1} flushall {:.1} | prep {:.1} paint {:.1} post {:.1} grain {:.1} ms | jobs {} mask {:.1} dabs {:.1} ms | flat_px {} scalar_px {} rows {} | absorb {:.1} pnt {:.1} pairs {}",
+                FLUSH_N.load(O::Relaxed), DABS_SUM.load(O::Relaxed), f(&T_PTS_NS), f(&T_SHAPE_NS), f(&T_FLUSH_ALL_NS), f(&T_PREP_NS), f(&T_PAINT_NS), f(&T_POST_NS), f(&T_GRAIN_NS), JOB_N.load(O::Relaxed), f(&T_MASK_NS), f(&T_DABS_NS),
                 PX_FLAT.load(O::Relaxed), PX_SCALAR.load(O::Relaxed), ROW_N.load(O::Relaxed), f(&T_ABS_NS), f(&T_PNT_NS), PAIRS.load(O::Relaxed)
             );
         }
@@ -1962,27 +2377,52 @@ impl Stroke {
         let angle = if which == 1 { angle } else { 0.0 };
         let invert = which == 1 && g.paper;
         let (tx0, ty0, tx1, ty1) = (x0.div_euclid(TILE), y0.div_euclid(TILE), x1.div_euclid(TILE), y1.div_euclid(TILE));
-        let mut tiles = Vec::new();
+        let make = |tx: i32, ty: i32| -> Arc<[u8]> {
+            let mut v = if angle.abs() > 0.01 {
+                crate::paper::sample_rot(tex, *scale, angle, tx * TILE, ty * TILE, TILE as usize, TILE as usize)
+            } else {
+                crate::paper::sample(tex, *scale, tx * TILE, ty * TILE, TILE as usize, TILE as usize)
+            };
+            if invert {
+                // бумага слоя: каждые 4 байта как одно 32-битное число с обратным знаком
+                for c in v.as_chunks_mut::<4>().0 {
+                    *c = u32::from_le_bytes(*c).wrapping_neg().to_le_bytes();
+                }
+            }
+            v.into()
+        };
+        // Недостающие плитки считаем параллельно: выборка одной плитки ~12 мкс,
+        // а большой отпечаток задевает десятки новых плиток за отпечаток.
+        let mut missing = Vec::new();
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
-                let t = self.grain_cache[which].entry((tx, ty)).or_insert_with(|| {
-                    let mut v = if angle.abs() > 0.01 {
-                        crate::paper::sample_rot(tex, *scale, angle, tx * TILE, ty * TILE, TILE as usize, TILE as usize)
-                    } else {
-                        crate::paper::sample(tex, *scale, tx * TILE, ty * TILE, TILE as usize, TILE as usize)
-                    };
-                    if invert {
-                        // бумага слоя: каждые 4 байта как одно 32-битное число с обратным знаком
-                        for c in v.as_chunks_mut::<4>().0 {
-                            *c = u32::from_le_bytes(*c).wrapping_neg().to_le_bytes();
-                        }
-                    }
-                    v.into()
-                });
-                tiles.push(t.clone());
+                if !self.grain_cache[which].contains_key(&(tx, ty)) {
+                    missing.push((tx, ty));
+                }
             }
         }
-        Some(GrainTiles { tx0, ty0, nx: tx1 - tx0 + 1, tiles })
+        if !missing.is_empty() {
+            let made = if missing.len() >= 2 {
+                crate::par::collect(missing.len(), |i| {
+                    let (tx, ty) = missing[i];
+                    (tx, ty, make(tx, ty))
+                })
+            } else {
+                let (tx, ty) = missing[0];
+                vec![(tx, ty, make(tx, ty))]
+            };
+            for (tx, ty, v) in made {
+                self.grain_cache[which].insert((tx, ty), v);
+            }
+        }
+        let nx = tx1 - tx0 + 1;
+        let mut tiles = Vec::with_capacity((nx * (ty1 - ty0 + 1)) as usize);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                tiles.push(self.grain_cache[which][&(tx, ty)].clone());
+            }
+        }
+        Some(GrainTiles { tx0, ty0, nx, tiles })
     }
 
     /// Выпеченное поле зерна C3 под прямоугольником отпечатка: недостающие плитки
@@ -2021,6 +2461,16 @@ impl Stroke {
 
     /// Форма и текстура отпечатка в точке `p` диаметром `diameter`.
     fn dab_grain(&mut self, p: InputPoint, diameter: f32, reach: f32) -> Option<DabGrain> {
+        if !split_on() {
+            return self.dab_grain_inner(p, diameter, reach);
+        }
+        let t0 = std::time::Instant::now();
+        let r = self.dab_grain_inner(p, diameter, reach);
+        T_GRAIN_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+
+    fn dab_grain_inner(&mut self, p: InputPoint, diameter: f32, reach: f32) -> Option<DabGrain> {
         let g = self.grain.clone()?;
         let (x0, x1) = ((p.x - reach).floor() as i32, (p.x + reach).ceil() as i32);
         let (y0, y1) = ((p.y - reach).floor() as i32, (p.y + reach).ceil() as i32);
@@ -2225,6 +2675,7 @@ impl Stroke {
     /// Для обычных кистей это то же, что `add_point` по очереди (порядок отпечатков в плитке
     /// сохраняется), но без потока на каждую точку; кисти с маской формы кладутся по одной.
     pub fn add_points(&mut self, points: &[InputPoint]) {
+        let t0 = if split_on() { Some(std::time::Instant::now()) } else { None };
         for p in points {
             self.add_point_one(*p);
             if self.masked_dabs {
@@ -2234,7 +2685,14 @@ impl Stroke {
                 self.flush_gen = self.flush_gen.wrapping_add(1);
             }
         }
+        if let Some(t0) = t0 {
+            T_PTS_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let t1 = if split_on() { Some(std::time::Instant::now()) } else { None };
         self.flush_dabs();
+        if let Some(t1) = t1 {
+            T_FLUSH_ALL_NS.fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn add_point_one(&mut self, p: InputPoint) {
@@ -2556,7 +3014,12 @@ impl Stroke {
             } else {
                 1.0
             };
-            (p, Shape::Stamp(StampShape::new(t.pick(self.dab_count as u64), self.params.hardness, (diameter / 2.0).max(0.5), angle.cos(), angle.sin(), (t.ratio * fx.ratio).clamp(0.01, 1.0))), opacity)
+            let ts = if split_on() { Some(std::time::Instant::now()) } else { None };
+            let sh = Shape::Stamp(StampShape::new(t.pick(self.dab_count as u64), self.params.hardness, (diameter / 2.0).max(0.5), angle.cos(), angle.sin(), (t.ratio * fx.ratio).clamp(0.01, 1.0)));
+            if let Some(ts) = ts {
+                T_SHAPE_NS.fetch_add(ts.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            (p, sh, opacity)
         } else {
             let d = self.sai_dab_sized(p.pressure, diameter);
             let o = d.opacity(self.step_at(p.pressure, diameter));
@@ -6755,13 +7218,116 @@ mod stamp_density_tests {
         assert_eq!((n1.width, n1.height, n1.gray.len()), (256, 256, 256 * 256));
         assert!(n1.gray.iter().any(|&v| v < 8) && n1.gray.iter().any(|&v| v > 248));
     }
+
+    /// Быстрый AVX2-проход «渗化» (круг и картинка) побитово равен обычному скалярному пути:
+    /// покрытие плитки и флаги (изменилось / полна) совпадают для всех комбинаций
+    /// flip / flip_alpha / sharpen, краёв, хвостов строк и предзаполненных значений.
+    #[test]
+    fn blot_fast_matches_scalar_bit_exact() {
+        use std::sync::atomic::Ordering as O;
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let n = 64usize;
+        let gray: Vec<u8> = (0..n * n)
+            .map(|i| {
+                let x = (i % n) as u32;
+                let y = (i / n) as u32;
+                ((x * 13 + y * 29 + ((x * y) % 17)) % 256) as u8
+            })
+            .collect();
+        let tex = Arc::new(PaperTexture { width: n, height: n, gray });
+        // картинка-отпечаток 48×64 с мягким краем (не квадрат — проверяет и hw/hh, и ratio)
+        let (sw, sh) = (48usize, 64usize);
+        let mut alpha = vec![0u8; sw * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                let dx = x as f32 - sw as f32 / 2.0;
+                let dy = y as f32 - sh as f32 / 2.0;
+                let r = (dx * dx + dy * dy).sqrt() / (sh as f32 / 2.0);
+                let a = ((1.0 - r) * 2.6).clamp(0.0, 1.0);
+                alpha[y * sw + x] = (a * 255.0 + 0.5) as u8;
+            }
+        }
+        let st_arc = Arc::new(Stamp::new(sw, sh, alpha, None));
+        let mut cases = 0usize;
+        for &(flip, flip_alpha, sharpen) in &[
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+        ] {
+            for &stamp_case in &[false, true] {
+                let mut params = BrushParams::default();
+                params.size = 173.0;
+                params.hardness = 0.41;
+                params.density = 1.0;
+                params.spacing = 0.07;
+                params.size_by_pressure = true;
+                params.density_by_pressure = true;
+                let mut st = Stroke::new(params);
+                let g = Grain {
+                    blot: Some((Arc::clone(&tex), 0.75, 160)),
+                    noise: None,
+                    texture: None,
+                    paper: false,
+                    by_min_density: false,
+                    blot_flip: flip,
+                    blot_flip_alpha: flip_alpha,
+                    blot_sharpen: sharpen,
+                    tex_flip: false,
+                    bristle: None,
+                    tip: stamp_case.then(|| Tip {
+                        stamp: Arc::clone(&st_arc),
+                        angle: 0.37,
+                        ratio: 0.63,
+                        follow: false,
+                        more: Vec::new(),
+                        random: false,
+                    }),
+                    proc: None,
+                };
+                st.set_grain(Some(g));
+                for &(px, py, pressure) in &[
+                    (500.37f32, 500.83f32, 1.0f32),
+                    (640.0, 512.0, 0.55),
+                    (577.13, 559.61, 0.12),
+                ] {
+                    st.queued.clear();
+                    st.dab(InputPoint { x: px, y: py, pressure });
+                    let Some(pl) = st.queued.last().cloned() else { continue };
+                    for ty in pl.y0.div_euclid(TILE)..=pl.y1.div_euclid(TILE) {
+                        for tx in pl.x0.div_euclid(TILE)..=pl.x1.div_euclid(TILE) {
+                            let key = (tx, ty);
+                            let mut init = Tile::<u16>::filled(0);
+                            let mut s = 0x1234_5678u32;
+                            for v in init.0.iter_mut() {
+                                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                *v = ((s >> 8) & 0x7fff) as u16; // ниже и около потолка
+                            }
+                            let mut a = Some(init.clone());
+                            let mut b = Some(init);
+                            FORCE_SCALAR_BLOT.store(false, O::Relaxed);
+                            let fa = pl.paint_tile_full(key, &mut a, None);
+                            FORCE_SCALAR_BLOT.store(true, O::Relaxed);
+                            let fb = pl.paint_tile_full(key, &mut b, None);
+                            FORCE_SCALAR_BLOT.store(false, O::Relaxed);
+                            assert_eq!(
+                                fa, fb,
+                                "флаги разошлись: flip={flip} flip_alpha={flip_alpha} sharpen={sharpen} stamp={stamp_case} p=({px},{py},{pressure}) key={key:?}"
+                            );
+                            assert_eq!(
+                                a, b,
+                                "пиксели разошлись: flip={flip} flip_alpha={flip_alpha} sharpen={sharpen} stamp={stamp_case} p=({px},{py},{pressure}) key={key:?}"
+                            );
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases > 100, "слишком мало проверенных плиток: {cases}");
+        FORCE_SCALAR_BLOT.store(false, O::Relaxed);
+    }
 }
-
-
-
-
-
-
-
-
-

@@ -299,6 +299,16 @@ impl Dab {
         }
     }
 
+    /// Выпуклость ветки «пятна» (`blot`), если отпечаток построен в ней.
+    pub fn blot_amount(&self) -> Option<f32> {
+        self.blot
+    }
+
+    /// Жёсткий край (`hard`): другая формула покрытия.
+    pub fn has_hard_edge(&self) -> bool {
+        self.hard.is_some()
+    }
+
     /// Вид края для видеокарты: `1` — таблица (`profile`), `2` — формула жёсткого края,
     /// `3` — формула «пятна»; выпуклость `a` и таблица. Совпадает с ветками `coverage`.
     pub fn analytic_edge(&self) -> (u8, f32, &'static [f32]) {
