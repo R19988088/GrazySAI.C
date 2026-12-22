@@ -2409,8 +2409,13 @@ struct PaintApp {
     gpu_race: gpu_composite::Race,
     /// Идёт мазок, и показ экранных плиток считает видеокарта (без CPU-сведения и чтения назад).
     gpu_live_active: bool,
-    /// Мазок закончен: этот кадр ещё рисуем на видеокарте (с финальными плитками), затем CPU догоняет.
+    /// Мазок закончен: этот кадр ещё рисуем на видеокарте (с финальными плитками).
     gpu_live_end_frame: bool,
+    /// После мазка экранные плитки остаются за видеокартой: CPU-тень не догоняется,
+    /// пока GPU-плитки действительны (до внешней правки/смены вида/слоя).
+    gpu_live_hold: bool,
+    /// Ключи холста, чьи CPU-пиксели экранных плиток устарели, пока показ ведёт GPU.
+    gpu_live_stale: HashSet<Key>,
     /// Изменённые плитки активного слоя за кадр: uid слоя → ключи.
     gpu_live_layer_keys: HashMap<u64, HashSet<Key>>,
     /// Экранные плитки, которые нужно обновить на видеокарте: dk → плитки холста.
@@ -2925,6 +2930,8 @@ impl PaintApp {
             gpu_race: Default::default(),
             gpu_live_active: false,
             gpu_live_end_frame: false,
+            gpu_live_hold: false,
+            gpu_live_stale: HashSet::new(),
             gpu_live_layer_keys: HashMap::new(),
             gpu_live_dirty: HashMap::new(),
             gpu_prewarm_keys: Vec::new(),
@@ -7787,6 +7794,11 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Забрать поля активного холста во вкладку (на их месте — пустой холст).
     fn take_tab(&mut self) -> Tab {
+        // GPU-показ держит экранные плитки вместо CPU-тени: перед сохранением вкладки
+        // возвращаем устаревшие ключи в очередь, чтобы кэш вкладки был самодостаточным.
+        if self.gpu_live_active || self.gpu_live_end_frame || self.gpu_live_hold {
+            self.gpu_live_release_to_cpu();
+        }
         self.s3d_finish();
         self.willow_drop_session();
         if let Some(r) = self.rec.as_mut() {
@@ -7880,6 +7892,10 @@ app.open_canvas_dialog(d == "resolution")
         self.nav = c.nav;
         self.nav_dirty = c.nav_dirty;
         self.hold = c.hold;
+        // Атлас принадлежит текущему документу/вкладке — сбрасываем. GPU-оверлеи
+        // (если вкладка возвращается после ленивого снятия) держим до готовности CPU-тени.
+        self.gpu_live_reset();
+        gpu_live::invalidate_tiles();
         self.live = None;
         self.sel_dirty = true;
         self.pending_refresh_all = false;
@@ -8579,6 +8595,9 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Пересчитать весь холст, но не трогать кэш полноразмерных плиток (смена LOD).
     fn refresh_all_keep(&mut self) {
+        if self.gpu_live_active || self.gpu_live_end_frame || self.gpu_live_hold {
+            self.gpu_live_release_to_cpu();
+        }
         self.render_adjusts = None;
         // Старые точки на экране остаются до пересчёта (без мигания), но помечены как
         // неготовые: видимые плитки уйдут в очередь, дальние — когда станут видны.
@@ -8835,17 +8854,24 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn invalidate(&mut self, keys: impl IntoIterator<Item = Key>) {
+        // Во время GPU-мазка (и в его финальном кадре) показ ведёт видеокарта: CPU-очередь
+        // не пополняем, только запоминаем устаревшие ключи. После пера CPU-тень не догоняем —
+        // она пересчитается лениво, только когда GPU-показ придётся снять (внешняя правка/вид).
+        let gpu_defer = self.gpu_live_active || self.gpu_live_end_frame;
         // Правка вне мазка: атлас слоёв на видеокарте мог устареть целиком; показ из GPU-плиток
         // снимаем, дальше обычный путь CPU сам пересчитает нужное.
-        if !self.gpu_live_active && !self.gpu_live_end_frame && self.live.is_none() {
-            if self.display.values().any(|t| t.gpu.is_some()) {
-                self.clear_gpu_overlays();
+        if !gpu_defer && self.live.is_none() {
+            if self.gpu_live_hold {
+                self.gpu_live_release_to_cpu();
+            } else {
+                // GPU-оверлеи (если идёт ленивый CPU-догон) снимаются по готовности плиток
+                // в кадре, а не здесь — иначе до пересчёта показывалась бы устаревшая тень.
+                gpu_live::invalidate_tiles();
+                self.gpu_prewarm_keys.clear();
+                self.gpu_prewarm_pos = 0;
+                self.gpu_prewarm_level = u32::MAX;
+                self.gpu_prewarm_displen = usize::MAX;
             }
-            gpu_live::invalidate_tiles();
-            self.gpu_prewarm_keys.clear();
-            self.gpu_prewarm_pos = 0;
-            self.gpu_prewarm_level = u32::MAX;
-            self.gpu_prewarm_displen = usize::MAX;
         }
         // Содержимое изменилось: готовые карты других уровней LOD устаревают целиком
         // (они перестроятся фоном из обновлённого кэша).
@@ -8864,6 +8890,13 @@ app.open_canvas_dialog(d == "resolution")
             for dy in -n..=n {
                 for dx in -n..=n {
                     let k = (key.0 + dx, key.1 + dy);
+                    if gpu_defer {
+                        // `shown` не трогаем: экранная плитка считается готовой (её ведёт GPU),
+                        // чтобы следующий мазок снова подхватился видеокартой.
+                        self.full_tiles.remove(&k);
+                        self.gpu_live_stale.insert(k);
+                        continue;
+                    }
                     self.clear_shown(k);
                     self.full_tiles.remove(&k);
                     // Правка вне окна: точки экрана пометим неготовыми, а счёт — когда
@@ -9032,21 +9065,70 @@ app.open_canvas_dialog(d == "resolution")
         self.pyramid_slot < self.pyramid_plan.len()
     }
 
+    fn has_gpu_overlays(&self) -> bool {
+        self.display.values().any(|t| t.gpu.is_some())
+            || self.level_maps.values().any(|m| m.values().any(|t| t.gpu.is_some()))
+    }
+
     fn clear_gpu_overlays(&mut self) {
         for t in self.display.values_mut() {
             t.gpu = None;
+        }
+        for m in self.level_maps.values_mut() {
+            for t in m.values_mut() {
+                t.gpu = None;
+            }
         }
     }
 
     fn gpu_live_reset(&mut self) {
         self.gpu_live_active = false;
         self.gpu_live_end_frame = false;
+        self.gpu_live_hold = false;
+        self.gpu_live_stale.clear();
         self.gpu_live_layer_keys.clear();
         self.gpu_live_dirty.clear();
         self.gpu_prewarm_keys.clear();
         self.gpu_prewarm_pos = 0;
         self.gpu_prewarm_level = u32::MAX;
         self.gpu_prewarm_displen = usize::MAX;
+    }
+
+    /// Снять GPU-показ и вернуть устаревшие плитки в обычную CPU-очередь. Вызывается только
+    /// когда GPU-плитки больше нельзя держать (внешняя правка, смена вида/слоя, сбой синка),
+    /// но не после обычного мазка.
+    fn gpu_live_release_to_cpu(&mut self) {
+        let stale = std::mem::take(&mut self.gpu_live_stale);
+        self.gpu_live_active = false;
+        self.gpu_live_end_frame = false;
+        self.gpu_live_hold = false;
+        self.gpu_live_layer_keys.clear();
+        self.gpu_live_dirty.clear();
+        let mut fresh = Vec::new();
+        for k in stale {
+            self.clear_shown(k);
+            self.full_tiles.remove(&k);
+            if self.near_view(k) && self.queued.insert(k) {
+                fresh.push(k);
+            }
+        }
+        fresh.sort_by_key(|k| self.tile_visible(*k));
+        for k in fresh {
+            self.queue.push_front(k);
+        }
+        // GPU-оверлеи снимаем не здесь, а по мере готовности CPU-текстур в кадре:
+        // иначе до окончания ленивого пересчёта показывалась бы устаревшая CPU-тень.
+        gpu_live::invalidate_tiles();
+        self.gpu_prewarm_keys.clear();
+        self.gpu_prewarm_pos = 0;
+        self.gpu_prewarm_level = u32::MAX;
+        self.gpu_prewarm_displen = usize::MAX;
+        self.filled_view = None;
+        if !self.queue.is_empty() {
+            if let Some(c) = &self.ctx {
+                c.request_repaint();
+            }
+        }
     }
 
     fn gpu_live_eligible(&self, live: &LiveStroke) -> bool {
@@ -9101,6 +9183,7 @@ app.open_canvas_dialog(d == "resolution")
 /// тогда первый кадр мазка не тратит время на загрузку неподвижных слоёв.
     fn gpu_live_prewarm(&mut self) {
         if self.gpu_live_active
+            || self.gpu_live_hold
             || self.live.is_some()
             || !self.queue.is_empty()
             || !self.queued.is_empty()
@@ -9186,16 +9269,16 @@ app.open_canvas_dialog(d == "resolution")
     /// в кадр добавлен callback, который выполнит команды до основного прохода egui.
     fn gpu_live_sync(&mut self, options: egui::TextureOptions) -> bool {
         let sync_stack0 = Instant::now();
+        if self.doc.gpu_stack_with(self.render_adjusts.as_deref()).is_none() {
+            self.gpu_live_release_to_cpu();
+            return false;
+        }
         let Some((bg, stack, isolate)) = self.doc.gpu_stack_with(self.render_adjusts.as_deref()) else {
-            self.gpu_live_active = false;
-            self.gpu_live_end_frame = false;
-            self.gpu_live_layer_keys.clear();
-            self.gpu_live_dirty.clear();
-            self.clear_gpu_overlays();
             return false;
         };
         let stack_t = sync_stack0.elapsed();
         let sync_t0 = Instant::now();
+        let dirty_any = !self.gpu_live_dirty.is_empty();
         let dirty = std::mem::take(&mut self.gpu_live_dirty);
         let layer_keys = std::mem::take(&mut self.gpu_live_layer_keys);
         let level = self.disp_level;
@@ -9234,7 +9317,9 @@ app.open_canvas_dialog(d == "resolution")
             for (dk, keys) in dirty {
                 let Some(tile) = display.get_mut(&dk) else { continue };
                 if tile.gpu.as_ref().is_some_and(|g| g.options != options) {
-                    tile.gpu = None;
+                    // Фильтр сменился у GPU-текстуры, в которой есть правки только с видеокарты:
+                    // пересоздавать её из устаревшей CPU-тени нельзя — уходим на CPU-догон.
+                    return false;
                 }
                 if tile.gpu.is_none() {
                     if tile.texture.is_none() && !Self::tile_ready(tile, dk, level, w, h) {
@@ -9291,9 +9376,19 @@ app.open_canvas_dialog(d == "resolution")
             has
         })
         .unwrap_or(false);
+        // Синк не смог отрисовать изменившиеся экранные плитки — не оставляем старый GPU-показ
+        // без финальных пикселей: возвращаем устаревшие ключи в CPU-очередь.
+        if dirty_any && !has_pending {
+            self.gpu_live_release_to_cpu();
+            return false;
+        }
         if self.gpu_live_end_frame {
             self.gpu_live_active = false;
             self.gpu_live_end_frame = false;
+            // Обычный конец мазка: GPU-плитки остаются показом, CPU-тень не догоняем.
+            if has_pending || self.has_gpu_overlays() {
+                self.gpu_live_hold = true;
+            }
         }
         has_pending
     }
@@ -9306,8 +9401,12 @@ app.open_canvas_dialog(d == "resolution")
     /// `allow_idle = false` — только очередь видимых/правленых плиток, без фоновой
     /// догрузки всего холста и пирамиды (вызывается прямо в кадре смены масштаба).
     fn render_pending_ex(&mut self, budget: Duration, allow_idle: bool) {
-        // Во время мазка показ ведёт видеокарта; очередь ключей копится для догонки CPU после пера.
+        // Во время мазка показ ведёт видеокарта; после него GPU-плитки остаются на экране,
+        // а CPU-тень не догоняется (пересчитается лениво при снятии GPU-показа).
         if self.gpu_live_active {
+            return;
+        }
+        if self.gpu_live_hold && self.queue.is_empty() {
             return;
         }
         let prof_on = std::env::var_os("PAINT_TILE_PROF").is_some();
@@ -16042,12 +16141,38 @@ app.open_canvas_dialog(d == "resolution")
             // предрасчёт пирамиды на это время уступает бюджет кадра интерфейсу.
             self.view_busy_until = Some(Instant::now() + Duration::from_millis(160));
         }
+        let tex_mode_before = self.tex_mode;
         let options = self.update_tex_mode(shown, vang);
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         // уровень детализации — по главному виду (плавающий показывает те же плитки)
         let level_changed = if self.drawing_view == 0 { self.pick_level(shown) } else { false };
+        if level_changed && (self.gpu_live_active || self.gpu_live_hold) {
+            // Смена LOD при GPU-показе: старые GPU-плитки и CPU-тень несовместимы с новым
+            // уровнем — сбрасываем их и собираем новый уровень обычным путём.
+            self.gpu_live_reset();
+            self.clear_gpu_overlays();
+            gpu_live::invalidate_tiles();
+            self.level_maps.clear();
+            self.display.clear();
+            self.disp_evicted.clear();
+            self.disp_fallback = None;
+            self.queue.clear();
+            self.queued.clear();
+            self.filled_view = None;
+            self.refill_view = true;
+        } else if self.tex_mode != tex_mode_before && (self.gpu_live_active || self.gpu_live_hold) {
+            // Сменился режим фильтрации (порог масштаба) — GPU-текстуры с ним не совместимы,
+            // возвращаем показ CPU и пересчитываем устаревшие видимые плитки.
+            self.gpu_live_release_to_cpu();
+        }
         // всё, что видно и ещё не сведено, — в очередь (панорама, смена уровня, правки)
         self.fill_view_queue();
+        if self.gpu_live_hold && !self.gpu_live_active && !self.queue.is_empty() {
+            // Панорама открыла ещё не сведённые CPU-плитки: снимаем GPU-показ, обычный путь
+            // догонит и устаревшие ключи, и новые.
+            self.gpu_live_release_to_cpu();
+            self.fill_view_queue();
+        }
         // Уровень сменился прямо в этом кадре (быстрое колесо): если полноразмерные
         // плитки уже в кэше, собираем новый уровень здесь же до отрисовки — иначе
         // следующий кадр колеса снова сменит уровень, а на экране останется пустое
@@ -16083,12 +16208,6 @@ app.open_canvas_dialog(d == "resolution")
                 self.disp_evicted.insert(dk);
             }
         }
-        if level_changed && self.gpu_live_active {
-            // Смена LOD посреди мазка — редкий случай: возвращаемся к обычному пути.
-            self.gpu_live_reset();
-            self.clear_gpu_overlays();
-            self.fill_view_queue();
-        }
         let gpu_cb = if self.gpu_live_active {
             self.gpu_live_sync(options)
         } else {
@@ -16098,12 +16217,6 @@ app.open_canvas_dialog(d == "resolution")
         if gpu_cb {
             painter.add(gpu_live::callback_shape());
         }
-        let gpu_clear_overlays = !self.gpu_live_active
-            && !self.gpu_live_end_frame
-            && !gpu_cb
-            && self.live.is_none()
-            && self.queue.is_empty()
-            && self.queued.is_empty();
         // бесшовный режим — холст и восемь его копий вокруг
         let copies: Vec<(f32, f32)> = if self.wrap_around {
             [-1.0, 0.0, 1.0].into_iter().flat_map(|kx| [-1.0, 0.0, 1.0].map(|ky| (kx * w, ky * h))).collect()
@@ -16201,6 +16314,7 @@ app.open_canvas_dialog(d == "resolution")
             8
         };
         let mut option_reuploads = 0usize;
+        let gpu_pinned = self.gpu_live_active || self.gpu_live_hold;
         for (&(dx, dy), tile) in self.display.iter_mut() {
             let (tx, ty) = (dx as f32 * span, dy as f32 * span);
             let shown_at: Vec<(f32, f32)> = copies
@@ -16270,7 +16384,13 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 }
             }
-            if gpu_clear_overlays && tile.gpu.is_some() && tile.texture.is_some() && tile.dirty == 0 {
+            if tile.gpu.is_some()
+                && !gpu_pinned
+                && tile.texture.is_some()
+                && tile.dirty == 0
+                && Self::tile_ready(tile, (dx, dy), draw_level, doc_w, doc_h)
+            {
+                // CPU-тень догнала GPU-показ: возвращаем плитку обычной текстуре.
                 tile.gpu = None;
             }
             let tex_id = if let Some(g) = &tile.gpu { Some(g.id) } else { tile.texture.as_ref().map(|t| t.id()) };
