@@ -13811,10 +13811,17 @@ app.open_canvas_dialog(d == "resolution")
                         pen_toggle(ui, &mut blend_press, tr("Нажим на смешивание"));
                     },
                     |ui| {
-                        let mut t = mix.blending * 100.0;
+                        // Раздел «Смешивание» выключен — слева показываем 0, не трогая
+                        // сохранённое в настройках кисти значение. Потянули полосу — значение
+                        // становится рабочим и раздел включается; параметры кисти следуют за ним.
+                        let mut t = if mix.on { mix.blending * 100.0 } else { 0.0 };
                         let text = format!("{:.0}", t);
                         if sai_ui::bar(ui, &mut t, 0.0, 100.0, text, w, true).changed() {
-                            mix.blending = (t.round() / 100.0).clamp(0.0, 1.0);
+                            let v = (t.round() / 100.0).clamp(0.0, 1.0);
+                            mix.blending = v;
+                            if v > 0.0 {
+                                mix.on = true;
+                            }
                         }
                     },
                 );
