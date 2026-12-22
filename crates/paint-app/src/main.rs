@@ -7104,6 +7104,47 @@ app.open_canvas_dialog(d == "resolution")
                     ui.label(tr("Смешивание"));
                 });
                 if open {
+                    // Те же три полосы, что и на левой панели, и то же правило: при
+                    // выключенном разделе «Смешивание» показывается 0, сохранённое значение
+                    // не стирается, а потянутая полоса сразу включает раздел. Обе панели
+                    // читают/пишут одни и те же поля `mix` — синхронизация без копий.
+                    let mut blend_press = mix.blend_by_pressure;
+                    sai_ui::row_two(
+                        ui,
+                        tr("Смешивание"),
+                        lw,
+                        16.0,
+                        w,
+                        true,
+                        |ui| {
+                            if sai_ui::toggle_box(ui, blend_press, true, tr("Нажим на смешивание"), |p, r, c| sai_ui::glyph(p, r, c, "p")).clicked() {
+                                blend_press = !blend_press;
+                            }
+                        },
+                        |ui| {
+                            let mut t = if mix.on { mix.blending * 100.0 } else { 0.0 };
+                            let text = format!("{:.0}", t);
+                            if sai_ui::bar(ui, &mut t, 0.0, 100.0, text, w, true).changed() {
+                                let v = (t.round() / 100.0).clamp(0.0, 1.0);
+                                mix.blending = v;
+                                if v > 0.0 {
+                                    mix.on = true;
+                                }
+                            }
+                        },
+                    );
+                    mix.blend_by_pressure = blend_press;
+                    let pct = |ui: &mut egui::Ui, label: &str, v: &mut f32| {
+                        sai_ui::row_two(ui, label, lw, 0.0, w, true, |_ui| {}, |ui| {
+                            let mut t = *v * 100.0;
+                            let text = format!("{:.0}", t);
+                            if sai_ui::bar(ui, &mut t, 0.0, 100.0, text, w, true).changed() {
+                                *v = (t.round() / 100.0).clamp(0.0, 1.0);
+                            }
+                        });
+                    };
+                    pct(ui, tr("Разбавление"), &mut mix.dilution);
+                    pct(ui, tr("Стойкость"), &mut mix.persistence);
                     // «Режим смешивания»: 1 — SAI (как было), 2 — «小p» (PhotoCraft 混合 v1)
                     sai_ui::row_two(ui, tr("Режим смешивания"), lw, 0.0, w, true, |_ui| {}, |ui| {
                         ui.spacing_mut().item_spacing.x = 1.0;
