@@ -6651,7 +6651,7 @@ app.open_canvas_dialog(d == "resolution")
                 });
                 sai_ui::combo_arrow_plate(ui, tip_combo.response.rect);
             });
-            pct_bar(ui, tr("Толщина"), &mut grain.tip_ratio, true);
+            pct_bar(ui, tr("Округлость"), &mut grain.tip_ratio, true);
             grain.tip_ratio = grain.tip_ratio.max(0.01);
             // «Жесткость»: 0–100 %, как в PhotoCraft; та же полоса с «− / +», что у шага.
             // Двойной щелчок по полосе возвращает максимальную жесткость (1.0).
@@ -6779,6 +6779,13 @@ app.open_canvas_dialog(d == "resolution")
                     Vec2::new(button_w, sai_ui::CTRL_H),
                     egui::DragValue::new(&mut grain.tip_angle).range(-180.0..=180.0).suffix("°").speed(1.0),
                 ));
+            });
+            sai_ui::row(ui, tr("Дрожание угла"), lw, true, |ui| {
+                let mut deg = grain.tip_angle_jitter;
+                let text = format!("{:.0}°", deg);
+                if sai_ui::bar(ui, &mut deg, 0.0, 360.0, text, w, true).changed() {
+                    grain.tip_angle_jitter = deg.round().clamp(0.0, 360.0);
+                }
             });
             if let Some(sc) = brush.scatter.as_mut() {
                 use paint_core::scatter::AngleControl;

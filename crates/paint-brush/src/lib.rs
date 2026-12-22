@@ -384,6 +384,8 @@ pub struct GrainSettings {
     /// Отпечаток-картинка из `tips` (вместо круга) и его поворот в градусах.
     pub tip: Option<String>,
     pub tip_angle: f32,
+    /// «Дрожание угла»: максимальный случайный доворот каждого отпечатка, градусы (0…360).
+    pub tip_angle_jitter: f32,
     /// Толщина отпечатка (1 — круглый или как картинка; меньше — сплюснут) и поворот по мазку.
     pub tip_ratio: f32,
     pub tip_follow: bool,
@@ -420,6 +422,7 @@ impl Default for GrainSettings {
             direction: 1,
             tip: None,
             tip_angle: 0.0,
+            tip_angle_jitter: 0.0,
             tip_ratio: 1.0,
             tip_follow: false,
             tip_random: false,
@@ -539,6 +542,8 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
         g.tip = (!v.is_empty()).then(|| v.to_string());
     }
     s.read_f32(&k("tip_angle"), &mut g.tip_angle);
+    s.read_f32(&k("tip_angle_jitter"), &mut g.tip_angle_jitter);
+    g.tip_angle_jitter = g.tip_angle_jitter.clamp(0.0, 360.0);
     s.read_f32(&k("tip_ratio"), &mut g.tip_ratio);
     g.tip_ratio = g.tip_ratio.clamp(0.01, 1.0);
     s.read_bool(&k("tip_follow"), &mut g.tip_follow);
@@ -684,6 +689,7 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
     s.set(&k("direction"), g.direction);
     s.set(&k("tip"), g.tip.as_deref().unwrap_or(""));
     s.set(&k("tip_angle"), g.tip_angle);
+    s.set(&k("tip_angle_jitter"), g.tip_angle_jitter);
     s.set(&k("tip_ratio"), g.tip_ratio);
     s.set(&k("tip_follow"), g.tip_follow as u8);
     s.set(&k("tip_random"), g.tip_random as u8);
@@ -892,12 +898,20 @@ impl Brush {
         let mut cells = g.tip.as_deref().map(paint_core::paper::stamps_of).unwrap_or_default();
         let dyn_tip = self.dynamics.iter().any(|d| d.output.needs_tip());
         // у разброса формы поворачиваются и сжимаются — тоже кругом-картинкой
-        if cells.is_empty() && (g.tip_ratio < 0.999 || g.tip_follow || dyn_tip || self.params.scatter.is_some_and(|s| s.on)) {
+        if cells.is_empty() && (g.tip_ratio < 0.999 || g.tip_follow || g.tip_angle_jitter > 0.0 || dyn_tip || self.params.scatter.is_some_and(|s| s.on)) {
             cells.push(Arc::new(paint_core::Stamp::disc(self.params.hardness)));
         }
         let tip = (!cells.is_empty()).then(|| {
             let stamp = cells.remove(0);
-            paint_core::Tip { stamp, angle: g.tip_angle.to_radians(), ratio: g.tip_ratio.clamp(0.01, 1.0), follow: g.tip_follow, more: cells, random: g.tip_random }
+            paint_core::Tip {
+                stamp,
+                angle: g.tip_angle.to_radians(),
+                angle_jitter: g.tip_angle_jitter.clamp(0.0, 360.0).to_radians(),
+                ratio: g.tip_ratio.clamp(0.01, 1.0),
+                follow: g.tip_follow,
+                more: cells,
+                random: g.tip_random,
+            }
         });
         let proc = g.proc.clone().filter(|p| p.on && p.density > 0.0);
         let sharpen = g.form_sharpen;
@@ -1094,6 +1108,7 @@ mod tests {
         }
         t.grain.tip = Some("Звезда".into());
         t.grain.tip_angle = 20.0;
+        t.grain.tip_angle_jitter = 180.0;
         t.grain.tip_ratio = 0.4;
         t.grain.tip_follow = true;
         t.grain.tex = TexChoice::File("Бумага".into());
@@ -1109,6 +1124,13 @@ mod tests {
         assert_eq!((m.blending, m.persistence), (0.3, 0.7));
         let g = &back.grain;
         assert_eq!((g.tip.as_deref(), g.tip_angle, g.tip_ratio, g.tip_follow, g.tex_scale), (Some("Звезда"), 20.0, 0.4, true, 150));
+        assert_eq!(g.tip_angle_jitter, 180.0, "дрожание угла потерялось");
+        // разброс угла с круглым отпечатком тоже включает Tip (иначе параметр бы не действовал)
+        let mut round = ToolKind::Brush.new_brush();
+        round.grain.tip_angle_jitter = 90.0;
+        let core = round.stroke_grain(None).expect("нет формы для дрожания угла");
+        let tip = core.tip.expect("нет отпечатка");
+        assert!((tip.angle_jitter.to_degrees() - 90.0).abs() < 1e-4);
         assert!(g.tex == TexChoice::File("Бумага".into()));
         assert_eq!(back.dynamics.len(), 1);
     }

@@ -1655,3 +1655,6 @@ A3, 300 dpi (альбом) = A3, 300 dpi (Querformat)
 Базовые параметры = Basisparameter
 Управление формой = Formsteuerung
 Для этого инструмента нет параметров = Für dieses Werkzeug gibt es keine Parameter
+# Кисть: отпечаток
+Округлость = Rundheit
+Дрожание угла = Jitter

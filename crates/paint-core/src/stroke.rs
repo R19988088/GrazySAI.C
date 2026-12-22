@@ -160,6 +160,8 @@ pub struct Tip {
     pub stamp: Arc<Stamp>,
     /// Поворот, радианы (по часовой при y вниз).
     pub angle: f32,
+    /// Случайный разброс поворота каждого отпечатка, радианы (±): как angle jitter в PhotoCraft.
+    pub angle_jitter: f32,
     /// Толщина: доля по второй оси (1 — как есть, 0.2 — сплюснут впятеро).
     pub ratio: f32,
     /// Поворот ещё и по направлению мазка.
@@ -172,7 +174,7 @@ pub struct Tip {
 
 impl Tip {
     pub fn new(stamp: Arc<Stamp>) -> Self {
-        Self { stamp, angle: 0.0, ratio: 1.0, follow: false, more: Vec::new(), random: false }
+        Self { stamp, angle: 0.0, angle_jitter: 0.0, ratio: 1.0, follow: false, more: Vec::new(), random: false }
     }
 
     /// Картинка для отпечатка номер `n` штриха.
@@ -189,6 +191,17 @@ impl Tip {
         };
         if i == 0 { self.stamp.clone() } else { self.more[i as usize - 1].clone() }
     }
+}
+
+/// Случайный доворот отпечатка номер `n` в пределах ±`jitter` радиан (как angle jitter
+/// в PhotoCraft: значение в градусах — максимальный разброс на каждый отпечаток).
+#[inline]
+fn tip_angle_jitter(n: u64, jitter: f32) -> f32 {
+    if jitter <= 0.0 {
+        return 0.0;
+    }
+    let r = crate::dynamics::hash01(n.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1_e995_2a_77_2f3d);
+    (r * 2.0 - 1.0) * jitter
 }
 
 /// Отпечаток-картинка (кончик кисти CSP, Photoshop, GIMP, Krita): значения 0..=255, 255 — краска.
@@ -3006,7 +3019,8 @@ impl Stroke {
             let Some((cx, cy, r)) = self.binary_point(p.x as f64, p.y as f64, diameter) else { return };
             (InputPoint { x: cx, y: cy, ..p }, Shape::Binary(r, 1.0), 1.0)
         } else if let Some(t) = tip {
-            let angle = t.angle + fx.angle + if t.follow { self.heading.unwrap_or(0.0) } else { 0.0 };
+            let n = self.dab_count as u64;
+            let angle = t.angle + fx.angle + tip_angle_jitter(n, t.angle_jitter) + if t.follow { self.heading.unwrap_or(0.0) } else { 0.0 };
             // Та же непрозрачность, что у круглого отпечатка этого диаметра и шага: плотность
             // мазка не зависит от того, картинка это или круг, и от величины шага.
             let opacity = if self.is_mixing() {
@@ -3054,14 +3068,15 @@ impl Stroke {
                 Some(t) => {
                     // «随笔画» из базового поворота и «角度控制» россыпи оба умеют вести угол
                     // за направлением мазка: если россыпь направление не добавляет, берём его из t.follow
+                    let n = self.dab_count as u64;
                     let follow_turn = if t.follow && sc.angle_control == crate::scatter::AngleControl::None { heading } else { 0.0 };
-                    let a = t.angle + f.angle + turn + follow_turn;
+                    let a = t.angle + f.angle + turn + follow_turn + tip_angle_jitter(n, t.angle_jitter);
                     let opacity = if self.is_mixing() {
                         self.sai_dab_sized(p.pressure, d).opacity(self.step_at(p.pressure, d))
                     } else {
                         1.0
                     };
-                    (Shape::Stamp(StampShape::new(t.pick(self.dab_count as u64), self.params.hardness, (d / 2.0).max(0.5), a.cos(), a.sin(), (t.ratio * f.ratio).clamp(0.01, 1.0))), opacity)
+                    (Shape::Stamp(StampShape::new(t.pick(n), self.params.hardness, (d / 2.0).max(0.5), a.cos(), a.sin(), (t.ratio * f.ratio).clamp(0.01, 1.0))), opacity)
                 }
                 None => {
                     let dab = self.sai_dab_sized(p.pressure, d);
@@ -6871,7 +6886,7 @@ mod spacing_tests {
             blot_sharpen: false,
             tex_flip: false,
             bristle: None,
-            tip: Some(Tip { stamp: stamp(), angle: 0.0, ratio, follow: false, more: Vec::new(), random: false }),
+            tip: Some(Tip { stamp: stamp(), angle: 0.0, angle_jitter: 0.0, ratio, follow: false, more: Vec::new(), random: false }),
             proc: None,
         }
     }
@@ -6934,6 +6949,45 @@ mod spacing_tests {
         let round = dabs(250.0, 0.0, None, None, 1.0) as f32;
         let picture = dabs(250.0, 0.0, Some(1.0), None, 1.0) as f32;
         assert!((picture / round - 1.0).abs() < 0.05, "картинка {picture}, круг {round}");
+    }
+
+    /// «Дрожание угла»: каждый отпечаток получает свой случайный доворот в пределах ±jitter;
+    /// при нуле — угол прежний, отпечатки совпадают.
+    #[test]
+    fn tip_angle_jitter_rotates_each_stamp() {
+        let tip_angle = |st: &Stroke| match &st.queued.last().expect("нет отпечатка").shape {
+            Shape::Stamp(s) => s.sin.atan2(s.cos),
+            _ => panic!("ожидался отпечаток-картинка"),
+        };
+        let mut params = BrushParams::default();
+        params.size = 40.0;
+        params.spacing = 1.0;
+        params.size_by_pressure = false;
+        params.density_by_pressure = false;
+        // без разброса угол один и тот же
+        let mut zero = Stroke::new(params);
+        zero.set_grain(Some(tip(1.0)));
+        zero.dab(InputPoint { x: 50.0, y: 50.0, pressure: 1.0 });
+        let a0 = tip_angle(&zero);
+        zero.dab(InputPoint { x: 80.0, y: 50.0, pressure: 1.0 });
+        let a1 = tip_angle(&zero);
+        assert_eq!(a0, a1, "при jitter = 0 угол не меняется");
+
+        // с разбросом ±1 рад углы разные и укладываются в ±1 рад
+        let mut g = tip(1.0);
+        g.tip.as_mut().unwrap().angle_jitter = 1.0;
+        let mut jit = Stroke::new(params);
+        jit.set_grain(Some(g));
+        let mut angles = Vec::new();
+        for k in 0..12 {
+            jit.dab(InputPoint { x: 50.0 + k as f32 * 30.0, y: 50.0, pressure: 1.0 });
+            let a = tip_angle(&jit);
+            assert!(a.abs() <= 1.0001, "доворот {a} вне ±jitter");
+            angles.push(a);
+        }
+        let max = angles.iter().cloned().fold(f32::MIN, f32::max);
+        let min = angles.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(max - min > 0.8, "отпечатки почти не поворачиваются: {angles:?}");
     }
 }
 
@@ -7281,6 +7335,7 @@ mod stamp_density_tests {
                     tip: stamp_case.then(|| Tip {
                         stamp: Arc::clone(&st_arc),
                         angle: 0.37,
+                        angle_jitter: 0.0,
                         ratio: 0.63,
                         follow: false,
                         more: Vec::new(),

@@ -1657,3 +1657,6 @@ A3, 300 dpi (альбом) = A3, 300 dpi (landscape)
 Базовые параметры = Basic parameters
 Управление формой = Shape control
 Для этого инструмента нет параметров = No parameters for this tool
+# Кисть: отпечаток
+Округлость = Roundness
+Дрожание угла = Jitter

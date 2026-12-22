@@ -458,6 +458,7 @@ mod tests {
         let mut b = ToolKind::Brush.new_brush();
         b.params.size = 37.5;
         b.grain.tip_angle = 12.0;
+        b.grain.tip_angle_jitter = 45.0;
         let id = store.create("Проба", &b).unwrap();
         assert!(dir.join(format!("{id}.{EXT}")).exists());
 
@@ -466,6 +467,7 @@ mod tests {
         assert_eq!(back.items[0].name, "Проба");
         assert_eq!(back.items[0].brush.params.size, 37.5);
         assert_eq!(back.items[0].brush.grain.tip_angle, 12.0);
+        assert_eq!(back.items[0].brush.grain.tip_angle_jitter, 45.0);
         assert_eq!(back.items[0].brush.custom.as_deref(), Some("Проба"));
 
         let mut again = Store::at(dir.clone());

@@ -1655,3 +1655,6 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paysage)
 Базовые параметры = Paramètres de base
 Управление формой = Contrôle de la forme
 Для этого инструмента нет параметров = Aucun paramètre pour cet outil
+# Кисть: отпечаток
+Округлость = Arrondi
+Дрожание угла = Tremblement
