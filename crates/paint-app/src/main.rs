@@ -1164,6 +1164,8 @@ fn filter_form_ui(form: &mut crate::dialog_form::Form, f: &mut FilterDialog, can
 #[derive(Default)]
 struct FrameStats {
     frames: Vec<f32>,
+    /// Интервалы между началами кадров (включая ожидание vsync/показ), мс.
+    gaps: Vec<f32>,
     paint: Vec<f32>,
     cur_paint: f32,
     moves: usize,
@@ -1187,13 +1189,28 @@ struct CursorEnd {
 }
 
 /// Кадр идёт, пока жив: при выходе из `update` пишет длительность, если рисуется штрих.
-struct FrameTimer(std::rc::Rc<std::cell::RefCell<FrameStats>>, Instant);
+struct FrameTimer(std::rc::Rc<std::cell::RefCell<FrameStats>>, Instant, f32);
+
+thread_local! {
+    static LAST_UPDATE_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Отметка начала кадра; возвращает интервал от предыдущего начала (0 на первом кадре).
+fn frame_gap_mark(now: Instant) -> f32 {
+    LAST_UPDATE_AT.with(|c| {
+        let prev = c.replace(Some(now));
+        prev.map_or(0.0, |p| now.saturating_duration_since(p).as_secs_f32() * 1000.0)
+    })
+}
 
 impl Drop for FrameTimer {
     fn drop(&mut self) {
         let mut s = self.0.borrow_mut();
         let paint = std::mem::take(&mut s.cur_paint);
         s.frames.push(self.1.elapsed().as_secs_f32() * 1000.0);
+        if self.2 > 0.0 && self.2 < 1000.0 {
+            s.gaps.push(self.2);
+        }
         s.paint.push(paint);
         let last = s.last_render;
         s.renders.push(last);
@@ -3215,6 +3232,15 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(v) = std::env::var("PAINT_BRUSH_SIZE").ok().and_then(|v| v.parse::<f32>().ok()) {
             let b = app.brush;
             app.brushes[b].params.size = v.clamp(0.1, 5000.0);
+        }
+        // Для проверок смешивающих/влажных кистей через виртуальное перо.
+        if std::env::var("PAINT_BRUSH_MIX").as_deref() == Ok("1") {
+            let b = app.brush;
+            app.brushes[b].params.mix = Some(paint_core::mix::MixParams::new(0.5, 0.3, 0.2));
+        }
+        if std::env::var("PAINT_BRUSH_WET").as_deref() == Ok("1") {
+            let b = app.brush;
+            app.brushes[b].params.wet = Some(paint_core::wetedge::WetEdge::default());
         }
         if let Some((w, h)) = std::env::var("PAINT_CANVAS").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) {
             app.new_canvas(w, h);
@@ -9132,10 +9158,10 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn gpu_live_eligible(&self, live: &LiveStroke) -> bool {
-        let wet = live.stroke.params.wet.is_some_and(|w| w.active());
-        !wet
-            && !live.stroke.is_mixing()
-            && gpu_live::ready()
+        // Смешивающие/влажные кисти тоже пишут готовые плитки активного слоя в документ
+        // каждый кадр — путь показа тот же, поэтому GPU-сведение им тоже доступно.
+        let _ = live;
+        gpu_live::ready()
             && std::env::var("PAINT_GPU_LIVE").as_deref() != Ok("off")
             && self.gpu_prewarm_level == self.disp_level
             && self.gpu_prewarm_displen == self.display.len()
@@ -10522,8 +10548,17 @@ app.open_canvas_dialog(d == "resolution")
         let slow = f.iter().filter(|v| **v > 33.0).count();
         let render = s.renders.iter().sum::<f32>() / n as f32;
         let render_max = s.renders.iter().cloned().fold(0.0, f32::max);
+        let gap = if s.gaps.is_empty() {
+            String::new()
+        } else {
+            let g = s.gaps.clone();
+            let ga = g.iter().sum::<f32>() / g.len() as f32;
+            let mut gs = g.clone();
+            gs.sort_by(|a, b| a.total_cmp(b));
+            format!(" gap_avg={ga:.1} gap_p95={:.1}", gs[(gs.len() * 95 / 100).min(gs.len() - 1)])
+        };
         eprintln!(
-            "FRAMES n={n} moves={} avg={avg:.1} p95={:.1} max={:.1} >33ms={slow} paint_avg={paint:.1} paint_max={:.1} render_avg={render:.1} render_max={render_max:.1} upload_avg={:.1} add_avg={:.1}",
+            "FRAMES n={n} moves={} avg={avg:.1} p95={:.1} max={:.1} >33ms={slow} paint_avg={paint:.1} paint_max={:.1} render_avg={render:.1} render_max={render_max:.1} upload_avg={:.1} add_avg={:.1}{gap}",
             s.moves,
             f[(n * 95 / 100).min(n - 1)],
             f[n - 1],
@@ -18753,7 +18788,10 @@ impl eframe::App for PaintApp {
         self.cursor_end = None;
         // Положение пера в прошлом кадре — опора для проверки «источник пера молчит».
         self.pen_base = self.pen_cand.take();
-        let _frame_timer = self.frame_stats.clone().filter(|_| self.live.is_some()).map(|s| FrameTimer(s, Instant::now()));
+        let _frame_timer = self.frame_stats.clone().filter(|_| self.live.is_some()).map(|s| {
+            let now = Instant::now();
+            FrameTimer(s, now, frame_gap_mark(now))
+        });
         self.ctx = Some(ctx.clone());
         self.poll_file_dialog();
         self.check_exit(ctx);
