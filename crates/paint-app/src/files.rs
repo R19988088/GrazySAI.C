@@ -22,6 +22,8 @@ pub enum Ask {
     Reference,
     /// Картинка — отпечаток кисти.
     Tip,
+    /// Картинка — узор «渗化» (`blotmap`).
+    Blot,
     /// Сохранить инструмент сетки `n` в файл кисти `.gsbrush`.
     SaveBrush(usize),
     /// Сохранить все инструменты сетки набором `.gsbrushes`.
@@ -96,6 +98,10 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
             tr("Отпечаток кисти"),
             vec![(tr("Картинки и кисти GIMP").to_string(), vec!["png", "jpg", "jpeg", "bmp", "tga", "tif", "tiff", "webp", "qoi", "svg", "gbr", "gih", "abr"])],
         ),
+        Ask::Blot => (
+            tr("渗化图案"),
+            vec![(tr("Картинки").to_string(), vec!["png", "jpg", "jpeg", "bmp", "tga", "tif", "tiff", "webp", "qoi"])],
+        ),
         Ask::Reference => (
             tr("Опорная картинка"),
             vec![(tr("Картинки").to_string(), vec!["png", "jpg", "jpeg", "bmp", "tga", "tif", "tiff", "webp", "qoi"])],
@@ -157,7 +163,7 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
         }
         let picked = match kind {
             Ask::LibraryAdd => d.pick_files(),
-            Ask::Open | Ask::Reference | Ask::Tip | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_) | Ask::ImportPreset => d.pick_file().map(|p| vec![p]),
+            Ask::Open | Ask::Reference | Ask::Tip | Ask::Blot | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_) | Ask::ImportPreset => d.pick_file().map(|p| vec![p]),
             _ => {
                 if let Some(n) = name {
                     d = d.set_file_name(n);

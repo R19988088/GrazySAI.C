@@ -262,16 +262,14 @@ pub fn to_brush(t: &Sai2Tool) -> Result<Brush, String> {
         }
     }
     let g = &mut b.grain;
-    // форма: 1 — пятно (`blotmap`), 2 — щетина (`bristle`)
+    // форма: 1 — «пятно» (`blotmap`), 2 — щетина (`bristle`). Универсальное «渗化» заменяет
+    // старую форму: имя узора сохраняется (`渗化` — встроенный, `渗化和杂色` — он же, «杂色»
+    // в окне отключён), сила и масштаб переносятся.
     match (int("fomcat"), text("fomnam")) {
         (Some(1), Some(n)) => {
-            g.form = Some(n);
-            if let Some(v) = pct("blotval") {
-                g.form_strength = v;
-            }
-            if let Some(v) = int("blotscl") {
-                g.form_scale = v.clamp(1, 1000) as u16;
-            }
+            g.blot_strength = pct("blotval").unwrap_or(1.0);
+            g.blot_scale = int("blotscl").map(|v| v.clamp(10, 500) as u16).unwrap_or(100);
+            g.blot = (n != "渗化" && n != "渗化和杂色").then_some(n);
         }
         (Some(2), Some(n)) => {
             g.bristle = Some(n);
@@ -519,8 +517,10 @@ mod tests {
         let b = to_brush(&pencil).unwrap();
         assert_eq!((b.params.size, b.params.min_size), (7.0, 1.0));
         assert!((b.params.hardness - 0.5).abs() < 1e-6);
-        assert_eq!(b.grain.form.as_deref(), Some("渗化和杂色"));
-        assert!((b.grain.form_strength - 0.7).abs() < 1e-6);
+        // «渗化和杂色» 70 % → «渗化» 70 % (встроенный узор); «杂色» отключён
+        assert!((b.grain.blot_strength - 0.7).abs() < 1e-6);
+        assert_eq!(b.grain.blot_scale, 100);
+        assert_eq!((b.grain.blot.as_deref(), b.grain.noise_strength), (None, 0.0));
         assert!(matches!(&b.grain.tex, TexChoice::File(n) if n == "图画纸"));
         assert!((b.grain.tex_strength - 0.5).abs() < 1e-6);
         assert_eq!((b.grain.tex_scale, b.grain.tex_rotate), (50, 50.0));
@@ -535,7 +535,15 @@ mod tests {
         assert_eq!((b.params.size, b.params.hardness), (500.0, 0.0));
         let m = b.params.mix.unwrap();
         assert_eq!((m.blending, m.dilution, m.persistence), (0.5, 0.5, 0.8));
-        assert_eq!(b.grain.form.as_deref(), Some("渗化"));
+        assert!((b.grain.blot_strength - 0.4).abs() < 1e-6);
+        assert_eq!((b.grain.noise_strength, b.grain.blot_scale, b.grain.blot.as_deref()), (0.0, 100, None));
+
+        // свой узор `blotmap` из SAI 2 переносится по имени
+        let custom = parse("tidstr=S:brush\ncurszscl=I:1\ncursize=I:100\nfomcat=I:1\nfomnam=U:Облака\nblotval=I:60\nblotscl=I:250\n--EOF--\n").unwrap();
+        let b = to_brush(&custom).unwrap();
+        assert_eq!(b.grain.blot.as_deref(), Some("Облака"));
+        assert!((b.grain.blot_strength - 0.6).abs() < 1e-6);
+        assert_eq!(b.grain.blot_scale, 250);
 
         // 画具风油画：平笔 + 非中性散布（密度 50 → 5 个形，扇形 15 %，间距 4 %）
         let oil = parse(
@@ -576,7 +584,7 @@ mod tests {
         let read = |id: &str| parse(&std::fs::read_to_string(dir.join(format!("{id}.saitdat"))).unwrap()).unwrap();
         let pencil = to_brush(&read("35")).unwrap();
         assert_eq!(pencil.params.size, 7.0);
-        assert_eq!(pencil.grain.form.as_deref(), Some("渗化和杂色"));
+        assert!((pencil.grain.blot_strength - 0.7).abs() < 1e-6 && pencil.grain.noise_strength == 0.0);
         assert!(matches!(&pencil.grain.tex, TexChoice::File(n) if n == "图画纸"));
         assert_eq!((pencil.grain.tex_scale, pencil.grain.tex_rotate), (50, 50.0));
         assert!(pencil.grain.form_flip_alpha && !pencil.grain.form_flip_density);
@@ -609,7 +617,7 @@ mod tests {
         for f in files {
             let t = parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
             match to_brush(&t) {
-                Ok(b) => println!("{} {} {:?} {:.1}px жёстк {:.2} плотн {:.2} смеш {:?} форма {:?} щетина {:?} текстура {}", f.file_name().unwrap().to_string_lossy(), t.name, b.kind, b.params.size, b.params.hardness, b.params.density, b.params.mix.map(|m| (m.blending, m.dilution, m.persistence)), b.grain.form, b.grain.bristle, matches!(b.grain.tex, TexChoice::File(_))),
+                Ok(b) => println!("{} {} {:?} {:.1}px жёстк {:.2} плотн {:.2} смеш {:?} форма {:?}/{:?} щетина {:?} текстура {}", f.file_name().unwrap().to_string_lossy(), t.name, b.kind, b.params.size, b.params.hardness, b.params.density, b.params.mix.map(|m| (m.blending, m.dilution, m.persistence)), b.grain.blot_strength, b.grain.noise_strength, b.grain.bristle, matches!(b.grain.tex, TexChoice::File(_))),
                 Err(e) => println!("{} нет вида {e}", f.display()),
             }
         }

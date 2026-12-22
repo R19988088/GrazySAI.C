@@ -301,6 +301,6 @@ pub fn pure_tip(stamp: &Stamp, grain: Option<&crate::stroke::Grain>, has_mask: b
     }
     match grain {
         None => true,
-        Some(g) => g.blot.is_none() && g.texture.is_none() && g.bristle.is_none(),
+        Some(g) => g.blot.is_none() && g.noise.is_none() && g.texture.is_none() && g.bristle.is_none() && !g.blot_sharpen,
     }
 }

@@ -38,7 +38,7 @@ fn cloud(size: usize) -> Arc<Stamp> {
 }
 
 fn grain(tip: Option<Arc<Stamp>>) -> Grain {
-    Grain { blot: None, texture: None, paper: false, by_min_density: false, blot_flip: false, tex_flip: false, bristle: None, tip: tip.map(Tip::new), proc: None }
+    Grain { blot: None, noise: None, texture: None, paper: false, by_min_density: false, blot_flip: false, blot_flip_alpha: true, blot_sharpen: false, tex_flip: false, bristle: None, tip: tip.map(Tip::new), proc: None }
 }
 
 /// Штрих как в `tile_grain_probe`: та же кисть, те же точки, тот же кончик.

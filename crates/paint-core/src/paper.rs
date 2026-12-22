@@ -392,12 +392,34 @@ fn dirs(kind: &str) -> Vec<PathBuf> {
         out.push(exe.join(kind));
     }
     // Текстуры берутся только из корневой папки программы (рядом с .exe); AppData не примешиваем.
-    // Исключение — отпечатки кисти (`tips`): они сохраняются пользователем в его папке настроек.
-    if kind == "tips" {
+    // Исключение — отпечатки кисти (`tips`) и узоры «渗化» (`blotmap`): их пользователь добавляет
+    // сам, поэтому они сохраняются в его папке настроек и оттуда же читаются.
+    if kind == "tips" || kind == "blotmap" {
         if let Some(d) = user_dir(kind) {
             out.push(d);
         }
     }
+    out
+}
+
+/// Имена узоров «渗化» (`blotmap/*.bmp`): из корневой папки программы и своей папки настроек,
+/// без повторов, по алфавиту. Старый общий узор «渗化和杂色» не показывается («杂色» отключён).
+pub fn blot_names() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in dirs("blotmap") {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bmp")) {
+                if let Some(n) = p.file_stem().and_then(|n| n.to_str()) {
+                    if n != "渗化和杂色" && !out.iter().any(|o| o == n) {
+                        out.push(n.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(|n| n.to_lowercase());
     out
 }
 
@@ -445,6 +467,28 @@ pub fn texture_of(kind: &str, name: &str) -> Option<Arc<PaperTexture>> {
         cache.lock().unwrap().insert(key, t.clone());
     }
     found
+}
+
+/// «杂色»: поле белого шума 256×256 для универсального параметра кисти. Детерминированное
+/// (одно и то же на всех машинах и запусках), значения 0–255 равномерно; сэмплируется тем же
+/// [`sample`], что и текстуры, поэтому «比例» задаёт зерно шума так же, как масштаб `blotmap`.
+pub fn noise_texture() -> Arc<PaperTexture> {
+    static NOISE: OnceLock<Arc<PaperTexture>> = OnceLock::new();
+    NOISE
+        .get_or_init(|| {
+            const N: usize = 256;
+            let mut gray = vec![0u8; N * N];
+            // xorshift64* с фиксированным зерном: белый шум без корреляций
+            let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+            for v in gray.iter_mut() {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                *v = (s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+            }
+            Arc::new(PaperTexture { width: N, height: N, gray })
+        })
+        .clone()
 }
 
 type TipStamps = HashMap<String, Arc<crate::stroke::Stamp>>;
@@ -592,6 +636,75 @@ pub fn save_tip(name: &str, s: &crate::stroke::Stamp) -> Result<String, Box<dyn 
     Ok(n)
 }
 
+/// Серое поле узора «渗化» 256×256 из картинки RGBA: яркость; прозрачное — как белое
+/// (не режет покрытие). Картинка другого размера приводится к 256×256 билинейно, как образцы
+/// `blotmap` SAI 2, чтобы «比例» 100 % значила одну и ту же крупность для всех узоров.
+pub fn blot_texture_from_rgba(w: usize, h: usize, rgba: &[u8]) -> Option<PaperTexture> {
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    const N: usize = 256;
+    let mut src = vec![0u8; w * h];
+    for i in 0..w * h {
+        let p = &rgba[i * 4..i * 4 + 4];
+        let lum = (p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29 + 128) >> 8;
+        let a = p[3] as u32;
+        src[i] = ((lum * a + 255 * (255 - a) + 127) / 255) as u8;
+    }
+    if w == N && h == N {
+        return Some(PaperTexture { width: N, height: N, gray: src });
+    }
+    let mut gray = vec![0u8; N * N];
+    for y in 0..N {
+        let fy = ((y as f32 + 0.5) * h as f32 / N as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let wy = fy - y0 as f32;
+        for x in 0..N {
+            let fx = ((x as f32 + 0.5) * w as f32 / N as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let wx = fx - x0 as f32;
+            let top = src[y0 * w + x0] as f32 * (1.0 - wx) + src[y0 * w + x1] as f32 * wx;
+            let bot = src[y1 * w + x0] as f32 * (1.0 - wx) + src[y1 * w + x1] as f32 * wx;
+            gray[y * N + x] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Some(PaperTexture { width: N, height: N, gray })
+}
+
+/// Сохранить узор «渗化» в свою папку программы (`blotmap/<имя>.bmp`, 8 бит) под свободным
+/// именем; тот же узор повторно не плодится, занятое имя (в т.ч. встроенное) не перекрывается.
+/// Возвращает имя без `.bmp`.
+pub fn save_blot(name: &str, tex: &PaperTexture) -> Result<String, Box<dyn std::error::Error>> {
+    let dir = user_dir("blotmap").ok_or("нет папки настроек")?;
+    std::fs::create_dir_all(&dir)?;
+    let clean: String = name.chars().map(|c| if c.is_alphanumeric() || " -_().".contains(c) { c } else { '_' }).collect();
+    let clean = if clean.trim().is_empty() { "blot".to_string() } else { clean.trim().to_string() };
+    let mut n = clean.clone();
+    let mut i = 2;
+    while dirs("blotmap").iter().any(|d| d.join(format!("{n}.bmp")).exists()) {
+        // тот же узор уже есть (повторный импорт) — он и берётся
+        let same = std::fs::read(dir.join(format!("{n}.bmp")))
+            .ok()
+            .and_then(|d| PaperTexture::from_bmp(&d))
+            .is_some_and(|t| t.width == tex.width && t.height == tex.height && t.gray == tex.gray);
+        if same {
+            return Ok(n);
+        }
+        n = format!("{clean} {i}");
+        i += 1;
+    }
+    crate::io::write_atomic(&dir.join(format!("{n}.bmp")), &tex.to_bmp())?;
+    Ok(n)
+}
+
+/// Картинка (PNG, JPEG, BMP…) как новый узор «渗化»: серое 256×256 и запись в `blotmap`.
+pub fn save_blot_rgba(name: &str, w: usize, h: usize, rgba: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
+    let tex = blot_texture_from_rgba(w, h, rgba).ok_or("пустая картинка")?;
+    save_blot(name, &tex)
+}
+
 /// Волоски щетины из папки `bristle` (BMP 63×63, 24 или 32 бита, как проверяет SAI 2017):
 /// каждый чёрный пиксель — волосок, не больше 63. Координаты — (x − 31, y − 31) / 31, y вниз.
 pub fn bristle_of(name: &str) -> Option<Arc<Vec<(f32, f32)>>> {
@@ -648,6 +761,9 @@ mod tests {
     }
 
     use super::*;
+
+    /// Папка настроек (`set_user_dir`) — одна на процесс: тесты, меняющие её, идут по очереди.
+    static USER_LOCK: Mutex<()> = Mutex::new(());
 
     fn bmp8(w: usize, h: usize, px: &[u8]) -> Vec<u8> {
         let row = w.div_ceil(4) * 4;
@@ -723,6 +839,7 @@ mod tests {
     /// картинку (так «笔尖» обновляется без перезапуска).
     #[test]
     fn tips_refresh_from_the_user_folder() {
+        let _guard = USER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("gs-tips-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("tips")).unwrap();
         set_user_dir(Some(dir.clone()));
@@ -742,6 +859,30 @@ mod tests {
         std::fs::write(dir.join("tips/проба.2.png"), b"not a png").unwrap();
         assert!(!tip_names().iter().any(|n| n == "проба.2"));
         forget_tips();
+        std::fs::remove_dir_all(&dir).ok();
+        set_user_dir(None);
+    }
+
+    /// Пользовательский узор «渗化»: картинка пишется в свою папку (`blotmap`, 256×256 BMP),
+    /// находится по имени, повторный импорт не плодит копий, старый общий узор скрыт.
+    #[test]
+    fn blot_saves_to_user_folder_and_lists() {
+        let _guard = USER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("gs-blot-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("blotmap")).unwrap();
+        set_user_dir(Some(dir.clone()));
+        let ink = [0u8, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0];
+        let n = save_blot_rgba("проба узора", 2, 2, &ink).unwrap();
+        assert_eq!(n, "проба узора");
+        let t = texture_of("blotmap", &n).unwrap();
+        assert_eq!((t.width, t.height), (256, 256));
+        assert_eq!((t.gray[0], t.gray[255]), (0, 255));
+        assert!(blot_names().iter().any(|x| x == &n));
+        assert_eq!(save_blot_rgba("проба узора", 2, 2, &ink).unwrap(), n);
+        let other = [255u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255];
+        assert_eq!(save_blot_rgba("проба узора", 2, 2, &other).unwrap(), "проба узора 2");
+        std::fs::write(dir.join("blotmap/渗化和杂色.bmp"), PaperTexture { width: 2, height: 2, gray: vec![0; 4] }.to_bmp()).unwrap();
+        assert!(!blot_names().iter().any(|x| x == "渗化和杂色"));
         std::fs::remove_dir_all(&dir).ok();
         set_user_dir(None);
     }

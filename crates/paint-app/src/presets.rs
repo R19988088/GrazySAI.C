@@ -402,6 +402,11 @@ mod tests {
         b.grain.tex_scale = 220;
         b.grain.tex_rotate = 31.5;
         b.grain.by_min_density = false;
+        b.grain.blot = Some("Мой узор".into());
+        b.grain.blot_strength = 0.65;
+        b.grain.blot_scale = 180;
+        b.grain.form_flip_density = true;
+        b.grain.form_sharpen = true;
         b.grain.proc = Some(ProcGrain {
             on: true,
             density: 64.0,
@@ -425,6 +430,8 @@ mod tests {
             "параметры текстуры потеряны"
         );
         assert_eq!(g.proc.as_ref(), b.grain.proc.as_ref(), "параметры зерна потеряны");
+        assert_eq!((g.blot.as_deref(), g.blot_strength, g.blot_scale), (Some("Мой узор"), 0.65, 180), "узор «渗化» потерян");
+        assert!(g.form_flip_density && g.form_sharpen);
         // правка пресета и выгрузка всех тоже сохраняют разделы
         let mut b2 = b.clone();
         b2.grain.tex = TexChoice::Canvas;
@@ -440,6 +447,7 @@ mod tests {
         assert!(g.tex == TexChoice::Canvas);
         assert_eq!(g.tex_rotate, 90.0);
         assert_eq!(g.proc.as_ref().unwrap().density, 33.0);
+        assert_eq!((g.blot.as_deref(), g.blot_strength, g.blot_scale), (Some("Мой узор"), 0.65, 180), "узор «渗化» потерян в архиве");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

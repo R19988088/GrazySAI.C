@@ -2229,6 +2229,8 @@ struct PaintApp {
     /// Слепок папок `tips` и время последней проверки: новые картинки видны без перезапуска.
     tip_stamp: Option<u64>,
     tip_scan_at: Option<Instant>,
+    /// Миниатюры сетки отпечатков в окне параметров кисти (ключ — имя отпечатка, `""` — круг).
+    tip_grid_tex: std::collections::HashMap<String, egui::TextureHandle>,
     /// Кисти из мастерской (`brushes/dev/`): когда смотрели и время отметки `.changed`.
     dev_checked: Instant,
     dev_stamp: Option<std::time::SystemTime>,
@@ -2376,6 +2378,8 @@ struct PaintApp {
     bp_cur: f32,
     /// Высота содержимого окна «Параметры кисти» с прошлого кадра (окно жмётся по ней).
     bp_content_h: f32,
+    /// Категория, для которой измерена `bp_content_h`.
+    bp_content_tab: u8,
     /// Выбранная категория в окне «Параметры кисти»: 0 — базовые, 1 — управление формой,
     /// 2 — россыпь, 3 — цвет, 4 — зерно, 5 — текстура, 6 — влажный край, 7 — смешивание.
     bp_tab: u8,
@@ -2827,6 +2831,7 @@ impl PaintApp {
             grain_names: None,
             tip_stamp: None,
             tip_scan_at: None,
+            tip_grid_tex: Default::default(),
             dev_checked: Instant::now(),
             dev_stamp: None,
             plugins: Vec::new(),
@@ -2912,7 +2917,8 @@ impl PaintApp {
             params_open: false,
             bp_h: None,
             bp_cur: 320.0,
-            bp_content_h: 620.0,
+            bp_content_h: 0.0,
+            bp_content_tab: 255,
             bp_tab: 0,
             // PAINT_BRUSH — номер кисти в сетке при запуске (для проверок виртуальным пером)
             brush: std::env::var("PAINT_BRUSH").ok().and_then(|v| v.parse().ok()).filter(|&i: &usize| i != 5 && i < 8).unwrap_or(0),
@@ -6320,6 +6326,15 @@ app.open_canvas_dialog(d == "resolution")
     /// Высота окна по умолчанию: дальше её меняет только тяга за нижнюю полоску.
     const BP_H_DEFAULT: f32 = 420.0;
 
+    /// Высота правой колонки окна «Параметры кисти»: не меньше высоты содержимого
+    /// выбранной категории, чтобы строки не обрезались у нижней полосы тяги; больше —
+    /// только если окно растянули вручную. Сверху ограничена экраном (`list_cap`).
+    fn bp_height(&self, list_cap: f32) -> f32 {
+        let user = self.bp_h.unwrap_or(Self::BP_H_DEFAULT);
+        let fit = if self.bp_content_tab == self.bp_tab { self.bp_content_h } else { 0.0 };
+        user.max(fit).clamp(160.0, list_cap)
+    }
+
     /// Плавающее окно «Параметры кисти»: рамка, ширина и тяга высоты снизу — как у окна
     /// пресетов. Внутри — колонка категорий (как в C3: базовые / форма / смешивание)
     /// и справа разделы выбранной категории.
@@ -6347,7 +6362,7 @@ app.open_canvas_dialog(d == "resolution")
         let list_cap = (space.y - 190.0).max(200.0);
         // окно должно быть ровно по содержимому: фиксированная высота панели + полоска тяги,
         // иначе под содержимым остаётся пустой белый «хвост» до default_height
-        let body_h = self.bp_h.unwrap_or(Self::BP_H_DEFAULT).clamp(160.0, list_cap) + 14.0 + half_text + half_char;
+        let body_h = self.bp_height(list_cap) + 14.0 + half_text + half_char;
         // встаём справа от окна пресетов, если оно уже показано; иначе — у левого края холста
         let beside = ctx
             .memory(|m| m.area_rect(egui::Id::new("presets_window")))
@@ -6405,9 +6420,10 @@ app.open_canvas_dialog(d == "resolution")
         let full_w = ui.max_rect().width();
         // правая колонка сохраняет прежнюю ширину панели кистей — строки не едут
         let content_w = (full_w - Self::BP_SIDEBAR_W - Self::BP_SIDEBAR_GAP).max(120.0);
-        let (blot_names, tex_names, bristle_names, tip_names) = self.grain_names.clone().unwrap_or_default();
+        let (blot_names, tex_names, _bristle_names, tip_names) = self.grain_names.clone().unwrap_or_default();
         let plugin_dyns: Vec<(String, String)> = self.plugins.iter().flat_map(|p| p.plugin.dynamics.iter().map(move |(n, _)| (format!("{}/{n}", p.plugin.id), format!("{} — {n}", p.plugin.name)))).collect();
         let mut add_tip = false;
+        let mut add_blot = false;
         let mut misc_act: Option<GridAction> = None;
         let kind = self.brushes[self.brush].brush.kind;
         let simple_tip = matches!(kind, ToolKind::Binary | ToolKind::PixelPen | ToolKind::BinEraser | ToolKind::BinSelPen | ToolKind::BinSelErs);
@@ -6416,10 +6432,10 @@ app.open_canvas_dialog(d == "resolution")
         let show_scatter = matches!(kind, ToolKind::AirBrush | ToolKind::Brush | ToolKind::EffectPen | ToolKind::Scatter);
         let show_wet = matches!(kind, ToolKind::Brush | ToolKind::Water);
         let show_misc = !simple_tip && !selection_tip;
-        // высота окна фиксированная: её задаёт только пользователь, потянув за полоску снизу.
-        // По содержимому вкладки она больше не подгоняется — иначе окно прыгало по высоте
-        // при переключении категорий.
-        let h = self.bp_h.unwrap_or(Self::BP_H_DEFAULT).clamp(160.0, list_cap);
+        // высота окна: не меньше содержимого категории (иначе нижние строки прячутся под
+// полосой тяги) и не меньше выставленной пользователем; по содержимому вкладки
+// окно подгоняется только вверх — ужать его ниже строк нельзя.
+        let h = self.bp_height(list_cap);
         let mut divider_x = 0.0_f32;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -6565,58 +6581,58 @@ app.open_canvas_dialog(d == "resolution")
             .max_height(h)
             .show(ui, |ui| {
         match tab {
-        // «Базовые параметры» (基础参数): форма и отпечаток кисти — как «基本参数» в C3.
+        // «Базовые параметры» (基础参数): отпечаток, его форма и универсальные «渗化»/«杂色».
         0 => {
         if show_form_tex {
-        let circle = tr("简单圆形");
-        // Слева — выбор формы/текстуры, справа — «强度»; 7:3, как в образце.
-        let left_w = ((panel_w - 30.0) * 0.70 - 8.0).max(56.0);
-        let form_open = sai_ui::section_row_open(ui, "sec_form_sai2", true, |ui| {
-            let shown = grain.bristle.clone().or_else(|| grain.form.clone()).unwrap_or_else(|| circle.to_string());
-            sai_ui::row_split(ui, left_w, section_strength_w,
-                |ui| {
-                    let form_combo = egui::ComboBox::from_id_salt("form").selected_text(shown).width(left_w).height(400.0).icon(sai_ui::no_combo_icon).show_ui(ui, |ui| {
-                        if ui.selectable_label(grain.form.is_none() && grain.bristle.is_none(), circle).clicked() {
-                            grain.form = None;
-                            grain.bristle = None;
+        // Верх панели — сетка миниатюр: форма отпечатка выбирается щелчком по картинке.
+        // Первая клетка — круг (`tip = None`), дальше все картинки из `tips`.
+        let mut pick: Option<Option<String>> = None;
+        {
+            let cur = grain.tip.clone();
+            let gap = 6.0_f32;
+            let cols = 5usize;
+            // ширина сетки = ширине строк ниже: правый край по той же линии, что комбобокс
+            // и полосы (`row_two` держит их правый край на `panel_w - 8`); без floor,
+            // чтобы не оставалось щели справа от последней клетки
+            let cell = ((panel_w - 8.0 - gap * (cols as f32 - 1.0)) / cols as f32).max(24.0);
+            let total = tip_names.len() + 1;
+            let tip_tex = &mut self.tip_grid_tex;
+            for row in 0..total.div_ceil(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for col in 0..cols {
+                        let idx = row * cols + col;
+                        if idx >= total {
+                            break;
                         }
-                        for n in &blot_names {
-                            if ui.selectable_label(grain.form.as_deref() == Some(n), n).clicked() {
-                                grain.form = Some(n.clone());
-                                grain.bristle = None;
-                            }
+                        let name: &str = if idx == 0 { "" } else { tip_names[idx - 1].as_str() };
+                        let selected = cur.as_deref().unwrap_or("") == name;
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(cell), egui::Sense::click());
+                        let tex = tip_tex.entry(name.to_string()).or_insert_with(|| {
+                            ui.ctx().load_texture(format!("tipgrid:{name}"), tip_grid_image(name), egui::TextureOptions::LINEAR)
+                        });
+                        let p = ui.painter();
+                        p.rect_filled(rect, 0.0, Color32::WHITE);
+                        let ts = tex.size_vec2();
+                        let k = ((cell - 10.0) / ts.x.max(1.0)).min((cell - 10.0) / ts.y.max(1.0));
+                        let dst = egui::Rect::from_center_size(rect.center(), ts * k);
+                        p.image(tex.id(), dst, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        if selected {
+                            p.rect_stroke(rect.shrink(1.0), 0.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(70, 120, 235)));
+                        } else {
+                            p.rect_stroke(rect.shrink(0.5), 0.0, egui::Stroke::new(1.0_f32, sai_ui::gray(200)));
                         }
-                        // как в SAI: после «пятен» — щетины
-                        if !bristle_names.is_empty() {
-                            ui.separator();
+                        let resp = resp.on_hover_text(if name.is_empty() { tr("Круг") } else { name });
+                        if resp.clicked() {
+                            pick = Some(if name.is_empty() { None } else { Some(name.to_string()) });
                         }
-                        for n in &bristle_names {
-                            if ui.selectable_label(grain.bristle.as_deref() == Some(n), n).clicked() {
-                                grain.bristle = Some(n.clone());
-                                grain.form = None;
-                            }
-                        }
-                    });
-                    sai_ui::combo_arrow_plate(ui, form_combo.response.rect);
-                },
-                |ui| {
-                    // сила формы — серая ячейка «强度» и белое поле, как в SAI 2
-                    let mut v = (grain.form_strength * 100.0).round();
-                    if sai_ui::labeled_num(ui, tr("强度"), &mut v, 0.0, 100.0, section_strength_w, true).on_hover_text(tr("Сила формы")).changed() {
-                        grain.form_strength = v / 100.0;
                     }
                 });
-        });
-        if form_open {
-            // САИ 2: сила уже в шапке «渗化», отдельной строки силы нет;
-            // ниже — только «缩放比例», затем вертикально флажки.
-            if grain.bristle.is_none() {
-                scale_bar(ui, tr("缩放比例"), &mut grain.form_scale, true);
-                // вертикально, слева, без лишнего отступа
-                sai_ui::check(ui, &mut grain.form_flip_density, tr("翻转浓淡"));
-                sai_ui::check(ui, &mut grain.form_flip_alpha, tr("翻转透明色的浓淡"));
-                sai_ui::check(ui, &mut grain.form_sharpen, tr("锐化"));
             }
+        }
+        if let Some(t) = pick {
+            grain.tip = t;
+        }
             sai_ui::row_two(ui, tr("Отпечаток"), lw, 0.0, w, true, |_ui| {}, |ui| {
                 let round = tr("[ Круг ]");
                 let tip_combo = egui::ComboBox::from_id_salt("tip").selected_text(grain.tip.clone().unwrap_or_else(|| round.to_string())).width(w).height(400.0).icon(sai_ui::no_combo_icon).show_ui(ui, |ui| {
@@ -6694,7 +6710,56 @@ app.open_canvas_dialog(d == "resolution")
                     });
                 });
             }
-        }
+            /// «渗化» — универсальный параметр отпечатка: работает со всеми отпечатками (круг,
+            // картинка из `tips`). Раскладка как на образце: «副属性» — список узоров
+            // `blotmap` (встроенный «渗化» и добавленные пользователем картинки, плюс
+            // «添加图案…»), «强度» 0–100 % и «比例» 10–500 % обычной полосой. «杂色» отключён.
+            ui.add_space(6.0);
+            sai_ui::row_two(ui, tr("副属性"), lw, 0.0, w, true, |_ui| {}, |ui| {
+                let cur = grain.blot.clone();
+                let shown = cur.clone().unwrap_or_else(|| "渗化".to_string());
+                let combo = egui::ComboBox::from_id_salt("blot").selected_text(shown).width(w).height(400.0).icon(sai_ui::no_combo_icon).show_ui(ui, |ui| {
+                    if ui.selectable_label(cur.is_none(), "渗化").clicked() {
+                        grain.blot = None;
+                    }
+                    for n in &blot_names {
+                        if n == "渗化" {
+                            continue;
+                        }
+                        if ui.selectable_label(cur.as_deref() == Some(n), n).clicked() {
+                            grain.blot = Some(n.clone());
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(tr("添加图案…")).on_hover_text(tr("PNG, BMP 等图片：亮处更易削减覆盖，暗处不减；透明按白色处理")).clicked() {
+                        add_blot = true;
+                    }
+                });
+                sai_ui::combo_arrow_plate(ui, combo.response.rect);
+            });
+            sai_ui::row_two(ui, tr("强度"), lw, 0.0, w, true, |_ui| {}, |ui| {
+                let mut x = (grain.blot_strength * 100.0).round();
+                let text = format!("{:.0}", x);
+                let r = sai_ui::stepper_bar(ui, &mut x, 0.0, 100.0, text, w, true);
+                if r.changed {
+                    grain.blot_strength = (x.round() / 100.0).clamp(0.0, 1.0);
+                }
+                if r.reset {
+                    grain.blot_strength = 0.0;
+                }
+            });
+            // «比例» — обычная полоса, как «粗细»: число справа, без «%»
+            sai_ui::row_two(ui, tr("比例"), lw, 0.0, w, true, |_ui| {}, |ui| {
+                let mut x = grain.blot_scale as f32;
+                let text = format!("{:.0}", x);
+                if sai_ui::bar(ui, &mut x, 10.0, 500.0, text, w, true).changed() {
+                    grain.blot_scale = x.round().clamp(10.0, 500.0) as u16;
+                }
+            });
+            // вертикально, слева, без лишнего отступа
+            sai_ui::check(ui, &mut grain.form_flip_density, tr("翻转浓淡"));
+            sai_ui::check(ui, &mut grain.form_flip_alpha, tr("翻转透明色的浓淡"));
+            sai_ui::check(ui, &mut grain.form_sharpen, tr("锐化"));
         } else {
             ui.add_space(8.0);
             ui.label(egui::RichText::new(tr("Для этого инструмента нет параметров")).size(12.0).color(sai_ui::dim()));
@@ -7196,8 +7261,9 @@ app.open_canvas_dialog(d == "resolution")
         }
         }
             });
-        // сколько занимает сам список — по нему окно подгоняет высоту, пока её не тянули
+        // сколько занимает сам список — по нему окно подгоняет высоту
         self.bp_content_h = out.content_size.y;
+        self.bp_content_tab = self.bp_tab;
                 },
             );
         });
@@ -7247,6 +7313,12 @@ app.open_canvas_dialog(d == "resolution")
             let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
             if !self.native_dialog(files::Ask::Tip, &dir) {
                 self.status = String::from(tr("Перетащите картинку в окно с Shift — она станет отпечатком кисти"));
+            }
+        }
+        if add_blot {
+            let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
+            if !self.native_dialog(files::Ask::Blot, &dir) {
+                self.status = String::from(tr("无法打开图片选择窗口"));
             }
         }
     }
@@ -8494,6 +8566,7 @@ app.open_canvas_dialog(d == "resolution")
             (files::Answer::Unavailable, files::Ask::Model3d(_)) => self.status = String::from(tr("Окно выбора файла недоступно; перетащите файл модели в окно")),
             (files::Answer::Path(p), files::Ask::Reference) => self.add_reference(&p),
             (files::Answer::Path(p), files::Ask::Tip) => self.add_tip(&p),
+            (files::Answer::Path(p), files::Ask::Blot) => self.add_blot(&p),
             (files::Answer::Path(p), files::Ask::LibraryAdd) => self.import_batch(vec![p]),
             (files::Answer::Many(v), files::Ask::LibraryAdd) => self.import_batch(v),
             (files::Answer::Many(_), _) => {}
@@ -8525,6 +8598,7 @@ app.open_canvas_dialog(d == "resolution")
                 self.save_brush_file(p, None);
             }
             (files::Answer::Unavailable, files::Ask::Tip) => self.status = String::from(tr("Перетащите картинку в окно с Shift — она станет отпечатком кисти")),
+            (files::Answer::Unavailable, files::Ask::Blot) => self.status = String::from(tr("无法打开图片选择窗口")),
             (files::Answer::Cancelled, _) | (_, files::Ask::SavePlugin) | (_, files::Ask::OpenWasm) | (_, files::Ask::Watermark) => {}
         }
     }
@@ -13576,11 +13650,14 @@ app.open_canvas_dialog(d == "resolution")
                 self.tip_stamp = Some(stamp);
                 paint_core::paper::forget_tips();
                 self.grain_names = None;
+                self.tip_grid_tex.clear();
             }
         }
         if self.grain_names.is_none() {
             use paint_core::paper::names_of;
-            self.grain_names = Some((names_of("blotmap"), names_of("brushtex"), names_of("bristle"), paint_core::paper::tip_names()));
+            // узоры «渗化» — и встроенные, и добавленные пользователем (`blot_names` объединяет
+            // корневую папку программы и свою папку настроек)
+            self.grain_names = Some((paint_core::paper::blot_names(), names_of("brushtex"), names_of("bristle"), paint_core::paper::tip_names()));
         }
         // Одна сетка для всех строк кисти: подписи/переключатели слева, значения — в
         // фиксированной правой колонке. Так «大小/最小/浓度/强度/笔尖/粗细/旋转» имеют
@@ -13924,6 +14001,27 @@ app.open_canvas_dialog(d == "resolution")
                 self.brushes[self.brush].grain.tip_random = random;
                 self.grain_names = None;
                 self.status = trf("Отпечаток «{0}» добавлен", &[&name]);
+            }
+            Err(e) => self.status = trf("Картинка не открылась: {0}", &[&e]),
+        }
+    }
+
+    /// Картинка — новый узор «渗化» (серая 256×256 в своей папке `blotmap`); сразу выбран
+    /// текущему инструменту. Если сила «渗化» была 0, включаем 100 %, чтобы узор был виден.
+    fn add_blot(&mut self, path: &std::path::Path) {
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let saved = paint_core::io::load_image(path)
+            .map_err(|e| e.to_string())
+            .and_then(|(w, h, rgba)| paint_core::paper::save_blot_rgba(&stem, w as usize, h as usize, &rgba).map_err(|e| e.to_string()));
+        match saved {
+            Ok(name) => {
+                let g = &mut self.brushes[self.brush].grain;
+                if g.blot_strength <= 0.0 {
+                    g.blot_strength = 1.0;
+                }
+                g.blot = (name != "渗化").then(|| name.clone());
+                self.grain_names = None;
+                self.status = trf("已添加渗化图案「{0}」", &[&name]);
             }
             Err(e) => self.status = trf("Картинка не открылась: {0}", &[&e]),
         }
@@ -19797,6 +19895,37 @@ fn main() -> eframe::Result {
             Err(e)
         }
     }
+}
+
+/// Миниатюра для сетки отпечатков в окне параметров кисти: силуэт отпечатка (чёрный, а у
+/// цветного набора — его цвет) с альфой отпечатка. Пустое имя — «круг» (тип `tip = None`).
+fn tip_grid_image(name: &str) -> egui::ColorImage {
+    const N: usize = 64;
+    if name.is_empty() {
+        let mut px = vec![0u8; N * N * 4];
+        let c = N as f32 / 2.0;
+        let r = N as f32 / 2.0 - 4.0;
+        for y in 0..N {
+            for x in 0..N {
+                let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
+                px[(y * N + x) * 4 + 3] = ((r - d + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+        return egui::ColorImage::from_rgba_unmultiplied([N, N], &px);
+    }
+    let Some(st) = paint_core::paper::stamp_of(name) else {
+        return egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]);
+    };
+    let (w, h) = (st.width.max(1), st.height.max(1));
+    let mut px = vec![0u8; w * h * 4];
+    for i in 0..(w * h).min(st.alpha.len()) {
+        let c = st.color.as_ref().and_then(|v| v.get(i)).copied().unwrap_or([0, 0, 0]);
+        px[i * 4] = c[0];
+        px[i * 4 + 1] = c[1];
+        px[i * 4 + 2] = c[2];
+        px[i * 4 + 3] = st.alpha[i];
+    }
+    egui::ColorImage::from_rgba_unmultiplied([w, h], &px)
 }
 
 /// Значок для заголовка окна и панели задач: берём самую крупную PNG-запись

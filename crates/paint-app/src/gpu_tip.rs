@@ -5341,7 +5341,10 @@ mod tests {
             texture: None,
             paper: false,
             by_min_density: false,
+            noise: None,
             blot_flip: false,
+            blot_flip_alpha: true,
+            blot_sharpen: false,
             tex_flip: false,
             bristle: None,
             tip: Some(Tip::new(stamp)),
@@ -5510,6 +5513,7 @@ mod tests {
             vram: Arc::new(Mutex::new(None)),
             vram_idle: Arc::new(Mutex::new(None)),
             grain: Arc::default(),
+            mask_scratch: Arc::default(),
         };
         for mix in [false, true] {
             let want = {
@@ -5565,6 +5569,7 @@ mod tests {
             vram: Arc::new(Mutex::new(None)),
             vram_idle: Arc::new(Mutex::new(None)),
             grain: Arc::default(),
+            mask_scratch: Arc::default(),
         };
         for mix in [false, true] {
             let hard = draw_with_hardness(mix, 1.0);
@@ -5612,6 +5617,7 @@ mod tests {
             vram: Arc::new(Mutex::new(None)),
             vram_idle: Arc::new(Mutex::new(None)),
             grain: Arc::default(),
+            mask_scratch: Arc::default(),
         };
         let keys: Vec<Key> = (0..3).flat_map(|y| (0..3).map(move |x| (x, y))).collect();
         let start: Vec<Tile<Px>> = keys
@@ -5705,6 +5711,7 @@ mod tests {
             vram: Arc::new(Mutex::new(None)),
             vram_idle: Arc::new(Mutex::new(None)),
             grain: Arc::default(),
+            mask_scratch: Arc::default(),
         };
         let time = |gpu_on: bool, mix: bool| -> f64 {
             paint_core::tip_gpu::set(if gpu_on { Some(Arc::new(gpu.clone())) } else { None });
@@ -5767,6 +5774,7 @@ mod tests {
             vram: Arc::new(Mutex::new(None)),
             vram_idle: Arc::new(Mutex::new(None)),
             grain: Arc::default(),
+            mask_scratch: Arc::default(),
         };
         let time = |gpu_on: bool, mix: bool, size: f32, per_update: usize| -> (f64, u32) {
             paint_core::tip_gpu::set(if gpu_on { Some(Arc::new(gpu.clone())) } else { None });
@@ -5887,6 +5895,7 @@ mod tests {
             vram: Arc::new(Mutex::new(None)),
             vram_idle: Arc::new(Mutex::new(None)),
             grain: Arc::default(),
+            mask_scratch: Arc::default(),
         })
     }
 

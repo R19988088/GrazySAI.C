@@ -338,18 +338,27 @@ pub enum TexChoice {
     File(String),
 }
 
-/// Разделы «Форма» и «Текстура» инструмента (как в SAI 2017; docs/29-brush-form-texture.md).
+/// Разделы «Форма» и «Текстура» инструмента. «渗化» — универсальный параметр отпечатка
+/// (как «Форма» в SAI 2, но не занимает выбор отпечатка и работает со всеми картинками из
+/// `tips`); «Текстура» — отдельный раздел. «杂色» в окне отключён (屏蔽): его поля остались
+/// только для совместимости настроек и в штрих не идут.
 #[derive(Clone)]
 pub struct GrainSettings {
-    /// Форма «пятно» из `blotmap`; `None` — простой круг.
-    pub form: Option<String>,
-    pub form_strength: f32,
-    pub form_scale: u16,
-    /// «翻转浓淡» формы (SAI: `blotinvf`).
+    /// Узор «渗化» из `blotmap` (имя файла без `.bmp`); `None` — встроенный «渗化».
+    pub blot: Option<String>,
+    /// «渗化»: сила 0..=1 (в окне 0–100 %) и масштаб 10..=500 %.
+    pub blot_strength: f32,
+    pub blot_scale: u16,
+    /// «杂色» (поле белого шума): сила 0..=1 и масштаб 10..=500 %. Отключён в окне (屏蔽),
+    /// значения только для совместимости.
+    pub noise_strength: f32,
+    pub noise_scale: u16,
+    /// «翻转浓淡» (SAI: `blotinvf`): значения полей «渗化» и «杂色» берутся обратными.
     pub form_flip_density: bool,
-    /// «翻转透明色的浓淡» формы (SAI: `blotivtf`).
+    /// «翻转透明色的浓淡» (SAI: `blotivtf`): `true` — обычный порог (поле убирает покрытие),
+    /// `false` — обратный (поле добавляет покрытие).
     pub form_flip_alpha: bool,
-    /// «锐化» формы (SAI: `blotsharpf`).
+    /// «锐化» (SAI: `blotsharpf`): контраст покрытия после порогов «渗化»/«杂色».
     pub form_sharpen: bool,
     pub tex: TexChoice,
     /// Раздел «Текстура» включён переключателем; при выключенном выбранная текстура и её
@@ -387,9 +396,11 @@ pub struct GrainSettings {
 impl Default for GrainSettings {
     fn default() -> Self {
         Self {
-            form: None,
-            form_strength: 1.0,
-            form_scale: 100,
+            blot: None,
+            blot_strength: 0.0,
+            blot_scale: 100,
+            noise_strength: 0.0,
+            noise_scale: 100,
             form_flip_density: false,
             form_flip_alpha: true,
             form_sharpen: false,
@@ -532,16 +543,36 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
     g.tip_ratio = g.tip_ratio.clamp(0.01, 1.0);
     s.read_bool(&k("tip_follow"), &mut g.tip_follow);
     s.read_bool(&k("tip_random"), &mut g.tip_random);
-    if let Some(v) = s.str(&k("form")) {
-        g.form = (!v.is_empty()).then(|| v.to_string());
+    // «渗化» — универсальный параметр: узор `blot` из `blotmap` (`None` — встроенный «渗化»),
+    // сила и масштаб. «杂色» в окне отключён (屏蔽): его ключи читаются только для совместимости
+    // и в штрих не идут. В старых файлах роль «渗化» играла «форма» (`form` = имя узора
+    // `blotmap` — «渗化» / «渗化和杂色» / свой — + `form_strength` + `form_scale`): переносим
+    // её в новые поля; «渗化和杂色» ведёт себя как «渗化» (шум не включается).
+    let legacy_form = s.str(&k("form")).map(str::to_string).unwrap_or_default();
+    if let Some(v) = s.str(&k("blot")) {
+        g.blot = (v != "渗化" && !v.is_empty()).then(|| v.to_string());
+    } else if !legacy_form.is_empty() && legacy_form != "渗化" && legacy_form != "渗化和杂色" {
+        g.blot = Some(legacy_form.clone());
     }
-    s.read_f32(&k("form_strength"), &mut g.form_strength);
-    if let Some(v) = s.f32(&k("form_scale")) {
-        g.form_scale = v.clamp(10.0, 500.0) as u16;
+    if let Some(v) = s.f32(&k("blot_strength")) {
+        g.blot_strength = v.clamp(0.0, 1.0);
+    } else if !legacy_form.is_empty() {
+        g.blot_strength = s.f32(&k("form_strength")).unwrap_or(1.0).clamp(0.0, 1.0);
+    }
+    if let Some(v) = s.f32(&k("blot_scale")) {
+        g.blot_scale = v.clamp(10.0, 500.0) as u16;
+    } else if !legacy_form.is_empty() {
+        g.blot_scale = s.f32(&k("form_scale")).unwrap_or(100.0).clamp(10.0, 500.0) as u16;
+    }
+    if let Some(v) = s.f32(&k("noise_strength")) {
+        g.noise_strength = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = s.f32(&k("noise_scale")) {
+        g.noise_scale = v.clamp(10.0, 500.0) as u16;
     }
     s.read_bool(&k("form_flip_density"), &mut g.form_flip_density);
-    s.read_bool(&k("form_flip_alpha"), &mut g.form_flip_alpha);
     s.read_bool(&k("form_sharpen"), &mut g.form_sharpen);
+    s.read_bool(&k("form_flip_alpha"), &mut g.form_flip_alpha);
     if let Some(v) = s.str(&k("texture")) {
         g.tex = match v {
             "" => TexChoice::None,
@@ -646,7 +677,6 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
         s.set(&k("wet_solid"), w.solid as u8);
     }
     let g = &b.grain;
-    s.set(&k("form"), g.form.as_deref().unwrap_or(""));
     s.set(&k("bristle"), g.bristle.as_deref().unwrap_or(""));
     s.set(&k("hair_size"), g.hair_size);
     s.set(&k("hair_min"), g.hair_min);
@@ -657,8 +687,12 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
     s.set(&k("tip_ratio"), g.tip_ratio);
     s.set(&k("tip_follow"), g.tip_follow as u8);
     s.set(&k("tip_random"), g.tip_random as u8);
-    s.set(&k("form_strength"), g.form_strength);
-    s.set(&k("form_scale"), g.form_scale);
+    s.set(&k("blot"), g.blot.as_deref().unwrap_or(""));
+    s.set(&k("blot_strength"), g.blot_strength);
+    s.set(&k("blot_scale"), g.blot_scale);
+    // «杂色» в окне отключён (屏蔽): ключи пишутся для совместимости, в штрих не идут
+    s.set(&k("noise_strength"), g.noise_strength);
+    s.set(&k("noise_scale"), g.noise_scale);
     s.set(&k("form_flip_density"), g.form_flip_density as u8);
     s.set(&k("form_flip_alpha"), g.form_flip_alpha as u8);
     s.set(&k("form_sharpen"), g.form_sharpen as u8);
@@ -825,7 +859,14 @@ impl Brush {
     /// текстуры «бумага слоя»): текстура и масштаб.
     pub fn stroke_grain(&self, paper: Option<(Arc<paint_core::paper::PaperTexture>, u16)>) -> Option<paint_core::stroke::Grain> {
         let g = &self.grain;
-        let blot = g.form.as_deref().and_then(|n| paint_core::paper::texture_of("blotmap", n)).map(|t| (t, g.form_strength, g.form_scale));
+        // «渗化» — узор `blotmap/<blot>` (по умолчанию встроенный «渗化»): универсальный
+        // параметр, работает с любым отпечатком (круг, картинка из `tips`), сила 0 — выключено.
+        // «杂色» в окне отключён (屏蔽): поле шума в штрих не идёт.
+        let blot = (g.blot_strength > 0.0)
+            .then(|| paint_core::paper::texture_of("blotmap", g.blot.as_deref().unwrap_or("渗化")))
+            .flatten()
+            .map(|t| (t, g.blot_strength.clamp(0.0, 1.0), g.blot_scale));
+        let noise: Option<(Arc<paint_core::paper::PaperTexture>, f32, u16)> = None;
         // выключенный раздел «Текстура» не участвует в штрихе, выбор и параметры остаются
         let texture = if g.tex_on {
             match &g.tex {
@@ -845,7 +886,8 @@ impl Brush {
             randomize: g.randomize,
             direction: g.direction,
         });
-        let blot = if bristle.is_some() { None } else { blot };
+        // у щетины свои волоски — пороги «渗化»/«杂色» к ней не применяются (как и раньше «пятно»)
+        let (blot, noise) = if bristle.is_some() { (None, None) } else { (blot, noise) };
         // картинка или (у сплюснутой круглой кисти) круг с краем по жёсткости
         let mut cells = g.tip.as_deref().map(paint_core::paper::stamps_of).unwrap_or_default();
         let dyn_tip = self.dynamics.iter().any(|d| d.output.needs_tip());
@@ -858,12 +900,16 @@ impl Brush {
             paint_core::Tip { stamp, angle: g.tip_angle.to_radians(), ratio: g.tip_ratio.clamp(0.01, 1.0), follow: g.tip_follow, more: cells, random: g.tip_random }
         });
         let proc = g.proc.clone().filter(|p| p.on && p.density > 0.0);
-        (blot.is_some() || texture.is_some() || bristle.is_some() || tip.is_some() || proc.is_some()).then(|| paint_core::stroke::Grain {
+        let sharpen = g.form_sharpen;
+        (blot.is_some() || noise.is_some() || texture.is_some() || bristle.is_some() || tip.is_some() || proc.is_some() || sharpen).then(|| paint_core::stroke::Grain {
             blot,
+            noise,
             texture,
             paper: g.tex_on && g.tex == TexChoice::Paper,
             by_min_density: g.by_min_density,
             blot_flip: g.form_flip_density,
+            blot_flip_alpha: g.form_flip_alpha,
+            blot_sharpen: sharpen,
             tex_flip: g.tex_flip_density,
             bristle,
             tip,
@@ -982,7 +1028,7 @@ pub fn from_files(files: &[(String, Vec<u8>)], texture_prefix: &str) -> Vec<Brus
         t.extra = s.str("extra").unwrap_or("").chars().take(32).collect();
         // имена файлов ресурсов из чужого файла — без путей
         let g = &mut t.grain;
-        for field in [&mut g.form, &mut g.bristle, &mut g.tip] {
+        for field in [&mut g.blot, &mut g.bristle, &mut g.tip] {
             if field.as_deref().is_some_and(|n| n.contains(['/', '\\']) || n.contains("..")) {
                 *field = None;
             }
@@ -1132,6 +1178,97 @@ mod tests {
             read(&mut y, &Kv::from_text(&s.to_text()), "");
             assert!(y.grain.tex == tex);
         }
+    }
+
+    /// Универсальное «渗化»: запись/чтение (имя узора, сила, масштаб) и перенос старой формы
+    /// (`form`); «杂色» в окне отключён (屏蔽) — старые ключи читаются, но в штрих не идут.
+    #[test]
+    fn universal_form_noise_round_trip() {
+        let mut t = ToolKind::Pencil.new_brush();
+        t.grain.blot = Some("Мой узор".into());
+        t.grain.blot_strength = 0.8;
+        t.grain.blot_scale = 240;
+        t.grain.noise_strength = 0.35;
+        t.grain.noise_scale = 60;
+        t.grain.form_flip_density = true;
+        t.grain.form_flip_alpha = false;
+        t.grain.form_sharpen = true;
+        let mut s = Kv::default();
+        write(&t, &mut s, "");
+        let text = s.to_text();
+        assert!(!text.contains("form=") && !text.contains("form_strength"), "старая форма не должна писаться: {text}");
+        let mut b = ToolKind::Pencil.new_brush();
+        read(&mut b, &Kv::from_text(&text), "");
+        let g = &b.grain;
+        assert_eq!(g.blot.as_deref(), Some("Мой узор"));
+        assert_eq!((g.blot_strength, g.blot_scale, g.noise_strength, g.noise_scale), (0.8, 240, 0.35, 60));
+        assert!(g.form_flip_density && !g.form_flip_alpha && g.form_sharpen);
+        // встроенный узор пишется пустым и читается как «по умолчанию»
+        let mut d = ToolKind::Pencil.new_brush();
+        d.grain.blot_strength = 0.5;
+        let mut s = Kv::default();
+        write(&d, &mut s, "");
+        let mut back = ToolKind::Pencil.new_brush();
+        read(&mut back, &Kv::from_text(&s.to_text()), "");
+        assert_eq!((back.grain.blot, back.grain.blot_strength), (None, 0.5));
+
+        // старые файлы: «渗化» → встроенный узор; «渗化和杂色» → тот же «渗化» (шум не
+        // включается); своё имя узора сохраняется
+        let legacy = |name: &str, st: &str, sc: &str| {
+            let mut kv = Kv::default();
+            kv.set("form", name);
+            kv.set("form_strength", st);
+            kv.set("form_scale", sc);
+            let mut x = ToolKind::Brush.new_brush();
+            read(&mut x, &kv, "");
+            x.grain
+        };
+        let g = legacy("渗化", "0.4", "220");
+        assert_eq!(g.blot, None);
+        assert_eq!((g.blot_strength, g.blot_scale, g.noise_strength, g.noise_scale), (0.4, 220, 0.0, 100));
+        let g = legacy("渗化和杂色", "0.7", "150");
+        assert_eq!(g.blot, None);
+        assert_eq!((g.blot_strength, g.blot_scale, g.noise_strength, g.noise_scale), (0.7, 150, 0.0, 100));
+        let g = legacy("Облака", "0.5", "120");
+        assert_eq!(g.blot.as_deref(), Some("Облака"));
+        assert_eq!((g.blot_strength, g.blot_scale), (0.5, 120));
+        // новые ключи главнее старых
+        let mut kv = Kv::default();
+        kv.set("form", "渗化和杂色");
+        kv.set("form_strength", "0.9");
+        kv.set("blot_strength", "0.2");
+        let mut x = ToolKind::Brush.new_brush();
+        read(&mut x, &kv, "");
+        assert_eq!((x.grain.blot_strength, x.grain.noise_strength), (0.2, 0.0));
+        // «杂色» отключён: даже с ненулевым старым значением штрих его не получает
+        let mut t = ToolKind::Pencil.new_brush();
+        t.grain.noise_strength = 0.7;
+        t.grain.noise_scale = 80;
+        assert!(t.stroke_grain(None).is_none());
+    }
+
+    /// Выбранный узор «渗化» (`blot`) реально попадает в штрих; «杂色» — никогда.
+    #[test]
+    fn stroke_grain_follows_chosen_blot_pattern() {
+        let dir = std::env::temp_dir().join(format!("gs-brush-blot-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("blotmap")).unwrap();
+        paint_core::paper::set_user_dir(Some(dir.clone()));
+        let dark = paint_core::paper::PaperTexture { width: 2, height: 2, gray: vec![7; 4] };
+        let name = paint_core::paper::save_blot("проба-узор", &dark).unwrap();
+        let mut b = ToolKind::Brush.new_brush();
+        // сила 0 — поля нет, даже если узор выбран
+        b.grain.blot = Some(name.clone());
+        assert!(b.stroke_grain(None).is_none());
+        b.grain.blot_strength = 0.8;
+        b.grain.blot_scale = 150;
+        let g = b.stroke_grain(None).expect("штрих с узором");
+        let blot = g.blot.expect("поле «渗化» не пришло");
+        assert_eq!((blot.1, blot.2, blot.0.width, blot.0.height, blot.0.gray[0]), (0.8, 150, 2, 2, 7));
+        // «杂色» не приходит, даже если старое значение ненулевое
+        b.grain.noise_strength = 0.9;
+        assert!(b.stroke_grain(None).unwrap().noise.is_none());
+        paint_core::paper::set_user_dir(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Переключатели разделов: выключенный раздел не стирает значения и не попадает в штрих.

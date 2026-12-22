@@ -593,6 +593,13 @@ impl Shape {
             _ => None,
         }
     }
+    /// Радиус отпечатка-картинки на холсте (половина большей стороны); 0 — отпечаток не картинка.
+    fn form_radius(&self) -> f32 {
+        match self {
+            Shape::Stamp(s) => s.r,
+            _ => 0.0,
+        }
+    }
     /// Квадрат радиуса, внутри которого покрытие постоянно (`coverage(0)`): там не нужны ни
     /// корень, ни степень — у большой кисти это почти весь отпечаток.
     fn flat_r2(&self) -> f32 {
@@ -618,16 +625,25 @@ use std::collections::{HashMap, HashSet};
 /// привязаны к холсту, а не к отпечатку.
 #[derive(Clone, Debug)]
 pub struct Grain {
-    /// Форма «пятно» (`blotmap`): текстура, сила 0..=1, масштаб %.
+    /// «渗化» — универсальное «пятно» (`blotmap/渗化`): текстура, сила 0..=1, масштаб %.
+    /// Работает поверх любого отпечатка (круг, картинка из `tips`).
     pub blot: Option<(Arc<PaperTexture>, f32, u16)>,
+    /// «杂色» — универсальное поле шума: текстура шума, сила 0..=1, масштаб %.
+    /// Второй независимый порог той же формулы, что у «пятна».
+    pub noise: Option<(Arc<PaperTexture>, f32, u16)>,
     /// Текстура кисти (`brushtex` или бумага слоя): текстура, сила 0..=1, масштаб %, поворот в градусах.
     pub texture: Option<(Arc<PaperTexture>, f32, u16, f32)>,
     /// Текстура — бумага слоя: значения берутся обратными (как в SAI).
     pub paper: bool,
     /// «Affect by MinDens»: сила текстуры зависит от размера и минимальной плотности.
     pub by_min_density: bool,
-    /// «翻转浓淡» формы: значения `blotmap` берутся обратными.
+    /// «翻转浓淡»: значения полей `blotmap` и шума берутся обратными.
     pub blot_flip: bool,
+    /// «翻转透明色的浓淡»: `true` — обычный порог (поле убирает покрытие под ноль),
+    /// `false` — та же сила как градиент прозрачности: `покрытие ·= 1 - t`.
+    pub blot_flip_alpha: bool,
+    /// «锐化»: после порогов «пятна»/«шума» поднять контраст покрытия к 0/1.
+    pub blot_sharpen: bool,
     /// «翻转浓淡» текстуры: значения `brushtex` берутся обратными.
     pub tex_flip: bool,
     /// Форма «щетина» (`bristle`); вместо «пятна».
@@ -679,6 +695,19 @@ const BLOT_C: [f64; 5] = [0.15789473684210525, 0.2727272727272727, 0.42857142857
 const BLOT_D: [f64; 5] = [0.6666666666666666, 0.7272727272727273, 0.8888888888888888, 1.0, 1.3333333333333333];
 
 /// Номер ступени жёсткости (0 — самая мягкая).
+/// Радиальная рампа отпечатка-картинки под порогами «渗化»/«杂色». У круглого отпечатка ветка
+/// «пятна» (`dab_make_node`) растягивает край от самого центра, и порогу есть что резать по всей
+/// ширине; у картинки край твёрдый (альфа 1 внутри), поэтому к покрытию до порога домножаем
+/// такую же рампу: 1 в центре, 0.45 на радиусе `r` отпечатка.
+#[inline]
+fn form_ramp(d2: f32, r: f32) -> f32 {
+    if r <= 0.0 {
+        return 1.0;
+    }
+    let q = (d2.sqrt() / r).min(1.0);
+    (1.0 - 0.55 * q * q).max(0.0)
+}
+
 fn hardness_index(h: f32) -> usize {
     let mut best = 0;
     for (i, v) in crate::brush::HARDNESS_STEPS.iter().enumerate() {
@@ -729,27 +758,59 @@ impl ProcTiles {
 /// Форма и текстура одного отпечатка.
 #[derive(Clone)]
 struct DabGrain {
-    /// Пятно: текстура и коэффициенты `покрытие = край·B - t·A - C`.
+    /// «渗化»: текстура и коэффициенты `покрытие = край·B - t·A - C`.
     blot: Option<(GrainTiles, [f32; 3])>,
+    /// «杂色»: поле шума и те же коэффициенты порога.
+    noise: Option<(GrainTiles, [f32; 3])>,
     /// Текстура: значения и сила в 1/256 (как `dab_make_node`: `(int)(сила·256)`).
     tex: Option<(GrainTiles, u32)>,
     /// Процедурное зерно C3: развёрнутые параметры отпечатка и выпеченное поле.
     proc: Option<(crate::grain::ResolvedGrain, ProcTiles)>,
     /// Инвертировать значения формы/текстуры («翻转浓淡» в SAI 2).
     blot_flip: bool,
+    /// «翻转透明色的浓淡»: `true` — порог убирает покрытие, `false` — добавляет.
+    blot_flip_alpha: bool,
+    /// «锐化»: поднять контраст покрытия после порогов.
+    sharpen: bool,
     tex_flip: bool,
 }
 
 impl DabGrain {
-    /// Покрытие точки (x, y) по покрытию края `cov` (у «пятна» — до порога).
-    fn apply(&self, cov: f32, x: i32, y: i32) -> f32 {
+    /// Один порог «пятна»/«шума»: `покрытие = край·B ∓ t·A - C`. При `flip_alpha` (обычный вид)
+    /// поле убирает покрытие порогом; без него («翻转透明色的浓淡») та же сила действует как
+    /// градиент прозрачности: `покрытие ·= 1 - t`.
+    #[inline]
+    fn threshold(cov: f32, g: f32, [a, b, c]: [f32; 3], flip_alpha: bool) -> f32 {
+        if flip_alpha {
+            (cov * b - g * a - c).clamp(0.0, 1.0)
+        } else {
+            // без B: мягкая вуаль `1 - D·сила·g/255` (a = B·D·сила/255)
+            cov * (1.0 - g * a / b).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Покрытие точки (x, y) по покрытию края `cov` (у «пятна»/«шума» — до порога).
+    /// `ramp` — радиальная рампа отпечатка-картинки (см. [`form_ramp`]); у круга она не нужна:
+    /// там мягкий край от центра строит сам отпечаток в ветке «пятна».
+    fn apply(&self, cov: f32, x: i32, y: i32, ramp: f32) -> f32 {
         let mut cov = cov;
         if let Some((r, t)) = &self.proc {
             cov = crate::grain::apply_grain(cov, t.at(x, y), r);
         }
-        if let Some((t, [a, b, c])) = &self.blot {
-            let g = if self.blot_flip { 255 - t.at(x, y) } else { t.at(x, y) };
-            cov = (cov * b - g as f32 * a - c).clamp(0.0, 1.0);
+        let thresholds = self.blot.is_some() || self.noise.is_some();
+        if thresholds {
+            cov *= ramp;
+        }
+        // «渗化», затем «杂色» — два независимых порога одной формулы, каждый со своей силой.
+        for pass in [&self.blot, &self.noise].into_iter().flatten() {
+            let (t, k) = pass;
+            let g = t.at(x, y);
+            let g = if self.blot_flip { 255 - g } else { g };
+            cov = Self::threshold(cov, g as f32, *k, self.blot_flip_alpha);
+        }
+        if self.sharpen {
+            // «锐化»: линейный контраст ×2 вокруг 0.5 — частичные значения края уходят к 0/1
+            cov = ((cov - 0.5) * 2.0 + 0.5).clamp(0.0, 1.0);
         }
         if let Some((t, s)) = &self.tex {
             // 0x4000 - ((t·257/2 + 1)/2), умножить на силу, вычесть с насыщением
@@ -1073,7 +1134,7 @@ impl Placed {
                 }
                 let mut proc = None;
                 if let Some(g) = &self.grain {
-                    if g.blot.is_some() || g.tex.is_some() {
+                    if g.blot.is_some() || g.noise.is_some() || g.tex.is_some() || g.sharpen {
                         return None;
                     }
                     proc = g.proc.as_ref().map(|(r, _)| *r);
@@ -1380,7 +1441,8 @@ impl Placed {
                     cov = cov.min(m);
                 }
                 if let Some(g) = &self.grain {
-                    cov = g.apply(cov, x, y);
+                    let fr = self.shape.form_radius();
+                    cov = g.apply(cov, x, y, if fr > 0.0 { form_ramp(d2, fr) } else { 1.0 });
                 }
                 if cov <= 0.0 {
                     *full = false;
@@ -1456,7 +1518,8 @@ impl Placed {
                         cov = cov.min(m);
                     }
                     if let Some(g) = &self.grain {
-                        cov = g.apply(cov, x, y);
+                        let fr = self.shape.form_radius();
+                        cov = g.apply(cov, x, y, if fr > 0.0 { form_ramp(d2, fr) } else { 1.0 });
                     }
                     if cov <= 0.0 {
                         full = false;
@@ -1554,7 +1617,7 @@ impl Pending {
                 }
                 let mut proc = None;
                 if let Some(g) = &self.grain {
-                    if g.blot.is_some() || g.tex.is_some() {
+                    if g.blot.is_some() || g.noise.is_some() || g.tex.is_some() || g.sharpen {
                         return None;
                     }
                     proc = g.proc.as_ref().map(|(r, _)| *r);
@@ -1638,8 +1701,8 @@ pub struct Stroke {
     xiaop: Option<XiaopState>,
     /// Форма «пятно» и текстура кисти.
     grain: Option<Grain>,
-    /// Значения текстур по плиткам холста: пятно и текстура.
-    grain_cache: [HashMap<Key, Arc<[u8]>>; 2],
+    /// Значения текстур по плиткам холста: «渗化», текстура и «杂色».
+    grain_cache: [HashMap<Key, Arc<[u8]>>; 3],
     /// Выпеченное поле зерна C3 по плиткам холста: ключ — `(масштаб, амплитуда искажения, tx, ty)`.
     proc_cache: HashMap<(u32, u32, i32, i32), Arc<[u32]>>,
     /// Акварель: уменьшенная копия слоя по плиткам ((уровень, плитка) → её точки уровня), пока
@@ -1865,29 +1928,38 @@ impl Stroke {
     /// Форма «пятно» и текстура кисти для этого штриха.
     pub fn set_grain(&mut self, grain: Option<Grain>) {
         self.grain = grain.filter(|g| {
-            g.blot.is_some() || g.texture.is_some() || g.bristle.is_some() || g.tip.is_some() || g.proc.is_some()
+            g.blot.is_some() || g.noise.is_some() || g.texture.is_some() || g.bristle.is_some() || g.tip.is_some() || g.proc.is_some() || g.blot_sharpen
         });
         self.hairs = None;
         self.grain_cache = Default::default();
         self.proc_cache = HashMap::new();
     }
 
+    /// Нужен ли отпечатку порог «пятна»/«шума»: тогда круглый отпечаток берёт мягкий край
+    /// (`dab_make_node`, ветка «пятна») — порог режет именно его.
     fn blot_on(&self) -> bool {
-        self.grain.as_ref().is_some_and(|g| g.blot.is_some())
+        self.grain.as_ref().is_some_and(|g| g.blot.is_some() || g.noise.is_some())
     }
 
-    /// Плитки текстуры `which` (0 — пятно, 1 — текстура) под прямоугольником отпечатка.
-    /// `angle` — поворот текстуры кисти в градусах (у пятна не бывает).
+    /// Плитки текстуры `which` (0 — «渗化», 1 — текстура, 2 — «杂色») под прямоугольником
+    /// отпечатка. `angle` — поворот текстуры кисти в градусах (у полей порога его не бывает).
     fn grain_tiles(&mut self, which: usize, angle: f32, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<GrainTiles> {
         let g = self.grain.as_ref()?;
-        let (tex, scale) = if which == 0 {
-            let (t, _, s) = g.blot.as_ref()?;
-            (t, s)
-        } else {
-            let (t, _, s, _) = g.texture.as_ref()?;
-            (t, s)
+        let (tex, scale) = match which {
+            0 => {
+                let (t, _, s) = g.blot.as_ref()?;
+                (t, s)
+            }
+            1 => {
+                let (t, _, s, _) = g.texture.as_ref()?;
+                (t, s)
+            }
+            _ => {
+                let (t, _, s) = g.noise.as_ref()?;
+                (t, s)
+            }
         };
-        let angle = if which == 0 { 0.0 } else { angle };
+        let angle = if which == 1 { angle } else { 0.0 };
         let invert = which == 1 && g.paper;
         let (tx0, ty0, tx1, ty1) = (x0.div_euclid(TILE), y0.div_euclid(TILE), x1.div_euclid(TILE), y1.div_euclid(TILE));
         let mut tiles = Vec::new();
@@ -1952,15 +2024,22 @@ impl Stroke {
         let g = self.grain.clone()?;
         let (x0, x1) = ((p.x - reach).floor() as i32, (p.x + reach).ceil() as i32);
         let (y0, y1) = ((p.y - reach).floor() as i32, (p.y + reach).ceil() as i32);
-        let blot = match &g.blot {
-            Some((_, strength, _)) => {
-                let h = hardness_index(self.params.hardness);
-                let (b, c) = (BLOT_B[h], BLOT_C[h]);
-                let a = b * BLOT_D[h] * *strength as f64 / 255.0;
-                Some((self.grain_tiles(0, 0.0, x0, y0, x1, y1)?, [a as f32, b as f32, c as f32]))
+        let blot_field = |which: usize, st: &mut Self, present: bool| -> Option<(GrainTiles, [f32; 3])> {
+            if !present {
+                return None;
             }
-            None => None,
+            // коэффициенты порога те же, что у «пятна» SAI: зависят от ступени жёсткости кисти
+            let h = hardness_index(st.params.hardness);
+            let (b, c) = (BLOT_B[h], BLOT_C[h]);
+            let strength = match which {
+                0 => g.blot.as_ref()?.1,
+                _ => g.noise.as_ref()?.1,
+            };
+            let a = b * BLOT_D[h] * strength as f64 / 255.0;
+            Some((st.grain_tiles(which, 0.0, x0, y0, x1, y1)?, [a as f32, b as f32, c as f32]))
         };
+        let blot = blot_field(0, self, g.blot.is_some());
+        let noise = blot_field(2, self, g.noise.is_some());
         let tex = match &g.texture {
             Some((_, strength, _, angle)) => {
                 // как в SAI
@@ -1989,7 +2068,16 @@ impl Stroke {
         } else {
             None
         };
-        Some(DabGrain { blot, tex, proc, blot_flip: g.blot_flip, tex_flip: g.tex_flip })
+        Some(DabGrain {
+            blot,
+            noise,
+            tex,
+            proc,
+            blot_flip: g.blot_flip,
+            blot_flip_alpha: g.blot_flip_alpha,
+            sharpen: g.blot_sharpen,
+            tex_flip: g.tex_flip,
+        })
     }
 
     /// Краска смешивается с холстом: штрих рисуется прямо в слой ([`Stroke::paint_mixed`]).
@@ -2488,7 +2576,7 @@ impl Stroke {
         let shapes = sc.shapes(self.seed, self.dab_count as u64, base, heading);
         let colors = if self.jitter_shapes() { self.shape_colors } else { None };
         let tip = self.grain.as_ref().and_then(|g| g.tip.clone());
-        let with_grain = self.grain.as_ref().is_some_and(|g| g.texture.is_some() || g.blot.is_some() || g.proc.is_some());
+        let with_grain = self.grain.as_ref().is_some_and(|g| g.texture.is_some() || g.blot.is_some() || g.noise.is_some() || g.proc.is_some() || g.blot_sharpen);
         for f in shapes {
             let d = base * sc.scaling.clamp(0.01, 10.0) * f.size;
             if d <= 0.05 {
@@ -6037,7 +6125,10 @@ fn for_rows(d: &Pending, mask: &MaskMap, rows: std::ops::Range<i32>, cols: std::
                 cov = cov.min(mrow[(x - ra) as usize] as f32 / 16384.0);
             }
             match &d.grain {
-                Some(g) => g.apply(cov, x, y),
+                Some(g) => {
+                    let fr = d.shape.form_radius();
+                    g.apply(cov, x, y, if fr > 0.0 { form_ramp(d2, fr) } else { 1.0 })
+                }
                 None => cov,
             }
         }));
@@ -6247,7 +6338,10 @@ mod hardness_tests {
                 texture: None,
                 paper: false,
                 by_min_density: false,
+                noise: None,
                 blot_flip: false,
+                blot_flip_alpha: true,
+                blot_sharpen: false,
                 tex_flip: false,
                 bristle: None,
                 tip: Some(Tip::new(square_tip(32))),
@@ -6308,7 +6402,10 @@ mod spacing_tests {
             texture: None,
             paper: false,
             by_min_density: false,
+            noise: None,
             blot_flip: false,
+            blot_flip_alpha: true,
+            blot_sharpen: false,
             tex_flip: false,
             bristle: None,
             tip: Some(Tip { stamp: stamp(), angle: 0.0, ratio, follow: false, more: Vec::new(), random: false }),
@@ -6406,7 +6503,10 @@ mod stamp_density_tests {
             texture: None,
             paper: false,
             by_min_density: false,
+            noise: None,
             blot_flip: false,
+            blot_flip_alpha: true,
+            blot_sharpen: false,
             tex_flip: false,
             bristle: None,
             tip: Some(Tip::new(stamp())),
@@ -6463,7 +6563,10 @@ mod stamp_density_tests {
             texture: None,
             paper: false,
             by_min_density: false,
+            noise: None,
             blot_flip: false,
+            blot_flip_alpha: true,
+            blot_sharpen: false,
             tex_flip: false,
             bristle: None,
             tip: Some(Tip::new(stamp())),
@@ -6508,7 +6611,10 @@ mod stamp_density_tests {
                 texture: None,
                 paper: false,
                 by_min_density: false,
+                noise: None,
                 blot_flip: false,
+                blot_flip_alpha: true,
+                blot_sharpen: false,
                 tex_flip: false,
                 bristle: None,
                 tip: Some(Tip::new(stamp)),
@@ -6538,7 +6644,10 @@ mod stamp_density_tests {
             texture: None,
             paper: false,
             by_min_density: false,
+            noise: None,
             blot_flip: false,
+            blot_flip_alpha: true,
+            blot_sharpen: false,
             tex_flip: false,
             bristle: None,
             tip: Some(Tip::new(stamp)),
@@ -6604,7 +6713,10 @@ mod stamp_density_tests {
                 texture: None,
                 paper: false,
                 by_min_density: false,
+                noise: None,
                 blot_flip: false,
+                blot_flip_alpha: true,
+                blot_sharpen: false,
                 tex_flip: false,
                 bristle: None,
                 tip: Some(Tip::new(stamp())),
@@ -6622,6 +6734,26 @@ mod stamp_density_tests {
         let (full, low) = (width(1.0), width(0.2));
         println!("ширина при нажиме 1,0: {full}; при 0,2: {low}");
         assert!((full as i32 - low as i32).abs() <= 3, "размер не должен зависеть от нажима: {full} / {low}");
+    }
+
+    /// Универсальные пороги «渗化»/«杂色»: обычный вид режет покрытие, без «翻转透明色的浓淡» —
+    /// мягкая вуаль; «锐化» поднимает контраст; поле шума детерминировано; рампа отпечатка-картинки.
+    #[test]
+    fn universal_thresholds_and_noise_field() {
+        let k = [0.02f32, 2.0, 0.273];
+        assert_eq!(DabGrain::threshold(1.0, 0.0, k, true), 1.0);
+        assert_eq!(DabGrain::threshold(1.0, 120.0, k, true), 0.0); // 2 − 2.4 − 0.273 < 0
+        let veil = DabGrain::threshold(1.0, 100.0, k, false);
+        assert!((veil - (1.0 - 100.0 * 0.02 / 2.0)).abs() < 1e-6);
+        let sharp = |c: f32| ((c - 0.5) * 2.0 + 0.5).clamp(0.0, 1.0);
+        assert!((sharp(0.3) - 0.1).abs() < 1e-6 && (sharp(0.7) - 0.9).abs() < 1e-6);
+        assert_eq!(form_ramp(0.0, 20.0), 1.0);
+        assert!((form_ramp(400.0, 20.0) - 0.45).abs() < 1e-6);
+        let n1 = crate::paper::noise_texture();
+        let n2 = crate::paper::noise_texture();
+        assert!(std::sync::Arc::ptr_eq(&n1, &n2));
+        assert_eq!((n1.width, n1.height, n1.gray.len()), (256, 256, 256 * 256));
+        assert!(n1.gray.iter().any(|&v| v < 8) && n1.gray.iter().any(|&v| v > 248));
     }
 }
 
