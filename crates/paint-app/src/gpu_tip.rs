@@ -58,6 +58,10 @@ fn sample_stamp(layer: i32, sw: i32, sh: i32, u: f32, v: f32) -> f32 {
     return (top * (1.0 - fy) + bottom * fy) / 255.0;
 }
 
+fn profile_at(i: u32) -> f32 {
+    let w = max(textureDimensions(stamps, 0).x, 1u);
+    return bitcast<f32>(textureLoad(stamps, vec2<i32>(i32(i % w), i32(i / w)), 0, 0).r);
+}
 fn analytic_coverage(d: Dab, gx: i32, gy: i32) -> f32 {
     let cx = f32(gx) + 0.5 - d.a.x;
     let cy = f32(gy) + 0.5 - d.a.y;
@@ -68,7 +72,7 @@ fn analytic_coverage(d: Dab, gx: i32, gy: i32) -> f32 {
         let u = max(min(dist, d.b.y) - d.a.z, 0.0);
         let t = u * (f32(len - 1) + 0.001) / d.b.x;
         let idx = clamp(i32(t), 0, len - 1);
-        return profiles[d.d.x + u32(idx)];
+        return profile_at(d.d.x + u32(idx));
     }
     if (kind == 2u) {
         let f = max(1.0 - max(dist - d.a.z, 0.0) / d.b.x, 0.0);
@@ -232,7 +236,34 @@ fn sample_stamp(layer: i32, sw: i32, sh: i32, u: f32, v: f32) -> f32 {
     return (top * (1.0 - fy) + bottom * fy) / 255.0;
 }
 
+fn profile_at(i: u32) -> f32 {
+    let w = max(textureDimensions(stamps, 0).x, 1u);
+    return bitcast<f32>(textureLoad(stamps, vec2<i32>(i32(i % w), i32(i / w)), 0, 0).r);
+}
+fn analytic_coverage(d: Dab, gx: i32, gy: i32) -> f32 {
+    let cx = f32(gx) + 0.5 - d.a.x;
+    let cy = f32(gy) + 0.5 - d.a.y;
+    let dist = sqrt(cx * cx + cy * cy);
+    let kind = u32(d.e.w);
+    if (kind == 1u) {
+        let len = i32(d.d.y);
+        let u = max(min(dist, d.b.y) - d.a.z, 0.0);
+        let t = u * (f32(len - 1) + 0.001) / d.b.x;
+        let idx = clamp(i32(t), 0, len - 1);
+        return profile_at(d.d.x + u32(idx));
+    }
+    if (kind == 2u) {
+        let f = max(1.0 - max(dist - d.a.z, 0.0) / d.b.x, 0.0);
+        return (f * f * f - f) * d.b.w + f;
+    }
+    if (kind == 3u) {
+        let f = max(1.0 - dist * (1.0 / d.b.x), 0.0);
+        return (f * f * f - f) * d.b.w + f;
+    }
+    return select(0.0, 1.0, dist <= d.b.y);
+}
 fn coverage(d: Dab, gx: i32, gy: i32, gl: u32) -> f32 {
+    if (d.e.w > 0.0) { return analytic_coverage(d, gx, gy); }
     let r = max(d.a.z, 0.01);
     let k = f32(max(d.d.y, d.d.z)) / (2.0 * r);
     let cx = f32(gx) + 0.5 - d.a.x;
@@ -330,7 +361,34 @@ fn sample_stamp(layer: i32, sw: i32, sh: i32, u: f32, v: f32) -> f32 {
     return (top * (1.0 - fy) + bottom * fy) / 255.0;
 }
 
+fn profile_at(i: u32) -> f32 {
+    let w = max(textureDimensions(stamps, 0).x, 1u);
+    return bitcast<f32>(textureLoad(stamps, vec2<i32>(i32(i % w), i32(i / w)), 0, 0).r);
+}
+fn analytic_coverage(d: Dab, gx: i32, gy: i32) -> f32 {
+    let cx = f32(gx) + 0.5 - d.a.x;
+    let cy = f32(gy) + 0.5 - d.a.y;
+    let dist = sqrt(cx * cx + cy * cy);
+    let kind = u32(d.e.w);
+    if (kind == 1u) {
+        let len = i32(d.d.y);
+        let u = max(min(dist, d.b.y) - d.a.z, 0.0);
+        let t = u * (f32(len - 1) + 0.001) / d.b.x;
+        let idx = clamp(i32(t), 0, len - 1);
+        return profile_at(d.d.x + u32(idx));
+    }
+    if (kind == 2u) {
+        let f = max(1.0 - max(dist - d.a.z, 0.0) / d.b.x, 0.0);
+        return (f * f * f - f) * d.b.w + f;
+    }
+    if (kind == 3u) {
+        let f = max(1.0 - dist * (1.0 / d.b.x), 0.0);
+        return (f * f * f - f) * d.b.w + f;
+    }
+    return select(0.0, 1.0, dist <= d.b.y);
+}
 fn coverage(d: Dab, gx: i32, gy: i32, gl: u32) -> f32 {
+    if (d.e.w > 0.0) { return analytic_coverage(d, gx, gy); }
     let r = max(d.a.z, 0.01);
     let k = f32(max(d.d.y, d.d.z)) / (2.0 * r);
     let cx = f32(gx) + 0.5 - d.a.x;
@@ -433,7 +491,34 @@ fn sample_stamp(layer: i32, sw: i32, sh: i32, u: f32, v: f32) -> f32 {
     return (top * (1.0 - fy) + bottom * fy) / 255.0;
 }
 
+fn profile_at(i: u32) -> f32 {
+    let w = max(textureDimensions(stamps, 0).x, 1u);
+    return bitcast<f32>(textureLoad(stamps, vec2<i32>(i32(i % w), i32(i / w)), 0, 0).r);
+}
+fn analytic_coverage(d: Dab, gx: i32, gy: i32) -> f32 {
+    let cx = f32(gx) + 0.5 - d.a.x;
+    let cy = f32(gy) + 0.5 - d.a.y;
+    let dist = sqrt(cx * cx + cy * cy);
+    let kind = u32(d.e.w);
+    if (kind == 1u) {
+        let len = i32(d.d.y);
+        let u = max(min(dist, d.b.y) - d.a.z, 0.0);
+        let t = u * (f32(len - 1) + 0.001) / d.b.x;
+        let idx = clamp(i32(t), 0, len - 1);
+        return profile_at(d.d.x + u32(idx));
+    }
+    if (kind == 2u) {
+        let f = max(1.0 - max(dist - d.a.z, 0.0) / d.b.x, 0.0);
+        return (f * f * f - f) * d.b.w + f;
+    }
+    if (kind == 3u) {
+        let f = max(1.0 - dist * (1.0 / d.b.x), 0.0);
+        return (f * f * f - f) * d.b.w + f;
+    }
+    return select(0.0, 1.0, dist <= d.b.y);
+}
 fn coverage(d: Dab, gx: i32, gy: i32, gl: u32) -> f32 {
+    if (d.e.w > 0.0) { return analytic_coverage(d, gx, gy); }
     let r = max(d.a.z, 0.01);
     let k = f32(max(d.d.y, d.d.z)) / (2.0 * r);
     let cx = f32(gx) + 0.5 - d.a.x;
@@ -923,7 +1008,34 @@ fn sample_stamp(layer: i32, sw: i32, sh: i32, u: f32, v: f32) -> f32 {
     let bottom = tex_at(layer, sw, sh, x0, y0 + 1) * (1.0 - fx) + tex_at(layer, sw, sh, x0 + 1, y0 + 1) * fx;
     return (top * (1.0 - fy) + bottom * fy) / 255.0;
 }
+fn profile_at(i: u32) -> f32 {
+    let w = max(textureDimensions(stamps, 0).x, 1u);
+    return bitcast<f32>(textureLoad(stamps, vec2<i32>(i32(i % w), i32(i / w)), 0, 0).r);
+}
+fn analytic_coverage(d: Dab, gx: i32, gy: i32) -> f32 {
+    let cx = f32(gx) + 0.5 - d.a.x;
+    let cy = f32(gy) + 0.5 - d.a.y;
+    let dist = sqrt(cx * cx + cy * cy);
+    let kind = u32(d.e.w);
+    if (kind == 1u) {
+        let len = i32(d.d.y);
+        let u = max(min(dist, d.b.y) - d.a.z, 0.0);
+        let t = u * (f32(len - 1) + 0.001) / d.b.x;
+        let idx = clamp(i32(t), 0, len - 1);
+        return profile_at(d.d.x + u32(idx));
+    }
+    if (kind == 2u) {
+        let f = max(1.0 - max(dist - d.a.z, 0.0) / d.b.x, 0.0);
+        return (f * f * f - f) * d.b.w + f;
+    }
+    if (kind == 3u) {
+        let f = max(1.0 - dist * (1.0 / d.b.x), 0.0);
+        return (f * f * f - f) * d.b.w + f;
+    }
+    return select(0.0, 1.0, dist <= d.b.y);
+}
 fn coverage(d: Dab, gx: i32, gy: i32, gl: u32) -> f32 {
+    if (d.e.w > 0.0) { return analytic_coverage(d, gx, gy); }
     let r = max(d.a.z, 0.01);
     let k = f32(max(d.d.y, d.d.z)) / (2.0 * r);
     let cx = f32(gx) + 0.5 - d.a.x;
@@ -1075,7 +1187,34 @@ fn sample_stamp(layer: i32, sw: i32, sh: i32, u: f32, v: f32) -> f32 {
     let bottom = tex_at(layer, sw, sh, x0, y0 + 1) * (1.0 - fx) + tex_at(layer, sw, sh, x0 + 1, y0 + 1) * fx;
     return (top * (1.0 - fy) + bottom * fy) / 255.0;
 }
+fn profile_at(i: u32) -> f32 {
+    let w = max(textureDimensions(stamps, 0).x, 1u);
+    return bitcast<f32>(textureLoad(stamps, vec2<i32>(i32(i % w), i32(i / w)), 0, 0).r);
+}
+fn analytic_coverage(d: Dab, gx: i32, gy: i32) -> f32 {
+    let cx = f32(gx) + 0.5 - d.a.x;
+    let cy = f32(gy) + 0.5 - d.a.y;
+    let dist = sqrt(cx * cx + cy * cy);
+    let kind = u32(d.e.w);
+    if (kind == 1u) {
+        let len = i32(d.d.y);
+        let u = max(min(dist, d.b.y) - d.a.z, 0.0);
+        let t = u * (f32(len - 1) + 0.001) / d.b.x;
+        let idx = clamp(i32(t), 0, len - 1);
+        return profile_at(d.d.x + u32(idx));
+    }
+    if (kind == 2u) {
+        let f = max(1.0 - max(dist - d.a.z, 0.0) / d.b.x, 0.0);
+        return (f * f * f - f) * d.b.w + f;
+    }
+    if (kind == 3u) {
+        let f = max(1.0 - dist * (1.0 / d.b.x), 0.0);
+        return (f * f * f - f) * d.b.w + f;
+    }
+    return select(0.0, 1.0, dist <= d.b.y);
+}
 fn coverage(d: Dab, gx: i32, gy: i32, gl: u32) -> f32 {
+    if (d.e.w > 0.0) { return analytic_coverage(d, gx, gy); }
     let r = max(d.a.z, 0.01);
     let k = f32(max(d.d.y, d.d.z)) / (2.0 * r);
     let cx = f32(gx) + 0.5 - d.a.x;
@@ -1912,7 +2051,120 @@ impl Gpu {
         Some((texture, view))
     }
 
+    fn stamp_texture_profiled(
+        &self,
+        list: &[Arc<Stamp>],
+        profiles: &[f32],
+    ) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+        let tw = list.iter().map(|s| s.width as u32).max().unwrap_or(1).max(1);
+        let th = list.iter().map(|s| s.height as u32).max().unwrap_or(1).max(1);
+        let w = tw.max((profiles.len() as u32).max(1));
+        let h = th.max((profiles.len() as u32).div_ceil(w).max(1));
+        let row = ((w * 4 + 255) & !255) as usize;
+        let limits = self.device.limits();
+        if w > limits.max_texture_dimension_2d
+            || h > limits.max_texture_dimension_2d
+            || (list.len() + 1) as u32 > limits.max_texture_array_layers
+        {
+            return None;
+        }
+        let layers = list.len() as u32 + 1;
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu_tip_stamps_profiled"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut base = vec![0u8; row * h as usize];
+        for (i, v) in profiles.iter().enumerate() {
+            let x = i as u32 % w;
+            let y = i as u32 / w;
+            let dst = y as usize * row + x as usize * 4;
+            base[dst..dst + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        let one = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        self.queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &base,
+            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(h) },
+            one,
+        );
+        for (n, st) in list.iter().enumerate() {
+            let mut px = vec![0u8; row * h as usize];
+            for y in 0..st.height {
+                let dst = y * row;
+                let src = y * st.width;
+                for x in 0..st.width {
+                    let v = (st.alpha[src + x] as u32).to_le_bytes();
+                    px[dst + x * 4..dst + x * 4 + 4].copy_from_slice(&v);
+                }
+            }
+            self.queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: n as u32 + 1 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &px,
+                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(h) },
+                one,
+            );
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("gpu_tip_stamps_profiled"),
+            format: Some(wgpu::TextureFormat::R32Uint),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(layers),
+        });
+        Some((texture, view))
+    }
+
     fn upload_stamps(&self, dabs: &[TipDab]) -> Option<(Arc<wgpu::Texture>, Arc<wgpu::TextureView>, Vec<u32>)> {
+        let analytic_any = dabs.iter().any(|d| d.analytic.is_some());
+        if analytic_any {
+            let mut list: Vec<Arc<Stamp>> = Vec::new();
+            let mut layer_of: HashMap<usize, u32> = HashMap::new();
+            let mut layers = vec![0u32; dabs.len()];
+            let mut profiles: Vec<f32> = Vec::new();
+            let mut seen: HashMap<(usize, usize), u32> = HashMap::new();
+            for (i, d) in dabs.iter().enumerate() {
+                if let Some(a) = &d.analytic {
+                    if !a.profile.is_empty() {
+                        let key = (a.profile.as_ptr() as usize, a.profile.len());
+                        seen.entry(key).or_insert_with(|| {
+                            let at = profiles.len() as u32;
+                            profiles.extend_from_slice(a.profile);
+                            at
+                        });
+                    }
+                    continue;
+                }
+                let ptr = Arc::as_ptr(&d.stamp) as usize;
+                let layer = *layer_of.entry(ptr).or_insert_with(|| {
+                    let at = list.len() as u32 + 1;
+                    list.push(d.stamp.clone());
+                    at
+                });
+                layers[i] = layer;
+            }
+            let (texture, view) = self.stamp_texture_profiled(&list, &profiles)?;
+            return Some((Arc::new(texture), Arc::new(view), layers));
+        }
         let mut list: Vec<Arc<Stamp>> = Vec::new();
         let mut layer_of: HashMap<usize, u32> = HashMap::new();
         let mut layers = Vec::with_capacity(dabs.len());
@@ -2343,7 +2595,7 @@ impl Gpu {
         let keys: Vec<Key> = jobs.iter().map(|j| j.key).collect();
         let ready = self.grain_ready(dabs, &keys);
         let grain_layers: Vec<u32> = (0..keys.len() as u32).map(|i| ready.layer(i)).collect();
-        let dab_data = Self::dab_bytes(dabs, &layers);
+        let dab_data = Self::dab_bytes_profiles(dabs, &layers).0;
         let job_list: Vec<(Key, Vec<usize>)> = jobs.iter().map(|j| (j.key, j.dabs.clone())).collect();
         let n = jobs.len();
         // Обычный путь: каждая плитка пачки лежит в своём слоте `0..n` подряд.
@@ -2603,7 +2855,7 @@ impl Gpu {
         let keys: Vec<Key> = jobs.iter().map(|(k, _)| *k).collect();
         let ready = self.grain_ready(dabs, &keys);
         let grain_layers: Vec<u32> = (0..keys.len() as u32).map(|i| ready.layer(i)).collect();
-        let dab_data = Self::dab_bytes(dabs, &layers);
+        let dab_data = Self::dab_bytes_profiles(dabs, &layers).0;
         let n = jobs.len();
         let job_data = {
             let guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
@@ -3284,7 +3536,7 @@ impl Gpu {
         let keys: Vec<Key> = meta.iter().map(|(k, _, _)| *k).collect();
         let ready = self.grain_ready(&flat, &keys);
         let grain_layers: Vec<u32> = (0..keys.len() as u32).map(|i| ready.layer(i)).collect();
-        let dab_data = Self::dab_bytes(&flat, &layers);
+        let dab_data = Self::dab_bytes_profiles(&flat, &layers).0;
         let mut guard = self.vram.lock().unwrap_or_else(|e| e.into_inner());
         let Some(v) = guard.as_mut() else { return false };
         let mut need = 0u32;
@@ -3449,7 +3701,7 @@ impl Gpu {
         let keys: Vec<Key> = jobs.iter().map(|j| j.key).collect();
         let ready = self.grain_ready(&flat, &keys);
         let grain_layers: Vec<u32> = (0..keys.len() as u32).map(|i| ready.layer(i)).collect();
-        let dab_data = Self::dab_bytes(&flat, &layers);
+        let dab_data = Self::dab_bytes_profiles(&flat, &layers).0;
         let mut job_data = Vec::with_capacity(n * 32);
         for (i, j) in jobs.iter().enumerate() {
             let (tx, ty) = j.key;
@@ -3520,7 +3772,7 @@ impl Gpu {
                 job_data.extend_from_slice(&x.to_le_bytes());
             }
         }
-        let dab_data = Self::dab_bytes(&flat, &layers);
+        let dab_data = Self::dab_bytes_profiles(&flat, &layers).0;
         let hit_bytes = (n * 4) as u64;
         if !self.limits_ok(&[dab_data.len() as u64, job_data.len() as u64, hit_bytes]) {
             return false;
@@ -3861,7 +4113,7 @@ impl Gpu {
                 job_data.extend_from_slice(&x.to_le_bytes());
             }
         }
-        let dab_data = Self::dab_bytes(&flat, &layers);
+        let dab_data = Self::dab_bytes_profiles(&flat, &layers).0;
         let sums_zero = vec![0u8; ns * 32];
         let lay_hit_zero = vec![0u8; (n * 4).max(4)];
         // первые 16 байт: n, blend, dilution, keep
@@ -4056,7 +4308,7 @@ impl Gpu {
         let xkeys: Vec<Key> = jobs.iter().map(|j| j.key).collect();
         let xready = self.grain_ready(dabs, &xkeys);
         let xlayer_of: HashMap<Key, u32> = xkeys.iter().enumerate().map(|(i, k)| (*k, xready.layer(i as u32))).collect();
-        let dab_data = Self::dab_bytes(dabs, &layers);
+        let dab_data = Self::dab_bytes_profiles(dabs, &layers).0;
         let side = init.map(|i| i.side).unwrap_or_else(|| par[0].side);
         if side == 0 || side > 6000 {
             return false;
@@ -4159,7 +4411,7 @@ impl Gpu {
                     return false;
                 }
                 let Some((t2, tv2, layers2)) = self.upload_stamps(&flat) else { return false };
-                let bdab_data = Self::dab_bytes(&flat, &layers2);
+                let bdab_data = Self::dab_bytes_profiles(&flat, &layers2).0;
                 let bdab_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_tip_xdabs"), contents: &bdab_data, usage: wgpu::BufferUsages::STORAGE });
                 let bjob_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_tip_xjobs"), contents: &bj, usage: wgpu::BufferUsages::STORAGE });
                 blur_all = Some((bdab_buf, bjob_buf, t2, tv2, jobs.len() as u32));

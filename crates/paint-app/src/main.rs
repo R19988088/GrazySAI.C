@@ -3242,6 +3242,14 @@ app.open_canvas_dialog(d == "resolution")
             let b = app.brush;
             app.brushes[b].params.wet = Some(paint_core::wetedge::WetEdge::default());
         }
+        if std::env::var("PAINT_BRUSH_BINARY").as_deref() == Ok("1") {
+            let b = app.brush;
+            app.brushes[b].params.binary = true;
+        }
+        if let Ok(v) = std::env::var("PAINT_BRUSH_TIP") {
+            let b = app.brush;
+            app.brushes[b].grain.tip = if v == "none" || v.is_empty() { None } else { Some(v) };
+        }
         if let Some((w, h)) = std::env::var("PAINT_CANVAS").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) {
             app.new_canvas(w, h);
         }

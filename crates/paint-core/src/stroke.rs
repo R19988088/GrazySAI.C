@@ -1023,9 +1023,9 @@ impl Placed {
     /// Отпечаток для видеокарты, если он чистый: аналитический круг/двоичное перо без зерна
     /// либо картинка без текстуры/пятна и без своих цветов.
     fn gpu_dab(&self) -> Option<tip_gpu::TipDab> {
-        // 实验开关：圆形/двоичный отпечаток на GPU по умолчанию выключен — синхронное
-        // чтение результата из GPU (карта покрытия) на каждый залп медленнее AVX2-пути
-        // CPU на этой машине. Картиночные отпечатки идут на GPU как и раньше.
+        // Круглые/двоичные отпечатки на синхронном пути чтения карты покрытия медленнее CPU
+        // (картинки выигрывают за счёт дорогого сэмплирования на CPU). Оставляем их CPU,
+        // а аналитические формы ускоряются на видеопамятном пути смешивающих кистей.
         if !matches!(self.shape, Shape::Stamp(_)) && std::env::var_os("PAINT_GPU_CIRCLE").is_none() {
             return None;
         }
@@ -1498,35 +1498,104 @@ struct Pending {
 impl Pending {
     /// Отпечаток для видеокарты — те же условия, что и у `Placed::gpu_dab`.
     fn gpu_dab(&self) -> Option<tip_gpu::TipDab> {
-        let Shape::Stamp(s) = &self.shape else { return None };
-        if s.st.color.is_some() {
+        // Мелкие аналитические отпечатки CPU считает быстрее, чем успевает окупиться
+        // видеопамятный путь (накладные расходы на обмен с GPU заметнее выигрыша).
+        if matches!(self.shape, Shape::Sai(..) | Shape::Binary(..)) && self.shape.outer() < 300.0 {
             return None;
         }
-        let mut proc = None;
-        if let Some(g) = &self.grain {
-            if g.blot.is_some() || g.tex.is_some() {
-                return None;
-            }
-            proc = g.proc.as_ref().map(|(r, _)| *r);
-        }
         let reach = self.shape.outer() + 1.0;
+        let (x0, y0, x1, y1) = (
+            (self.x - reach).floor() as i32,
+            (self.y - reach).floor() as i32,
+            (self.x + reach).ceil() as i32,
+            (self.y + reach).ceil() as i32,
+        );
+        let analytic = match &self.shape {
+            Shape::Sai(d, opacity) => {
+                if self.grain.is_some() {
+                    return None;
+                }
+                let (kind, convex, profile) = d.analytic_edge();
+                tip_gpu::AnalyticDab {
+                    kind,
+                    x: self.x,
+                    y: self.y,
+                    inner: d.inner,
+                    edge: d.edge,
+                    outer: d.outer(),
+                    convex,
+                    opacity: *opacity,
+                    profile,
+                    masked: d.mask.is_some(),
+                    group: 0,
+                }
+            }
+            Shape::Binary(r, opacity) => {
+                if self.grain.is_some() {
+                    return None;
+                }
+                tip_gpu::AnalyticDab {
+                    kind: 4,
+                    x: self.x,
+                    y: self.y,
+                    inner: 0.0,
+                    edge: 0.0,
+                    outer: *r,
+                    convex: 0.0,
+                    opacity: *opacity,
+                    profile: &[],
+                    masked: false,
+                    group: 0,
+                }
+            }
+            Shape::Stamp(s) => {
+                if s.st.color.is_some() {
+                    return None;
+                }
+                let mut proc = None;
+                if let Some(g) = &self.grain {
+                    if g.blot.is_some() || g.tex.is_some() {
+                        return None;
+                    }
+                    proc = g.proc.as_ref().map(|(r, _)| *r);
+                }
+                return Some(tip_gpu::TipDab {
+                    stamp: s.st.clone(),
+                    analytic: None,
+                    x: self.x,
+                    y: self.y,
+                    r: s.r,
+                    cos: s.cos,
+                    sin: s.sin,
+                    ratio: s.ratio,
+                    opacity: self.opacity,
+                    cap: ONE,
+                    clip_r: s.clip_r,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    grain: proc,
+                });
+            }
+        };
         Some(tip_gpu::TipDab {
-            stamp: s.st.clone(),
-            analytic: None,
+            stamp: tip_gpu::empty_stamp(),
+            analytic: Some(analytic),
             x: self.x,
             y: self.y,
-            r: s.r,
-            cos: s.cos,
-            sin: s.sin,
-            ratio: s.ratio,
+            r: 0.0,
+            cos: 1.0,
+            sin: 0.0,
+            ratio: 1.0,
             opacity: self.opacity,
             cap: ONE,
-            clip_r: s.clip_r,
-            x0: (self.x - reach).floor() as i32,
-            y0: (self.y - reach).floor() as i32,
-            x1: (self.x + reach).ceil() as i32,
-            y1: (self.y + reach).ceil() as i32,
-            grain: proc,
+            clip_r: 0.0,
+            x0,
+            y0,
+            x1,
+            y1,
+            grain: None,
         })
     }
 }
