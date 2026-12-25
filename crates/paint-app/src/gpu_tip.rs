@@ -99,23 +99,15 @@ fn coverage(d: Dab, gx: i32, gy: i32, gl: u32) -> f32 {
     return grain_apply(c, gl, gx & 63, gy & 63, d.e);
 }
 
-@compute @workgroup_size(8, 8)
-fn mask_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    if (wg.x >= arrayLength(&jobs)) { return; }
-    let job = jobs[wg.x];
-    let tx = bitcast<i32>(job.j.x);
-    let ty = bitcast<i32>(job.j.y);
-    let lx = i32(wg.y) * 8 + i32(lid.x);
-    let ly = i32(wg.z) * 8 + i32(lid.y);
-    let gx = tx * 64 + lx;
-    let gy = ty * 64 + ly;
-    let idx = wg.x * 4096u + u32(ly * 64 + lx);
-    let hbase = wg.x * 4096u + u32(ly * 64 + lx);
-    var hm = hard_tiles[hbase];
+struct PxRes { old: u32, flags: u32, hm: u32 }; // flags: бит 0 — покрытие изменилось, бит 1 — жёсткая маска изменилась
+
+fn mask_px(job: Job, gx: i32, gy: i32, old_in: u32, hm_in: u32, hard_on: bool) -> PxRes {
+    let gl = job.g.x;
+    var hm = hm_in;
     var hard_any = false;
-    let hcount = arrayLength(&hard_dabs);
     var pi = 0u;
-    var old = cov[idx];
+    let hcount = select(0u, arrayLength(&hard_dabs), hard_on);
+    var old = old_in;
     var any = false;
     for (var n = 0u; n < job.j.w; n = n + 1u) {
         let d = dabs[job.j.z + n];
@@ -143,7 +135,7 @@ fn mask_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id)
             continue;
         }
         if (old >= d.d.w) { continue; }
-        let c = coverage(d, gx, gy, job.g.x);
+        let c = coverage(d, gx, gy, gl);
         if (d.e.w != 0.0) {
             var ca = c;
             if ((d.d.z & 1u) != 0u) {
@@ -185,15 +177,45 @@ fn mask_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id)
             }
         }
     }
-    hard_tiles[hbase] = hm;
-    if (any) {
-        cov[idx] = old;
+    var flags = 0u;
+    if (any) { flags = flags | 1u; }
+    if (hard_any) { flags = flags | 2u; }
+    return PxRes(old, flags, hm);
+}
+
+// Покрытие и жёсткая маска лежат упакованными по два пикселя в одном u32 (младшие 16 бит —
+// чётный пиксель строки, старшие — нечётный). Один вызов потока обрабатывает пару соседних
+// пикселей: так канал вдвое короче, а запись в слово не требует атомарных.
+@compute @workgroup_size(8, 8)
+fn mask_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    if (wg.x >= arrayLength(&jobs)) { return; }
+    let job = jobs[wg.x];
+    let tx = bitcast<i32>(job.j.x);
+    let ty = bitcast<i32>(job.j.y);
+    let hard_on = job.g.w != 0u;
+    let row = wg.z * 8u + lid.y;
+    let wcol = wg.y * 8u + lid.x;
+    let gx = tx * 64 + i32(wcol * 2u);
+    let gy = ty * 64 + i32(row);
+    let widx = wg.x * 2048u + row * 32u + wcol;
+    let word = cov[widx];
+    var hword = 0u;
+    if (hard_on) { hword = hard_tiles[widx]; }
+    let a = mask_px(job, gx, gy, word & 65535u, hword & 65535u, hard_on);
+    let b = mask_px(job, gx + 1, gy, word >> 16u, hword >> 16u, hard_on);
+    let flags = a.flags | b.flags;
+    if ((flags & 1u) != 0u) {
+        cov[widx] = (a.old & 65535u) | ((b.old & 65535u) << 16u);
         atomicOr(&hits[wg.x], 1u);
     }
-    if (hard_any) {
+    if ((flags & 2u) != 0u) {
         atomicOr(&hits[wg.x], 2u);
     }
-    if (job.j.w > 0u && old < job.g.z) {
+    if (hard_on) {
+        let nh = (a.hm & 65535u) | ((b.hm & 65535u) << 16u);
+        if (nh != hword) { hard_tiles[widx] = nh; }
+    }
+    if (job.j.w > 0u && (a.old < job.g.z || b.old < job.g.z)) {
         atomicOr(&hits[wg.x], 4u);
     }
 }
@@ -2276,7 +2298,7 @@ impl Gpu {
         (out, profiles)
     }
 
-    fn job_bytes(jobs: &[(Key, Vec<usize>)], grain_layers: &[u32], caps: &[u32]) -> Vec<u8> {
+    fn job_bytes(jobs: &[(Key, Vec<usize>)], grain_layers: &[u32], caps: &[u32], hard_on: u32) -> Vec<u8> {
         let mut out = Vec::with_capacity(jobs.len() * 32);
         for (idx, ((tx, ty), list)) in jobs.iter().enumerate() {
             for v in [*tx as u32, *ty as u32, list[0] as u32, list.len() as u32] {
@@ -2284,7 +2306,7 @@ impl Gpu {
             }
             let gl = grain_layers.get(idx).copied().unwrap_or(0xffff_ffff);
             let cap = caps.get(idx).copied().unwrap_or(0);
-            for v in [gl, 0u32, cap, 0u32] {
+            for v in [gl, 0u32, cap, hard_on] {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
@@ -2339,6 +2361,21 @@ impl Gpu {
         jobs: u32,
         read: &wgpu::Buffer,
     ) -> Option<Vec<u8>> {
+        self.run_with_grid(pipeline, bind, sources, total, jobs, (8, 8), read)
+    }
+
+    /// `grid_y, grid_z` — размер рабочей сетки по второй и третьей оси (по умолчанию 8×8:
+    /// одна плитка 64×64 на задание; маска считает по два пикселя в строке — 4×8).
+    fn run_with_grid(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        bind: &wgpu::BindGroup,
+        sources: &[(&wgpu::Buffer, u64)],
+        total: u64,
+        jobs: u32,
+        grid: (u32, u32),
+        read: &wgpu::Buffer,
+    ) -> Option<Vec<u8>> {
         let t_rec = std::time::Instant::now();
         let mut enc = self.device.create_command_encoder(&Default::default());
         let rec_enc = t_rec.elapsed().as_secs_f64() * 1000.0;
@@ -2347,7 +2384,7 @@ impl Gpu {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind, &[]);
-            pass.dispatch_workgroups(jobs, 8, 8);
+            pass.dispatch_workgroups(jobs, grid.0, grid.1);
         }
         let rec_cp = t_cp.elapsed().as_secs_f64() * 1000.0;
         let t_cop = std::time::Instant::now();
@@ -2375,7 +2412,7 @@ impl Gpu {
         let data = slice.get_mapped_range().to_vec();
         read.unmap();
         if dbg {
-            eprintln!("gpu_tip run: enc {rec_enc:.2} pass {rec_cp:.2} copyrec {rec_copy:.2} | submit {t_submit:.2} ms, ждать {t_wait:.2} ms, всего {:.2} ms, {:.1} MB", t0.elapsed().as_secs_f64() * 1000.0, total as f64 / 1048576.0);
+            crate::dlog::line(format!("gpu_tip run: enc {rec_enc:.2} pass {rec_cp:.2} copyrec {rec_copy:.2} | submit {t_submit:.2} ms, ждать {t_wait:.2} ms, всего {:.2} ms, {:.1} MB", t0.elapsed().as_secs_f64() * 1000.0, total as f64 / 1048576.0));
         }
         Some(data)
     }
@@ -2398,7 +2435,8 @@ impl Gpu {
         let (dab_data, profiles) = Self::dab_bytes_profiles(dabs, &layers);
         let job_list: Vec<(Key, Vec<usize>)> = jobs.iter().map(|j| (j.key, j.dabs.clone())).collect();
         let caps: Vec<u32> = jobs.iter().map(|j| j.cap).collect();
-        let job_data = Self::job_bytes(&job_list, &grain_layers, &caps);
+        let hard_on = !hard.is_empty() || jobs.iter().any(|j| j.hard.is_some());
+        let job_data = Self::job_bytes(&job_list, &grain_layers, &caps, hard_on as u32);
         let mut hard_data = Vec::with_capacity(hard.len().max(1) * 64);
         for d in hard {
             for v in [d.x, d.y, d.inner, d.edge, d.a, 0.0, 0.0, 0.0] {
@@ -2423,8 +2461,9 @@ impl Gpu {
             v
         };
         let n = jobs.len();
-        let data_bytes = (n * TILE_LEN * 4) as u64;
-        let hard_bytes = (n * TILE_LEN * 4) as u64;
+        let word_len = TILE_LEN / 2;
+        let data_bytes = (n * word_len * 4) as u64;
+        let hard_bytes = if hard_on { (n * word_len * 4) as u64 } else { 64 };
         let hit_bytes = (n * 4) as u64;
         let t_prep = t1.elapsed().as_secs_f64() * 1000.0;
         if !self.limits_ok(&[
@@ -2438,32 +2477,26 @@ impl Gpu {
         ]) {
             return false;
         }
-        let mut cov = vec![0u32; n * TILE_LEN];
-        let mut hard_tiles = vec![0u32; n * TILE_LEN];
+        let mut cov = vec![0u32; n * word_len];
+        let mut hard_tiles = if hard_on { vec![0u32; n * word_len] } else { Vec::new() };
         for (j, job) in jobs.iter().enumerate() {
+            let dst = &mut cov[j * word_len..(j + 1) * word_len];
             if let Some(t) = &job.tile {
-                for i in 0..TILE_LEN {
-                    cov[j * TILE_LEN + i] = t.0[i] as u32;
+                for w in 0..word_len {
+                    dst[w] = u32::from(t.0[w * 2]) | (u32::from(t.0[w * 2 + 1]) << 16);
                 }
             }
-            if let Some(t) = &job.hard {
-                for i in 0..TILE_LEN {
-                    hard_tiles[j * TILE_LEN + i] = t.0[i] as u32;
+            if hard_on {
+                if let Some(t) = &job.hard {
+                    let hdst = &mut hard_tiles[j * word_len..(j + 1) * word_len];
+                    for w in 0..word_len {
+                        hdst[w] = u32::from(t.0[w * 2]) | (u32::from(t.0[w * 2 + 1]) << 16);
+                    }
                 }
             }
         }
-        let to_le = |v: &[u32]| -> Vec<u8> {
-            #[cfg(target_endian = "little")]
-            {
-                unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4).to_vec() }
-            }
-            #[cfg(not(target_endian = "little"))]
-            {
-                v.iter().flat_map(|x| x.to_le_bytes()).collect()
-            }
-        };
-        let cov_bytes = to_le(&cov);
-        let hard_bytes_data = to_le(&hard_tiles);
+        let cov_bytes = Self::words_as_le(&cov);
+        let hard_bytes_data = if hard_on { Some(Self::words_as_le(&hard_tiles)) } else { None };
         let mut sc_guard = self.mask_scratch.lock().unwrap_or_else(|e| e.into_inner());
         let sc = sc_guard.get_or_insert_with(MaskScratch::default);
         let MaskScratch { dab, job, hard: hard_slot, profile, cov: cov_slot, hard_tile, hit, read } = sc;
@@ -2482,7 +2515,9 @@ impl Gpu {
         self.queue.write_buffer(hard_buf, 0, &hard_data);
         self.queue.write_buffer(profile_buf, 0, &profile_data);
         self.queue.write_buffer(cov_buf, 0, &cov_bytes);
-        self.queue.write_buffer(hard_tile_buf, 0, &hard_bytes_data);
+        if let Some(hb) = &hard_bytes_data {
+            self.queue.write_buffer(hard_tile_buf, 0, hb);
+        }
         self.queue.write_buffer(hit_buf, 0, &vec![0u8; n * 4]);
         let t_bufs = t1.elapsed().as_secs_f64() * 1000.0;
         let pipeline = self.mask_pipeline();
@@ -2510,7 +2545,8 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 9, resource: profile_buf.as_entire_binding() },
             ],
         });
-        let total_bytes = data_bytes + hard_bytes + hit_bytes;
+        let hard_copy = if hard_on { hard_bytes } else { 0 };
+        let total_bytes = data_bytes + hard_copy + hit_bytes;
         let read_buf = pool_fit(
             read,
             &self.device,
@@ -2519,33 +2555,40 @@ impl Gpu {
             "gpu_tip_read_pool",
         );
         let t_bind = t1.elapsed().as_secs_f64() * 1000.0;
-        let data = match self.run_with(
+        let sources: &[(&wgpu::Buffer, u64)] = if hard_on {
+            &[(&cov_buf, data_bytes), (&hard_tile_buf, hard_bytes), (&hit_buf, hit_bytes)]
+        } else {
+            &[(&cov_buf, data_bytes), (&hit_buf, hit_bytes)]
+        };
+        let data = match self.run_with_grid(
             pipeline,
             &bind,
-            &[(&cov_buf, data_bytes), (&hard_tile_buf, hard_bytes), (&hit_buf, hit_bytes)],
+            sources,
             total_bytes,
             n as u32,
+            (4, 8),
             read_buf,
         ) {
             Some(d) => d,
             None => return false,
         };
         if debug {
-            eprintln!(
-                "gpu_tip mask: dabs={} jobs={} hard={} upload={:.2} grain={:.2} prep={:.2} bufs={:.2} bind={:.2} run={:.2} ms",
+            crate::dlog::line(format!(
+                "gpu_tip mask: dabs={} jobs={} hard={} hdfall={} upload={:.2} grain={:.2} prep={:.2} bufs={:.2} bind={:.2} run={:.2} ms",
                 dabs.len(),
                 n,
                 hard.len(),
+                hard_on as u32,
                 (t1 - t0).as_secs_f64() * 1000.0,
                 t_grain,
                 t_prep,
                 t_bufs,
                 t_bind,
                 t1.elapsed().as_secs_f64() * 1000.0
-            );
+            ));
         }
         let hard_base = data_bytes as usize;
-        let hit_base = hard_base + hard_bytes as usize;
+        let hit_base = hard_base + hard_copy as usize;
         let mut full_count = 0usize;
         for (j, job) in jobs.iter_mut().enumerate() {
             let hw = unsafe { std::ptr::read_unaligned(data.as_ptr().add(hit_base + j * 4) as *const u32) };
@@ -2560,25 +2603,40 @@ impl Gpu {
             }
             if hit {
                 let tile = job.tile.get_or_insert_with(|| Tile::filled(0));
-                let row = j * TILE_LEN * 4;
-                for i in 0..TILE_LEN {
-                    let w = unsafe { std::ptr::read_unaligned(data.as_ptr().add(row + i * 4) as *const u32) };
-                    tile.0[i] = u32::from_le(w) as u16;
+                let row = j * word_len * 4;
+                for w in 0..word_len {
+                    let word = unsafe { std::ptr::read_unaligned(data.as_ptr().add(row + w * 4) as *const u32) };
+                    let word = u32::from_le(word);
+                    tile.0[w * 2] = word as u16;
+                    tile.0[w * 2 + 1] = (word >> 16) as u16;
                 }
             }
-            if job.hard.is_some() || hard_hit {
+            if hard_on && (job.hard.is_some() || hard_hit) {
                 let tile = job.hard.get_or_insert_with(|| Tile::filled(0));
-                let row = hard_base + j * TILE_LEN * 4;
-                for i in 0..TILE_LEN {
-                    let w = unsafe { std::ptr::read_unaligned(data.as_ptr().add(row + i * 4) as *const u32) };
-                    tile.0[i] = u32::from_le(w) as u16;
+                let row = hard_base + j * word_len * 4;
+                for w in 0..word_len {
+                    let word = unsafe { std::ptr::read_unaligned(data.as_ptr().add(row + w * 4) as *const u32) };
+                    let word = u32::from_le(word);
+                    tile.0[w * 2] = word as u16;
+                    tile.0[w * 2 + 1] = (word >> 16) as u16;
                 }
             }
         }
         if debug {
-            eprintln!("gpu_tip mask: full={full_count}/{}", jobs.len());
+            crate::dlog::line(format!("gpu_tip mask: full={full_count}/{}", jobs.len()));
         }
         true
+    }
+
+    fn words_as_le(v: &[u32]) -> std::borrow::Cow<'_, [u8]> {
+        #[cfg(target_endian = "little")]
+        {
+            std::borrow::Cow::Borrowed(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) })
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            std::borrow::Cow::Owned(v.iter().flat_map(|x| x.to_le_bytes()).collect())
+        }
     }
 
     fn lay_tiles(&self, dabs: &[TipDab], jobs: &mut [LayJob], paint: [f64; 4], preserve: bool, sel: &Selection) -> bool {

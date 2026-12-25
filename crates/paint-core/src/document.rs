@@ -3010,6 +3010,66 @@ impl Document {
         if !is_line_art {
             return self.render_chroma_tiles(keys, r, li, gpu);
         }
+        // Предварительный проход: нижняя стопка каждой нужной плитки (своих плиток пачки и
+        // их восьми соседей) считается ровно один раз и кладётся в кэш по отпечатку
+        // содержимого. Без него потоки подготовки одновременно просили одних и тех же
+        // соседей, пересчитывали их по нескольку раз и ждали друг друга на `below_neighbor`.
+        {
+            let over = self.live_over.as_ref();
+            let gpu = r.gpu.as_deref();
+            let split = self.prefix_split(li);
+            let mut own: Vec<Key> = keys.to_vec();
+            own.sort_unstable();
+            own.dedup();
+            let own_set: std::collections::HashSet<Key> = own.iter().copied().collect();
+            let mut extra: Vec<Key> = Vec::new();
+            {
+                let mut seen: std::collections::HashSet<Key> = own_set.clone();
+                for k in &own {
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nk = (k.0 + dx, k.1 + dy);
+                            if seen.insert(nk) {
+                                extra.push(nk);
+                            }
+                        }
+                    }
+                }
+            }
+            crate::par::for_each(&mut own, |k| {
+                if r.blank(self, *k) {
+                    return;
+                }
+                let mut base: Vec<[f32; 4]> = Vec::with_capacity(TILE_LEN);
+                self.init_display_buf(*k, r, &mut base);
+                let _ = self.lower_stack_for_tile(*k, r, li, &base, over, gpu);
+            });
+            // Соседи вне пачки: фон под стопкой одинаков для всех плиток, когда холст
+            // изолирован коррекцией или задан цвет фона; иначе (шашка прозрачного холста)
+            // не прогреваем — подготовка посчитает их сама, как раньше.
+            if !extra.is_empty() && (r.isolate_adjust || self.background.is_some()) {
+                let mut base0: Vec<[f32; 4]> = Vec::with_capacity(TILE_LEN);
+                let first = own.first().copied().unwrap_or((0, 0));
+                self.init_display_buf(first, r, &mut base0);
+                let layers = &self.layers;
+                let cx = &r.cx;
+                crate::par::for_each(&mut extra, |nk| {
+                    let nk = *nk;
+                    let Some(h) = cx.below_hash_memo(&layers[..li], nk, &base0, over) else {
+                        return;
+                    };
+                    if below_get(nk, h).is_some() {
+                        return;
+                    }
+                    below_neighbor(nk, h, || {
+                        compute_below_with_split(layers, li, split, nk, &base0, cx, over, gpu)
+                    });
+                });
+            }
+        }
         let t_p1 = std::time::Instant::now();
         let mut slots: Vec<TileSlot> = crate::par::collect(keys.len(), |i| TileSlot {
             key: keys[i],

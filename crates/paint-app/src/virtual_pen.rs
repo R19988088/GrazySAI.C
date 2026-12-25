@@ -41,7 +41,34 @@ pub struct VirtualPen {
 impl VirtualPen {
     pub fn from_env() -> Option<VirtualPen> {
         let spec = std::env::var("PAINT_VIRTUAL_PEN").ok()?;
-        let samples = if spec == "demo" { demo() } else { load_csv(&spec).ok()? };
+        let mut samples = if spec == "demo" { demo() } else { load_csv(&spec).ok()? };
+        // PAINT_VIRTUAL_WARM=1 — короткий штрих с удержанием через границу кадров перед
+        // сценарием из CSV: греет конвейер живой отрисовки (первый кадр компилирует шейдер
+        // GPU и может занять секунды), чтобы замер не включал этот разовый прогрев.
+        if std::env::var("PAINT_VIRTUAL_WARM").as_deref() == Ok("1") {
+            let shift = Duration::from_millis(6500);
+            for s in &mut samples {
+                s.t += shift;
+            }
+            let mut warm = vec![
+                Sample { t: Duration::from_millis(600), x: 12.0, y: 12.0, pressure: 0.05, phase: Phase::Down, eraser: false },
+                Sample { t: Duration::from_millis(1000), x: 16.0, y: 13.0, pressure: 0.05, phase: Phase::Move, eraser: false },
+                Sample { t: Duration::from_millis(1500), x: 20.0, y: 14.0, pressure: 0.05, phase: Phase::Up, eraser: false },
+            ];
+            for i in 0..=30u32 {
+                let u = i as f32 / 30.0;
+                warm.push(Sample {
+                    t: Duration::from_millis(4000 + i as u64 * 16),
+                    x: 30.0 + u * 400.0,
+                    y: 80.0,
+                    pressure: 0.5,
+                    phase: if i == 0 { Phase::Down } else if i == 30 { Phase::Up } else { Phase::Move },
+                    eraser: false,
+                });
+            }
+            warm.extend(samples);
+            samples = warm;
+        }
         Some(VirtualPen { samples, next: 0, started: None, warmup: 30 })
     }
 
@@ -61,6 +88,13 @@ impl VirtualPen {
         while self.next < self.samples.len() && self.samples[self.next].t <= now {
             out.push(self.samples[self.next]);
             self.next += 1;
+        }
+        if std::env::var_os("PAINT_VP_DEBUG").is_some() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !out.is_empty() || n % 60 == 0 {
+                crate::dlog::line(format!("vp due: n={} now={:.1}ms out={} next={}/{}", n, now.as_secs_f64() * 1000.0, out.len(), self.next, self.samples.len()));
+            }
         }
         out
     }

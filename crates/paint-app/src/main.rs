@@ -20,6 +20,7 @@ mod update;
 mod files;
 mod presets;
 mod virtual_pen;
+mod dlog;
 mod clip;
 mod self_test;
 mod plugins;
@@ -3256,8 +3257,54 @@ app.open_canvas_dialog(d == "resolution")
             let b = app.brush;
             app.brushes[b].grain.tip = if v == "none" || v.is_empty() { None } else { Some(v) };
         }
+        // Для замеров: включить «渗化»/текстуру/щетину у выбранной кисти.
+        if let Ok(v) = std::env::var("PAINT_BRUSH_BLOT") {
+            let b = app.brush;
+            app.brushes[b].grain.blot_strength = v.parse::<f32>().unwrap_or(0.7).clamp(0.0, 1.0);
+        }
+        if let Ok(v) = std::env::var("PAINT_BRUSH_TEX") {
+            let b = app.brush;
+            let g = &mut app.brushes[b].grain;
+            g.tex_on = true;
+            g.tex = match v.as_str() {
+                "" | "none" => TexChoice::None,
+                "paper" => TexChoice::Paper,
+                "canvas" => TexChoice::Canvas,
+                other => TexChoice::File(other.to_string()),
+            };
+        }
+        if let Ok(v) = std::env::var("PAINT_BRUSH_BRISTLE") {
+            let b = app.brush;
+            app.brushes[b].grain.bristle = if v.is_empty() { None } else { Some(v) };
+        }
         if let Some((w, h)) = std::env::var("PAINT_CANVAS").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) {
             app.new_canvas(w, h);
+            // Для замеров: готовые слои коррекции над первым слоем (PAINT_ADJUST=cmyk,halftone,lineart).
+            if let Ok(v) = std::env::var("PAINT_ADJUST") {
+                use paint_core::adjust::Adjust;
+                let mut list = Vec::new();
+                for name in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let a = match name {
+                        "cmyk" => Adjust::CmykScreenPrint(paint_core::adjust::CmykScreen { cyan: 40.0, magenta: 40.0, yellow: 40.0, black: 30.0, ..Default::default() }),
+                        "cmyk0" => Adjust::CmykScreenPrint(Default::default()),
+                        "halftone" => Adjust::Halftone(Default::default()),
+                        "lineart" => Adjust::LineArt(Default::default()),
+                        "invert" => Adjust::Invert,
+                        "poster" => Adjust::Posterize(5),
+                        "threshold" => Adjust::Threshold(128),
+                        "bright" => Adjust::BrightnessContrast(paint_core::filters::BrightnessContrast { brightness: 40, contrast: 0, depth: 0 }),
+                        _ => continue,
+                    };
+                    let mut layer = paint_core::layer::Layer::new("adj");
+                    layer.adjust = Some(a);
+                    list.push(layer);
+                }
+                for l in list {
+                    app.doc.layers.push(l);
+                }
+                app.selected = vec![0];
+                app.invalidate_all();
+            }
         }
         app.tool = match std::env::var("PAINT_TOOL").as_deref() {
             Ok("move") => Tool::Move,
@@ -9327,7 +9374,7 @@ app.open_canvas_dialog(d == "resolution")
                 return;
             }
             if std::env::var("PAINT_GPU_LIVE_DEBUG").as_deref() == Ok("1") {
-                eprintln!("gpu_live: on");
+                dlog::line(String::from("gpu_live: on"));
             }
             self.gpu_live_active = true;
         }
@@ -9524,10 +9571,10 @@ app.open_canvas_dialog(d == "resolution")
             let dbg = std::env::var("PAINT_GPU_LIVE_DEBUG").as_deref() == Ok("1");
             if dbg {
                 let (slots_n, pages_n) = gpu_live::debug_upload_stats(st);
-                eprintln!(
+                dlog::line(format!(
                     "gpu_live: {} экр.плиток, {} инст., {} записей, has={} | {}x{} слоты={} стр={} стек {:?} atlas {:?} force {:?}({}) ensure {} newtiles {} {:?} total {:?}",
                     npass, ninst, nent, has, doc.width, doc.height, slots_n, pages_n, stack_t, t_atlas, t_force - t_atlas, n_force, n_ensure, n_new_tiles, t_new_tex.get(), sync_t0.elapsed()
-                );
+                ));
             }
             has
         })
@@ -9653,7 +9700,7 @@ app.open_canvas_dialog(d == "resolution")
             let t_batch = Instant::now();
             let mut dbg_rp = |tag: &str, extra: &str| {
                 if std::env::var_os("PAINT_RP_TIME").is_some() {
-                    eprintln!("rp {tag}: {} {extra}", t_batch.elapsed().as_secs_f64() * 1000.0);
+                    crate::dlog::line(format!("rp {tag}: {:.3} {extra}", t_batch.elapsed().as_secs_f64() * 1000.0));
                 }
             };
             if !need.is_empty() {
@@ -9738,12 +9785,15 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 let extra: HashMap<Key, Vec<u8>> = if missing.is_empty() {
                     HashMap::new()
+                } else if missing.len() == 1 {
+                    let k = missing[0];
+                    HashMap::from([(k, doc.render_tile_with(k, &dr))])
                 } else {
-                    let pairs: Vec<(Key, Vec<u8>)> = paint_core::par::collect(missing.len(), |i| {
-                        let k = missing[i];
-                        (k, doc.render_tile_with(k, &dr))
-                    });
-                    pairs.into_iter().collect()
+                    // Недостающие куски новой экранной плитки считаем одной пачкой: для
+                    // слоя «линий» поля тогда уходят на видеокарту одним проходом, а не
+                    // отдельным синхронным вызовом на каждую из 15 плиток.
+                    let tiles = doc.render_tiles_with(&missing, &dr);
+                    missing.into_iter().zip(tiles).collect()
                 };
                 for dk in new_dks {
                     let mut pixels = vec![Color32::TRANSPARENT; (DT * DT) as usize];
@@ -9848,7 +9898,7 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         if std::env::var_os("PAINT_RP_TIME").is_some() {
-            eprintln!("rp total: {:.2} batches={} tiles={}", started.elapsed().as_secs_f64() * 1000.0, dbg_batches, dbg_tiles);
+            crate::dlog::line(format!("rp total: {:.2} batches={} tiles={}", started.elapsed().as_secs_f64() * 1000.0, dbg_batches, dbg_tiles));
         }
         if prof_on {
             eprintln!("tileprof: {}", paint_core::document::prof::dump(false));
@@ -10021,8 +10071,28 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn disp_tile_ready(&self, dk: (i32, i32), level: u32) -> bool {
+        let (ww, hh) = (self.doc.width as i32, self.doc.height as i32);
+        // Плитка вне холста не нужна: её нет в `display`, но вид в неё попадает,
+        // когда холст целиком на экране (рамка/поля вокруг). Раньше из-за этого
+        // `view_disp_ready()` навсегда оставался false и GPU-показ не включался.
+        if !Self::tile_has_doc(dk, level, ww, hh) {
+            return true;
+        }
         let Some(t) = self.display.get(&dk) else { return false };
-        Self::tile_ready(t, dk, level, self.doc.width as i32, self.doc.height as i32) && (t.texture.is_some() || t.gpu.is_some())
+        Self::tile_ready(t, dk, level, ww, hh) && (t.texture.is_some() || t.gpu.is_some())
+    }
+
+    /// Попадает ли плитка `dk` уровня `level` в сетку холста (есть ли в ней хотя бы одна
+    /// плитка документа).
+    fn tile_has_doc(dk: (i32, i32), level: u32, w: i32, h: i32) -> bool {
+        let per = (SUB << level).max(1);
+        let nx = (w + TILE - 1) / TILE;
+        let ny = (h + TILE - 1) / TILE;
+        let bx = (dk.0 * per).max(0);
+        let by = (dk.1 * per).max(0);
+        let ex = ((dk.0 + 1) * per).min(nx);
+        let ey = ((dk.1 + 1) * per).min(ny);
+        bx < ex && by < ey
     }
 
     /// Все экранные плитки, пересекающие окно, готовы (для снятия подложки прежнего вида).
@@ -10687,7 +10757,7 @@ app.open_canvas_dialog(d == "resolution")
             gs.sort_by(|a, b| a.total_cmp(b));
             format!(" gap_avg={ga:.1} gap_p95={:.1}", gs[(gs.len() * 95 / 100).min(gs.len() - 1)])
         };
-        eprintln!(
+        crate::dlog::line(format!(
             "FRAMES n={n} moves={} avg={avg:.1} p95={:.1} max={:.1} >33ms={slow} paint_avg={paint:.1} paint_max={:.1} render_avg={render:.1} render_max={render_max:.1} upload_avg={:.1} add_avg={:.1}{gap}",
             s.moves,
             f[(n * 95 / 100).min(n - 1)],
@@ -10695,7 +10765,7 @@ app.open_canvas_dialog(d == "resolution")
             s.paint.iter().cloned().fold(0.0, f32::max),
             s.upload / n as f32,
             s.add / n as f32
-        );
+        ));
         *s = FrameStats::default();
     }
 
@@ -19770,7 +19840,6 @@ impl eframe::App for PaintApp {
             }
         }
         self.dialogs(ctx);
-
         // Отложенные правки панелей (ползунки коррекции, свойства слоёв) — одной пачкой
         // перед рендером, чтобы за кадр не пересчитывать холст дважды.
         self.apply_pending_refresh();
@@ -19796,6 +19865,11 @@ impl eframe::App for PaintApp {
             } else {
                 ctx.request_repaint();
             }
+        }
+        // Виртуальное перо в тестовом режиме: кадры идут сами, как при живом пере
+        // (в `raw_input_hook` запрос перерисовки до `egui_ctx.run` теряется).
+        if self.virtual_pen.is_some() {
+            ctx.request_repaint();
         }
     }
 }
@@ -19861,7 +19935,9 @@ fn main() -> eframe::Result {
     // `PAINT_RENDERER=glow` — принудительно для проверки запасного пути.
     let forced = std::env::var("PAINT_RENDERER").ok();
     if forced.as_deref() == Some("glow") {
-        return run_with(eframe::Renderer::Glow, path);
+        let res = run_with(eframe::Renderer::Glow, path);
+        dlog::flush();
+        return res;
     }
     // Метка на время первых кадров: если wgpu уронит программу, следующий запуск поднимется
     // через OpenGL, а не будет падать снова.
@@ -19876,7 +19952,9 @@ fn main() -> eframe::Result {
     if let Some(m) = &marker {
         let _ = std::fs::write(m, b"");
     }
-    match run_with(eframe::Renderer::Wgpu, path.clone()) {
+    let res = run_with(eframe::Renderer::Wgpu, path.clone());
+    dlog::flush();
+    match res {
         Ok(()) => {
             if let Some(m) = &marker {
                 let _ = std::fs::remove_file(m);
