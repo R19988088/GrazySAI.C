@@ -1467,7 +1467,7 @@ unsafe fn rgba8_from_f32_tile_avx2(buf: &[[f32; 4]], out: &mut [u8]) {
     let m255 = _mm256_set1_epi32(255);
     let bias = _mm256_set1_epi32(16384);
     let cap = _mm256_set1_epi32(32768);
-    let order = _mm256_setr_epi32(0, 4, 2, 6, 1, 5, 3, 7);
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     let base = buf.as_ptr();
     let dst = out.as_mut_ptr();
     let mut i = 0usize;
@@ -1650,5 +1650,30 @@ unsafe fn blend_normal_stack_avx2_impl(dst: *mut [f32; 4], tiles: *const (&[crat
         _mm_storeu_ps(w.add(8), _mm_movelh_ps(u1, u3));
         _mm_storeu_ps(w.add(12), _mm_movehl_ps(u3, u1));
         i += 4;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba8_tile_matches_scalar_pixel_order() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // До фикса AVX2-вывод переставлял точки блоками p0,p1,p4,p5,p2,p3,p6,p7.
+        for n in [64usize, 4096, 9] {
+            let mut buf = vec![[0.0f32; 4]; n];
+            for (i, p) in buf.iter_mut().enumerate() {
+                let t = i as f32 / (n.max(2) - 1) as f32;
+                *p = [t, 1.0 - 0.7 * t, 0.25 + 0.5 * t, 1.0];
+            }
+            let mut out = vec![0u8; n * 4];
+            assert!(rgba8_from_f32_tile(&buf, &mut out));
+            for (i, p) in buf.iter().enumerate() {
+                let want = crate::pixel::to_rgba8(crate::pixel::from_f32(*p));
+                assert_eq!(&out[i * 4..i * 4 + 4], &want, "pixel {i} of {n}");
+            }
+        }
     }
 }

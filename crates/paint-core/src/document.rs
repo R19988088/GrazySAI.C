@@ -2819,6 +2819,15 @@ impl Document {
                             }
                             out.push(GpuOp::Curves { luts });
                         }
+                        crate::adjust::Adjust::CmykScreenPrint(c) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal => {
+                            out.push(GpuOp::Cmyk(*c));
+                        }
+                        crate::adjust::Adjust::Halftone(h) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal => {
+                            out.push(GpuOp::Halftone(*h));
+                        }
+                        crate::adjust::Adjust::LineArt(la) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal => {
+                            out.push(GpuOp::LineArt(*la));
+                        }
                         _ => return None,
                     }
                     continue;
@@ -2834,6 +2843,31 @@ impl Document {
         let mut out = Vec::new();
         add(&self.layers, &mut out, adjust)?;
         let isolate = out.iter().any(|op| matches!(op, GpuOp::Brightness { .. } | GpuOp::Curves { .. }));
+        // «线条强化» на GPU: ровно один слой и только живой поток — одна пиксельная
+        // плитка снизу (первой в стопке), затем точечные CMYK/«сетка». Несколько слоёв
+        // или другие коррекции под линиями — честный запасной путь CPU.
+        let n_la = out.iter().filter(|op| matches!(op, GpuOp::LineArt(_))).count();
+        if n_la > 1 {
+            return None;
+        }
+        if let Some(pos) = out.iter().position(|op| matches!(op, GpuOp::LineArt(_))) {
+            let mut n_layer = 0usize;
+            for (i, op) in out[..pos].iter().enumerate() {
+                match op {
+                    GpuOp::Layer(..) => {
+                        n_layer += 1;
+                        if i != 0 || n_layer > 1 {
+                            return None;
+                        }
+                    }
+                    GpuOp::Cmyk(_) | GpuOp::Halftone(_) => {}
+                    _ => return None,
+                }
+            }
+            if n_layer != 1 {
+                return None;
+            }
+        }
         Some((self.background_f32(), out, isolate))
     }
 
@@ -4862,6 +4896,9 @@ pub enum GpuOp<'a> {
     Layer(&'a Layer, u32, f32),
     Brightness { brightness: i32, contrast: i32 },
     Curves { luts: std::sync::Arc<crate::curves::CurveLuts> },
+    Cmyk(crate::adjust_fx::CmykScreen),
+    Halftone(crate::adjust_fx::Halftone),
+    LineArt(crate::adjust_fx::LineArt),
 }
 pub type GpuStack<'a> = Vec<GpuOp<'a>>;
 

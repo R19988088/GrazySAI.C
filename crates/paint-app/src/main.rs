@@ -9552,7 +9552,10 @@ app.open_canvas_dialog(d == "resolution")
             }
             let t_force = sync_t0.elapsed();
             st.set_params(bg, &stack, isolate);
-            let mut entries: Vec<[u32; 4]> = Vec::new();
+            let mut entries: Vec<[u32; 6]> = Vec::new();
+            let mut la_keys: Vec<Key> = Vec::new();
+            let mut la_slots: Vec<[u32; 9]> = Vec::new();
+            let mut la_map: std::collections::HashMap<Key, u32> = std::collections::HashMap::new();
             let mut instances: Vec<[u32; 8]> = Vec::new();
             let mut passes: Vec<(std::sync::Arc<gpu_live::GpuTileInner>, usize, usize)> = Vec::new();
             let mut n_new = 0usize;
@@ -9582,7 +9585,7 @@ app.open_canvas_dialog(d == "resolution")
                 let inst_start = instances.len();
                 for &k in &keys {
                     let start = entries.len();
-                    for op in &stack {
+                    for (si, op) in stack.iter().enumerate() {
                         match op {
                             paint_core::document::GpuOp::Layer(l, mode, oper) => {
                                 let slot = if Some(l.uid) == preview_uid && preview_keys.contains(&k) {
@@ -9592,14 +9595,59 @@ app.open_canvas_dialog(d == "resolution")
                                 };
                                 if let Some(slot) = slot {
                                     n_ensure += 1;
-                                    entries.push([slot, *mode, oper.to_bits(), 0]);
+                                    entries.push([slot, *mode, oper.to_bits(), 0, k.0 as u32, k.1 as u32]);
                                 }
                             }
                             paint_core::document::GpuOp::Brightness { .. } => {
-                                entries.push([u32::MAX, 0, 1.0f32.to_bits(), 0]);
+                                entries.push([u32::MAX, 0, 1.0f32.to_bits(), 0, k.0 as u32, k.1 as u32]);
                             }
                             paint_core::document::GpuOp::Curves { .. } => {
-                                entries.push([u32::MAX - 1, 0, 1.0f32.to_bits(), 0]);
+                                entries.push([u32::MAX - 1, 0, 1.0f32.to_bits(), 0, k.0 as u32, k.1 as u32]);
+                            }
+                            paint_core::document::GpuOp::Cmyk(_) => {
+                                let base = gpu_live::param_base_of(&stack, si);
+                                entries.push([u32::MAX - 2, 0, 1.0f32.to_bits(), base, k.0 as u32, k.1 as u32]);
+                            }
+                            paint_core::document::GpuOp::Halftone(_) => {
+                                let base = gpu_live::param_base_of(&stack, si);
+                                entries.push([u32::MAX - 3, 0, 1.0f32.to_bits(), base, k.0 as u32, k.1 as u32]);
+                            }
+                            paint_core::document::GpuOp::LineArt(_) => {
+                                let idx = if let Some(&i) = la_map.get(&k) {
+                                    i
+                                } else {
+                                    let l_uid = stack.iter().find_map(|o| match o {
+                                        paint_core::document::GpuOp::Layer(l, _, _) => Some(l.uid),
+                                        _ => None,
+                                    }).unwrap_or(0);
+                                    let mut slots = [u32::MAX; 9];
+                                    for dy in -1..=1i32 {
+                                        for dx in -1..=1i32 {
+                                            let nk = (k.0 + dx, k.1 + dy);
+                                            if nk.0 < 0 || nk.1 < 0 || (nk.0 as i64) * TILE as i64 >= doc.width as i64 || (nk.1 as i64) * TILE as i64 >= doc.height as i64 {
+                                                continue;
+                                            }
+                                            let slot = if Some(l_uid) == preview_uid && preview_keys.contains(&nk) {
+                                                st.ensure_preview_tile(l_uid, nk)
+                                            } else {
+                                                let tile = stack.iter().find_map(|o| match o {
+                                                    paint_core::document::GpuOp::Layer(l, _, _) if l.uid == l_uid => l.pixels.tiles.get(&nk),
+                                                    _ => None,
+                                                });
+                                                st.ensure_tile(l_uid, nk, tile)
+                                            };
+                                            if let Some(slot) = slot {
+                                                slots[((dy + 1) * 3 + (dx + 1)) as usize] = slot;
+                                            }
+                                        }
+                                    }
+                                    let i = la_keys.len() as u32;
+                                    la_keys.push(k);
+                                    la_slots.push(slots);
+                                    la_map.insert(k, i);
+                                    i
+                                };
+                                entries.push([u32::MAX - 4, 0, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32]);
                             }
                         }
                     }
@@ -9616,6 +9664,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             let (npass, ninst, nent) = (passes.len(), instances.len(), entries.len());
+            gpu_live::set_lineart_keys(st, la_keys, la_slots);
             st.set_preview_copies(copies);
             let has = st.submit(entries, instances, passes);
             let dbg = std::env::var("PAINT_GPU_LIVE_DEBUG").as_deref() == Ok("1");

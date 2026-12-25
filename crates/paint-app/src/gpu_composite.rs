@@ -360,6 +360,10 @@ impl Composer {
     pub fn render(&mut self, doc: &Document, keys: &[Key], adjust: Option<&HashMap<u64, paint_core::adjust::Adjust>>, level: u32) -> Option<Vec<(Key, Vec<u8>)>> {
         use wgpu::util::DeviceExt;
         let (bg, stack, isolate) = doc.gpu_stack_with(adjust)?;
+        if stack.iter().any(|op| matches!(op, GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_))) {
+            // Старый шейдер сводки не умеет печатные коррекции — честный путь процессора.
+            return None;
+        }
         let level = level.min(6);
         let k = 1u32 << level;
         let cs = 64usize >> level;
@@ -590,7 +594,10 @@ impl Race {
             self.off = true;
             return None;
         }
-        doc.gpu_stack_with(adjust)?;
+        let (_, stack_chk, _) = doc.gpu_stack_with(adjust)?;
+        if stack_chk.iter().any(|op| matches!(op, GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_))) {
+            return None;
+        }
         let forced = std::env::var("PAINT_GPU_COMPOSITE").as_deref() == Ok("force");
         if self.composer.is_none() {
             let Some(gpu) = crate::gpu_filter::current() else {
@@ -604,6 +611,7 @@ impl Race {
                     GpuOp::Layer(l, _, _) => l.pixels.tiles.len(),
                     GpuOp::Brightness { .. } => 0,
                     GpuOp::Curves { .. } => 0,
+                    GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_) => 0,
                 })
                 .sum();
             let pages = (tiles as u32 * 3 / 2 / PER_PAGE + 1).min(16);

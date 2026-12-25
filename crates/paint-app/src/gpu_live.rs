@@ -10,6 +10,7 @@
 use eframe::egui;
 use eframe::egui_wgpu;
 use eframe::wgpu;
+use paint_core::adjust::{CmykScreen, Halftone, HalftoneShape, LineArt, LineArtBlend};
 use paint_core::document::{GpuOp, GpuStack};
 use paint_core::tile::{Key, TILE};
 use paint_core::Document;
@@ -17,13 +18,19 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SHADER: &str = r#"
-struct E { slot: u32, mode: u32, op: f32, pad: u32 };
-struct P { bg: vec4<f32>, one: f32, pages: u32, isolate: u32, positive: u32, k: u32, pad0: u32, pad1: u32, coeff: vec4<f32> };
+struct E { slot: u32, mode: u32, op: f32, pad: u32, kx: u32, ky: u32 };
+struct P { bg: vec4<f32>, one: f32, pages: u32, isolate: u32, positive: u32, la_has: u32, la_param: u32, pad1: u32, coeff: vec4<f32> };
 @group(0) @binding(0) var atlas: texture_2d_array<u32>;
 @group(0) @binding(1) var<storage, read> entries: array<E>;
 @group(0) @binding(2) var<uniform> p: P;
 @group(0) @binding(3) var<storage, read> lut: array<u32>;
 @group(0) @binding(4) var<storage, read> curve_lut: array<u32>;
+@group(0) @binding(5) var<storage, read> fx: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> fields: array<f32>;
+@group(0) @binding(7) var<storage, read_write> padded: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read_write> field_out: array<f32>;
+@group(0) @binding(9) var<storage, read> job: array<u32>;
+@group(0) @binding(10) var<storage, read> taps: array<vec4<f32>>;
 
 fn dodge(b: f32, s: f32) -> f32 {
     if (b <= 0.0) { return 0.0; }
@@ -163,27 +170,228 @@ fn apply_curves(cin: vec4<f32>) -> vec4<f32> {
     }
     return vec4<f32>(f32(o.r) * p.one, f32(o.g) * p.one, f32(o.b) * p.one, cin.a);
 }
+const FX_PI: f32 = 3.1415927;
+fn fract01(v: f32) -> f32 { return v - floor(v); }
+fn ink_strength_s(ink: f32, amount: f32) -> f32 {
+    if (amount >= 0.0) {
+        let base = clamp(ink, 0.0, 1.0);
+        return base + (1.0 - base) * (amount * (1.0 - base * 0.35));
+    }
+    return clamp(ink, 0.0, 1.0) * (1.0 + amount);
+}
+fn cmyk_dot_s(x: f32, y: f32, sn: f32, cs: f32, cell_size: f32, ink_in: f32) -> f32 {
+    let ink = clamp(ink_in, 0.0, 1.0);
+    if (ink <= 0.0) { return 0.0; }
+    let rx = x * cs - y * sn;
+    let ry = x * sn + y * cs;
+    let cell = max(cell_size, 1.0);
+    let cx = fract01(rx / cell) - 0.5;
+    let cy = fract01(ry / cell) - 0.5;
+    let radius = sqrt(ink) * 0.62;
+    let dist = sqrt(cx * cx + cy * cy);
+    let edge = radius + 0.055;
+    if (dist <= radius) { return 1.0; }
+    if (dist >= edge) { return 0.0; }
+    let t = (dist - radius) / (edge - radius);
+    return 1.0 - t * t * (3.0 - 2.0 * t);
+}
+fn cmyk_eval(rgb: vec3<f32>, x: i32, y: i32, base: u32) -> vec3<f32> {
+    let q0 = fx[base];
+    let q1 = fx[base + 1u];
+    let q2 = fx[base + 2u];
+    let q3 = fx[base + 3u];
+    let posx = f32(x) + 0.5;
+    let posy = f32(y) + 0.5;
+    let rg = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let cmy = vec3<f32>(1.0 - rg.r, 1.0 - rg.g, 1.0 - rg.b);
+    var k = min(min(cmy.r, cmy.g), cmy.b);
+    let denom = max(1.0 - k, 1e-4);
+    let co = vec3<f32>(
+        ink_strength_s((cmy.r - k) / denom, q3.x),
+        ink_strength_s((cmy.g - k) / denom, q3.y),
+        ink_strength_s((cmy.b - k) / denom, q3.z),
+    );
+    k = ink_strength_s(clamp(k, 0.0, 1.0), q3.w);
+    let cc = cmyk_dot_s(posx - 1.0, posy - 1.0, q1.x, q1.y, q0.x, co.r);
+    let mm = cmyk_dot_s(posx + 1.0, posy - 1.0, q1.z, q1.w, q0.x, co.g);
+    let yy = cmyk_dot_s(posx - 1.0, posy + 1.0, q2.x, q2.y, q0.x, co.b);
+    let kk = cmyk_dot_s(posx + 1.0, posy + 1.0, q2.z, q2.w, q0.y, k);
+    let paper = vec3<f32>(
+        (1.0 - cc * 0.92) * (1.0 - kk * 0.94),
+        (1.0 - mm * 0.90) * (1.0 - kk * 0.94),
+        (1.0 - yy * 0.86) * (1.0 - kk * 0.94),
+    );
+    return clamp(rg + (clamp(paper, vec3<f32>(0.0), vec3<f32>(1.0)) - rg) * 0.86, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn cell_noise_s(x: i32, y: i32) -> f32 {
+    var h = (u32(x) * 0x8da6b343u) ^ (u32(y) * 0xd8163841u) ^ 0x9e3779b9u;
+    h = h ^ (h >> 15u);
+    h = h * 0x2c1b3c6du;
+    h = h ^ (h >> 12u);
+    return f32(h & 0xffffu) / 65536.0;
+}
+fn shape_distance_s(shape: u32, dx: f32, dy: f32, area: f32, period: f32) -> f32 {
+    let ax = abs(dx);
+    let ay = abs(dy);
+    let frac_1_sqrt_2 = 0.70710678;
+    switch shape {
+        case 0u: { return sqrt(dx * dx + dy * dy) - period * sqrt(area / FX_PI); }
+        case 1u: { return (ax + ay - period * sqrt(area * 0.5)) * frac_1_sqrt_2; }
+        case 2u: {
+            let r = period * sqrt(area / FX_PI);
+            let a = r * 1.4;
+            let b = r * 0.7;
+            return (sqrt((dx * dx) / (a * a) + (dy * dy) / (b * b)) - 1.0) * b;
+        }
+        case 3u: { return max(ax, ay) - period * sqrt(area) * 0.5; }
+        case 4u: { return min(ax, ay) - period * (1.0 - sqrt(1.0 - area)) * 0.5; }
+        default: { return ay - period * area * 0.5; }
+    }
+}
+fn halftone_dot_s(tone: f32, x: i32, y: i32, axis: u32, base: u32) -> f32 {
+    let p0 = fx[base];
+    let p1 = fx[base + 1u];
+    let p2 = fx[base + 2u];
+    let p3 = fx[base + 3u];
+    let p4 = fx[base + 4u];
+    var sn = p4.x;
+    var cs = p4.y;
+    if (axis == 0u) { sn = p3.x; cs = p3.y; }
+    if (axis == 1u) { sn = p3.z; cs = p3.w; }
+    let period = p0.x;
+    let jitter = p0.y;
+    let contrast = p0.z;
+    let brightness = p0.w;
+    let u = f32(x) * cs + f32(y) * sn;
+    let v = f32(y) * cs - f32(x) * sn;
+    let iu = floor(u / period);
+    let iv = floor(v / period);
+    let fu = u - iu * period;
+    let fv = v - iv * period;
+    let cellx = i32(iu);
+    let celly = i32(iv);
+    let ox = (cell_noise_s(cellx, celly) - 0.5) * jitter * period;
+    let oy = (cell_noise_s(cellx + 7919, celly + 104729) - 0.5) * jitter * period;
+    let dx = fu - 0.5 * period - ox;
+    let dy = fv - 0.5 * period - oy;
+    var t = clamp((tone - 0.5) * (1.0 + contrast) + 0.5 + brightness, 0.0, 1.0);
+    let white = p1.x;
+    let black = p1.y;
+    if (t >= 1.0 - white) { t = 1.0; } else if (t <= black) { t = 0.0; }
+    let area = clamp((1.0 - t) * p1.z, 0.0, 1.0);
+    let cell_area = period * period;
+    let ax = abs(dx);
+    let ay = abs(dy);
+    if (area <= p1.w) {
+        let sd = shape_distance_s(u32(p2.x), dx, dy, max(area, 1e-4), period);
+        return min(clamp(0.5 - sd, 0.0, 1.0), area * cell_area);
+    }
+    let paper = 1.0 - area;
+    let r = period * sqrt(paper / FX_PI);
+    let cx = ax - 0.5 * period;
+    let cy = ay - 0.5 * period;
+    let hole = min(clamp(0.5 - (sqrt(cx * cx + cy * cy) - r), 0.0, 1.0), paper * cell_area);
+    return 1.0 - hole;
+}
+fn halftone_eval(rgb: vec3<f32>, x: i32, y: i32, base: u32) -> vec3<f32> {
+    let p0 = fx[base];
+    let p2 = fx[base + 2u];
+    let c = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (p2.z != 0.0 && c.r >= p2.w && c.g >= p2.w && c.b >= p2.w) { return rgb; }
+    if (p2.y != 0.0) {
+        let tone = vec3<f32>(
+            clamp((c.r - 0.5) * (1.0 + p0.z) + 0.5 + p0.w, 0.0, 1.0),
+            clamp((c.g - 0.5) * (1.0 + p0.z) + 0.5 + p0.w, 0.0, 1.0),
+            clamp((c.b - 0.5) * (1.0 + p0.z) + 0.5 + p0.w, 0.0, 1.0),
+        );
+        return cmyk_eval(tone, x, y, base + 5u);
+    }
+    let tone = 0.3 * c.r + 0.59 * c.g + 0.11 * c.b;
+    let v = 1.0 - halftone_dot_s(tone, x, y, 2u, base);
+    return vec3<f32>(v, v, v);
+}
+fn adjust_in(c: vec4<f32>) -> vec3<f32> {
+    let a = floor(clamp(c.a, 0.0, 1.0) * 32768.0 + 0.5);
+    if (a <= 0.0) { return vec3<f32>(0.0); }
+    let q = min(floor(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 32768.0 + vec3<f32>(0.5)), vec3<f32>(a));
+    return q / a;
+}
+fn adjust_out(rgb: vec3<f32>, c_in: vec4<f32>) -> vec4<f32> {
+    let a = floor(clamp(c_in.a, 0.0, 1.0) * 32768.0 + 0.5);
+    if (a <= 0.0) { return c_in; }
+    let q = floor(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a + vec3<f32>(0.5));
+    return vec4<f32>(q / 32768.0, a / 32768.0);
+}
+fn apply_cmyk_fx(c: vec4<f32>, gx: i32, gy: i32, base: u32) -> vec4<f32> {
+    if (c.a <= 0.0) { return c; }
+    let st = adjust_in(c);
+    return adjust_out(cmyk_eval(st, gx, gy, base), c);
+}
+fn apply_halftone_fx(c: vec4<f32>, gx: i32, gy: i32, base: u32) -> vec4<f32> {
+    if (c.a <= 0.0) { return c; }
+    let st = adjust_in(c);
+    return adjust_out(halftone_eval(st, gx, gy, base), c);
+}
+fn apply_lineart_fx(c: vec4<f32>, field_idx: u32, lx: u32, ly: u32) -> vec4<f32> {
+    if (c.a <= 0.0) { return c; }
+    let p0 = fx[p.la_param];
+    let p1 = fx[p.la_param + 1u];
+    let p2 = fx[p.la_param + 2u];
+    let intensity = p0.x;
+    if (intensity <= 1e-6) { return c; }
+    let st = adjust_in(c);
+    let t = clamp(0.2126 * st.r + 0.7152 * st.g + 0.0722 * st.b, 0.0, 1.0);
+    let w0 = clamp((0.5 - t) * 2.0, 0.0, 1.0);
+    let w1 = clamp(1.0 - abs(t - 0.5) * 2.0, 0.0, 1.0);
+    let w2 = clamp((t - 0.5) * 2.0, 0.0, 1.0);
+    let opacity = clamp(w0 * p0.z + w1 * p0.w + w2 * p1.x, 0.0, 1.0);
+    if (opacity <= 1e-6) { return c; }
+    let max_diff = fields[field_idx * 4096u + ly * 64u + lx];
+    let edge_soft = p1.y;
+    let edge_mask = smoothstep(0.06, 0.06 + edge_soft, max_diff);
+    let alpha = clamp(edge_mask * clamp(max_diff * 1.2, 0.0, 1.0) * intensity * opacity, 0.0, 1.0);
+    if (alpha <= 0.0) { return c; }
+    let lc = vec3<f32>(p1.z, p1.w, p2.x);
+    var blended = lc;
+    let bi = u32(p2.y);
+    if (bi == 1u) { blended = st * lc; }
+    else if (bi == 2u) { blended = vec3<f32>(1.0 - (1.0 - st.r) * (1.0 - lc.r), 1.0 - (1.0 - st.g) * (1.0 - lc.g), 1.0 - (1.0 - st.b) * (1.0 - lc.b)); }
+    else if (bi == 3u) {
+        blended = vec3<f32>(
+            select(2.0 * st.r * lc.r, 1.0 - 2.0 * (1.0 - st.r) * (1.0 - lc.r), st.r >= 0.5),
+            select(2.0 * st.g * lc.g, 1.0 - 2.0 * (1.0 - st.g) * (1.0 - lc.g), st.g >= 0.5),
+            select(2.0 * st.b * lc.b, 1.0 - 2.0 * (1.0 - st.b) * (1.0 - lc.b), st.b >= 0.5),
+        );
+    }
+    let out = clamp(st + (blended - st) * alpha, vec3<f32>(0.0), vec3<f32>(1.0));
+    return adjust_out(out, c);
+}
 fn shade(r: vec2<u32>, lx: u32, ly: u32) -> u32 {
     var c = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    if (p.isolate == 0u) { c = p.bg; }
+    if (p.isolate != 1u) { c = p.bg; }
     for (var i = r.x; i < r.x + r.y; i++) {
         let e = entries[i];
-        if (e.slot == 4294967295u) {
-            c = apply_bc(c);
+        if (e.slot == 4294967295u) { c = apply_bc(c); continue; }
+        if (e.slot == 4294967294u) { c = apply_curves(c); continue; }
+        if (e.slot == 4294967293u) {
+            let gx = bitcast<i32>(e.kx) * 64 + i32(lx);
+            let gy = bitcast<i32>(e.ky) * 64 + i32(ly);
+            c = apply_cmyk_fx(c, gx, gy, e.pad);
             continue;
         }
-        if (e.slot == 4294967294u) {
-            c = apply_curves(c);
+        if (e.slot == 4294967292u) {
+            let gx = bitcast<i32>(e.kx) * 64 + i32(lx);
+            let gy = bitcast<i32>(e.ky) * 64 + i32(ly);
+            c = apply_halftone_fx(c, gx, gy, e.pad);
             continue;
         }
+        if (e.slot == 4294967291u) { c = apply_lineart_fx(c, e.pad, lx, ly); continue; }
         let at = vec2<u32>((e.slot % 64u) * 64u + lx, ((e.slot / 64u) % 64u) * 64u + ly);
         let v = textureLoad(atlas, at, e.slot / 4096u, 0);
         if (v.a == 0u) { continue; }
         c = composite(e.mode, c, vec4<f32>(v) * p.one, e.op);
     }
-    if (p.isolate != 0u) {
-        c = vec4<f32>(c.rgb + p.bg.rgb * (1.0 - c.a), 1.0);
-    }
+    if (p.isolate != 0u) { c = vec4<f32>(c.rgb + p.bg.rgb * (1.0 - c.a), 1.0); }
     let a = floor(clamp(c.a, 0.0, 1.0) * 32768.0 + 0.5);
     var px = 0u;
     if (a > 0.0) {
@@ -193,7 +401,6 @@ fn shade(r: vec2<u32>, lx: u32, ly: u32) -> u32 {
     }
     return px;
 }
-
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) @interpolate(flat) range: vec2<u32>,
@@ -241,6 +448,83 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         rgb = acc / vec3<u32>(d);
     }
     return vec4<f32>(f32(rgb.r) / 255.0, f32(rgb.g) / 255.0, f32(rgb.b) / 255.0, 1.0);
+}
+
+fn jf(i: u32) -> f32 { return bitcast<f32>(job[i]); }
+
+@compute @workgroup_size(8, 8, 1)
+fn build_padded(@builtin(global_invocation_id) id: vec3<u32>) {
+    let nk = job[0];
+    if (id.z >= nk || id.x >= 84u || id.y >= 84u) { return; }
+    let nbase = 16u + id.z * 11u;
+    let kx = i32(job[nbase]);
+    let ky = i32(job[nbase + 1u]);
+    let gx = kx * 64 + i32(id.x) - 10;
+    let gy = ky * 64 + i32(id.y) - 10;
+    var c = vec4<f32>(jf(12u), jf(13u), jf(14u), jf(15u));
+    if (gx >= 0 && gy >= 0) {
+        let tx = gx / 64;
+        let ty = gy / 64;
+        let nx = tx - (kx - 1);
+        let ny = ty - (ky - 1);
+        if (nx >= 0 && nx < 3 && ny >= 0 && ny < 3) {
+            let slot = job[nbase + 2u + u32(ny * 3 + nx)];
+            if (slot != 4294967295u) {
+                let at = vec2<u32>((slot % 64u) * 64u + u32(gx - tx * 64), ((slot / 64u) % 64u) * 64u + u32(gy - ty * 64));
+                let v = textureLoad(atlas, at, slot / 4096u, 0);
+                c = composite(job[2], c, vec4<f32>(v) * (1.0 / 32768.0), bitcast<f32>(job[3]));
+            }
+        }
+    }
+    let nb = job[1];
+    let obase = 16u + nk * 11u;
+    for (var i = 0u; i < nb; i = i + 1u) {
+        let kind = job[obase + i * 2u];
+        let base = job[obase + i * 2u + 1u];
+        if (kind == 1u) { c = apply_cmyk_fx(c, gx, gy, base); }
+        else if (kind == 2u) { c = apply_halftone_fx(c, gx, gy, base); }
+    }
+    padded[id.z * 7056u + id.y * 84u + id.x] = c;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn compute_field(@builtin(global_invocation_id) id: vec3<u32>) {
+    let nk = job[0];
+    if (id.z >= nk || id.x >= 64u || id.y >= 64u) { return; }
+    let count = job[7];
+    let weight = jf(8u);
+    let base = id.z * 7056u;
+    let px = id.x + 10u;
+    let py = id.y + 10u;
+    let c = padded[base + py * 84u + px];
+    var v = 0.0;
+    if (c.a > 0.0) {
+        let cl = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        var acc = 0.0;
+        for (var i = 0u; i < count; i = i + 1u) {
+            let t = taps[i];
+            let nx = i32(px) + i32(t.x);
+            let ny = i32(py) + i32(t.y);
+            if (nx >= 0 && ny >= 0 && nx < 84 && ny < 84) {
+                let nc = padded[base + u32(ny) * 84u + u32(nx)];
+                let nl = 0.2126 * nc.r + 0.7152 * nc.g + 0.0722 * nc.b;
+                let luma_term = abs(nl - cl) * 2.4;
+                if (luma_term >= 1.0) {
+                    acc = acc + t.z;
+                } else {
+                    let d = nc.rgb - c.rgb;
+                    let chroma_sq = dot(d, d);
+                    if (chroma_sq * 2.1025 <= luma_term * luma_term * 0.9999) {
+                        acc = acc + luma_term * t.z;
+                    } else {
+                        acc = acc + min(max(sqrt(chroma_sq) * 1.45, luma_term), 1.0) * t.z;
+                    }
+                }
+            }
+        }
+        v = clamp(acc / weight, 0.0, 1.0);
+    }
+    field_out[id.z * 4096u + id.y * 64u + id.x] = v;
 }
 "#;
 
@@ -291,7 +575,7 @@ struct PendingPass {
 }
 
 struct Pending {
-    entries: Vec<[u32; 4]>,
+    entries: Vec<[u32; 6]>,
     instances: Vec<[u32; 8]>,
     passes: Vec<PendingPass>,
 }
@@ -302,6 +586,9 @@ pub(crate) struct GpuState {
     renderer: Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    compute_layout: wgpu::BindGroupLayout,
+    build_pipeline: wgpu::ComputePipeline,
+    field_pipeline: wgpu::ComputePipeline,
     atlas: Option<Atlas>,
     pages: u32,
     /// (uid слоя, ключ плитки) → место в атласе.
@@ -318,7 +605,24 @@ pub(crate) struct GpuState {
     entry_buf: Option<wgpu::Buffer>,
     inst_buf: Option<wgpu::Buffer>,
     uniform_buf: Option<wgpu::Buffer>,
-    last_build: std::time::Duration,
+    param_buf: Option<wgpu::Buffer>,
+    field_buf: Option<wgpu::Buffer>,
+    padded_buf: Option<wgpu::Buffer>,
+    job_buf: Option<wgpu::Buffer>,
+    taps_buf: Option<wgpu::Buffer>,
+    taps_key: Option<u32>,
+    taps_count: u32,
+    taps_weight: f32,
+    fx_bytes: Vec<u8>,
+    below_ops: Vec<(u32, u32)>,
+    la_active: bool,
+    la_thickness: f32,
+    la_param_base: u32,
+    la_layer_uid: u64,
+    la_layer_mode: u32,
+    la_layer_op: f32,
+    la_keys: Vec<Key>,
+    la_slots: Vec<[u32; 9]>,    last_build: std::time::Duration,
     /// (ключ плитки, слот атласа) для копирования готовых `view`-плиток видеопамяти.
     preview_copies: Vec<(Key, u32)>,
 }
@@ -370,6 +674,89 @@ pub(crate) fn invalidate_tiles() {
     }
 }
 
+
+const TAG_CMYK: u32 = u32::MAX - 2;
+const TAG_HALFTONE: u32 = u32::MAX - 3;
+const TAG_LINEART: u32 = u32::MAX - 4;
+
+fn sc_deg(deg: f32) -> (f32, f32) {
+    (deg * 3.141_592_7f32 / 180.0).sin_cos()
+}
+
+fn push_cmyk_fx(out: &mut Vec<f32>, cell_size: f32, angle: f32, amts: [f32; 4]) {
+    let cell = cell_size.clamp(2.0, 512.0);
+    out.extend_from_slice(&[cell, cell * 0.86, 0.0, 0.0]);
+    let (sc, cc) = sc_deg(angle + 15.0);
+    let (sm, cm) = sc_deg(angle + 75.0);
+    out.extend_from_slice(&[sc, cc, sm, cm]);
+    let (sy, cy) = sc_deg(angle);
+    let (sk, ck) = sc_deg(angle + 45.0);
+    out.extend_from_slice(&[sy, cy, sk, ck]);
+    out.extend_from_slice(&amts);
+}
+
+fn push_halftone_fx(out: &mut Vec<f32>, h: &Halftone) {
+    let period = h.size.clamp(1.0, 512.0);
+    out.extend_from_slice(&[
+        period,
+        h.jitter.clamp(0.0, 100.0) / 100.0,
+        h.contrast.clamp(-100.0, 100.0) / 100.0,
+        h.brightness.clamp(-100.0, 100.0) / 200.0,
+    ]);
+    let shape = HalftoneShape::ALL.iter().position(|s| *s == h.shape).unwrap_or(0) as f32;
+    let merge = match h.shape {
+        HalftoneShape::Round => 0.785_398_2,
+        HalftoneShape::Diamond | HalftoneShape::Ellipse => 0.5,
+        HalftoneShape::Square | HalftoneShape::Cross | HalftoneShape::Line => 1.0,
+    };
+    out.extend_from_slice(&[
+        h.white.clamp(0.0, 100.0) / 100.0,
+        h.black.clamp(0.0, 100.0) / 100.0,
+        h.density.clamp(0.0, 100.0) / 50.0,
+        merge,
+    ]);
+    out.extend_from_slice(&[shape, h.color as u32 as f32, h.preserve_white as u32 as f32, 252.0 / 255.0]);
+    let (s15, c15) = (h.angle + 15.0).to_radians().sin_cos();
+    let (s75, c75) = (h.angle + 75.0).to_radians().sin_cos();
+    out.extend_from_slice(&[s15, c15, s75, c75]);
+    let (s0, c0) = h.angle.to_radians().sin_cos();
+    out.extend_from_slice(&[s0, c0, 0.0, 0.0]);
+    let ink = ((h.density.clamp(0.0, 100.0) - 50.0) * 2.0 / 100.0).clamp(-1.0, 1.0);
+    push_cmyk_fx(out, h.size, h.angle, [ink; 4]);
+}
+
+fn push_lineart_fx(out: &mut Vec<f32>, la: &LineArt) {
+    let intensity: f32 = la.intensity.clamp(0.0, 300.0) / 100.0;
+    let sharpness: f32 = la.sharpness.clamp(0.0, 100.0) / 100.0;
+    let zone = [
+        (la.shadows / 100.0).clamp(0.0, 1.0),
+        (la.midtones / 100.0).clamp(0.0, 1.0),
+        (la.highlights / 100.0).clamp(0.0, 1.0),
+    ];
+    let edge_soft: f32 = (0.085f32 - sharpness.powf(1.35) * 0.082).max(1e-5);
+    let bi = match la.blend {
+        LineArtBlend::Normal => 0.0,
+        LineArtBlend::Multiply => 1.0,
+        LineArtBlend::Screen => 2.0,
+        LineArtBlend::Overlay => 3.0,
+    };
+    out.extend_from_slice(&[intensity, sharpness, zone[0], zone[1]]);
+    out.extend_from_slice(&[zone[2], edge_soft, la.color[0] as f32 / 255.0, la.color[1] as f32 / 255.0]);
+    out.extend_from_slice(&[la.color[2] as f32 / 255.0, bi, 0.0, 0.0]);
+}
+
+pub(crate) fn param_base_of(stack: &GpuStack<'_>, upto: usize) -> u32 {
+    let mut n = 0u32;
+    for op in &stack[..upto] {
+        n += match op {
+            GpuOp::Cmyk(_) => 4,
+            GpuOp::Halftone(_) => 9,
+            GpuOp::LineArt(_) => 3,
+            _ => 0,
+        };
+    }
+    n
+}
 impl GpuState {
     fn new(
         device: Arc<wgpu::Device>,
@@ -403,6 +790,8 @@ impl GpuState {
                 entry(2, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
                 entry(3, storage(true)),
                 entry(4, storage(true)),
+                entry(5, storage(true)),
+                entry(6, storage(true)),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -435,7 +824,44 @@ impl GpuState {
             multiview: None,
             cache: None,
         });
-        let lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let centry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty,
+            count: None,
+        };
+        let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gpu_live_compute"),
+            entries: &[
+                centry(0, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
+                centry(5, storage(true)),
+                centry(7, storage(false)),
+                centry(8, storage(false)),
+                centry(9, storage(true)),
+                centry(10, storage(true)),
+            ],
+        });
+        let compute_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gpu_live_compute"),
+            bind_group_layouts: &[&compute_layout],
+            push_constant_ranges: &[],
+        });
+        let build_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_live_build_padded"),
+            layout: Some(&compute_pl),
+            module: &module,
+            entry_point: "build_padded",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let field_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_live_field"),
+            layout: Some(&compute_pl),
+            module: &module,
+            entry_point: "compute_field",
+            compilation_options: Default::default(),
+            cache: None,
+        });        let lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu_live_lut"),
             size: 32769 * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -453,6 +879,9 @@ impl GpuState {
             renderer,
             pipeline,
             layout,
+            compute_layout,
+            build_pipeline,
+            field_pipeline,
             atlas: None,
             pages: 0,
             slots: HashMap::new(),
@@ -468,6 +897,24 @@ impl GpuState {
             entry_buf: None,
             inst_buf: None,
             uniform_buf: None,
+            param_buf: None,
+            field_buf: None,
+            padded_buf: None,
+            job_buf: None,
+            taps_buf: None,
+            taps_key: None,
+            taps_count: 0,
+            taps_weight: 1.0,
+            fx_bytes: Vec::new(),
+            below_ops: Vec::new(),
+            la_active: false,
+            la_thickness: 13.0,
+            la_param_base: 0,
+            la_layer_uid: 0,
+            la_layer_mode: 0,
+            la_layer_op: 1.0,
+            la_keys: Vec::new(),
+            la_slots: Vec::new(),
             last_build: std::time::Duration::ZERO,
             preview_copies: Vec::new(),
         })
@@ -638,16 +1085,68 @@ impl GpuState {
         } else {
             (0, 0.0, 0.0, 1.0, 0.0)
         };
+        let la_pos = stack.iter().position(|op| matches!(op, GpuOp::LineArt(_)));
+        let mut fx: Vec<f32> = Vec::new();
+        let mut below_ops: Vec<(u32, u32)> = Vec::new();
+        let mut la_active = false;
+        let mut la_thickness = 13.0f32;
+        let mut la_param_base = 0u32;
+        let mut la_layer_uid = 0u64;
+        let mut la_layer_mode = 0u32;
+        let mut la_layer_op = 1.0f32;
+        if la_pos.is_some() {
+            if let Some(GpuOp::Layer(l, mode, op)) = stack.first() {
+                la_layer_uid = l.uid;
+                la_layer_mode = *mode;
+                la_layer_op = *op;
+            }
+        }
+        for (i, op) in stack.iter().enumerate() {
+            match op {
+                GpuOp::Cmyk(c) => {
+                    let base = (fx.len() / 4) as u32;
+                    let amt = |v: f32| (v / 100.0).clamp(-1.0, 1.0);
+                    push_cmyk_fx(&mut fx, c.dot_size, c.angle, [amt(c.cyan), amt(c.magenta), amt(c.yellow), amt(c.black)]);
+                    if la_pos.is_some_and(|p| i < p) {
+                        below_ops.push((1, base));
+                    }
+                }
+                GpuOp::Halftone(h) => {
+                    let base = (fx.len() / 4) as u32;
+                    push_halftone_fx(&mut fx, h);
+                    if la_pos.is_some_and(|p| i < p) {
+                        below_ops.push((2, base));
+                    }
+                }
+                GpuOp::LineArt(la) => {
+                    la_active = true;
+                    la_thickness = la.thickness;
+                    la_param_base = (fx.len() / 4) as u32;
+                    push_lineart_fx(&mut fx, la);
+                }
+                _ => {}
+            }
+        }
+        self.fx_bytes = fx.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.below_ops = below_ops;
+        self.la_active = la_active;
+        self.la_thickness = la_thickness;
+        self.la_param_base = la_param_base;
+        self.la_layer_uid = la_layer_uid;
+        self.la_layer_mode = la_layer_mode;
+        self.la_layer_op = la_layer_op;
+        let has_print = stack.iter().any(|op| matches!(op, GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_)));
+        let iso_code = if has_print { 2u32 } else if isolate { 1u32 } else { 0u32 };
         let mut params = Vec::with_capacity(64);
         for v in bg {
             params.extend_from_slice(&v.to_le_bytes());
         }
         params.extend_from_slice(&(1.0 / paint_core::pixel::ONE as f32).to_le_bytes());
         params.extend_from_slice(&self.pages.to_le_bytes());
-        params.extend_from_slice(&(isolate as u32).to_le_bytes());
+        params.extend_from_slice(&iso_code.to_le_bytes());
         params.extend_from_slice(&positive.to_le_bytes());
-        params.extend_from_slice(&0u32.to_le_bytes());
-        params.extend_from_slice(&0u32.to_le_bytes());
+        params.extend_from_slice(&(la_active as u32).to_le_bytes());
+        params.extend_from_slice(&la_param_base.to_le_bytes());
         params.extend_from_slice(&0u32.to_le_bytes());
         params.extend_from_slice(&0u32.to_le_bytes());
         for v in [ca, cb, ckk, cc] {
@@ -657,7 +1156,6 @@ impl GpuState {
             self.params.copy_from_slice(&params);
         }
     }
-
     pub(crate) fn new_display_tile(&self, pixels: &[egui::Color32], options: egui::TextureOptions) -> Option<GpuTileTex> {
         if pixels.len() != (DT * DT) as usize {
             return None;
@@ -669,7 +1167,7 @@ impl GpuState {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
         });
         let render_view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(wgpu::TextureFormat::Rgba8Unorm), ..Default::default() });
@@ -705,7 +1203,7 @@ impl GpuState {
         Some(GpuTileTex { id, inner: Arc::new(GpuTileInner { texture, render_view }), renderer: self.renderer.clone(), options })
     }
 
-    pub(crate) fn submit(&mut self, entries: Vec<[u32; 4]>, instances: Vec<[u32; 8]>, passes: Vec<(Arc<GpuTileInner>, usize, usize)>) -> bool {
+    pub(crate) fn submit(&mut self, entries: Vec<[u32; 6]>, instances: Vec<[u32; 8]>, passes: Vec<(Arc<GpuTileInner>, usize, usize)>) -> bool {
         if passes.is_empty() {
             self.pending = None;
             self.preview_copies.clear();
@@ -738,9 +1236,13 @@ impl GpuState {
     fn prepare(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(job) = self.pending.take() else {
             self.preview_copies.clear();
+            self.la_keys.clear();
+            self.la_slots.clear();
             return;
         };
         let copies = std::mem::take(&mut self.preview_copies);
+        let la_keys = std::mem::take(&mut self.la_keys);
+        let la_slots = std::mem::take(&mut self.la_slots);
         let Some(atlas) = &self.atlas else { return };
         if job.passes.is_empty() {
             return;
@@ -748,16 +1250,96 @@ impl GpuState {
         if !copies.is_empty() {
             let _ = crate::gpu_tip::copy_vram_views_to_atlas(&copies, &atlas.texture, encoder);
         }
-        let cast4 = |v: &[[u32; 4]]| -> Vec<u8> { v.iter().flatten().flat_map(|x| x.to_le_bytes()).collect() };
+        let cast6 = |v: &[[u32; 6]]| -> Vec<u8> { v.iter().flatten().flat_map(|x| x.to_le_bytes()).collect() };
         let cast8 = |v: &[[u32; 8]]| -> Vec<u8> { v.iter().flatten().flat_map(|x| x.to_le_bytes()).collect() };
-        let entry_bytes = if job.entries.is_empty() { vec![0u8; 16] } else { cast4(&job.entries) };
+        let entry_bytes = if job.entries.is_empty() { vec![0u8; 24] } else { cast6(&job.entries) };
         let inst_bytes = cast8(&job.instances);
         let eb = Self::ensure_buf(&self.device, &mut self.entry_buf, entry_bytes.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_entries").clone();
         let ib = Self::ensure_buf(&self.device, &mut self.inst_buf, inst_bytes.len() as u64, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, "gpu_live_inst").clone();
         let ub = Self::ensure_buf(&self.device, &mut self.uniform_buf, 64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, "gpu_live_params").clone();
+        let fx_write = if self.fx_bytes.is_empty() { vec![0u8; 64] } else { self.fx_bytes.clone() };
+        let pb = Self::ensure_buf(&self.device, &mut self.param_buf, fx_write.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_fx").clone();
         self.queue.write_buffer(&eb, 0, &entry_bytes);
         self.queue.write_buffer(&ib, 0, &inst_bytes);
         self.queue.write_buffer(&ub, 0, &self.params);
+        self.queue.write_buffer(&pb, 0, &fx_write);
+        let nk = if self.la_active { la_keys.len() } else { 0 };
+        if self.la_active {
+            let key_bits = self.la_thickness.to_bits();
+            if self.taps_key != Some(key_bits) {
+                let (taps, weight) = paint_core::adjust::line_art_taps(self.la_thickness);
+                let mut bytes = Vec::with_capacity(taps.len() * 16);
+                for t in &taps {
+                    for v in t {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                let tb = Self::ensure_buf(&self.device, &mut self.taps_buf, bytes.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_taps").clone();
+                self.queue.write_buffer(&tb, 0, &bytes);
+                self.taps_count = taps.len() as u32;
+                self.taps_weight = weight;
+                self.taps_key = Some(key_bits);
+            }
+        }
+        let fsz = if nk > 0 { (nk * 4096 * 4) as u64 } else { 64 };
+        let fb = Self::ensure_buf(&self.device, &mut self.field_buf, fsz.max(64), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_fields").clone();
+        if nk > 0 && la_slots.len() == nk {
+            let psz = (nk * 7056 * 16) as u64;
+            let padded_buf = Self::ensure_buf(&self.device, &mut self.padded_buf, psz, wgpu::BufferUsages::STORAGE, "gpu_live_padded").clone();
+            let mut words = vec![0u32; 16];
+            words[0] = nk as u32;
+            words[1] = self.below_ops.len() as u32;
+            words[2] = self.la_layer_mode;
+            words[3] = self.la_layer_op.to_bits();
+            words[4] = self.la_param_base;
+            words[7] = self.taps_count;
+            words[8] = self.taps_weight.to_bits();
+            for i in 0..4 {
+                let mut b = [0u8; 4];
+                b.copy_from_slice(&self.params[i * 4..i * 4 + 4]);
+                words[12 + i] = f32::from_le_bytes(b).to_bits();
+            }
+            for i in 0..nk {
+                let k = la_keys[i];
+                words.push(k.0 as u32);
+                words.push(k.1 as u32);
+                for s in la_slots[i] {
+                    words.push(s);
+                }
+            }
+            for (kind, base) in &self.below_ops {
+                words.push(*kind);
+                words.push(*base);
+            }
+            let job_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let jb = Self::ensure_buf(&self.device, &mut self.job_buf, job_bytes.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_job").clone();
+            self.queue.write_buffer(&jb, 0, &job_bytes);
+            let tb = self.taps_buf.as_ref().expect("taps buffer");
+            let cb = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gpu_live_compute"),
+                layout: &self.compute_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas.view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: pb.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: padded_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: fb.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: jb.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: tb.as_entire_binding() },
+                ],
+            });
+            {
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_build"), timestamp_writes: None });
+                cp.set_pipeline(&self.build_pipeline);
+                cp.set_bind_group(0, &cb, &[]);
+                cp.dispatch_workgroups(11, 11, nk as u32);
+            }
+            {
+                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_field"), timestamp_writes: None });
+                cp.set_pipeline(&self.field_pipeline);
+                cp.set_bind_group(0, &cb, &[]);
+                cp.dispatch_workgroups(8, 8, nk as u32);
+            }
+        }
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gpu_live"),
             layout: &self.layout,
@@ -767,6 +1349,8 @@ impl GpuState {
                 wgpu::BindGroupEntry { binding: 2, resource: ub.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: self.lut_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: self.curve_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: pb.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: fb.as_entire_binding() },
             ],
         });
         for pass in &job.passes {
@@ -791,6 +1375,11 @@ impl GpuState {
             rp.set_vertex_buffer(0, ib.slice(begin..end));
             rp.draw(0..6, 0..pass.count as u32);
         }
+    }
+
+    pub(crate) fn set_lineart_keys(&mut self, keys: Vec<Key>, slots: Vec<[u32; 9]>) {
+        self.la_keys = keys;
+        self.la_slots = slots;
     }
 }
 
@@ -820,7 +1409,7 @@ pub(crate) fn make_display_tile(st: &GpuState, pixels: &[egui::Color32], options
     st.new_display_tile(pixels, options)
 }
 
-pub(crate) fn submit(st: &mut GpuState, entries: Vec<[u32; 4]>, instances: Vec<[u32; 8]>, passes: Vec<(Arc<GpuTileInner>, usize, usize)>) {
+pub(crate) fn submit(st: &mut GpuState, entries: Vec<[u32; 6]>, instances: Vec<[u32; 8]>, passes: Vec<(Arc<GpuTileInner>, usize, usize)>) {
     st.submit(entries, instances, passes);
 }
 
@@ -912,12 +1501,21 @@ pub(crate) fn find_layer_key<'a>(op: &'a GpuOp<'a>, key: Key) -> Option<&'a pain
     }
 }
 
-pub(crate) fn op_entry(op: &GpuOp<'_>, slot: Option<u32>) -> Option<[u32; 4]> {
+pub(crate) fn op_entry(op: &GpuOp<'_>, slot: Option<u32>, key: Key, base: u32) -> Option<[u32; 6]> {
+    let kx = key.0 as u32;
+    let ky = key.1 as u32;
     match op {
-        GpuOp::Layer(_, mode, oper) => slot.map(|slot| [slot, *mode, oper.to_bits(), 0]),
-        GpuOp::Brightness { .. } => Some([u32::MAX, 0, 1.0f32.to_bits(), 0]),
-        GpuOp::Curves { .. } => Some([u32::MAX - 1, 0, 1.0f32.to_bits(), 0]),
+        GpuOp::Layer(_, mode, oper) => slot.map(|slot| [slot, *mode, oper.to_bits(), 0, kx, ky]),
+        GpuOp::Brightness { .. } => Some([u32::MAX, 0, 1.0f32.to_bits(), 0, kx, ky]),
+        GpuOp::Curves { .. } => Some([u32::MAX - 1, 0, 1.0f32.to_bits(), 0, kx, ky]),
+        GpuOp::Cmyk(_) => Some([TAG_CMYK, 0, 1.0f32.to_bits(), base, kx, ky]),
+        GpuOp::Halftone(_) => Some([TAG_HALFTONE, 0, 1.0f32.to_bits(), base, kx, ky]),
+        GpuOp::LineArt(_) => Some([TAG_LINEART, 0, 1.0f32.to_bits(), base, kx, ky]),
     }
+}
+
+pub(crate) fn set_lineart_keys(st: &mut GpuState, keys: Vec<Key>, slots: Vec<[u32; 9]>) {
+    st.set_lineart_keys(keys, slots);
 }
 
 pub(crate) fn state_ensure_atlas_for_doc(st: &mut GpuState, doc: &Document, layers: usize) -> bool {
@@ -930,4 +1528,215 @@ pub(crate) fn state_step_clear_used(st: &mut GpuState) {
 
 pub(crate) fn state_new_display_tile(pixels: &[egui::Color32], options: egui::TextureOptions) -> Option<GpuTileTex> {
     with_state(|st| st.new_display_tile(pixels, options)).flatten()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paint_core::adjust::{Adjust, CmykScreen, Halftone, LineArt, LineArtBlend, HalftoneShape};
+    use paint_core::layer::Layer;
+    use paint_core::pixel::from_f32;
+
+    fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+        let backends = wgpu::util::backend_bits_from_env().unwrap_or(wgpu::Backends::PRIMARY);
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends, ..Default::default() });
+        let adapter = instance.enumerate_adapters(backends).into_iter().next()?;
+        let desc = wgpu::DeviceDescriptor { label: Some("gpu_live_test"), required_limits: adapter.limits(), ..Default::default() };
+        let (d, q) = pollster::block_on(adapter.request_device(&desc, None)).ok()?;
+        Some((Arc::new(d), Arc::new(q)))
+    }
+
+    fn build_doc(cmyk: Option<CmykScreen>, half: Option<Halftone>, line: Option<LineArt>) -> Document {
+        let mut doc = Document::new(128, 128);
+        doc.layers.clear();
+        let mut base = Layer::new("paint");
+        let mut px = vec![[0u16; 4]; 128 * 128];
+        for y in 0..128 {
+            for x in 0..128 {
+                let inside = x >= 18 && x < 112 && y >= 22 && y < 106;
+                let c = if inside {
+                    let t = x as f32 / 127.0;
+                    let s = (y as f32 / 127.0 * 6.0).sin() * 0.5 + 0.5;
+                    [0.15 + 0.7 * t, 0.2 + 0.6 * s, 0.8 - 0.55 * t, 1.0]
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                };
+                px[y * 128 + x] = if inside { from_f32(c) } else { [0, 0, 0, 0] };
+            }
+        }
+        base.pixels.write_rect(0, 0, 128, 128, &px);
+        doc.layers.push(base);
+        if let Some(c) = cmyk {
+            let mut l = Layer::new("cmyk");
+            l.adjust = Some(Adjust::CmykScreenPrint(c));
+            doc.layers.push(l);
+        }
+        if let Some(h) = half {
+            let mut l = Layer::new("halftone");
+            l.adjust = Some(Adjust::Halftone(h));
+            doc.layers.push(l);
+        }
+        if let Some(la) = line {
+            let mut l = Layer::new("line");
+            l.adjust = Some(Adjust::LineArt(la));
+            doc.layers.push(l);
+        }
+        doc
+    }
+
+    /// Сравнить показ стопки, посчитанный вычислителем на GPU, с эталоном CPU по всей
+    /// площади четырёх плиток (128×128), включая полупрозрачные края.
+    fn check_display(d: &Arc<wgpu::Device>, q: &Arc<wgpu::Queue>, doc: &Document, label: &str) {
+        let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("gpu stack");
+        let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+        let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+        assert!(st.ensure_atlas(4, 1));
+        st.step();
+        st.set_params(bg, &stack, isolate);
+        let layer_uid = match &stack[0] {
+            GpuOp::Layer(l, _, _) => l.uid,
+            _ => panic!("layer first"),
+        };
+        let keys = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        for k in keys {
+            st.ensure_tile(layer_uid, k, doc.layer(&[0]).and_then(|l| l.pixels.tiles.get(&k)));
+        }
+        let mut entries: Vec<[u32; 6]> = Vec::new();
+        let mut instances: Vec<[u32; 8]> = Vec::new();
+        let mut passes = Vec::new();
+        let mut targets = Vec::new();
+        let mut la_keys = Vec::new();
+        let mut la_slots = Vec::new();
+        let blank = vec![egui::Color32::TRANSPARENT; 256 * 256];
+        for k in keys {
+            let tex = st.new_display_tile(&blank, egui::TextureOptions::NEAREST).expect("display tile");
+            let inner = tex.inner();
+            let start = entries.len();
+            for (si, op) in stack.iter().enumerate() {
+                match op {
+                    GpuOp::Layer(l, m, o) => {
+                        let slot = st.ensure_tile(l.uid, k, doc.layer(&[0]).and_then(|lay| lay.pixels.tiles.get(&k)));
+                        if let Some(slot) = slot {
+                            entries.push([slot, *m, o.to_bits(), 0, k.0 as u32, k.1 as u32]);
+                        }
+                    }
+                    GpuOp::LineArt(_) => {
+                        let mut slots = [u32::MAX; 9];
+                        for dy in -1..=1i32 {
+                            for dx in -1..=1i32 {
+                                let nk = (k.0 + dx, k.1 + dy);
+                                let slot = st.slots.get(&(layer_uid, nk)).map(|s| s.slot);
+                                if let Some(s) = slot { slots[((dy + 1) * 3 + (dx + 1)) as usize] = s; }
+                            }
+                        }
+                        let idx = la_keys.len() as u32;
+                        la_keys.push(k);
+                        la_slots.push(slots);
+                        entries.push([TAG_LINEART, 0, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32]);
+                    }
+                    _ => {
+                        if let Some(e) = op_entry(op, None, k, param_base_of(&stack, si)) {
+                            entries.push(e);
+                        }
+                    }
+                }
+            }
+            let count = entries.len() - start;
+            instances.push(instance(start, count, 0, 0, 0));
+            passes.push((inner, instances.len() - 1, 1));
+            targets.push(tex);
+        }
+        st.set_lineart_keys(la_keys, la_slots);
+        st.set_preview_copies(Vec::new());
+        assert!(st.submit(entries, instances, passes));
+        let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_test") });
+        st.prepare(&mut enc);
+        let sub = q.submit([enc.finish()]);
+        d.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+        let dr = doc.display_render();
+        let mut worst = 0i32;
+        let mut bad = 0usize;
+        let mut sum = 0f64;
+        let mut n = 0usize;
+        let mut first = None;
+        for (i, k) in keys.iter().enumerate() {
+            let want = doc.render_tile_with(*k, &dr);
+            let buf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("read"), size: 256 * 256 * 4, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            enc.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: &targets[i].inner.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(256 * 4), rows_per_image: Some(256) } },
+                wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+            );
+            let sub = q.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            d.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+            rx.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range();
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    let gp = &data[(y * 256 + x) * 4..];
+                    let cp = &want[(y * 64 + x) * 4..];
+                    for c in 0..3 {
+                        let diff = (gp[c] as i32 - cp[c] as i32).abs();
+                        if diff > worst { worst = diff; }
+                        if diff > 8 { bad += 1; }
+                        if diff > 16 && first.is_none() {
+                            first = Some((*k, x, y, c, gp[c], cp[c]));
+                        }
+                        sum += diff as f64;
+                        n += 1;
+                    }
+                }
+            }
+            drop(data);
+            buf.unmap();
+        }
+        let (k, x, y, c, gv, cv) = first.unwrap_or(((0, 0), 0, 0, 0, 0, 0));
+        eprintln!("gpu_live [{label}]: worst={worst} mean={:.3} bad(>8)={bad} of {n} first={:?}", sum / n as f64, (k, x, y, c, gv, cv));
+        assert!(worst <= 16 && (bad as f64) < (n as f64) * 0.002, "[{label}] GPU display differs from CPU: worst={worst} bad={bad}/{n} at {:?}", (k, x, y, c, gv, cv));
+    }
+
+    fn la(t: f32, blend: LineArtBlend, color: [u8; 3]) -> LineArt {
+        LineArt { thickness: t, blend, color, ..Default::default() }
+    }
+
+    #[test]
+    fn print_adjust_stack_matches_cpu_display() {
+        let Some((d, q)) = device() else { return };
+        // Базовый стек: обычный слой + CMYK + «сетка» + «линии» (тот, что в адъюст-баре по умолчанию).
+        check_display(&d, &q, &build_doc(Some(CmykScreen::default()), Some(Halftone::default()), Some(la(9.0, LineArtBlend::Multiply, [0, 0, 0]))), "default3");
+        // CMYK и цветная «сетка» с неровностью, другой угол и размер точки.
+        check_display(
+            &d, &q,
+            &build_doc(
+                Some(CmykScreen { dot_size: 12.3, angle: 33.0, cyan: 40.0, magenta: -20.0, yellow: 30.0, black: 15.0 }),
+                Some(Halftone { color: true, shape: HalftoneShape::Cross, jitter: 15.0, size: 7.2, angle: 18.0, density: 62.0, ..Default::default() }),
+                Some(la(5.0, LineArtBlend::Overlay, [10, 20, 200])),
+            ),
+            "custom_cmyk_color_half_la5_overlay",
+        );
+        // Все формы моно-«сетки» с разными параметрами.
+        for (shape, name) in [
+            (HalftoneShape::Round, "round"), (HalftoneShape::Diamond, "diamond"), (HalftoneShape::Ellipse, "ellipse"),
+            (HalftoneShape::Square, "square"), (HalftoneShape::Cross, "cross"), (HalftoneShape::Line, "line"),
+        ] {
+            let h = Halftone {
+                size: 9.7, angle: -12.0, density: 73.0, contrast: 22.0, brightness: -15.0, jitter: 35.0,
+                shape, color: false, preserve_white: false, white: 10.0, black: 5.0,
+            };
+            check_display(&d, &q, &build_doc(None, Some(h), Some(la(9.0, LineArtBlend::Screen, [200, 50, 10]))), name);
+        }
+        // «Линии» разных толщин и режимов наложения, без печатных коррекций под ними.
+        for (t, blend, name) in [
+            (3.0, LineArtBlend::Normal, "la3_normal"), (9.0, LineArtBlend::Multiply, "la9_multiply"),
+            (14.0, LineArtBlend::Screen, "la14_screen"), (21.0, LineArtBlend::Overlay, "la21_overlay"),
+        ] {
+            check_display(&d, &q, &build_doc(None, None, Some(la(t, blend, [5, 40, 120]))), name);
+        }
+        // Настройки «Линий»: сила, резкость, тоновые зоны.
+        let la_tuned = LineArt { intensity: 180.0, sharpness: 35.0, shadows: 60.0, midtones: 15.0, highlights: 30.0, ..la(11.0, LineArtBlend::Multiply, [0, 0, 0]) };
+        check_display(&d, &q, &build_doc(Some(CmykScreen::default()), None, Some(la_tuned)), "la_tuned");
+    }
 }
