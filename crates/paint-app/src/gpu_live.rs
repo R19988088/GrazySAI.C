@@ -319,6 +319,8 @@ pub(crate) struct GpuState {
     inst_buf: Option<wgpu::Buffer>,
     uniform_buf: Option<wgpu::Buffer>,
     last_build: std::time::Duration,
+    /// (ключ плитки, слот атласа) для копирования готовых `view`-плиток видеопамяти.
+    preview_copies: Vec<(Key, u32)>,
 }
 
 static STATE: OnceLock<Mutex<Option<GpuState>>> = OnceLock::new();
@@ -364,6 +366,7 @@ pub(crate) fn invalidate_tiles() {
         st.slots.clear();
         st.free = (0..st.pages * PER_PAGE).rev().collect();
         st.used.clear();
+        st.preview_copies.clear();
     }
 }
 
@@ -466,6 +469,7 @@ impl GpuState {
             inst_buf: None,
             uniform_buf: None,
             last_build: std::time::Duration::ZERO,
+            preview_copies: Vec::new(),
         })
     }
 
@@ -570,6 +574,24 @@ impl GpuState {
                 }
             }
         }
+    }
+
+    /// Занять место в атласе под плитку без загрузки с процессора: содержимое приедет
+    /// копированием из `view`-сляба видеопамяти штриха (`preview_copies`).
+    pub(crate) fn ensure_preview_tile(&mut self, uid: u64, key: Key) -> Option<u32> {
+        if let Some(s) = self.slots.get_mut(&(uid, key)) {
+            s.last = self.frame;
+            self.used.insert(s.slot);
+            return Some(s.slot);
+        }
+        let slot = self.alloc_slot()?;
+        self.slots.insert((uid, key), Slot { slot, last: self.frame });
+        self.used.insert(slot);
+        Some(slot)
+    }
+
+    pub(crate) fn set_preview_copies(&mut self, copies: Vec<(Key, u32)>) {
+        self.preview_copies = copies;
     }
 
     pub(crate) fn step(&mut self) {
@@ -686,6 +708,7 @@ impl GpuState {
     pub(crate) fn submit(&mut self, entries: Vec<[u32; 4]>, instances: Vec<[u32; 8]>, passes: Vec<(Arc<GpuTileInner>, usize, usize)>) -> bool {
         if passes.is_empty() {
             self.pending = None;
+            self.preview_copies.clear();
             return false;
         }
         self.pending = Some(Pending {
@@ -713,10 +736,17 @@ impl GpuState {
     }
 
     fn prepare(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        let Some(job) = self.pending.take() else { return };
+        let Some(job) = self.pending.take() else {
+            self.preview_copies.clear();
+            return;
+        };
+        let copies = std::mem::take(&mut self.preview_copies);
         let Some(atlas) = &self.atlas else { return };
         if job.passes.is_empty() {
             return;
+        }
+        if !copies.is_empty() {
+            let _ = crate::gpu_tip::copy_vram_views_to_atlas(&copies, &atlas.texture, encoder);
         }
         let cast4 = |v: &[[u32; 4]]| -> Vec<u8> { v.iter().flatten().flat_map(|x| x.to_le_bytes()).collect() };
         let cast8 = |v: &[[u32; 8]]| -> Vec<u8> { v.iter().flatten().flat_map(|x| x.to_le_bytes()).collect() };

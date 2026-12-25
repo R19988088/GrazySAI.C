@@ -275,7 +275,7 @@ impl Gpu {
                 out: make(out_cap, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
                 read: make(out_cap, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
                 out_cap,
-                uniform: make(80, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
+                uniform: make(65536, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             });
         }
         slot
@@ -393,6 +393,137 @@ impl Gpu {
             eprintln!("поле контура: буферы+загрузка {t_submit:?}, счёт+ожидание {:?}, чтение {:?}", t_map - t_submit, t0.elapsed() - t_map);
         }
         Some(out)
+    }
+
+    /// Пачка полей за один заход на устройство: один submit, один poll, один map.
+    fn field_many_inner(&self, qs: &[paint_core::document::FieldQuery<'_>]) -> Vec<Option<Vec<f32>>> {
+        let mut out: Vec<Option<Vec<f32>>> = (0..qs.len()).map(|_| None).collect();
+        for (base, chunk) in qs.chunks(256).enumerate() {
+            let mut valid: Vec<usize> = Vec::new();
+            let mut metas: Vec<(u64, u64, u64, u64, u64, u64, u64, u64, u32, u32)> = Vec::new();
+            let mut taps_list: Vec<Arc<Taps>> = Vec::new();
+            let mut src_total = 0u64;
+            let mut taps_total = 0u64;
+            let mut out_total = 0u64;
+            let align = |v: u64| v.max(1).next_multiple_of(256);
+            for (j, q) in chunk.iter().enumerate() {
+                if q.w == 0 || q.h == 0 || q.ox + q.w > q.pw || q.oy + q.h > q.ph || q.padded.len() != q.pw * q.ph {
+                    continue;
+                }
+                let taps = self.taps_for(q.thickness);
+                if taps.count == 0 {
+                    continue;
+                }
+                let src_len = (q.padded.len() * 16) as u64;
+                let taps_len = taps.bytes.len() as u64;
+                let out_len = (q.w * q.h * 4) as u64;
+                let src_stride = align(src_len);
+                let taps_stride = align(taps_len);
+                let out_stride = align(out_len);
+                valid.push(base + j);
+                metas.push((
+                    src_total,
+                    src_len,
+                    src_stride,
+                    taps_total,
+                    taps_len,
+                    taps_stride,
+                    out_total,
+                    out_len,
+                    q.w as u32,
+                    q.h as u32,
+                ));
+                taps_list.push(taps);
+                src_total += src_stride;
+                taps_total += taps_stride;
+                out_total += out_stride;
+            }
+            if metas.is_empty() {
+                continue;
+            }
+            let guard = self.ensure(src_total, taps_total, out_total);
+            let Some(b) = guard.as_ref() else { continue };
+            // Пишем исходники и тапы плотно, с выравниванием 256 на запрос.
+            let mut src_buf = vec![0u8; src_total as usize];
+            let mut taps_buf = vec![0u8; taps_total as usize];
+            let mut uni_buf = vec![0u8; metas.len() * 256];
+            let mut bind_infos: Vec<(u64, u64, u64, u64, u64, u64, u32, u32)> = Vec::with_capacity(metas.len());
+            for (j, q) in chunk.iter().enumerate() {
+                let Some(pos) = valid.iter().position(|&i| i == base + j) else { continue };
+                let (so, sl, _ss, to, tl, _ts, oo, ol, _w, _h) = metas[pos];
+                let _ = j;
+                let mut dst = so as usize;
+                for p in q.padded {
+                    for v in p {
+                        let bytes = v.to_le_bytes();
+                        src_buf[dst..dst + 4].copy_from_slice(&bytes);
+                        dst += 4;
+                    }
+                }
+                let tb = &taps_list[pos].bytes;
+                taps_buf[to as usize..to as usize + tl as usize].copy_from_slice(tb);
+                let taps = &taps_list[pos];
+                let params: [u32; 12] = [q.pw as u32, q.ph as u32, q.ox as u32, q.oy as u32, q.w as u32, q.h as u32, taps.count, 0, taps.weight.to_bits(), 0, 0, 0];
+                let mut udst = pos * 256;
+                for v in params {
+                    uni_buf[udst..udst + 4].copy_from_slice(&v.to_le_bytes());
+                    udst += 4;
+                }
+                bind_infos.push((so, sl, to, tl, oo, ol, 0, 0));
+            }
+            self.queue.write_buffer(&b.src, 0, &src_buf);
+            self.queue.write_buffer(&b.taps, 0, &taps_buf);
+            self.queue.write_buffer(&b.uniform, 0, &uni_buf);
+            let mut binds = Vec::with_capacity(metas.len());
+            for (k, &(so, sl, to, tl, oo, ol, _, _)) in bind_infos.iter().enumerate() {
+                let bind_k = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gpu_lineart_batch"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &b.src, offset: so, size: Some(sl) }) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &b.taps, offset: to, size: Some(tl) }) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &b.out, offset: oo, size: Some(ol) }) },
+                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &b.uniform, offset: (k * 256) as u64, size: Some(80) }) },
+                    ],
+                });
+                binds.push((bind_k, metas[k]));
+            }
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.pipeline);
+                for (bind_k, meta) in &binds {
+                    pass.set_bind_group(0, bind_k, &[]);
+                    pass.dispatch_workgroups((meta.8 as u32).div_ceil(16), (meta.9 as u32).div_ceil(16), 1);
+                }
+            }
+            // out уже разложен с шагом 256, read той же формы — копируем одной командой.
+            enc.copy_buffer_to_buffer(&b.out, 0, &b.read, 0, out_total);
+            let sub = self.queue.submit(Some(enc.finish()));
+            let slice = b.read.slice(..out_total);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r.is_ok());
+            });
+            self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+            let mapped = rx.recv().unwrap_or(false);
+            if !mapped {
+                continue;
+            }
+            let data = slice.get_mapped_range();
+            for (pos, &qi) in valid.iter().enumerate() {
+                let (_so, _sl, _ss, _to, _tl, _ts, oo, ol, w, h) = metas[pos];
+                let bytes = &data[oo as usize..oo as usize + ol as usize];
+                let mut res = vec![0.0f32; w as usize * h as usize];
+                for (o, px) in res.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                    *o = f32::from_le_bytes(*px);
+                }
+                out[qi] = Some(res);
+            }
+            drop(data);
+            b.read.unmap();
+        }
+        out
     }
 }
 
@@ -526,6 +657,7 @@ impl LineArtFieldGpu for Gpu {
         r
     }
 
+    
     fn field(&self, padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32) -> Option<Vec<f32>> {
         if *self.failed.lock().unwrap_or_else(|e| e.into_inner()) {
             return None;

@@ -9285,6 +9285,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn gpu_live_reset(&mut self) {
+        paint_core::tip_gpu::set_live_preview(false);
         self.gpu_live_active = false;
         self.gpu_live_end_frame = false;
         self.gpu_live_hold = false;
@@ -9297,10 +9298,24 @@ app.open_canvas_dialog(d == "resolution")
         self.gpu_prewarm_displen = usize::MAX;
     }
 
+    /// Вернуть плитки обычного видеопамятного штриха на процессор, если GPU-показ сняли
+/// посреди мазка (смена вида/слоя/настройки показа): CPU должен рисовать актуальные пиксели.
+    fn flush_live_plain_preview(&mut self) {
+        let keys = if let Some(live) = self.live.as_mut() {
+            self.doc.flush_plain_preview(live)
+        } else {
+            Vec::new()
+        };
+        if !keys.is_empty() {
+            self.invalidate(keys);
+        }
+    }
+
     /// Снять GPU-показ и вернуть устаревшие плитки в обычную CPU-очередь. Вызывается только
     /// когда GPU-плитки больше нельзя держать (внешняя правка, смена вида/слоя, сбой синка),
     /// но не после обычного мазка.
     fn gpu_live_release_to_cpu(&mut self) {
+        paint_core::tip_gpu::set_live_preview(false);
         let stale = std::mem::take(&mut self.gpu_live_stale);
         self.gpu_live_active = false;
         self.gpu_live_end_frame = false;
@@ -9347,6 +9362,13 @@ app.open_canvas_dialog(d == "resolution")
             && self.doc.gpu_stack_with(self.render_adjusts.as_deref()).is_some()
     }
 
+    /// Разрешить обычному штриху копить покрытие и показ прямо в видеопамяти (без возврата
+    /// плиток на процессор каждый кадр) — только если кадр действительно рисует GPU-показ.
+    fn live_preview_set(&mut self, live: &LiveStroke) {
+        let on = self.gpu_live_active || self.gpu_live_eligible(live);
+        paint_core::tip_gpu::set_live_preview(on);
+    }
+
     fn gpu_live_note_layer(&mut self, uid: u64, keys: &[Key]) {
         if !self.gpu_live_active || keys.is_empty() {
             return;
@@ -9377,6 +9399,7 @@ app.open_canvas_dialog(d == "resolution")
                 dlog::line(String::from("gpu_live: on"));
             }
             self.gpu_live_active = true;
+            paint_core::tip_gpu::set_live_preview(true);
         }
         let Some(uid) = self.doc.layer(&live.path).map(|l| l.uid) else { return };
         self.gpu_live_note_layer(uid, keys);
@@ -9473,6 +9496,9 @@ app.open_canvas_dialog(d == "resolution")
     fn gpu_live_sync(&mut self, options: egui::TextureOptions) -> bool {
         let sync_stack0 = Instant::now();
         if self.doc.gpu_stack_with(self.render_adjusts.as_deref()).is_none() {
+            if self.live.as_ref().is_some_and(|l| l.stroke.plain_vram_active()) {
+                self.flush_live_plain_preview();
+            }
             self.gpu_live_release_to_cpu();
             return false;
         }
@@ -9485,6 +9511,13 @@ app.open_canvas_dialog(d == "resolution")
         let dirty = std::mem::take(&mut self.gpu_live_dirty);
         let layer_keys = std::mem::take(&mut self.gpu_live_layer_keys);
         let level = self.disp_level;
+        let preview_uid = self.live.as_ref().and_then(|l| {
+            if l.stroke.plain_vram_active() && paint_core::tip_gpu::live_preview() {
+                self.doc.layer(&l.path).map(|lay| lay.uid)
+            } else {
+                None
+            }
+        });
         let doc = &self.doc;
         let display = &mut self.display;
         let has_pending = gpu_live::with_state(|st| {
@@ -9495,7 +9528,18 @@ app.open_canvas_dialog(d == "resolution")
             let t_atlas = sync_t0.elapsed();
             st.step();
             let mut n_force = 0usize;
+            let mut preview_keys: std::collections::HashSet<Key> = std::collections::HashSet::new();
+            let mut copies: Vec<(Key, u32)> = Vec::new();
             for (uid, keys) in &layer_keys {
+                if Some(*uid) == preview_uid {
+                    for k in keys {
+                        if let Some(slot) = st.ensure_preview_tile(*uid, *k) {
+                            preview_keys.insert(*k);
+                            copies.push((*k, slot));
+                        }
+                    }
+                    continue;
+                }
                 let layer = stack.iter().find_map(|op| match op {
                     paint_core::document::GpuOp::Layer(l, _, _) if l.uid == *uid => Some(l),
                     _ => None,
@@ -9541,7 +9585,12 @@ app.open_canvas_dialog(d == "resolution")
                     for op in &stack {
                         match op {
                             paint_core::document::GpuOp::Layer(l, mode, oper) => {
-                                if let Some(slot) = st.ensure_tile(l.uid, k, l.pixels.tiles.get(&k)) {
+                                let slot = if Some(l.uid) == preview_uid && preview_keys.contains(&k) {
+                                    st.ensure_preview_tile(l.uid, k)
+                                } else {
+                                    st.ensure_tile(l.uid, k, l.pixels.tiles.get(&k))
+                                };
+                                if let Some(slot) = slot {
                                     n_ensure += 1;
                                     entries.push([slot, *mode, oper.to_bits(), 0]);
                                 }
@@ -9567,6 +9616,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             let (npass, ninst, nent) = (passes.len(), instances.len(), entries.len());
+            st.set_preview_copies(copies);
             let has = st.submit(entries, instances, passes);
             let dbg = std::env::var("PAINT_GPU_LIVE_DEBUG").as_deref() == Ok("1");
             if dbg {
@@ -9582,12 +9632,16 @@ app.open_canvas_dialog(d == "resolution")
         // Синк не смог отрисовать изменившиеся экранные плитки — не оставляем старый GPU-показ
         // без финальных пикселей: возвращаем устаревшие ключи в CPU-очередь.
         if dirty_any && !has_pending {
+            if preview_uid.is_some() {
+                self.flush_live_plain_preview();
+            }
             self.gpu_live_release_to_cpu();
             return false;
         }
         if self.gpu_live_end_frame {
             self.gpu_live_active = false;
             self.gpu_live_end_frame = false;
+            paint_core::tip_gpu::set_live_preview(false);
             // Обычный конец мазка: GPU-плитки остаются показом, CPU-тень не догоняем.
             if has_pending || self.has_gpu_overlays() {
                 self.gpu_live_hold = true;
@@ -10431,6 +10485,7 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         let mut live = LiveStroke::new(self.selected.clone(), stroke, rgb);
+        self.live_preview_set(&live);
         let q = self.smoother.push(p);
         self.shift_lock = None;
         let anti = self.brushes[tool_index].anti_hook;
@@ -10470,6 +10525,7 @@ app.open_canvas_dialog(d == "resolution")
         let rgb = self.stroke_color(&mut stroke);
         stroke.set_bounds(self.doc.width as i32, self.doc.height as i32);
         let mut live = LiveStroke::new(self.selected.clone(), stroke, rgb);
+        self.live_preview_set(&live);
         live.stroke.add_point(a);
         if (p.x - a.x).hypot(p.y - a.y) > 0.01 {
             live.stroke.add_point(p);
@@ -10600,6 +10656,7 @@ app.open_canvas_dialog(d == "resolution")
             self.pending_points.clear();
             return;
         };
+        self.live_preview_set(&live);
         let started = Instant::now();
         // смешивающей кисти — после каждой точки, как прежде (маска жёсткости зависит от того,
         // сколько отпечатков уже известно); обычной — крупной пачкой на кадр: раньше резали по

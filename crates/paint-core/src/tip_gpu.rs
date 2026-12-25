@@ -47,6 +47,43 @@ pub struct HardDab {
     pub group: u32,
 }
 
+/// Одна плитка 64×64 поля текстуры/пятна/шума (значения 0..255 построчно).
+/// `hash` — 128-битный отпечаток содержимого: по нему видеокарта переиспользует
+/// уже загруженный слой буфера; хэш считается один раз при выборке плитки.
+#[derive(Clone)]
+pub struct GrainTileGpu {
+    pub data: Arc<[u8]>,
+    pub hash: u128,
+}
+
+/// Прямоугольник плиток поля вокруг отпечатка (ряд-мажор от `tx0, ty0`).
+#[derive(Clone)]
+pub struct GrainPatchGpu {
+    pub tx0: i32,
+    pub ty0: i32,
+    pub nx: i32,
+    pub ny: i32,
+    pub tiles: Vec<GrainTileGpu>,
+}
+
+/// Поля «пятна»/«шума»/текстуры и параметры их порогов для одного отпечатка.
+/// Видеокарта берёт значение поля пикселя из плитки холста, к которой он относится.
+#[derive(Clone)]
+pub struct TipGrainGpu {
+    pub blot: Option<GrainPatchGpu>,
+    pub noise: Option<GrainPatchGpu>,
+    pub tex: Option<GrainPatchGpu>,
+    /// Коэффициенты порога «пятна» `[a, b, c]`.
+    pub blot_coeff: [f32; 3],
+    /// Коэффициенты порога «шума» `[a, b, c]`.
+    pub noise_coeff: [f32; 3],
+    /// Сила текстуры в 1/256 (как в `DabGrain::tex`).
+    pub tex_strength: u32,
+    /// Бит 0 — «翻转浓淡» полей, бит 1 — обычный вид `blot_flip_alpha`,
+    /// бит 2 — «锐化», бит 3 — «翻转浓淡» текстуры.
+    pub flags: u32,
+}
+
 /// Один отпечаток-картинка либо круглый отпечаток, подготовленный для видеокарты.
 #[derive(Clone)]
 pub struct TipDab {
@@ -76,6 +113,10 @@ pub struct TipDab {
     /// Процедурное зерно C3 для этого отпечатка (None — без зерна). Поле зерна
     /// видеокарта выпекает сама в общий буфер и читает по номеру слоя задания.
     pub grain: Option<crate::grain::ResolvedGrain>,
+    /// Текстура/пятно/шум с порогами (None — только C3-зерно или без зерна).
+    /// Поддерживается синхронным проходом `mask`; смешивающие проходы такие отпечатки
+    /// не принимают и остаются на CPU.
+    pub gpu_grain: Option<Arc<TipGrainGpu>>,
 }
 
 /// Плитка покрытия обычного (несмешивающего) штриха.
@@ -216,6 +257,15 @@ pub trait TipGpu: Send + Sync {
     fn vram_cov_add(&self, _dabs: &[TipDab], _jobs: &[VramCovJob], _mode: u32) -> bool {
         false
     }
+    /// То же с формами жёсткой маски и полями «пятна»/шума/текстуры/текстуры (mode = 2 —
+    /// обычное покрытие штриха). `hard` — новые формы этой пачки в порядке групп.
+    fn vram_cov_add_full(&self, dabs: &[TipDab], jobs: &[VramCovJob], _hard: &[HardDab], mode: u32) -> bool {
+        self.vram_cov_add(dabs, jobs, mode)
+    }
+    /// Включён ли показ активного штриха прямо из видеопамяти (без возврата плиток на CPU).
+    fn live_preview(&self) -> bool {
+        live_preview()
+    }
     /// Ключи уже накопленного покрытия, соседние (3×3) с данными.
     fn vram_cov_neighbours(&self, _keys: &[Key]) -> Vec<Key> {
         Vec::new()
@@ -258,6 +308,8 @@ pub trait TipGpu: Send + Sync {
     fn vram_poll_xiaop(&self, _dirty: &mut Vec<Key>, _prev: &mut Vec<bool>) -> bool { false }
     /// Дождаться всех шагов `vram_step` и получить отметки попаданий по пачкам.
     fn vram_poll_hits(&self, _lay: &mut Vec<Vec<bool>>, _prev: &mut Vec<Vec<bool>>) -> bool { false }
+    /// Выбросить накопленные отметки попаданий предпросмотра, не дожидаясь их чтения.
+    fn vram_drop_pending(&self) {}
     /// Как `vram_poll_hits`, и в том же ожидании скопировать на процессор плитки чистой краски,
     /// отмеченные попаданием, для ключей с `masks[batch][i] == true` в `target`.
     /// `None` — путь не поддержан (нужно вызвать `vram_poll_hits` и `vram_flush`),
@@ -273,6 +325,18 @@ pub trait TipGpu: Send + Sync {
     }
     /// Краска последней пачки, посчитанная на видеокарте (`None` — ещё не было).
     fn vram_last_paint(&self) -> Option<[f64; 4]> { None }
+}
+
+static LIVE_PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Включить/выключить показ активного штриха из видеопамяти (выставляет UI-поток, когда
+/// GPU-кадр действительно рисует стек слоёв без корректирующих слоёв).
+pub fn set_live_preview(on: bool) {
+    LIVE_PREVIEW.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn live_preview() -> bool {
+    LIVE_PREVIEW.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static ACCEL: Mutex<Option<Arc<dyn TipGpu>>> = Mutex::new(None);
@@ -292,15 +356,10 @@ pub fn empty_stamp() -> Arc<Stamp> {
     EMPTY.clone()
 }
 
-/// Включён ли GPU-путь для этого отпечатка: только чистая картинка без текстуры/пятна,
-/// без собственных цветов и без маски формы. Процедурное зерно C3 (`grain.proc`)
-/// видеокарта считает сама, поэтому оно путь не отключает.
+/// Включён ли GPU-путь для этого отпечатка: только чистая картинка без собственных
+/// цветов и без маски формы. Процедурное зерно C3 и поля «пятна»/«шума»/текстуры
+/// видеокарта считает сама, поэтому они путь не отключают.
 pub fn pure_tip(stamp: &Stamp, grain: Option<&crate::stroke::Grain>, has_mask: bool) -> bool {
-    if stamp.color.is_some() || has_mask {
-        return false;
-    }
-    match grain {
-        None => true,
-        Some(g) => g.blot.is_none() && g.noise.is_none() && g.texture.is_none() && g.bristle.is_none() && !g.blot_sharpen,
-    }
+    let _ = grain;
+    !(stamp.color.is_some() || has_mask)
 }

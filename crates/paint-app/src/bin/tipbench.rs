@@ -151,6 +151,7 @@ fn resident_bench(tip: &Arc<Stamp>, side: i32) {
         x1: (cx + r).ceil() as i32,
         y1: (cy + r).ceil() as i32,
         grain: None,
+        gpu_grain: None,
     }];
     let job_list: Vec<(Key, Vec<usize>)> = keys.iter().map(|k| (*k, vec![0usize])).collect();
     let sel = Selection::default();

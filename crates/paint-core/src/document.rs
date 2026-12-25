@@ -1029,6 +1029,18 @@ impl Document {
                 }
             }
         }
+        if !wet_on && self.selection.mask.tiles.is_empty() {
+            live.stroke.set_bounds(self.width as i32, self.height as i32);
+            if let Some(layer) = self.layer_mut(&live.path) {
+                let preserve = layer.preserve_opacity;
+                if let Some(keys) = live.stroke.paint_plain_vram(&mut layer.pixels, live.rgb, preserve, &mut live.originals, finish) {
+                    if dbg {
+                        eprintln!("live_paint plain-vram total {:.2} ms (keys {})", t_all.elapsed().as_secs_f64() * 1000.0, keys.len());
+                    }
+                    return keys;
+                }
+            }
+        }
         live.stroke.materialize_cpu_wet();
         let touched: Vec<Key> = if finish && wet_on {
             let mut all: HashSet<Key> = live.stroke.mask.tiles.keys().copied().collect();
@@ -1103,6 +1115,13 @@ impl Document {
             }
         }
         touched
+    }
+
+    /// Вернуть на процессор показ обычного штриха из видеопамяти (если GPU-показ сняли).
+    pub fn flush_plain_preview(&mut self, live: &mut LiveStroke) -> Vec<Key> {
+        let Some(layer) = self.layer_mut(&live.path) else { return Vec::new() };
+        let preserve = layer.preserve_opacity;
+        live.stroke.flush_plain_preview(&mut layer.pixels, preserve)
     }
 
     /// Убрать штрих, который ещё рисуется: плитки слоя — как до него, в историю ничего.

@@ -733,13 +733,32 @@ fn hardness_index(h: f32) -> usize {
     best
 }
 
+/// Плитка поля текстуры/пятна/шума: байты 64×64 и 128-битный отпечаток содержимого
+/// (ключ видеопамятного кэша таких плиток).
+#[derive(Clone)]
+struct GrainTile {
+    data: Arc<[u8]>,
+    hash: u128,
+}
+
+fn tile_hash128(data: &[u8]) -> u128 {
+    let mut a = 0xcbf2_9ce4_8422_2325u64;
+    let mut b = 0x8422_2325_cbf2_9ce5u64;
+    for &x in data {
+        a ^= x as u64;
+        a = a.wrapping_mul(0x100_0000_01b3);
+        b = b.wrapping_mul(0x100_0000_01b3) ^ x as u64;
+    }
+    ((a as u128) << 64) | (b as u128)
+}
+
 /// Значения текстуры на плитках, которые задевает отпечаток.
 #[derive(Clone)]
 struct GrainTiles {
     tx0: i32,
     ty0: i32,
     nx: i32,
-    tiles: Vec<Arc<[u8]>>,
+    tiles: Vec<Arc<GrainTile>>,
 }
 
 impl GrainTiles {
@@ -748,7 +767,7 @@ impl GrainTiles {
         // TILE = 64: деление/остаток — сдвиги и маска (для отрицательных тоже верно).
         let (tx, ty) = ((x >> 6) - self.tx0, (y >> 6) - self.ty0);
         let t = &self.tiles[(ty * self.nx + tx) as usize];
-        t[(((y & 63) << 6) | (x & 63)) as usize] as u32
+        t.data[(((y & 63) << 6) | (x & 63)) as usize] as u32
     }
 
     /// Байты поля одной плитки (64×64, построчно) — для векторного построчного прохода.
@@ -758,7 +777,31 @@ impl GrainTiles {
         if tx < 0 || ty < 0 || tx >= self.nx {
             return None;
         }
-        self.tiles.get((ty * self.nx + tx) as usize).map(|t| &t[..])
+        self.tiles.get((ty * self.nx + tx) as usize).map(|t| &t.data[..])
+    }
+
+    /// Плитка холста `key` в виде, пригодном для видеокарты.
+    fn gpu_tile(&self, key: Key) -> Option<tip_gpu::GrainTileGpu> {
+        let (tx, ty) = (key.0 - self.tx0, key.1 - self.ty0);
+        if tx < 0 || ty < 0 || tx >= self.nx || ty >= self.ny() {
+            return None;
+        }
+        let t = self.tiles.get((ty * self.nx + tx) as usize)?;
+        Some(tip_gpu::GrainTileGpu { data: t.data.clone(), hash: t.hash })
+    }
+
+    fn ny(&self) -> i32 {
+        if self.nx <= 0 { 0 } else { self.tiles.len() as i32 / self.nx }
+    }
+
+    fn patch_gpu(&self) -> tip_gpu::GrainPatchGpu {
+        tip_gpu::GrainPatchGpu {
+            tx0: self.tx0,
+            ty0: self.ty0,
+            nx: self.nx,
+            ny: self.ny(),
+            tiles: self.tiles.iter().map(|t| tip_gpu::GrainTileGpu { data: t.data.clone(), hash: t.hash }).collect(),
+        }
     }
 }
 
@@ -800,9 +843,52 @@ struct DabGrain {
     /// «锐化»: поднять контраст покрытия после порогов.
     sharpen: bool,
     tex_flip: bool,
+    /// Готовое описание полей для видеокарты (строится один раз при первом спросе).
+    gpu: std::sync::OnceLock<Option<Arc<tip_gpu::TipGrainGpu>>>,
 }
 
 impl DabGrain {
+    /// Есть ли хоть одна реально влияющая на покрытие составляющая зерна.
+    fn has_effect(&self) -> bool {
+        self.blot.is_some() || self.noise.is_some() || self.tex.is_some() || self.sharpen || self.proc.is_some()
+    }
+
+    /// Описание полей «пятна»/«шума»/текстуры для видеокарты (None — полей нет).
+    fn gpu_grain(&self) -> Option<Arc<tip_gpu::TipGrainGpu>> {
+        if !(self.blot.is_some() || self.noise.is_some() || self.tex.is_some() || self.sharpen) {
+            return None;
+        }
+        self.gpu
+            .get_or_init(|| {
+                let mut flags = 0u32;
+                if self.blot_flip {
+                    flags |= 1;
+                }
+                if self.blot_flip_alpha {
+                    flags |= 2;
+                }
+                if self.sharpen {
+                    flags |= 4;
+                }
+                if self.tex_flip {
+                    flags |= 8;
+                }
+                let blot_coeff = self.blot.as_ref().map(|(_, k)| *k).unwrap_or([0.0; 3]);
+                let noise_coeff = self.noise.as_ref().map(|(_, k)| *k).unwrap_or([0.0; 3]);
+                let tex_strength = self.tex.as_ref().map(|(_, s)| *s).unwrap_or(0);
+                Some(Arc::new(tip_gpu::TipGrainGpu {
+                    blot: self.blot.as_ref().map(|(t, _)| t.patch_gpu()),
+                    noise: self.noise.as_ref().map(|(t, _)| t.patch_gpu()),
+                    tex: self.tex.as_ref().map(|(t, _)| t.patch_gpu()),
+                    blot_coeff,
+                    noise_coeff,
+                    tex_strength,
+                    flags,
+                }))
+            })
+            .clone()
+    }
+
     /// Один порог «пятна»/«шума»: `покрытие = край·B ∓ t·A - C`. При `flip_alpha` (обычный вид)
     /// поле убирает покрытие порогом; без него («翻转透明色的浓淡») та же сила действует как
     /// градиент прозрачности: `покрытие ·= 1 - t`.
@@ -1406,20 +1492,27 @@ impl Placed {
         }
     }
 
-    /// Отпечаток для видеокарты, если он чистый: аналитический круг/двоичное перо без зерна
-    /// либо картинка без текстуры/пятна и без своих цветов.
+    /// Включена ли у зерна этого отпечатка хоть одна реальная составляющая — только тогда
+    /// её стоит считать на видеокарте (пустой `DabGrain` не должен уводить круг на GPU).
+    fn grain_has_effect(&self) -> bool {
+        self.grain.as_ref().is_some_and(|g| g.has_effect())
+    }
+
+    fn is_plain_analytic(&self) -> bool {
+        !self.grain_has_effect() && matches!(self.shape, Shape::Sai(..) | Shape::Binary(..))
+    }
+
+    /// Отпечаток для видеокарты: картинка (в том числе с зерном C3, «пятном», «шумом»,
+    /// текстурой и «锐化»), либо аналитический круг/двоичное перо, если у них есть зерно,
+    /// которое CPU считает заметно медленнее (или включён ручной флаг круга).
     fn gpu_dab(&self) -> Option<tip_gpu::TipDab> {
-        // Круглые/двоичные отпечатки на синхронном пути чтения карты покрытия медленнее CPU
-        // (картинки выигрывают за счёт дорогого сэмплирования на CPU). Оставляем их CPU,
-        // а аналитические формы ускоряются на видеопамятном пути смешивающих кистей.
-        if !matches!(self.shape, Shape::Stamp(_)) && std::env::var_os("PAINT_GPU_CIRCLE").is_none() {
-            return None;
-        }
+        let grain_effect = self.grain_has_effect();
+        // Все формы поддерживаются видеокартой: аналитические круги и «двоичное» перо
+        // рисуются тем же шейдером, что и раньше только при включённом флаге.
+        let _ = grain_effect;
+        let shape_ok = true;
         let analytic = match &self.shape {
             Shape::Sai(d, _) => {
-                if self.grain.is_some() {
-                    return None;
-                }
                 let (kind, convex, profile) = d.analytic_edge();
                 tip_gpu::AnalyticDab {
                     kind,
@@ -1436,9 +1529,6 @@ impl Placed {
                 }
             }
             Shape::Binary(r, opacity) => {
-                if self.grain.is_some() {
-                    return None;
-                }
                 tip_gpu::AnalyticDab {
                     kind: 4,
                     x: self.p.x,
@@ -1457,13 +1547,8 @@ impl Placed {
                 if s.st.color.is_some() {
                     return None;
                 }
-                let mut proc = None;
-                if let Some(g) = &self.grain {
-                    if g.blot.is_some() || g.noise.is_some() || g.tex.is_some() || g.sharpen {
-                        return None;
-                    }
-                    proc = g.proc.as_ref().map(|(r, _)| *r);
-                }
+                let proc = self.grain.as_ref().and_then(|g| g.proc.as_ref().map(|(r, _)| *r));
+                let gpu_grain = self.grain.as_ref().and_then(|g| g.gpu_grain());
                 return Some(tip_gpu::TipDab {
                     stamp: s.st.clone(),
                     analytic: None,
@@ -1481,9 +1566,12 @@ impl Placed {
                     x1: self.x1,
                     y1: self.y1,
                     grain: proc,
+                    gpu_grain,
                 });
             }
         };
+        let proc = self.grain.as_ref().and_then(|g| g.proc.as_ref().map(|(r, _)| *r));
+        let gpu_grain = self.grain.as_ref().and_then(|g| g.gpu_grain());
         Some(tip_gpu::TipDab {
             stamp: tip_gpu::empty_stamp(),
             analytic: Some(analytic),
@@ -1500,7 +1588,8 @@ impl Placed {
             y0: self.y0,
             x1: self.x1,
             y1: self.y1,
-            grain: None,
+            grain: proc,
+            gpu_grain,
         })
     }
 
@@ -2060,6 +2149,7 @@ impl Pending {
                     x1,
                     y1,
                     grain: proc,
+                    gpu_grain: None,
                 });
             }
         };
@@ -2080,6 +2170,7 @@ impl Pending {
             x1,
             y1,
             grain: None,
+            gpu_grain: None,
         })
     }
 }
@@ -2123,7 +2214,7 @@ pub struct Stroke {
     /// Форма «пятно» и текстура кисти.
     grain: Option<Grain>,
     /// Значения текстур по плиткам холста: «渗化», текстура и «杂色».
-    grain_cache: [HashMap<Key, Arc<[u8]>>; 3],
+    grain_cache: [HashMap<Key, Arc<GrainTile>>; 3],
     /// Выпеченное поле зерна C3 по плиткам холста: ключ — `(масштаб, амплитуда искажения, tx, ty)`.
     proc_cache: HashMap<(u32, u32, i32, i32), Arc<[u32]>>,
     /// Акварель: уменьшенная копия слоя по плиткам ((уровень, плитка) → её точки уровня), пока
@@ -2193,6 +2284,21 @@ pub struct Stroke {
     gpu_wet_pending: Vec<Placed>,
     gpu_wet_sent: usize,
     gpu_wet_active: bool,
+    /// Обычный (несмешивающий, без влажного края) штрих целиком в видеопамяти: покрытие
+    /// копится в `cov` без возврата на процессор, показ идёт из `view`.
+    plain: Option<PlainVram>,
+    /// Этот штрих уже откатился с видеопамяти на процессор — второй раз не пробуем.
+    plain_disabled: bool,
+    /// Влажный штрих сейчас показывает `view` из видеопамяти без возврата плиток на CPU.
+    wet_preview: bool,
+}
+
+/// Состояние обычного штриха в видеопамяти.
+struct PlainVram {
+    uploaded: HashSet<Key>,
+    viewed: HashSet<Key>,
+    dabs_sent: usize,
+    hard_sent: usize,
 }
 
 /// Состояние видеопамятного смешивающего штриха на стороне процессора.
@@ -2311,6 +2417,9 @@ impl Stroke {
             gpu_wet_pending: Vec::new(),
             gpu_wet_sent: 0,
             gpu_wet_active: true,
+            plain: None,
+            plain_disabled: false,
+            wet_preview: false,
             mask: MaskMap::new(),
             last: None,
             bin_prev: None,
@@ -2390,7 +2499,7 @@ impl Stroke {
         let angle = if which == 1 { angle } else { 0.0 };
         let invert = which == 1 && g.paper;
         let (tx0, ty0, tx1, ty1) = (x0.div_euclid(TILE), y0.div_euclid(TILE), x1.div_euclid(TILE), y1.div_euclid(TILE));
-        let make = |tx: i32, ty: i32| -> Arc<[u8]> {
+        let make = |tx: i32, ty: i32| -> Arc<GrainTile> {
             let mut v = if angle.abs() > 0.01 {
                 crate::paper::sample_rot(tex, *scale, angle, tx * TILE, ty * TILE, TILE as usize, TILE as usize)
             } else {
@@ -2402,7 +2511,8 @@ impl Stroke {
                     *c = u32::from_le_bytes(*c).wrapping_neg().to_le_bytes();
                 }
             }
-            v.into()
+            let hash = tile_hash128(&v);
+            Arc::new(GrainTile { data: v.into(), hash })
         };
         // Недостающие плитки считаем параллельно: выборка одной плитки ~12 мкс,
         // а большой отпечаток задевает десятки новых плиток за отпечаток.
@@ -2540,6 +2650,7 @@ impl Stroke {
             blot_flip_alpha: g.blot_flip_alpha,
             sharpen: g.blot_sharpen,
             tex_flip: g.tex_flip,
+            gpu: std::sync::OnceLock::new(),
         })
     }
 
@@ -3144,17 +3255,60 @@ impl Stroke {
 
     fn flush_dabs_with(&mut self, allow_defer: bool) {
         let t_split0 = std::time::Instant::now();
-        if allow_defer
+        let plain_ok = !self.plain_disabled
             && self.params.mix.is_none()
-            && self.wet_active()
+            && !self.wet_active()
+            && !self.params.erase
+            && self.params.effect.is_none()
+            && !self.is_mixing()
             && !self.colored_tip()
             && self.bounds.is_some()
             && Self::vram_enabled()
-            && crate::tip_gpu::get().is_some()
-            && self.queued.iter().all(|d| d.gpu_dab().is_some())
             && !self.queued.is_empty()
+            && self.queued.iter().all(|d| d.gpu_dab().is_some())
+            && (crate::tip_gpu::live_preview() || self.plain.is_some())
+            && crate::tip_gpu::get().is_some();
+        if allow_defer && self.plain.is_some() && !plain_ok && !self.queued.is_empty() {
+            if crate::debug_timing() {
+                eprintln!("plain fallback: dabs={} gpu_ok={} all_dabs", self.queued.len(), self.queued.iter().filter(|d| d.gpu_dab().is_some()).count());
+            }
+            // Посреди мазка попался отпечаток, которого нет в видеопамятном пути: целиком
+            // возвращаемся на CPU (вся накопленная палитра отпечатков уходит в маску разом).
+            if self.vram.take().is_some() {
+                if let Some(g) = crate::tip_gpu::get() {
+                    g.vram_end();
+                }
+            }
+            self.plain = None;
+            self.plain_disabled = true;
+            let pending = std::mem::take(&mut self.gpu_mask_pending);
+            let new = std::mem::take(&mut self.queued);
+            let mut all = pending;
+            all.extend(new);
+            self.queued = all;
+            self.mask_deferred = false;
+            self.flush_dabs_with(false);
+            return;
+        }
+        // Пустой вызов при активном видеопамятном штрихе не должен забирать формы
+        // отложенных отпечатков из `pending_mask` — они уйдут в шейдер вместе с ними.
+        if self.plain.is_some() && self.queued.is_empty() {
+            return;
+        }
+        if allow_defer
+            && ((plain_ok)
+                || (self.params.mix.is_none()
+                    && self.wet_active()
+                    && !self.colored_tip()
+                    && self.bounds.is_some()
+                    && Self::vram_enabled()
+                    && crate::tip_gpu::get().is_some()
+                    && self.queued.iter().all(|d| d.gpu_dab().is_some())
+                    && !self.queued.is_empty()))
         {
-            self.apply_pending_mask();
+            if self.wet_active() {
+                self.apply_pending_mask();
+            }
             let dabs = std::mem::take(&mut self.queued);
             self.flush_gen = self.flush_gen.wrapping_add(1);
             self.mask_deferred = true;
@@ -3208,7 +3362,10 @@ impl Stroke {
             let mbase = if use_local_mask { self.hard_mask.tiles.remove(&k) } else { None };
             jobs.push((k, self.mask.tiles.remove(&k), list, false, true, need, mbase, None));
         }
-        // Отпечатки-картинки и аналитические круглые — на видеокарту; любой сбой — на CPU.
+        // Аналитические круглые отпечатки без зерна быстрее считает процессор (AVX2),
+        // видеокарта окупается только когда кадр всё равно ведётся в видеопамяти (live_preview).
+        let gpu_mask_ok = crate::tip_gpu::live_preview() || !dabs.iter().any(|d| d.is_plain_analytic());
+        if gpu_mask_ok {
         if let Some(accel) = tip_gpu::get() {
             if let Some(gpu_dabs) = dabs.iter().map(Placed::gpu_dab).collect::<Option<Vec<_>>>() {
                 let hard_dabs: Vec<tip_gpu::HardDab> = pending
@@ -3268,6 +3425,7 @@ impl Stroke {
                     *mbase = job.hard;
                 }
             }
+        }
         }
         let hard_mask = &self.hard_mask;
         let t_split1 = std::time::Instant::now();
@@ -3835,6 +3993,212 @@ impl Stroke {
         self.gpu_wet_sent = self.gpu_wet_pending.len();
         Some(keys)
     }
+    /// Идёт ли сейчас штрих, показывающий `view` напрямую из видеопамяти.
+    pub fn plain_vram_active(&self) -> bool {
+        self.plain.is_some() || self.wet_preview
+    }
+
+    /// Выгрузить уже посчитанные `view`-плитки обычного/влажного штриха на процессор (откат
+    /// показа на CPU посреди мазка); видеопамять остаётся жива, штрих можно продолжать.
+    pub(crate) fn flush_plain_preview(&mut self, pixels: &mut ColorMap, _preserve: bool) -> Vec<Key> {
+        let Some(gpu) = crate::tip_gpu::get() else { return Vec::new() };
+        if let Some(pl) = self.plain.as_ref() {
+            let mut all: Vec<Key> = pl.viewed.iter().copied().collect();
+            all.sort_unstable();
+            if !all.is_empty() {
+                let flags = vec![true; all.len()];
+                if !gpu.vram_flush(&all, &flags, &mut pixels.tiles) {
+                    return Vec::new();
+                }
+                self.touched.extend(all.iter().copied());
+            }
+            return all;
+        }
+        if self.wet_preview {
+            gpu.vram_drop_pending();
+            let mut all: Vec<Key> = self.vram.as_ref().map(|v| v.viewed.iter().copied().collect()).unwrap_or_default();
+            all.sort_unstable();
+            if !all.is_empty() {
+                let flags = vec![true; all.len()];
+                if !gpu.vram_flush(&all, &flags, &mut pixels.tiles) {
+                    return Vec::new();
+                }
+                self.touched.extend(all.iter().copied());
+            }
+            self.wet_preview = false;
+            return all;
+        }
+        Vec::new()
+    }
+
+    fn plain_vram_bail(&mut self, gpu: &dyn crate::tip_gpu::TipGpu) -> Option<Vec<Key>> {
+        self.plain_disabled = true;
+        if self.plain.take().is_some() || self.vram.take().is_some() {
+            gpu.vram_end();
+        }
+        self.materialize_cpu_wet();
+        None
+    }
+
+    /// Обычный (несмешивающий, без влажного края) штрих в видеопамяти: покрытие копится в
+    /// `cov` (с жёсткой маской в старших 16 битах слова), итоговые пиксели считает `wet_plain`
+    /// с нулевым влажным краем, на процессор они возвращаются только при `finish` (или когда
+    /// показ из видеопамяти выключен). `None` — этот путь не подходит, нужен CPU.
+    pub(crate) fn paint_plain_vram(
+        &mut self,
+        pixels: &mut ColorMap,
+        rgb: [u8; 3],
+        preserve: bool,
+        originals: &mut HashMap<Key, Option<Tile<Px>>>,
+        finish: bool,
+    ) -> Option<Vec<Key>> {
+        if self.plain_disabled || self.params.mix.is_some() || self.wet_active() || self.params.erase || self.params.effect.is_some() || self.is_mixing() || self.colored_tip() || !Self::vram_enabled() {
+            return None;
+        }
+        let Some(gpu) = crate::tip_gpu::get() else { return None };
+        let preview_on = crate::tip_gpu::live_preview();
+        if self.plain.is_none() {
+            if !preview_on || finish || self.bounds.is_none() || (self.gpu_mask_pending.is_empty() && !self.mask_deferred) {
+                return None;
+            }
+            let est = match self.bounds {
+                Some((w, h)) => {
+                    let tw = (w.max(0) as u32).div_ceil(TILE as u32) + 1;
+                    let th = (h.max(0) as u32).div_ceil(TILE as u32) + 1;
+                    (tw * th).clamp(256, 4096)
+                }
+                None => 1024,
+            };
+            if !gpu.vram_begin(est) {
+                return None;
+            }
+            self.vram = Some(VramStroke {
+                uploaded: HashSet::new(),
+                slotted: HashSet::new(),
+                viewed: HashSet::new(),
+                base_tiles: HashMap::new(),
+                cov_dirty: Vec::new(),
+                cov_dirty_set: HashSet::new(),
+                blur_cache: HashMap::new(),
+                xiaop_r: None,
+            });
+            self.plain = Some(PlainVram { uploaded: HashSet::new(), viewed: HashSet::new(), dabs_sent: 0, hard_sent: 0 });
+        }
+        let start = self.plain.as_ref().unwrap().dabs_sent;
+        let total = self.gpu_mask_pending.len();
+        let mut keys: Vec<Key> = Vec::new();
+        if start < total {
+            let mut dabs: Vec<tip_gpu::TipDab> = Vec::with_capacity(total - start);
+            for p in &self.gpu_mask_pending[start..] {
+                match p.gpu_dab() {
+                    Some(d) => dabs.push(d),
+                    None => return self.plain_vram_bail(&*gpu),
+                }
+            }
+            let mut per_tile: HashMap<Key, Vec<usize>> = HashMap::new();
+            for (idx, p) in self.gpu_mask_pending[start..].iter().enumerate() {
+                for ty in p.y0.div_euclid(TILE)..=p.y1.div_euclid(TILE) {
+                    for tx in p.x0.div_euclid(TILE)..=p.x1.div_euclid(TILE) {
+                        let k = (tx, ty);
+                        if !self.tile_in_bounds(k) {
+                            continue;
+                        }
+                        per_tile.entry(k).or_default().push(idx);
+                    }
+                }
+            }
+            keys = per_tile.keys().copied().collect();
+            keys.sort_unstable();
+            if keys.is_empty() {
+                let pl = self.plain.as_mut().unwrap();
+                pl.dabs_sent = total;
+                pl.hard_sent = self.pending_mask.len();
+            } else {
+                let new_keys: Vec<Key> = {
+                    let pl = self.plain.as_ref().unwrap();
+                    keys.iter().copied().filter(|k| !pl.uploaded.contains(k)).collect()
+                };
+                if !new_keys.is_empty() {
+                    let mut bases: Vec<Option<Tile<Px>>> = Vec::with_capacity(new_keys.len());
+                    for k in &new_keys {
+                        let orig = originals.entry(*k).or_insert_with(|| pixels.tiles.get(k).cloned()).clone();
+                        bases.push(orig);
+                    }
+                    let ps: Vec<Option<&Tile<Px>>> = bases.iter().map(|b| b.as_ref()).collect();
+                    let none: Vec<Option<&Tile<Px>>> = vec![None; new_keys.len()];
+                    if !gpu.vram_put(&new_keys, &none, &ps) {
+                        return self.plain_vram_bail(&*gpu);
+                    }
+                    let pl = self.plain.as_mut().unwrap();
+                    for k in &new_keys {
+                        pl.uploaded.insert(*k);
+                    }
+                }
+                let hs = self.plain.as_ref().unwrap().hard_sent;
+                let hard: Vec<tip_gpu::HardDab> = self.pending_mask[hs..]
+                    .iter()
+                    .map(|d| tip_gpu::HardDab {
+                        x: d.x,
+                        y: d.y,
+                        inner: d.inner,
+                        edge: d.edge,
+                        a: d.a,
+                        x0: d.x0,
+                        y0: d.y0,
+                        x1: d.x1,
+                        y1: d.y1,
+                        group: d.group,
+                    })
+                    .collect();
+                let jobs: Vec<tip_gpu::VramCovJob> = keys
+                    .iter()
+                    .map(|k| tip_gpu::VramCovJob { key: *k, dabs: per_tile[k].clone() })
+                    .collect();
+                if !gpu.vram_cov_add_full(&dabs, &jobs, &hard, 2) {
+                    return self.plain_vram_bail(&*gpu);
+                }
+                let pl = self.plain.as_mut().unwrap();
+                pl.dabs_sent = total;
+                pl.hard_sent = self.pending_mask.len();
+            }
+        }
+        let zero_wet = tip_gpu::VramWet { edge_d: 0, wet01: 0.0, darken: 0.0, saturation: 0.0 };
+        if !keys.is_empty() {
+            if !gpu.vram_wet_plain(&keys, preserve, rgb, zero_wet) {
+                return self.plain_vram_bail(&*gpu);
+            }
+            let pl = self.plain.as_mut().unwrap();
+            for k in &keys {
+                pl.viewed.insert(*k);
+            }
+        }
+        if finish || !preview_on {
+            let mut all: Vec<Key> = self.plain.as_ref().unwrap().viewed.iter().copied().collect();
+            all.sort_unstable();
+            if !all.is_empty() {
+                let flags = vec![true; all.len()];
+                if !gpu.vram_flush(&all, &flags, &mut pixels.tiles) {
+                    return self.plain_vram_bail(&*gpu);
+                }
+            }
+            if finish {
+                if self.vram.take().is_some() {
+                    gpu.vram_end();
+                }
+                self.plain = None;
+                self.mask_deferred = false;
+                self.gpu_mask_pending.clear();
+                self.gpu_mask_sent = 0;
+                self.pending_mask.clear();
+                let mut touched = std::mem::take(&mut self.touched);
+                touched.extend(all.iter().copied());
+                self.touched = touched;
+            }
+            return Some(all);
+        }
+        Some(keys)
+    }
+
     /// Несмешивающая кисть с влажным краем в видеопамяти: покрытие штриха копится в
     /// видеопамяти (или уже набрано в `self.mask`), итоговые плитки считает шейдер
     /// `wet_plain`, на процессор возвращаются только видимые изменения. `None` — откат.
@@ -3856,6 +4220,7 @@ impl Stroke {
             if st.vram.take().is_some() {
                 gpu.vram_end();
             }
+            st.wet_preview = false;
             st.materialize_cpu_wet();
             st.touched.extend(dirty);
             None
@@ -4000,6 +4365,7 @@ impl Stroke {
                 self.mask_deferred = false;
                 self.gpu_wet_pending.clear();
                 self.gpu_wet_sent = 0;
+                self.wet_preview = false;
             }
             return Some(Vec::new());
         }
@@ -4009,8 +4375,36 @@ impl Stroke {
             darken: wet.darken,
             saturation: wet.saturation,
         };
+        let preview_was = self.wet_preview;
         if !gpu.vram_wet_plain(&keys, preserve, rgb, wv) {
             return fail(self, &*gpu, dirty_raw);
+        }
+        if crate::tip_gpu::live_preview() && !finish {
+            {
+                let vr = self.vram.as_mut().unwrap();
+                for k in &keys {
+                    vr.viewed.insert(*k);
+                }
+            }
+            self.wet_preview = true;
+            gpu.vram_drop_pending();
+            return Some(keys);
+        }
+        if finish && preview_was {
+            gpu.vram_drop_pending();
+            let flags = vec![true; keys.len()];
+            if !keys.is_empty() && !gpu.vram_flush(&keys, &flags, &mut pixels.tiles) {
+                return fail(self, &*gpu, dirty_raw);
+            }
+            self.vram = None;
+            gpu.vram_end();
+            self.gpu_mask_pending.clear();
+            self.gpu_mask_sent = 0;
+            self.mask_deferred = false;
+            self.gpu_wet_pending.clear();
+            self.gpu_wet_sent = 0;
+            self.wet_preview = false;
+            return Some(keys);
         }
         let mut lay_hits: Vec<Vec<bool>> = Vec::new();
         let mut prev_hits: Vec<Vec<bool>> = Vec::new();
@@ -4044,6 +4438,7 @@ impl Stroke {
             self.mask_deferred = false;
             self.gpu_wet_pending.clear();
             self.gpu_wet_sent = 0;
+            self.wet_preview = false;
         }
         Some(changed)
     }
