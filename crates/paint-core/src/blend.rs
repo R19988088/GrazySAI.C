@@ -77,6 +77,11 @@ impl BlendMode {
         BlendMode::HardMix,
     ];
 
+    /// Номер режима в порядке [`BlendMode::ALL`] — для передачи в шейдер видеокарты.
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|m| *m == self).unwrap_or(0) as u32
+    }
+
     /// Для режимов «с заливкой»: обычный режим, к которому он сводится, и нейтральный цвет слоя.
     fn fill_variant(self) -> Option<(BlendMode, f32)> {
         use BlendMode::*;

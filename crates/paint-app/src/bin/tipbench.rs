@@ -3,6 +3,8 @@
 //!
 //! `cargo run --release -p paint-app --bin tipbench`
 
+#[path = "../dlog.rs"]
+mod dlog;
 #[path = "../gpu_device.rs"]
 mod gpu_device;
 #[path = "../gpu_tip.rs"]
@@ -152,6 +154,7 @@ fn resident_bench(tip: &Arc<Stamp>, side: i32) {
         y1: (cy + r).ceil() as i32,
         grain: None,
         gpu_grain: None,
+        paint: None,
     }];
     let job_list: Vec<(Key, Vec<usize>)> = keys.iter().map(|k| (*k, vec![0usize])).collect();
     let sel = Selection::default();

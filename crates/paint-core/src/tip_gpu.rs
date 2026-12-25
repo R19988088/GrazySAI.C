@@ -117,6 +117,9 @@ pub struct TipDab {
     /// Поддерживается синхронным проходом `mask`; смешивающие проходы такие отпечатки
     /// не принимают и остаются на CPU.
     pub gpu_grain: Option<Arc<TipGrainGpu>>,
+    /// Своя краска отпечатка (кисть-разброс с цветом у каждой формы), предумноженная:
+    /// `[r·k, g·k, b·k, k]`. `None` — общая краска всей пачки.
+    pub paint: Option<[f32; 4]>,
 }
 
 /// Плитка покрытия обычного (несмешивающего) штриха.
@@ -292,14 +295,22 @@ pub trait TipGpu: Send + Sync {
     fn vram_flush(&self, _keys: &[Key], _view: &[bool], _target: &mut std::collections::HashMap<Key, Tile<Px>>) -> bool {
         false
     }
-    /// Несмешивающая кисть с влажным краем: покрытие уже в слое `cov`, основа — в `base`.
-    fn vram_wet_plain(&self, _keys: &[Key], _preserve: bool, _rgb: [u8; 3], _wet: VramWet) -> bool { false }
+    /// Несмешивающая кисть (и ластик/перо эффектов): покрытие уже в слое `cov`, основа — в `base`.
+    fn vram_wet_plain(&self, _keys: &[Key], _preserve: bool, _rgb: [u8; 3], _wet: VramWet, _erase: bool, _effect: Option<crate::blend::BlendMode>) -> bool {
+        false
+    }
     /// Забыть видеопамять штриха.
     fn vram_end(&self) {}
     /// Один шаг цепочки на видеокарте без ожидания: выборка цвета → смеситель → (размытие) →
     /// наложение → (при влажном крае) предпросмотр. `do_lay = false` — только размытие
     /// («Размытие» и порог размытия). Возвращает `false`, если не смог.
     fn vram_step(&self, _dabs: &[TipDab], _sample_jobs: &[VramJob], _jobs: &[VramJob], _pkeys: &[Key], _sample_view: &[bool], _mix: VramMix, _wet: Option<VramWet>, _preserve: bool, _blur: Option<&VramBlur>, _do_lay: bool) -> bool { false }
+    /// Цепочка одиночных отпечатков за один залп: для каждого отпечатка выборка среднего цвета
+    /// по его плиткам (`tiles` — до 4 шт. на отпечаток: `[key, slot, hit, valid]`) → обновление
+    /// общего `mix_state` → наложение. `keys` — плитки для отметок попаданий.
+    fn vram_step_fused(&self, _dabs: &[TipDab], _tiles: &[[u32; 4]], _keys: &[Key], _batches: &[[u32; 4]], _stages: &[[f32; 4]], _brush: [f32; 4], _preserve: bool) -> bool { false }
+    /// Слоты видеопамяти для плиток `keys` (по порядку); `None`, если какая-то плитка не заведена.
+    fn vram_slots(&self, _keys: &[Key]) -> Option<Vec<u32>> { None }
     /// Шаг «小p» на видеокарте: размытие (если есть) → перенос запаса и цвет кисти по
     /// отпечаткам (последовательно) → предпросмотр края. `init` — заново залить окно запаса
     /// из paint-сляба. Возвращает `false`, если не смог.

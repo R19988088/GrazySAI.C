@@ -3277,6 +3277,74 @@ app.open_canvas_dialog(d == "resolution")
             let b = app.brush;
             app.brushes[b].grain.bristle = if v.is_empty() { None } else { Some(v) };
         }
+        // Для замеров остальных ветвей параметров кисти:
+        //  - PAINT_BRUSH_SCATTER=<count> (1..=20): россыпь с разбросами размера/угла/сдвига;
+        //  - PAINT_BRUSH_SCATTER_COLOR=1: цветной разброс (свой цвет у каждой формы);
+        //  - PAINT_BRUSH_PROC=<плотность 0..100>: процедурное зерно;
+        //  - PAINT_BRUSH_ERASE=1, PAINT_BRUSH_EFFECT=<режим>, PAINT_BRUSH_HARDNESS=<0..1>,
+        //    PAINT_BRUSH_DENSITY=<0..1>, PAINT_BRUSH_SPACING=<доля диаметра>.
+        if let Ok(v) = std::env::var("PAINT_BRUSH_SCATTER") {
+            let b = app.brush;
+            let mut sc = paint_core::scatter::ScatterParams::default();
+            sc.on = true;
+            sc.count = v.parse::<u8>().unwrap_or(4).clamp(1, 20);
+            sc.count_jitter = 0.3;
+            sc.scattering = 0.25;
+            sc.size_jitter = 0.5;
+            sc.angle_jitter = 0.5;
+            sc.ratio_jitter = 0.25;
+            if std::env::var("PAINT_BRUSH_SCATTER_COLOR").as_deref() == Ok("1") {
+                sc.color_on = true;
+                sc.each_shape = true;
+                sc.fg_bg_jitter = 1.0;
+                sc.hue_jitter = 1.0;
+                sc.sat_jitter = 0.5;
+                sc.bri_jitter = 0.5;
+            }
+            app.brushes[b].params.scatter = Some(sc);
+        }
+        if let Ok(v) = std::env::var("PAINT_BRUSH_PROC") {
+            let b = app.brush;
+            let density = v.parse::<f32>().unwrap_or(50.0).clamp(0.0, 100.0);
+            if density > 0.0 {
+                let mut p = paint_core::grain::ProcGrain::default();
+                p.on = true;
+                p.density = density;
+                p.size = 100.0;
+                p.size_jitter = 20.0;
+                p.density_jitter = 30.0;
+                p.brightness_jitter = 20.0;
+                app.brushes[b].grain.proc = Some(p);
+            } else {
+                app.brushes[b].grain.proc = None;
+            }
+        }
+        if std::env::var("PAINT_BRUSH_ERASE").as_deref() == Ok("1") {
+            let b = app.brush;
+            app.brushes[b].params.erase = true;
+        }
+        if let Ok(v) = std::env::var("PAINT_BRUSH_EFFECT") {
+            let b = app.brush;
+            let mode = match v.to_ascii_lowercase().as_str() {
+                "normal" => paint_core::blend::BlendMode::Normal,
+                "screen" => paint_core::blend::BlendMode::Screen,
+                "overlay" => paint_core::blend::BlendMode::Overlay,
+                _ => paint_core::blend::BlendMode::Multiply,
+            };
+            app.brushes[b].params.effect = Some(mode);
+        }
+        if let Ok(v) = std::env::var("PAINT_BRUSH_HARDNESS") {
+            let b = app.brush;
+            app.brushes[b].params.hardness = v.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
+        }
+        if let Ok(v) = std::env::var("PAINT_BRUSH_DENSITY") {
+            let b = app.brush;
+            app.brushes[b].params.density = v.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
+        }
+        if let Ok(v) = std::env::var("PAINT_BRUSH_SPACING") {
+            let b = app.brush;
+            app.brushes[b].params.spacing = v.parse::<f32>().unwrap_or(0.0).max(0.0);
+        }
         if let Some((w, h)) = std::env::var("PAINT_CANVAS").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) {
             app.new_canvas(w, h);
             // Для замеров: готовые слои коррекции над первым слоем (PAINT_ADJUST=cmyk,halftone,lineart).
@@ -10544,7 +10612,10 @@ app.open_canvas_dialog(d == "resolution")
             self.hook = None;
             live.stroke.add_point(q);
         }
-        let keys = self.doc.live_update(&mut live);
+        let mut keys = self.doc.live_update(&mut live);
+        if live.stroke.is_mixing() {
+            keys.extend(self.doc.flush_live_vram(&mut live));
+        }
         self.gpu_live_note(&live, &keys);
         self.invalidate(keys);
         self.live = Some(live);
@@ -10579,7 +10650,10 @@ app.open_canvas_dialog(d == "resolution")
         if (p.x - a.x).hypot(p.y - a.y) > 0.01 {
             live.stroke.add_point(p);
         }
-        let keys = self.doc.live_update(&mut live);
+        let mut keys = self.doc.live_update(&mut live);
+        if live.stroke.is_mixing() {
+            keys.extend(self.doc.flush_live_vram(&mut live));
+        }
         self.gpu_live_note(&live, &keys);
         self.invalidate(keys);
         self.live = Some(live);
@@ -10742,6 +10816,10 @@ app.open_canvas_dialog(d == "resolution")
         // Влажный край уже посчитан в самой пачке (`Stroke::paint_mixed`, ветвь Preview):
         // одна и та же плитка не должна пересобираться второй раз отдельным проходом —
         // от этого край отставал на кадр и ложился поверх уже подкрашенной плитки.
+        if live.stroke.is_mixing() {
+            let extra = self.doc.flush_live_vram(&mut live);
+            keys.extend(extra);
+        }
         self.invalidate(keys);
         self.live = Some(live);
         if !self.pending_points.is_empty() {
@@ -17759,6 +17837,9 @@ impl PaintApp {
                         live.stroke.add_point(InputPoint { x: q.x, y: q.y, pressure });
                     }
                     self.scratch.doc.live_update(live);
+                    if live.stroke.is_mixing() {
+                        let _ = self.scratch.doc.flush_live_vram(live);
+                    }
                     self.scratch.dirty = true;
                 }
             }

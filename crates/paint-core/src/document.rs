@@ -964,6 +964,13 @@ impl Document {
         self.live_paint(live, false)
     }
 
+    /// Забрать из видеопамяти плитки, изменённые отложенными шагами живого штриха
+    /// (одно общее ожидание GPU в конце кадра).
+    pub fn flush_live_vram(&mut self, live: &mut LiveStroke) -> Vec<Key> {
+        let Some(layer) = self.layer_mut(&live.path) else { return Vec::new() };
+        live.stroke.vram_flush_live(&mut layer.pixels, &mut live.originals)
+    }
+
     /// Плитка слоя как есть (для подготовки предпросмотра влажного края).
     pub fn layer_tile(&self, path: &[usize], key: Key) -> Option<&Tile<Px>> {
         self.layer(path)?.pixels.tiles.get(&key)

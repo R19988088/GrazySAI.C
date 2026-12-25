@@ -493,6 +493,7 @@ fn compute_field(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.z >= nk || id.x >= 64u || id.y >= 64u) { return; }
     let count = job[7];
     let weight = jf(8u);
+    let gbase = job[5];
     let base = id.z * 7056u;
     let px = id.x + 10u;
     let py = id.y + 10u;
@@ -524,12 +525,15 @@ fn compute_field(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         v = clamp(acc / weight, 0.0, 1.0);
     }
-    field_out[id.z * 4096u + id.y * 64u + id.x] = v;
+    field_out[(gbase + id.z) * 4096u + id.y * 64u + id.x] = v;
 }
 "#;
 
 const PER_PAGE: u32 = 4096;
 const DT: u32 = 256;
+/// Сколько плиток LineArt считать за одну привязку `gpu_live_padded` (256·7056·16 ≈ 28 МиБ,
+/// с запасом ниже лимита storage-binding 128 МиБ).
+const LA_CHUNK: usize = 256;
 
 /// Ресурсы одной экранной плитки на видеокарте (сама текстура — `Rgba8UnormSrgb`,
 /// рисуем в неё через view `Rgba8Unorm`, чтобы записать готовые sRGB-байты без гамма-правки).
@@ -1284,60 +1288,98 @@ impl GpuState {
         let fsz = if nk > 0 { (nk * 4096 * 4) as u64 } else { 64 };
         let fb = Self::ensure_buf(&self.device, &mut self.field_buf, fsz.max(64), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_fields").clone();
         if nk > 0 && la_slots.len() == nk {
-            let psz = (nk * 7056 * 16) as u64;
+            // Плиток LineArt может быть больше тысячи (например, разбрызгивание по всему
+            // холсту в один кадр). Одна привязка `gpu_live_padded` (7056·16 байт на плитку при
+            // лимите 128 МиБ) на 1200 плитках падает с ошибкой валидации, поэтому считаем
+            // пачками: поле каждой пачки дописывается в свой срез общего `field_buf`.
+            use wgpu::util::DeviceExt;
+            let chunk = nk.min(LA_CHUNK);
+            let psz = (chunk * 7056 * 16) as u64;
             let padded_buf = Self::ensure_buf(&self.device, &mut self.padded_buf, psz, wgpu::BufferUsages::STORAGE, "gpu_live_padded").clone();
-            let mut words = vec![0u32; 16];
-            words[0] = nk as u32;
-            words[1] = self.below_ops.len() as u32;
-            words[2] = self.la_layer_mode;
-            words[3] = self.la_layer_op.to_bits();
-            words[4] = self.la_param_base;
-            words[7] = self.taps_count;
-            words[8] = self.taps_weight.to_bits();
-            for i in 0..4 {
-                let mut b = [0u8; 4];
-                b.copy_from_slice(&self.params[i * 4..i * 4 + 4]);
-                words[12 + i] = f32::from_le_bytes(b).to_bits();
-            }
-            for i in 0..nk {
-                let k = la_keys[i];
-                words.push(k.0 as u32);
-                words.push(k.1 as u32);
-                for s in la_slots[i] {
-                    words.push(s);
-                }
-            }
-            for (kind, base) in &self.below_ops {
-                words.push(*kind);
-                words.push(*base);
-            }
-            let job_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let jb = Self::ensure_buf(&self.device, &mut self.job_buf, job_bytes.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_job").clone();
-            self.queue.write_buffer(&jb, 0, &job_bytes);
             let tb = self.taps_buf.as_ref().expect("taps buffer");
-            let cb = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("gpu_live_compute"),
-                layout: &self.compute_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas.view) },
-                    wgpu::BindGroupEntry { binding: 5, resource: pb.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: padded_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: fb.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 9, resource: jb.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 10, resource: tb.as_entire_binding() },
-                ],
-            });
-            {
-                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_build"), timestamp_writes: None });
-                cp.set_pipeline(&self.build_pipeline);
-                cp.set_bind_group(0, &cb, &[]);
-                cp.dispatch_workgroups(11, 11, nk as u32);
-            }
-            {
-                let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_field"), timestamp_writes: None });
-                cp.set_pipeline(&self.field_pipeline);
-                cp.set_bind_group(0, &cb, &[]);
-                cp.dispatch_workgroups(8, 8, nk as u32);
+            let make_words = |base: usize, cnk: usize| -> Vec<u32> {
+                let mut words = vec![0u32; 16];
+                words[0] = cnk as u32;
+                words[1] = self.below_ops.len() as u32;
+                words[2] = self.la_layer_mode;
+                words[3] = self.la_layer_op.to_bits();
+                words[4] = self.la_param_base;
+                words[5] = base as u32;
+                words[7] = self.taps_count;
+                words[8] = self.taps_weight.to_bits();
+                for i in 0..4 {
+                    let mut b = [0u8; 4];
+                    b.copy_from_slice(&self.params[i * 4..i * 4 + 4]);
+                    words[12 + i] = f32::from_le_bytes(b).to_bits();
+                }
+                for i in base..base + cnk {
+                    let k = la_keys[i];
+                    words.push(k.0 as u32);
+                    words.push(k.1 as u32);
+                    for s in la_slots[i] {
+                        words.push(s);
+                    }
+                }
+                for (kind, base) in &self.below_ops {
+                    words.push(*kind);
+                    words.push(*base);
+                }
+                words
+            };
+            let bind_compute = |jb: &wgpu::Buffer, padded: &wgpu::Buffer| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gpu_live_compute"),
+                    layout: &self.compute_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas.view) },
+                        wgpu::BindGroupEntry { binding: 5, resource: pb.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 7, resource: padded.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 8, resource: fb.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 9, resource: jb.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 10, resource: tb.as_entire_binding() },
+                    ],
+                })
+            };
+            let encode_compute = |encoder: &mut wgpu::CommandEncoder, cb: &wgpu::BindGroup, cnk: usize| {
+                {
+                    let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_build"), timestamp_writes: None });
+                    cp.set_pipeline(&self.build_pipeline);
+                    cp.set_bind_group(0, cb, &[]);
+                    cp.dispatch_workgroups(11, 11, cnk as u32);
+                }
+                {
+                    let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_field"), timestamp_writes: None });
+                    cp.set_pipeline(&self.field_pipeline);
+                    cp.set_bind_group(0, cb, &[]);
+                    cp.dispatch_workgroups(8, 8, cnk as u32);
+                }
+            };
+            if nk <= LA_CHUNK {
+                let words = make_words(0, nk);
+                let job_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let jb = Self::ensure_buf(&self.device, &mut self.job_buf, job_bytes.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_job").clone();
+                self.queue.write_buffer(&jb, 0, &job_bytes);
+                let cb = bind_compute(&jb, &padded_buf);
+                encode_compute(encoder, &cb, nk);
+            } else {
+                // Каждая пачка — отдельный submit перед основным энкодером кадра: запись
+                // буфера задания для следующей пачки идёт уже после предыдущего submit.
+                let mut base = 0usize;
+                while base < nk {
+                    let cnk = (nk - base).min(LA_CHUNK);
+                    let words = make_words(base, cnk);
+                    let job_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let jb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("gpu_live_job_chunk"),
+                        contents: &job_bytes,
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                    let cb = bind_compute(&jb, &padded_buf);
+                    let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_lineart_chunk") });
+                    encode_compute(&mut enc, &cb, cnk);
+                    self.queue.submit(Some(enc.finish()));
+                    base += cnk;
+                }
             }
         }
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
