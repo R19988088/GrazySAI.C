@@ -1658,3 +1658,8 @@ A3, 300 dpi (альбом) = A3, 300 dpi (horizontal)
 # Кисть: отпечаток
 Округлость = Redondez
 Дрожание угла = Temblor
+Детали = Detalles
+Ясность = Claridad
+Убрать дымку = Eliminar neblina
+Структура = Estructura
+Вес центра = Peso del centro

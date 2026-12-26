@@ -5,7 +5,7 @@
 use crate::i18n::tr;
 use crate::PaintApp;
 use eframe::egui::{self, Color32};
-use paint_core::adjust::{Adjust, ChromaticAberration, CmykScreen, ColorBalance, ColorBalanceZone, CurvePoint, Curves, Halftone, HalftoneShape, LineArt, LineArtBlend, Stop};
+use paint_core::adjust::{Adjust, ChromaticAberration, CmykScreen, ColorBalance, ColorBalanceZone, CurvePoint, Curves, Details, Halftone, HalftoneShape, LineArt, LineArtBlend, Stop};
 use paint_core::filters::{BrightnessContrast, HueSaturation, Levels};
 use paint_core::style::{Paint, Stroke, StrokePos};
 
@@ -24,6 +24,7 @@ pub(crate) fn adjust_name(a: &Adjust) -> &'static str {
         Adjust::LineArt(_) => tr("Line Art"),
         Adjust::Halftone(_) => tr("Halftone"),
         Adjust::ChromaticAberration(_) => tr("Дисперсия"),
+        Adjust::Details(_) => tr("Детали"),
         Adjust::ColorBalance(_) => tr("Цветовой баланс"),
         Adjust::Unsupported(_) => tr("Коррекция C3"),
     }
@@ -414,6 +415,7 @@ fn last_key(a: &Adjust) -> Option<&'static str> {
         Adjust::LineArt(_) => Some("adjust.last.lineart"),
         Adjust::Halftone(_) => Some("adjust.last.halftone"),
         Adjust::ChromaticAberration(_) => Some("adjust.last.chromatic"),
+        Adjust::Details(_) => Some("adjust.last.details"),
         Adjust::ColorBalance(_) => Some("adjust.last.balance"),
         Adjust::Curves(_) => Some("adjust.last.curves"),
         _ => None,
@@ -465,6 +467,7 @@ fn default_adjust(a: &Adjust) -> Option<Adjust> {
         Adjust::CmykScreenPrint(_) => Adjust::CmykScreenPrint(CmykScreen::default()),
         Adjust::LineArt(_) => Adjust::LineArt(LineArt::default()),
         Adjust::ChromaticAberration(_) => Adjust::ChromaticAberration(ChromaticAberration::default()),
+        Adjust::Details(_) => Adjust::Details(Details::default()),
         Adjust::ColorBalance(_) => Adjust::ColorBalance(ColorBalance::default()),
         Adjust::Curves(_) => Adjust::Curves(Curves::default()),
         Adjust::Halftone(_) => {
@@ -674,6 +677,14 @@ impl PaintApp {
                         form.slider_f32(tr("Размытие в светах"), &mut c.dynamic_blur, 0.0, 100.0, false, 0, 1.0, "");
                         form.note(tr("Только SSSP"));
                     }
+                    Adjust::Details(d) => {
+                        form.slider_f32(tr("Резкость"), &mut d.sharpness, -100.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Ясность"), &mut d.clarity, -100.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Убрать дымку"), &mut d.dehaze, -100.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Структура"), &mut d.structure, -100.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Вес центра"), &mut d.center, -100.0, 100.0, false, 0, 1.0, "");
+                        form.note(tr("Только SSSP"));
+                    }
                     Adjust::ColorBalance(b) => {
                         let zone = |form: &mut Form, name: &'static str, z: &mut ColorBalanceZone| {
                             form.header(tr(name));
@@ -874,6 +885,7 @@ pub(crate) fn kinds() -> Vec<Adjust> {
             h
         }),
         Adjust::ChromaticAberration(ChromaticAberration::default()),
+        Adjust::Details(Details::default()),
         Adjust::ColorBalance(ColorBalance::default()),
     ]
 }

@@ -176,6 +176,18 @@ pub struct ChromaQuery<'a> {
     pub ca: crate::adjust::ChromaticAberration,
 }
 
+/// Запрос «Детали» для пачки плиток.
+pub struct DetailsQuery<'a> {
+    pub padded: &'a [[f32; 4]],
+    pub pw: usize,
+    pub ph: usize,
+    pub pad: usize,
+    pub key: Key,
+    pub canvas: (i32, i32),
+    pub paper: [f32; 3],
+    pub details: crate::adjust::Details,
+}
+
 pub trait LineArtFieldGpu: Send + Sync {
     fn field(&self, padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32) -> Option<Vec<f32>>;
 
@@ -205,6 +217,29 @@ pub trait LineArtFieldGpu: Send + Sync {
     fn chromatic_many(&self, qs: &[ChromaQuery<'_>]) -> Vec<Option<Vec<[f32; 4]>>> {
         qs.iter()
             .map(|q| self.chromatic(q.padded, q.pw, q.ph, q.pad, q.key, q.canvas, q.paper, &q.ca))
+            .collect()
+    }
+
+    /// «Детали» по готовому полю соседей. По умолчанию — `None`, считается процессором.
+    #[allow(clippy::too_many_arguments)]
+    fn details(
+        &self,
+        _padded: &[[f32; 4]],
+        _pw: usize,
+        _ph: usize,
+        _pad: usize,
+        _key: Key,
+        _canvas: (i32, i32),
+        _paper: [f32; 3],
+        _details: &crate::adjust::Details,
+    ) -> Option<Vec<[f32; 4]>> {
+        None
+    }
+
+    /// Несколько «Детали» за один проход устройства.
+    fn details_many(&self, qs: &[DetailsQuery<'_>]) -> Vec<Option<Vec<[f32; 4]>>> {
+        qs.iter()
+            .map(|q| self.details(q.padded, q.pw, q.ph, q.pad, q.key, q.canvas, q.paper, &q.details))
             .collect()
     }
 }
@@ -340,6 +375,19 @@ fn chroma_get(k: &ChromaKey) -> Option<std::sync::Arc<Vec<[f32; 4]>>> {
 
 fn chroma_put(k: ChromaKey, v: std::sync::Arc<Vec<[f32; 4]>>) {
     CHROMA_ADJUSTED.put(k, v);
+}
+
+/// Готовый результат «Детали» по отпечатку заполнения с запасом и параметрам слоя.
+type DetailsKey = ChromaKey;
+static DETAILS_ADJUSTED: std::sync::LazyLock<Sharded<DetailsKey, std::sync::Arc<Vec<[f32; 4]>>>> =
+    std::sync::LazyLock::new(|| Sharded::new(768));
+
+fn details_get(k: &DetailsKey) -> Option<std::sync::Arc<Vec<[f32; 4]>>> {
+    DETAILS_ADJUSTED.get(k)
+}
+
+fn details_put(k: DetailsKey, v: std::sync::Arc<Vec<[f32; 4]>>) {
+    DETAILS_ADJUSTED.put(k, v);
 }
 
 /// Кэш, разложенный по корзинам: потоки плиток бьют в него одновременно, и один общий
@@ -610,6 +658,13 @@ fn hash_adjust(h: u64, a: &crate::adjust::Adjust) -> Option<u64> {
             h = hword(h, u64::from(c.preserve_luminosity) | (u64::from(c.tolerance) << 1));
             Some(h)
         }
+        Adjust::Details(d) => {
+            let mut h = hword(h, 4);
+            for v in [d.sharpness, d.clarity, d.dehaze, d.structure, d.center] {
+                h = hword(h, v.to_bits() as u64);
+            }
+            Some(h)
+        }
         _ => None,
     }
 }
@@ -755,6 +810,26 @@ struct ChromaPrep {
 struct ChromaSlot {
     key: Key,
     prep: Option<ChromaPrep>,
+    out: Option<Vec<u8>>,
+}
+
+/// Подготовленная плитка для пачечного показа слоя «Детали».
+struct DetailsPrep {
+    li: usize,
+    key: Key,
+    details: crate::adjust::Details,
+    ckey: DetailsKey,
+    pad: usize,
+    pw: usize,
+    buf: Vec<[f32; 4]>,
+    base: Vec<[f32; 4]>,
+    result: Option<std::sync::Arc<Vec<[f32; 4]>>>,
+    padded: Option<PadBuf>,
+}
+
+struct DetailsSlot {
+    key: Key,
+    prep: Option<DetailsPrep>,
     out: Option<Vec<u8>>,
 }
 
@@ -2692,6 +2767,7 @@ impl Document {
                             | crate::adjust::Adjust::Halftone(_)
                             | crate::adjust::Adjust::LineArt(_)
                             | crate::adjust::Adjust::ChromaticAberration(_)
+                            | crate::adjust::Adjust::Details(_)
                             | crate::adjust::Adjust::ColorBalance(_)
                     )
                 ) || l.children.as_deref().is_some_and(walk)
@@ -2732,6 +2808,7 @@ impl Document {
                 | crate::adjust::Adjust::LineArt(_)
                 | crate::adjust::Adjust::Halftone(_)
                 | crate::adjust::Adjust::ChromaticAberration(_)
+                | crate::adjust::Adjust::Details(_)
         )
     }
 
@@ -2772,6 +2849,7 @@ impl Document {
                 | crate::adjust::Adjust::Halftone(_)
                 | crate::adjust::Adjust::LineArt(_)
                 | crate::adjust::Adjust::ChromaticAberration(_)
+                | crate::adjust::Adjust::Details(_)
                 | crate::adjust::Adjust::ColorBalance(_)) => l.mask.is_none(),
                 Some(_) => false,
                 None => l.children.as_deref().is_none_or(adjustments_only),
@@ -3252,24 +3330,28 @@ impl Document {
         let t_all = std::time::Instant::now();
         let tp_time = std::env::var_os("PAINT_TP_TIME").is_some();
         let gpu = r.gpu.as_deref();
-        let mut li_opt: Option<(usize, bool)> = None;
+        let mut li_opt: Option<(usize, u8)> = None;
         if gpu.is_some() {
             let mut positions = self.layers.iter().enumerate().filter(|(_, l)| is_line_like(&r.cx, l)).map(|(i, _)| i);
             if let (Some(li), None) = (positions.next(), positions.next()) {
                 let layer = &self.layers[li];
                 match r.cx.adjust.as_ref().and_then(|m| m.get(&layer.uid)).or(layer.adjust.as_ref()) {
-                    Some(crate::adjust::Adjust::LineArt(_)) => li_opt = Some((li, true)),
-                    Some(crate::adjust::Adjust::ChromaticAberration(_)) => li_opt = Some((li, false)),
+                    Some(crate::adjust::Adjust::LineArt(_)) => li_opt = Some((li, 0)),
+                    Some(crate::adjust::Adjust::ChromaticAberration(_)) => li_opt = Some((li, 1)),
+                    Some(crate::adjust::Adjust::Details(_)) => li_opt = Some((li, 2)),
                     _ => {}
                 }
             }
         }
-        let Some((li, is_line_art)) = li_opt else {
+        let Some((li, kind)) = li_opt else {
             return crate::par::collect(keys.len(), |i| self.render_tile_with(keys[i], r));
         };
         let gpu = gpu.unwrap();
-        if !is_line_art {
+        if kind == 1 {
             return self.render_chroma_tiles(keys, r, li, gpu);
+        }
+        if kind == 2 {
+            return self.render_details_tiles(keys, r, li, gpu);
         }
         // Предварительный проход: нижняя стопка каждой нужной плитки (своих плиток пачки и
         // их восьми соседей) считается ровно один раз и кладётся в кэш по отпечатку
@@ -3391,6 +3473,201 @@ impl Document {
             );
         }
         slots.into_iter().map(|s| s.out.unwrap_or_default()).collect()
+    }
+
+    /// Пачечный показ для слоя «Детали»: как у «色差», но сначала прогреваются нижние
+    /// стопки соседей в радиусе выборки, чтобы подготовка плиток не считала их повторно.
+    fn render_details_tiles(&self, keys: &[Key], r: &DisplayRender, li: usize, gpu: &dyn LineArtFieldGpu) -> Vec<Vec<u8>> {
+        let t_all = std::time::Instant::now();
+        let tp_time = std::env::var_os("PAINT_TP_TIME").is_some();
+        let reach = crate::adjust::details_field_margin(r.cx.size).max(1);
+        let n = (reach + TILE - 1) / TILE;
+        self.prewarm_spatial_neighbors(keys, r, li, n, gpu);
+        let t_p1 = std::time::Instant::now();
+        let mut slots: Vec<DetailsSlot> = crate::par::collect(keys.len(), |i| DetailsSlot {
+            key: keys[i],
+            prep: self.prepare_details(keys[i], r, li),
+            out: None,
+        });
+        let d_p1 = t_p1.elapsed();
+        let t_p2 = std::time::Instant::now();
+        let pending: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.prep.as_ref().and_then(|p| p.result.is_none().then_some(i)))
+            .collect();
+        if !pending.is_empty() {
+            let queries: Vec<DetailsQuery<'_>> = pending
+                .iter()
+                .map(|&i| {
+                    let p = slots[i].prep.as_ref().unwrap();
+                    let padded = &p.padded.as_ref().expect("Детали без буфера с запасом").0;
+                    DetailsQuery {
+                        padded,
+                        pw: p.pw,
+                        ph: p.pw,
+                        pad: p.pad,
+                        key: p.key,
+                        canvas: r.cx.size,
+                        paper: [r.cx.paper[0], r.cx.paper[1], r.cx.paper[2]],
+                        details: p.details,
+                    }
+                })
+                .collect();
+            let mut res = gpu.details_many(&queries);
+            drop(queries);
+            for (k, &i) in pending.iter().enumerate() {
+                if let Some(v) = res.get_mut(k).and_then(|x| x.take()) {
+                    if v.len() == TILE_LEN {
+                        let arc = std::sync::Arc::new(v);
+                        if let Some(p) = slots[i].prep.as_mut() {
+                            details_put(p.ckey, arc.clone());
+                            p.result = Some(arc);
+                            p.padded = None;
+                        }
+                    }
+                }
+            }
+        }
+        let d_p2 = t_p2.elapsed();
+        let n_pending = pending.len();
+        let t_p3 = std::time::Instant::now();
+        crate::par::for_each(&mut slots, |s| {
+            s.out = Some(match s.prep.take() {
+                Some(p) => self.finish_details(s.key, r, p),
+                None => self.render_tile_with(s.key, r),
+            });
+        });
+        if tp_time {
+            eprintln!(
+                "detailsbatch tiles={} pend={} p1={:.2}ms p2={:.2}ms p3={:.2}ms all={:.2}ms",
+                keys.len(),
+                n_pending,
+                d_p1.as_secs_f64() * 1000.0,
+                d_p2.as_secs_f64() * 1000.0,
+                t_p3.elapsed().as_secs_f64() * 1000.0,
+                t_all.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        slots.into_iter().map(|s| s.out.unwrap_or_default()).collect()
+    }
+
+    fn prewarm_spatial_neighbors(&self, keys: &[Key], r: &DisplayRender, li: usize, n: i32, gpu: &dyn LineArtFieldGpu) {
+        let over = self.live_over.as_ref();
+        let split = self.prefix_split(li);
+        let mut own: Vec<Key> = keys.to_vec();
+        own.sort_unstable();
+        own.dedup();
+        let own_set: std::collections::HashSet<Key> = own.iter().copied().collect();
+        let mut extra: Vec<Key> = Vec::new();
+        {
+            let mut seen: std::collections::HashSet<Key> = own_set;
+            for k in &own {
+                for dy in -n..=n {
+                    for dx in -n..=n {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nk = (k.0 + dx, k.1 + dy);
+                        if seen.insert(nk) {
+                            extra.push(nk);
+                        }
+                    }
+                }
+            }
+        }
+        let gpu = Some(gpu);
+        crate::par::for_each(&mut own, |k| {
+            if r.blank(self, *k) {
+                return;
+            }
+            let mut base: Vec<[f32; 4]> = Vec::with_capacity(TILE_LEN);
+            self.init_display_buf(*k, r, &mut base);
+            let _ = self.lower_stack_for_tile(*k, r, li, &base, over, gpu);
+        });
+        if !extra.is_empty() && (r.isolate_adjust || self.background.is_some()) {
+            let mut base0: Vec<[f32; 4]> = Vec::with_capacity(TILE_LEN);
+            let first = own.first().copied().unwrap_or((0, 0));
+            self.init_display_buf(first, r, &mut base0);
+            let layers = &self.layers;
+            let cx = &r.cx;
+            crate::par::for_each(&mut extra, |nk| {
+                let nk = *nk;
+                let Some(h) = cx.below_hash_memo(&layers[..li], nk, &base0, over) else {
+                    return;
+                };
+                if below_get(nk, h).is_some() {
+                    return;
+                }
+                below_neighbor(nk, h, || {
+                    compute_below_with_split(layers, li, split, nk, &base0, cx, over, gpu)
+                });
+            });
+        }
+    }
+
+    fn prepare_details(&self, key: Key, r: &DisplayRender, li: usize) -> Option<DetailsPrep> {
+        if r.blank(self, key) {
+            return None;
+        }
+        let layer = &self.layers[li];
+        let details = match r.cx.adjust.as_ref().and_then(|m| m.get(&layer.uid)).or(layer.adjust.as_ref()) {
+            Some(crate::adjust::Adjust::Details(d)) => *d,
+            _ => return None,
+        };
+        if details.is_identity() {
+            return None;
+        }
+        let pt = prof::on();
+        let mut base: Vec<[f32; 4]> = Vec::with_capacity(TILE_LEN);
+        self.init_display_buf(key, r, &mut base);
+        let over = self.live_over.as_ref();
+        let gpu = r.gpu.as_deref();
+        let buf = self.lower_stack_for_tile(key, r, li, &base, over, gpu);
+        let split = self.prefix_split(li);
+        let (padbuf, pad, pw) = details_padded(&self.layers, li, split, key, &buf, &base, &details, &r.cx, over, gpu, pt);
+        let ph = hpadded(&padbuf.0);
+        let ckey = details_key_of(layer.uid, &details, key, &r.cx, ph);
+        if let Some(v) = details_get(&ckey) {
+            return Some(DetailsPrep { li, key, details, ckey, pad, pw, buf, base, result: Some(v), padded: None });
+        }
+        Some(DetailsPrep { li, key, details, ckey, pad, pw, buf, base, result: None, padded: Some(padbuf) })
+    }
+
+    fn finish_details(&self, key: Key, r: &DisplayRender, mut p: DetailsPrep) -> Vec<u8> {
+        let pt = prof::on();
+        let layer = &self.layers[p.li];
+        let adjusted = match p.result.take() {
+            Some(v) => v,
+            None => {
+                let padded = p.padded.take().expect("Детали без буфера с запасом");
+                let mut a = p.buf.clone();
+                crate::adjust_fx::details_apply(
+                    &mut a,
+                    &padded.0,
+                    p.pw,
+                    p.pad,
+                    key,
+                    r.cx.size,
+                    [r.cx.paper[0], r.cx.paper[1], r.cx.paper[2]],
+                    &p.details,
+                );
+                let v = std::sync::Arc::new(a);
+                details_put(p.ckey, v.clone());
+                v
+            }
+        };
+        apply_chroma_layer(layer, key, &mut p.buf, &adjusted, pt);
+        render_group_over_base(
+            &self.layers[p.li + 1..],
+            key,
+            &mut p.buf,
+            &r.cx,
+            self.live_over.as_ref(),
+            Some(&p.base),
+            r.gpu.as_deref(),
+        );
+        self.finish_display_tile(key, r, &mut p.buf)
     }
 
     /// Пачечный показ для слоя «色差»: (1) параллельно собираем буферы с запасом (нижние
@@ -3987,9 +4264,11 @@ pub fn has_line_art_visible(layers: &[Layer]) -> bool {
 /// `render_group_over_base` копирует фон до наложения стопки.
 fn has_line_art(layers: &[Layer]) -> bool {
     layers.iter().filter(|l| l.visible).any(|l| {
-        matches!(&l.adjust, Some(crate::adjust::Adjust::LineArt(_)) | Some(crate::adjust::Adjust::ChromaticAberration(_)))
-            && l.children.is_none()
-            || l.children.as_deref().is_some_and(has_line_art)
+        (match &l.adjust {
+            Some(crate::adjust::Adjust::LineArt(_)) | Some(crate::adjust::Adjust::ChromaticAberration(_)) => l.children.is_none(),
+            Some(crate::adjust::Adjust::Details(d)) => l.children.is_none() && !d.is_identity(),
+            _ => false,
+        }) || l.children.as_deref().is_some_and(has_line_art)
     })
 }
 
@@ -4131,18 +4410,20 @@ fn styled_near(layer: &Layer, key: Key) -> bool {
 
 /// Насколько плиток вокруг выходят стили слоёв и пространственные коррекции документа
 /// (0 — ни стилей, ни «Хроматической аберрации»).
-pub fn style_ring(layers: &[Layer]) -> i32 {
+pub fn style_ring(layers: &[Layer], canvas: (u32, u32)) -> i32 {
+    let canvas = (canvas.0.max(1) as i32, canvas.1.max(1) as i32);
     layers
         .iter()
         .map(|l| match &l.children {
-            Some(c) => style_ring(c),
+            Some(c) => style_ring(c, (canvas.0 as u32, canvas.1 as u32)),
             None => {
                 let styles = l.styles.as_deref().map_or(0, |s| (s.reach() + TILE - 1) / TILE);
-                let chromatic = match &l.adjust {
+                let spatial = match &l.adjust {
                     Some(crate::adjust::Adjust::ChromaticAberration(ca)) => (ca.reach() + TILE - 1) / TILE,
+                    Some(crate::adjust::Adjust::Details(d)) => (d.reach(canvas) + TILE - 1) / TILE,
                     _ => 0,
                 };
-                styles.max(chromatic)
+                styles.max(spatial)
             }
         })
         .max()
@@ -4508,21 +4789,23 @@ fn line_art_into(
 #[allow(clippy::too_many_arguments)]
 /// Собрать буфер «色差» с запасом вокруг плитки: сама плитка и кэшированные нижние
 /// стопки соседей (считаются через `below_neighbor`, если ещё не готовы).
+/// Собрать буфер с запасом `pad` вокруг плитки: сама плитка и кэшированные нижние
+/// стопки соседей (считаются через `below_neighbor`, если ещё не готовы).
 #[allow(clippy::too_many_arguments)]
-fn chroma_padded(
+fn spatial_padded(
     layers: &[Layer],
     index: usize,
     split: Option<usize>,
     key: Key,
     buf: &[[f32; 4]],
     base: &[[f32; 4]],
-    ca: &crate::adjust::ChromaticAberration,
+    pad_px: i32,
     cx: &Rcx,
     over: Option<&LiveOver>,
     gpu: Option<&dyn LineArtFieldGpu>,
     pt: bool,
-) -> (PadBuf, usize, usize, Option<u64>) {
-    let pad = ca.reach().max(1) as usize;
+) -> (PadBuf, usize, usize) {
+    let pad = pad_px.max(1) as usize;
     let pw = TILE as usize + pad * 2;
     let ph = pw;
     let n = pad.div_ceil(TILE as usize) as i32;
@@ -4579,7 +4862,43 @@ fn chroma_padded(
         prof::add(11, t_nb);
         prof::add(13, t0);
     }
-    (padbuf, pad, pw, None)
+    (padbuf, pad, pw)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chroma_padded(
+    layers: &[Layer],
+    index: usize,
+    split: Option<usize>,
+    key: Key,
+    buf: &[[f32; 4]],
+    base: &[[f32; 4]],
+    ca: &crate::adjust::ChromaticAberration,
+    cx: &Rcx,
+    over: Option<&LiveOver>,
+    gpu: Option<&dyn LineArtFieldGpu>,
+    pt: bool,
+) -> (PadBuf, usize, usize, Option<u64>) {
+    let (b, p, w) = spatial_padded(layers, index, split, key, buf, base, ca.reach(), cx, over, gpu, pt);
+    (b, p, w, None)
+}
+
+/// Буферы с запасом для «Детали»: ширина запаса зависит только от размера холста.
+#[allow(clippy::too_many_arguments)]
+fn details_padded(
+    layers: &[Layer],
+    index: usize,
+    split: Option<usize>,
+    key: Key,
+    buf: &[[f32; 4]],
+    base: &[[f32; 4]],
+    details: &crate::adjust::Details,
+    cx: &Rcx,
+    over: Option<&LiveOver>,
+    gpu: Option<&dyn LineArtFieldGpu>,
+    pt: bool,
+) -> (PadBuf, usize, usize) {
+    spatial_padded(layers, index, split, key, buf, base, details.reach(cx.size), cx, over, gpu, pt)
 }
 
 fn chroma_key_of(uid: u64, ca: &crate::adjust::ChromaticAberration, key: Key, cx: &Rcx, ph: u64) -> ChromaKey {
@@ -4682,6 +5001,64 @@ fn chromatic_into(
     if let Some(sig) = ring_sig {
         chroma_ring_put(key, sig, padbuf);
     }
+}
+
+fn details_key_of(uid: u64, d: &crate::adjust::Details, key: Key, cx: &Rcx, ph: u64) -> DetailsKey {
+    (
+        uid,
+        [d.sharpness.to_bits(), d.clarity.to_bits(), d.dehaze.to_bits(), d.structure.to_bits(), d.center.to_bits()],
+        key,
+        cx.size,
+        [cx.paper[0].to_bits(), cx.paper[1].to_bits(), cx.paper[2].to_bits()],
+        ph,
+    )
+}
+
+fn details_into(
+    layer: &Layer,
+    d: &crate::adjust::Details,
+    layers: &[Layer],
+    index: usize,
+    key: Key,
+    buf: &mut [[f32; 4]],
+    cx: &Rcx,
+    over: Option<&LiveOver>,
+    base: &[[f32; 4]],
+    gpu: Option<&dyn LineArtFieldGpu>,
+) {
+    if d.is_identity() {
+        return;
+    }
+    let pt = prof::on();
+    let (padbuf, pad, pw) = details_padded(layers, index, None, key, buf, base, d, cx, over, gpu, pt);
+    let padded: &[[f32; 4]] = &padbuf.0;
+    let ph = hpadded(padded);
+    let ckey = details_key_of(layer.uid, d, key, cx, ph);
+    let t_f = std::time::Instant::now();
+    let paper = [cx.paper[0], cx.paper[1], cx.paper[2]];
+    let adjusted: std::sync::Arc<Vec<[f32; 4]>> = match details_get(&ckey) {
+        Some(v) => v,
+        None => {
+            let v = gpu
+                .and_then(|g| g.details(padded, pw, pw, pad, key, cx.size, paper, d))
+                .filter(|v| v.len() == TILE_LEN)
+                .unwrap_or_else(|| {
+                    let mut a = buf.to_vec();
+                    crate::adjust_fx::details_apply(&mut a, padded, pw, pad, key, cx.size, paper, d);
+                    a
+                });
+            let v = std::sync::Arc::new(v);
+            details_put(ckey, v.clone());
+            v
+        }
+    };
+    if pt {
+        prof::add(14, t_f);
+    }
+    if pt {
+        prof::add(14, t_f);
+    }
+    apply_chroma_layer(layer, key, buf, &adjusted, pt);
 }
 
 /// Содержимое слоя или папки в одной плитке, без учёта его режима и непрозрачности.
@@ -4867,7 +5244,11 @@ fn is_line_like(cx: &Rcx, l: &Layer) -> bool {
             .as_ref()
             .and_then(|m| m.get(&l.uid))
             .or(l.adjust.as_ref())
-            .is_some_and(|a| matches!(a, crate::adjust::Adjust::LineArt(_) | crate::adjust::Adjust::ChromaticAberration(_)))
+            .is_some_and(|a| match a {
+                crate::adjust::Adjust::LineArt(_) | crate::adjust::Adjust::ChromaticAberration(_) => true,
+                crate::adjust::Adjust::Details(d) => !d.is_identity(),
+                _ => false,
+            })
 }
 
 fn render_group_over_base(
@@ -5003,6 +5384,23 @@ fn render_group_over_base(
                     owner.finish();
                 }
                 chromatic_into(base_layer, ca, layers, base_index, key, backdrop, cx, over, base_before, gpu);
+                if pt {
+                    prof::add(10, t0);
+                }
+            } else if let crate::adjust::Adjust::Details(d) = a {
+                if d.is_identity() {
+                    continue;
+                }
+                let base_before = base.expect("Details needs the backdrop before the stack");
+                if let Some(h) = cx.below_hash_memo(&layers[..base_index], key, base_before, over) {
+                    if below_get(key, h).is_none() {
+                        below_put(key, h, std::sync::Arc::new(backdrop.to_vec()));
+                    }
+                }
+                if let Some(owner) = own_owner.take() {
+                    owner.finish();
+                }
+                details_into(base_layer, d, layers, base_index, key, backdrop, cx, over, base_before, gpu);
                 if pt {
                     prof::add(10, t0);
                 }

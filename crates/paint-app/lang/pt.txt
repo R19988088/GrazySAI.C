@@ -1658,3 +1658,8 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paisagem)
 # Кисть: отпечаток
 Округлость = Arredondamento
 Дрожание угла = Oscilação
+Детали = Detalhes
+Ясность = Clareza
+Убрать дымку = Remover névoa
+Структура = Estrutura
+Вес центра = Peso do centro

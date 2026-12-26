@@ -1658,3 +1658,8 @@ A3, 300 dpi (альбом) = A3, 300 dpi (Querformat)
 # Кисть: отпечаток
 Округлость = Rundheit
 Дрожание угла = Jitter
+Детали = Details
+Ясность = Klarheit
+Убрать дымку = Dunst entfernen
+Структура = Struktur
+Вес центра = Gewichtung der Mitte

@@ -193,6 +193,139 @@ pub fn chromatic_apply(
     }
 }
 
+/// C3 «Детали»: коррекция только яркости с сохранением цветовых отношений.
+/// `padded` — предумноженное сведение стопки под слоем с запасом `pad` вокруг плитки `key`.
+/// `canvas` — размер холста; выборки за краем повторяют крайний пиксель, как в C3.
+#[allow(clippy::too_many_arguments)]
+pub fn details_apply(
+    out: &mut [[f32; 4]],
+    padded: &[[f32; 4]],
+    pw: usize,
+    pad: usize,
+    key: (i32, i32),
+    canvas: (i32, i32),
+    paper: [f32; 3],
+    p: &crate::adjust::Details,
+) {
+    if p.is_identity() {
+        return;
+    }
+    let ph = padded.len() / pw;
+    let (kx, ky) = (key.0 * TILE, key.1 * TILE);
+    let (cw, ch) = (canvas.0.max(1), canvas.1.max(1));
+    let pad_i = pad as i32;
+    let lum = [0.2126f32, 0.7152, 0.0722];
+    let paper_luma = paper[0] * lum[0] + paper[1] * lum[1] + paper[2] * lum[2];
+    // Плоскость яркости по буферу с запасом: выборка за краем холста уже заменена краем,
+    // поэтому размытие дальше читает плоскость без проверок координат.
+    let mut py = vec![0.0f32; pw * ph];
+    for y in 0..ph {
+        for x in 0..pw {
+            let ax = (kx + x as i32 - pad_i).clamp(0, cw - 1);
+            let ay = (ky + y as i32 - pad_i).clamp(0, ch - 1);
+            let lx = ax - kx + pad_i;
+            let ly = ay - ky + pad_i;
+            let v = if lx >= 0 && ly >= 0 && (lx as usize) < pw && (ly as usize) < ph {
+                let c = padded[ly as usize * pw + lx as usize];
+                if c[3] <= 1e-6 {
+                    paper_luma
+                } else {
+                    let inv = 1.0 / c[3];
+                    (c[0] * inv) * lum[0] + (c[1] * inv) * lum[1] + (c[2] * inv) * lum[2]
+                }
+            } else {
+                paper_luma
+            };
+            py[y * pw + x] = v;
+        }
+    }
+    let (clarity_r, structure_r) = crate::adjust::details_radii((cw, ch));
+    let needs_micro = p.needs_micro();
+    let needs_clarity = p.needs_clarity();
+    let needs_structure = p.needs_structure();
+    let sharpness = p.sharpness.clamp(-100.0, 100.0) / 100.0;
+    let clarity = p.clarity.clamp(-100.0, 100.0) / 100.0;
+    let dehaze = p.dehaze.clamp(-100.0, 100.0) / 100.0;
+    let structure = p.structure.clamp(-100.0, 100.0) / 100.0;
+    let center_amount = p.center.clamp(-100.0, 100.0) / 100.0;
+    let far_clarity = crate::adjust::details_far_radius(clarity_r) as usize;
+    let far_structure = crate::adjust::details_far_radius(structure_r) as usize;
+    let w = cw as f32;
+    let h = ch as f32;
+    let center = [w * 0.5, h * 0.5];
+    let max_dist = (center[0] * center[0] + center[1] * center[1]).sqrt().max(1.0);
+    for ty in 0..TILE as usize {
+        for tx in 0..TILE as usize {
+            let i = ty * TILE as usize + tx;
+            let cpx = padded[(ty + pad) * pw + (tx + pad)];
+            let alpha = cpx[3];
+            if alpha <= 1e-6 {
+                continue;
+            }
+            let inv = 1.0 / alpha;
+            let base = [cpx[0] * inv, cpx[1] * inv, cpx[2] * inv];
+            let cx = tx + pad;
+            let cy = ty + pad;
+            // 3×3 биномиальное размытие [1,2,1]/4 по яркости.
+            let micro_blur = if needs_micro {
+                let at = |dx: isize, dy: isize| py[(cy as isize + dy) as usize * pw + (cx as isize + dx) as usize];
+                let row = |dy: isize| at(-1, dy) + 2.0 * at(0, dy) + at(1, dy);
+                (row(-1) + 2.0 * row(0) + row(1)) * 0.0625
+            } else {
+                0.0
+            };
+            let blur_at = |radius: usize, far: usize| -> f32 {
+                let n = radius as isize;
+                let f = far as isize;
+                let at = |dx: isize, dy: isize| py[(cy as isize + dy) as usize * pw + (cx as isize + dx) as usize];
+                let mut s = at(0, 0) * 0.2;
+                s += (at(n, 0) + at(-n, 0) + at(0, n) + at(0, -n)) * 0.1;
+                s += (at(n, n) + at(n, -n) + at(-n, n) + at(-n, -n)) * 0.065;
+                s += (at(f, 0) + at(-f, 0) + at(0, f) + at(0, -f)) * 0.055;
+                s += (at(f, f) + at(f, -f) + at(-f, f) + at(-f, -f)) * 0.03;
+                s * (1.0 / 1.2)
+            };
+            let clarity_blur = if needs_clarity { blur_at(clarity_r as usize, far_clarity) } else { 0.0 };
+            let structure_blur = if needs_structure { blur_at(structure_r as usize, far_structure) } else { 0.0 };
+            let base_luma = base[0] * lum[0] + base[1] * lum[1] + base[2] * lum[2];
+            let sharp_delta = if needs_micro {
+                let d = base_luma - micro_blur;
+                let tau = 0.004f32;
+                let ad = d.abs();
+                let cor = if ad <= tau { d * ad / (2.0 * tau) } else { d.signum() * (ad - 0.5 * tau) };
+                (sharpness * 0.55 * cor).clamp(-0.15, 0.15)
+            } else {
+                0.0
+            };
+            let clarity_detail = if needs_clarity { base_luma - clarity_blur } else { 0.0 };
+            let structure_detail = if needs_structure { base_luma - structure_blur } else { 0.0 };
+            let abs_pos = [(kx + tx as i32) as f32 + 0.5, (ky + ty as i32) as f32 + 0.5];
+            let dx = abs_pos[0] - center[0];
+            let dy = abs_pos[1] - center[1];
+            let dist = (dx * dx + dy * dy).sqrt();
+            let center_dist = dist / max_dist;
+            let t = ((center_dist - 0.18) / (1.0 - 0.18)).clamp(0.0, 1.0);
+            let center_mask = 1.0 - t * t * (3.0 - 2.0 * t);
+            let center_strength = center_amount * (2.0 * center_mask - 1.0) * 0.9;
+            let center_detail = clarity_detail * center_strength;
+            let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
+            let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18)
+                + structure_detail * (structure * 0.95 + dehaze * 0.24);
+            let target = (base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift).clamp(0.0, 1.0);
+            let rgb = if base_luma <= 1e-4 {
+                let d = target - base_luma;
+                [(base[0] + d).clamp(0.0, 1.0), (base[1] + d).clamp(0.0, 1.0), (base[2] + d).clamp(0.0, 1.0)]
+            } else {
+                let max_c = base[0].max(base[1]).max(base[2]);
+                let k_max = if max_c > 1e-6 { 1.0 / max_c } else { 1e6 };
+                let k = (target / base_luma).clamp(0.0, k_max);
+                [base[0] * k, base[1] * k, base[2] * k]
+            };
+            out[i] = [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha];
+        }
+    }
+}
+
 /// «Цветовой баланс» по буферу плитки (предумноженные точки).
 pub fn color_balance_apply(cb: &ColorBalance, buf: &mut [[f32; 4]]) {
     for p in buf.iter_mut() {

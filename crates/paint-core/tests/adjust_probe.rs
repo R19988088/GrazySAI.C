@@ -2,7 +2,7 @@
 //! `cargo test --release -p paint-core --test adjust_probe -- --ignored --nocapture`
 
 use paint_core::adjust::{
-    Adjust, ChromaticAberration, CmykScreen, ColorBalance, Halftone, LineArt,
+    Adjust, ChromaticAberration, CmykScreen, ColorBalance, Details, Halftone, LineArt,
 };
 use paint_core::pixel::{from_rgba8, ONE};
 use paint_core::tile::{ColorMap, TILE};
@@ -82,6 +82,7 @@ fn adjust_tile_speed() {
         ("Chromatic", 5),
         ("Chromatic high", 7),
         ("Color balance", 6),
+        ("Details", 8),
     ] {
         let mut doc = painted(w, h, 4);
         match extra {
@@ -102,6 +103,7 @@ fn adjust_tile_speed() {
                 corner_boost: 32.0,
                 dynamic_blur: 62.0,
             }))),
+            8 => doc.layers.push(adjust_layer(Adjust::Details(Details::default()))),
             _ => {}
         }
         measure(&doc, label, &keys);
@@ -116,6 +118,7 @@ fn adjust_single_tile_speed() {
     for (label, extra) in [
         ("без коррекции", 0usize), ("CMYK", 1), ("Halftone", 2), ("Line Art", 3), ("все три", 4),
         ("Chromatic", 5), ("Chromatic high", 7), ("Color balance", 6),
+        ("Details", 8),
     ] {
         let mut doc = painted(w, h, 4);
         match extra {
@@ -136,6 +139,7 @@ fn adjust_single_tile_speed() {
                 corner_boost: 32.0,
                 dynamic_blur: 62.0,
             }))),
+            8 => doc.layers.push(adjust_layer(Adjust::Details(Details::default()))),
             _ => {}
         }
         std::hint::black_box(doc.render_tile((0, 0)));
@@ -153,6 +157,7 @@ fn stroke_with_adjust_speed() {
     for (label, extra) in [
         ("без коррекции", 0usize), ("CMYK", 1), ("Halftone", 2), ("Line Art", 3), ("все три", 4),
         ("Chromatic", 5), ("Chromatic high", 7), ("Color balance", 6),
+        ("Details", 8),
     ] {
         let mut doc = painted(w, h, 4);
         match extra {
@@ -173,6 +178,7 @@ fn stroke_with_adjust_speed() {
                 corner_boost: 32.0,
                 dynamic_blur: 62.0,
             }))),
+            8 => doc.layers.push(adjust_layer(Adjust::Details(Details::default()))),
             _ => {}
         }
         // как в окне: холст уже показан, поля «линий» лежат в кэше до штриха
@@ -281,3 +287,21 @@ fn spatial_kernels_speed() {
 }
 
 const _: () = assert!(ONE == 32768);
+
+#[test]
+#[ignore = "замер"]
+fn adjust_batch_speed() {
+    let (w, h) = (2048u32, 2048u32);
+    let keys: Vec<(i32, i32)> = (0..8).flat_map(|y| (0..8).map(move |x| (x, y))).collect();
+    for (label, adj) in [
+        ("Chromatic", Adjust::ChromaticAberration(ChromaticAberration::default())),
+        ("Details", Adjust::Details(Details::default())),
+    ] {
+        let mut doc = painted(w, h, 4);
+        doc.layers.push(adjust_layer(adj));
+        let r = doc.display_render();
+        let t = Instant::now();
+        std::hint::black_box(doc.render_tiles_with(&keys, &r));
+        eprintln!("{label}: пачка 64 плиток {:.2} мс", t.elapsed().as_secs_f64() * 1000.0);
+    }
+}

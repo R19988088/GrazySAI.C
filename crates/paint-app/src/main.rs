@@ -9280,7 +9280,7 @@ app.open_canvas_dialog(d == "resolution")
         // (они перестроятся фоном из обновлённого кэша).
         self.reset_pyramid();
         // стиль слоя (тень, обводка) выходит за изменённые плитки — пересчитать и соседние
-        let n = paint_core::document::style_ring(&self.doc.layers);
+        let n = paint_core::document::style_ring(&self.doc.layers, (self.doc.width, self.doc.height));
         let mut todo: Vec<Key> = keys.into_iter().collect();
         // «линиям» край нужен сразу, а не после штриха: сосед обновляется, если краска подошла
         // к его стороне ближе чем на 10 пикселей — иначе на стыке видна старая линия

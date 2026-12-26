@@ -118,6 +118,65 @@ impl ChromaticAberration {
     }
 }
 
+/// C3 «Детали»: цветосохраняющая коррекция только яркости (микроконтраст, ясность,
+/// удаление дымки, структура и вес центра). Радиусы размытия зависят от размера холста.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Details {
+    pub sharpness: f32,
+    pub clarity: f32,
+    pub dehaze: f32,
+    pub structure: f32,
+    pub center: f32,
+}
+
+impl Default for Details {
+    fn default() -> Self {
+        Self { sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0 }
+    }
+}
+
+impl Details {
+    pub fn is_identity(&self) -> bool {
+        [self.sharpness, self.clarity, self.dehaze, self.structure, self.center].iter().all(|v| v.abs() <= 1e-6)
+    }
+
+    pub fn needs_micro(&self) -> bool {
+        self.sharpness.abs() > 1e-6
+    }
+
+    pub fn needs_clarity(&self) -> bool {
+        self.clarity.abs() > 1e-6 || self.dehaze.abs() > 1e-6 || self.center.abs() > 1e-6
+    }
+
+    pub fn needs_structure(&self) -> bool {
+        self.structure.abs() > 1e-6 || self.dehaze.abs() > 1e-6
+    }
+
+    /// Максимальный вылет выборки за край плитки (запас соседних плиток).
+    pub fn reach(&self, canvas: (i32, i32)) -> i32 {
+        details_field_margin(canvas)
+    }
+}
+
+/// Радиусы размытия «Детали» от короткой стороны холста: (ясность, структура).
+pub fn details_radii(canvas: (i32, i32)) -> (i32, i32) {
+    let side = canvas.0.max(1).min(canvas.1.max(1)) as f32;
+    let clarity = ((side / 512.0 + 0.5).floor() as i32).max(1);
+    let structure = ((side / 160.0 + 0.5).floor() as i32).max(clarity + 2);
+    (clarity, structure)
+}
+
+/// Внешнее кольцо 17-точечного размытия для радиуса.
+pub fn details_far_radius(radius: i32) -> i32 {
+    ((radius.max(1) as f32 * 1.5 + 0.5).floor() as i32).max(1)
+}
+
+/// Запас вокруг плитки: максимум внешних колец ясности, структуры и микроразмытия.
+pub fn details_field_margin(canvas: (i32, i32)) -> i32 {
+    let (clarity, structure) = details_radii(canvas);
+    details_far_radius(clarity).max(details_far_radius(structure)).max(details_far_radius(1))
+}
+
 /// Узел карты градиента: место 0..=1 (от тёмного к светлому) и цвет.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stop {
@@ -148,6 +207,8 @@ pub enum Adjust {
     Halftone(Halftone),
     /// C3 «Хроматическая аберрация»: каналы расходятся от центра/углов (только SSSP).
     ChromaticAberration(ChromaticAberration),
+    /// C3 «Детали»: чёткость/структура только по яркости (только SSSP).
+    Details(Details),
     /// Photoshop «Цветовой баланс» (`blnc`), совместим с PSD/TIFF.
     ColorBalance(ColorBalance),
     /// Коррекция C3, которой у нас ещё нет: вид хранится для показа и записи, считается
@@ -238,6 +299,8 @@ impl Adjust {
             Adjust::ColorBalance(cb) => cb.apply(p),
             // «Хроматическая аберрация» читает соседей: её считает документ в `document.rs`.
             Adjust::ChromaticAberration(_) => p,
+            // «Детали» читают соседей: их считает документ в `document.rs`, не точка.
+            Adjust::Details(_) => p,
             // «线条强化» читает соседей: его считает документ в `document.rs`, не точка.
             Adjust::LineArt(_) => p,
             Adjust::Unsupported(_) => p,
@@ -247,7 +310,7 @@ impl Adjust {
     /// Эти виды C3 нельзя выразить в PSD/SAI: полные числа сохраняет только SSSP.
     /// «Цветовой баланс» — обычный блок Photoshop `blnc`, поэтому не в списке.
     pub fn sssp_only(&self) -> bool {
-        matches!(self, Adjust::CmykScreenPrint(_) | Adjust::LineArt(_) | Adjust::Halftone(_) | Adjust::ChromaticAberration(_) | Adjust::Curves(_))
+        matches!(self, Adjust::CmykScreenPrint(_) | Adjust::LineArt(_) | Adjust::Halftone(_) | Adjust::ChromaticAberration(_) | Adjust::Details(_) | Adjust::Curves(_))
     }
 
     /// Текст для блока файла: вид и числа через пробел.
@@ -309,6 +372,10 @@ impl Adjust {
             Adjust::ChromaticAberration(c) => format!(
                 "chromatic {} {} {} {} {}",
                 c.strength, c.edge_sharpen, c.angle, c.corner_boost, c.dynamic_blur
+            ),
+            Adjust::Details(d) => format!(
+                "details {} {} {} {} {}",
+                d.sharpness, d.clarity, d.dehaze, d.structure, d.center
             ),
             Adjust::ColorBalance(b) => {
                 let z = |v: &ColorBalanceZone| format!("{} {} {}", v.cyan_red, v.magenta_green, v.yellow_blue);
@@ -405,6 +472,13 @@ impl Adjust {
                 angle: f_at(2, 0.0).clamp(-180.0, 180.0),
                 corner_boost: f_at(3, 0.0).clamp(0.0, 500.0),
                 dynamic_blur: f_at(4, 0.0).clamp(0.0, 100.0),
+            }),
+            "details" => Adjust::Details(Details {
+                sharpness: f_at(0, 0.0).clamp(-100.0, 100.0),
+                clarity: f_at(1, 15.0).clamp(-100.0, 100.0),
+                dehaze: f_at(2, 0.0).clamp(-100.0, 100.0),
+                structure: f_at(3, 10.0).clamp(-100.0, 100.0),
+                center: f_at(4, 0.0).clamp(-100.0, 100.0),
             }),
             "balance" => {
                 let zone = |i: usize| -> Option<ColorBalanceZone> {
