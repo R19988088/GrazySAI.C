@@ -2593,6 +2593,7 @@ impl Document {
             onion: None,
             adjust: None,
             memo: None,
+            sample_allowed: None,
         }
     }
 
@@ -3009,6 +3010,68 @@ impl Document {
         let mut out = HashMap::new();
         walk(&self.layers, &mut out);
         out
+    }
+
+    /// Разрешённые uid слоёв для пробы «текущий и нижние без коррекций»: все обычные слои
+    /// не выше `target` включительно; если `target` — папка, то и все её дети.
+    fn sample_allowed_uids(&self, target: &[usize]) -> Option<HashSet<u64>> {
+        fn add_subtree(l: &Layer, out: &mut HashSet<u64>) {
+            out.insert(l.uid);
+            if let Some(ch) = &l.children {
+                for c in ch {
+                    add_subtree(c, out);
+                }
+            }
+        }
+        fn walk(layers: &[Layer], target: &[usize], out: &mut HashSet<u64>) -> bool {
+            let Some(&idx) = target.first() else { return false };
+            for (i, l) in layers.iter().enumerate() {
+                if i == idx {
+                    out.insert(l.uid);
+                    let rest = &target[1..];
+                    if rest.is_empty() {
+                        if let Some(ch) = &l.children {
+                            for c in ch {
+                                add_subtree(c, out);
+                            }
+                        }
+                        return true;
+                    }
+                    return l.children.as_deref().is_some_and(|ch| walk(ch, rest, out));
+                }
+                add_subtree(l, out);
+            }
+            false
+        }
+        let mut out = HashSet::new();
+        walk(&self.layers, target, &mut out).then_some(out)
+    }
+
+    /// Проба цвета пипеткой по правилу «текущий и нижние слои без коррекций»: сводятся только
+    /// видимые обычные слои не выше `selected` включительно, без слоёв коррекции, фона,
+    /// печатной бумаги и холстовой текстуры. Возвращает straight RGBA точки (`None` вне
+    /// холста). Полупрозрачный край сохраняет свой цвет и альфу, поэтому добавление
+    /// коррекции или холстовой текстуры на пробу не влияет.
+    pub fn sample_current_and_below_unadjusted(&self, selected: &[usize], x: i32, y: i32) -> Option<[u8; 4]> {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return None;
+        }
+        let allowed = self.sample_allowed_uids(selected)?;
+        let key = (x.div_euclid(TILE), y.div_euclid(TILE));
+        let cx = Rcx {
+            size: (self.width as i32, self.height as i32),
+            fx: self.fx(),
+            paper: [0.0; 4],
+            frame: None,
+            onion: None,
+            adjust: None,
+            memo: None,
+            sample_allowed: Some(Arc::new(allowed)),
+        };
+        let mut buf = vec![[0.0f32; 4]; TILE_LEN];
+        render_group_over(&self.layers, key, &mut buf, &cx, None);
+        let i = (y.rem_euclid(TILE) * TILE + x.rem_euclid(TILE)) as usize;
+        Some(to_rgba8(from_f32(buf[i])))
     }
 
     /// Сведённая плитка для показа: RGBA по 8 бит, 64×64.
@@ -3825,6 +3888,10 @@ pub struct Rcx {
     /// отпечатки одних и тех же плиток по 4–8 раз, и каждая просьба заново хэшировала
     /// 6–8 плиток слоёв (до 1.5 МБ на плитку). Живёт ровно столько, сколько `DisplayRender`.
     pub memo: Option<std::sync::Arc<HashMemo>>,
+    /// Фильтр точечной пробы пипеткой: uid слоёв, участвующих в пробе. При `Some` все слои
+    /// коррекции и слои вне набора пропускаются, а пространственные быстрые пути (линии,
+    /// цветовая аберрация, кэш нижних стопок) отключаются.
+    pub sample_allowed: Option<std::sync::Arc<std::collections::HashSet<u64>>>,
 }
 
 /// Памятка отпечатков нижней стопки в пределах одного прохода показа. Содержимое холста
@@ -3845,6 +3912,15 @@ impl HashMemo {
 }
 
 impl Rcx {
+    /// Слой не участвует в точечной пробе пипеткой (коррекции и всё выше выбранного).
+    #[inline]
+    fn sample_skip(&self, l: &Layer) -> bool {
+        match &self.sample_allowed {
+            None => false,
+            Some(set) => l.adjust.is_some() || !set.contains(&l.uid),
+        }
+    }
+
     #[inline]
     fn below_hash_memo(&self, layers: &[Layer], key: Key, base: &[[f32; 4]], over: Option<&LiveOver>) -> Option<u64> {
         let Some(m) = &self.memo else {
@@ -4766,12 +4842,13 @@ fn composite_background(buf: &mut [[f32; 4]], bg: [f32; 4]) {
 }
 
 fn render_group_over(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: &Rcx, over: Option<&LiveOver>) {
-    let base = has_line_art(layers).then(|| backdrop.to_vec());
+    let base = (cx.sample_allowed.is_none() && has_line_art(layers)).then(|| backdrop.to_vec());
     render_group_over_base(layers, key, backdrop, cx, over, base.as_deref(), None)
 }
 
 fn is_line_like(cx: &Rcx, l: &Layer) -> bool {
-    l.visible
+    cx.sample_allowed.is_none()
+        && l.visible
         && l.opacity > 0.0
         && l.children.is_none()
         && cx
@@ -4860,7 +4937,7 @@ fn render_group_over_base(
         }
         let clips = &layers[i + 1..end];
         i = end;
-        if !base_layer.visible || base_layer.opacity <= 0.0 {
+        if !base_layer.visible || base_layer.opacity <= 0.0 || cx.sample_skip(base_layer) {
             continue;
         }
         if base_layer.children.is_some() && base_layer.pass_through && clips.is_empty() {
@@ -4937,6 +5014,7 @@ fn render_group_over_base(
                     || l.opacity <= 0.0
                     || l.clipping
                     || l.adjust.is_some()
+                    || cx.sample_skip(l)
                     || l.children.is_some()
                     || l.mask.is_some()
                     || l.effect.is_some()
@@ -5018,7 +5096,7 @@ fn render_group_over_base(
         crate::effects::apply(base_layer, key, &mut src, cx.size, cx.fx);
         apply_paper(base_layer, key, &mut src, cx);
         crate::style::overlay(base_layer, &mut src);
-        for clip in clips.iter().filter(|c| c.visible && c.opacity > 0.0) {
+        for clip in clips.iter().filter(|c| c.visible && c.opacity > 0.0 && !cx.sample_skip(c)) {
             let clip_adj = cx.adjust.as_ref().and_then(|m| m.get(&clip.uid)).or(clip.adjust.as_ref());
             if let (Some(a), None) = (clip_adj, &clip.children) {
                 // коррекция с обтравкой — только рисунок слоя под ней
@@ -5487,5 +5565,108 @@ mod smoke_tests {
         let live = doc.render_tile((0, 0));
         assert_eq!(frozen, old, "snapshot pass must keep original parameters");
         assert_ne!(live, old, "live doc must use new parameters");
+    }
+
+    fn xiaop_paper() -> crate::paper::Paper {
+        let rgba: Vec<u8> = (0..16 * 16).flat_map(|i| {
+            let v = if i % 3 == 0 { 180 } else { 230 };
+            [v, v, v, 255]
+        }).collect();
+        crate::paper::Paper {
+            name: "t".into(),
+            strength: 100,
+            scale: 100,
+            flag: 0,
+            texture: Some(std::sync::Arc::new(crate::paper::PaperTexture::from_rgba(16, 16, &rgba).unwrap())),
+            rotation: 0.0,
+            tex_color: crate::paper::TexColorMode::Mono,
+            color_mode: crate::paper::PaperColorMode::XiaoP,
+            curve: crate::paper::default_curve(),
+        }
+    }
+
+    #[test]
+    fn sample_current_and_below_unadjusted_ignores_adjust_and_canvas_paper() {
+        let mut doc = Document::new(96, 96);
+        doc.background = None;
+        doc.layers.clear();
+        let mut bottom = Layer::new("bottom");
+        bottom.pixels.set(10, 10, crate::pixel::from_rgba8([200, 40, 20, 255]));
+        bottom.pixels.set(11, 10, crate::pixel::from_rgba8([200, 40, 20, 128]));
+        bottom.pixels.set(12, 10, crate::pixel::from_rgba8([200, 40, 20, 8]));
+        doc.layers.push(bottom);
+        let mut top = Layer::new("top");
+        top.pixels.set(10, 10, crate::pixel::from_rgba8([30, 180, 90, 255]));
+        // верхний слой не перекрывает полупрозрачный край нижнего
+        doc.layers.push(top);
+        let sel_bottom = vec![0usize];
+        let sel_top = vec![1usize];
+
+        // Текущий и нижние: selected=0 видит только нижний, selected=1 — оба.
+        let before_opaque = doc.sample_current_and_below_unadjusted(&sel_bottom, 10, 10).unwrap();
+        let before_edge = doc.sample_current_and_below_unadjusted(&sel_bottom, 11, 10).unwrap();
+        let before_edge8 = doc.sample_current_and_below_unadjusted(&sel_bottom, 12, 10).unwrap();
+        assert_eq!(before_opaque[3], 255);
+        assert!(before_opaque[0] > 180 && before_opaque[1] < 70, "нижний слой: {before_opaque:?}");
+        assert_eq!(before_edge[3], 128);
+        assert!(before_edge[0] > 180 && before_edge[1] < 70, "полупрозрачный край: {before_edge:?}");
+        assert_eq!(before_edge8[3], 8);
+        let top_sample = doc.sample_current_and_below_unadjusted(&sel_top, 10, 10).unwrap();
+        assert!(top_sample[1] > 160 && top_sample[0] < 60, "выбран верхний слой: {top_sample:?}");
+        // прозрачное место: альфа 0, вне холста — None
+        assert_eq!(doc.sample_current_and_below_unadjusted(&sel_top, 40, 40).unwrap()[3], 0);
+        assert!(doc.sample_current_and_below_unadjusted(&sel_top, 96, 10).is_none());
+
+        // Добавляем коррекции и холстовую текстуру «小p»: проба не меняется и не становится прозрачной.
+        let adjusts: [crate::adjust::Adjust; 5] = [
+            crate::adjust::Adjust::BrightnessContrast(crate::filters::BrightnessContrast { brightness: 60, contrast: 40, depth: 0 }),
+            crate::adjust::Adjust::Curves(Default::default()),
+            crate::adjust::Adjust::CmykScreenPrint(Default::default()),
+            crate::adjust::Adjust::LineArt(Default::default()),
+            crate::adjust::Adjust::ColorBalance(Default::default()),
+        ];
+        for a in adjusts {
+            let mut adj = Layer::new("adj");
+            adj.adjust = Some(a);
+            doc.layers.push(adj);
+        }
+        doc.canvas_paper = Some(xiaop_paper());
+        assert_eq!(doc.sample_current_and_below_unadjusted(&sel_bottom, 10, 10).unwrap(), before_opaque);
+        assert_eq!(doc.sample_current_and_below_unadjusted(&sel_bottom, 11, 10).unwrap(), before_edge);
+        assert_eq!(doc.sample_current_and_below_unadjusted(&sel_bottom, 12, 10).unwrap(), before_edge8);
+    }
+
+    #[test]
+    fn sample_unadjusted_respects_group_order() {
+        let mut doc = Document::new(64, 64);
+        doc.background = None;
+        doc.layers.clear();
+        let mut low = Layer::new("low");
+        low.pixels.set(5, 5, crate::pixel::from_rgba8([10, 20, 30, 255]));
+        doc.layers.push(low);
+        let mut a = Layer::new("a");
+        a.pixels.set(5, 5, crate::pixel::from_rgba8([220, 20, 20, 255]));
+        let mut b = Layer::new("b");
+        b.pixels.set(5, 5, crate::pixel::from_rgba8([20, 220, 20, 255]));
+        let mut folder = Layer::folder("g", vec![a, b]);
+        folder.opacity = 0.5;
+        doc.layers.push(folder);
+        let mut above = Layer::new("above");
+        above.pixels.set(5, 5, crate::pixel::from_rgba8([20, 20, 220, 255]));
+        doc.layers.push(above);
+        // папка [a, b]: выбран a -> только a (без b) поверх low; выше папки — не берётся
+        let only_a = doc.sample_current_and_below_unadjusted(&[1, 0], 5, 5).unwrap();
+        // a поверх low с opacity 0.5 папки
+        let expect_a = composite(crate::blend::BlendMode::Normal, [10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 1.0], [220.0 / 255.0, 20.0 / 255.0, 20.0 / 255.0, 1.0], 0.5);
+        let expect_a = to_rgba8(from_f32(expect_a));
+        for c in 0..4 {
+            assert!((only_a[c] as i32 - expect_a[c] as i32).abs() <= 1, "a={only_a:?} expect={expect_a:?}");
+        }
+        // выбран b -> a и b (b сверху)
+        let both = doc.sample_current_and_below_unadjusted(&[1, 1], 5, 5).unwrap();
+        assert!(both[1] > both[0] && both[1] > 100, "b сверху: {both:?}");
+        // выбран верхний слой — видно синий
+        let top = doc.sample_current_and_below_unadjusted(&[2], 5, 5).unwrap();
+        assert!(top[2] > 200, "верхний слой: {top:?}");
     }
 }

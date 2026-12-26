@@ -8976,10 +8976,14 @@ app.open_canvas_dialog(d == "resolution")
                 t.gpu = None;
             }
         }
+        let any_dropped = !drop_dks.is_empty();
         for dk in drop_dks {
             self.display.remove(&dk);
         }
-        if self.display.is_empty() || !needed.iter().all(|k| bases.contains_key(k)) {
+        // Сброшенные экранные плитки (например, ещё не сведённые после добавления
+        // коррекции/текстуры) нужно вернуть в очередь: иначе при том же виде
+        // `fill_view_queue` считает вид уже набранным и плитка навсегда остаётся прозрачной.
+        if any_dropped || self.display.is_empty() || !needed.iter().all(|k| bases.contains_key(k)) {
             self.refill_view = true;
             self.fill_view_queue();
         }
@@ -12562,10 +12566,12 @@ app.open_canvas_dialog(d == "resolution")
             }
             return;
         }
-        let key = ((x as i32).div_euclid(TILE), (y as i32).div_euclid(TILE));
-        let rgba = self.doc.render_tile(key);
-        let i = (((y as i32).rem_euclid(TILE) * TILE + (x as i32).rem_euclid(TILE)) * 4) as usize;
-        self.hsv = sai_ui::rgb_to_hsv(Color32::from_rgb(rgba[i], rgba[i + 1], rgba[i + 2]));
+        // текущий и нижние слои без коррекций, фона и холстовой текстуры; прозрачное не берётся
+        if let Some([r, g, b, a]) = self.doc.sample_current_and_below_unadjusted(&self.selected, x.floor() as i32, y.floor() as i32) {
+            if a > 0 {
+                self.hsv = sai_ui::rgb_to_hsv(Color32::from_rgb(r, g, b));
+            }
+        }
     }
 
     /// Новый слой контура над текущим: рисовать пером — получаются кривые, как в SAI.
