@@ -272,6 +272,18 @@ impl CanvasPaperFx {
         [g, g, g]
     }
 
+    /// Уровни mip и доля смешивания — одинаковы на всю плитку (выбор один раз, не на точку).
+    #[inline]
+    fn lod_plan(&self) -> (usize, usize, f32, bool) {
+        let max_level = self.mips.gray.len().saturating_sub(1);
+        let lod = self.lod.min(max_level as f32);
+        let l0 = (lod.floor() as usize).min(max_level);
+        let l1 = (l0 + 1).min(max_level);
+        let f = lod - l0 as f32;
+        let rgb = self.original && self.mips.rgb.is_some();
+        (l0, l1, f, rgb)
+    }
+
     #[inline]
     fn overlay_px(&self, base: [f32; 3], mark: [f32; 3]) -> [f32; 3] {
         let mut out = [0.0f32; 3];
@@ -283,11 +295,19 @@ impl CanvasPaperFx {
     }
 
     /// Наложить на плитку 64×64 предумноженного float RGBA (`x0,y0` — левый верхний угол).
+    ///
+    /// Арифметика выборки побитово та же, что у построчного `sample` + `sample_lod`:
+    /// координата текселя считается по точке, а заворот индексов ведётся приращением
+    /// (деление с остатком на каждую точку и канал убрано — оно съедало почти всё время).
     pub fn apply_f32_tile(&self, buf: &mut [[f32; 4]], x0: i32, y0: i32) {
         debug_assert!(buf.len() >= TILE_LEN);
+        let (l0, l1, f, rgb) = self.lod_plan();
+        let blend = !(l1 == l0 || f <= 0.0);
+        let mut st = ScanState::new(self, l0, l1, rgb);
         for row in 0..TILE {
             let y = (y0 + row as i32) as f32 + 0.5;
             let base_i = row as usize * TILE as usize;
+            st.start_row();
             for col in 0..TILE {
                 let px = &mut buf[base_i + col as usize];
                 let a = px[3];
@@ -295,7 +315,7 @@ impl CanvasPaperFx {
                     continue;
                 }
                 let x = (x0 + col as i32) as f32 + 0.5;
-                let mark = self.sample(x, y);
+                let mark = st.sample(self, x, y, blend, f);
                 let inv = 1.0 / a;
                 let base = [(px[0] * inv).clamp(0.0, 1.0), (px[1] * inv).clamp(0.0, 1.0), (px[2] * inv).clamp(0.0, 1.0)];
                 let out = self.overlay_px(base, mark);
@@ -307,17 +327,35 @@ impl CanvasPaperFx {
     }
 
     /// Наложить на плитку 64×64 RGBA8 (прямой цвет, альфа сохраняется).
+    /// На x86-64 с AVX2 считает вектором по 8 точек (арифметика та же, порядок операций
+    /// тот же — результат побитово совпадает со скалярным путём); иначе — скалярный путь.
     pub fn apply_rgba_tile(&self, rgba: &mut [u8], x0: i32, y0: i32) {
         debug_assert!(rgba.len() >= TILE_LEN * 4);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                unsafe { self.apply_rgba_tile_avx2(rgba, x0, y0) };
+                return;
+            }
+        }
+        self.apply_rgba_tile_scalar(rgba, x0, y0);
+    }
+
+    fn apply_rgba_tile_scalar(&self, rgba: &mut [u8], x0: i32, y0: i32) {
+        let (l0, l1, f, rgb) = self.lod_plan();
+        let blend = !(l1 == l0 || f <= 0.0);
+        let mut st = ScanState::new(self, l0, l1, rgb);
         for row in 0..TILE {
             let y = (y0 + row as i32) as f32 + 0.5;
+            let row_i = row as usize * TILE as usize;
+            st.start_row();
             for col in 0..TILE {
-                let i = (row as usize * TILE as usize + col as usize) * 4;
+                let i = (row_i + col as usize) * 4;
                 if rgba[i + 3] == 0 {
                     continue;
                 }
                 let x = (x0 + col as i32) as f32 + 0.5;
-                let mark = self.sample(x, y);
+                let mark = st.sample(self, x, y, blend, f);
                 let base = [rgba[i] as f32 / 255.0, rgba[i + 1] as f32 / 255.0, rgba[i + 2] as f32 / 255.0];
                 let out = self.overlay_px(base, mark);
                 rgba[i] = (out[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -325,6 +363,381 @@ impl CanvasPaperFx {
                 rgba[i + 2] = (out[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn apply_rgba_tile_avx2(&self, rgba: &mut [u8], x0: i32, y0: i32) {
+        use std::arch::x86_64::*;
+        let (l0, l1, f, rgb) = self.lod_plan();
+        let blend = !(l1 == l0 || f <= 0.0);
+        let nlev = if blend { 2usize } else { 1usize };
+        let lv = [l0, l1];
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let half = _mm256_set1_ps(0.5);
+        let c255 = _mm256_set1_ps(255.0);
+        let cos = _mm256_set1_ps(self.cos);
+        let sin = _mm256_set1_ps(self.sin);
+        let inv_scale = _mm256_set1_ps(self.inv_scale);
+        let cx = _mm256_set1_ps(self.cx);
+        let cy = _mm256_set1_ps(self.cy);
+        let fv = _mm256_set1_ps(f);
+        let ione = _mm256_set1_epi32(1);
+        let izero = _mm256_setzero_si256();
+        let i254 = _mm256_set1_epi32(254);
+        // Веса/размеры уровней и указатели на данные.
+        let mut lw = [0i32; 2];
+        let mut lh = [0i32; 2];
+        let mut gptr: [*const f32; 2] = [std::ptr::null(); 2];
+        let mut rptr: [*const f32; 2] = [std::ptr::null(); 2];
+        for l in 0..nlev {
+            let li = lv[l];
+            if rgb {
+                let lvls = self.mips.rgb.as_ref().unwrap();
+                lw[l] = lvls[li].w as i32;
+                lh[l] = lvls[li].h as i32;
+                rptr[l] = lvls[li].data.as_ptr() as *const f32;
+            } else {
+                lw[l] = self.mips.gray[li].w as i32;
+                lh[l] = self.mips.gray[li].h as i32;
+                gptr[l] = self.mips.gray[li].data.as_ptr() as *const f32;
+            }
+        }
+        let lut_ptr = [
+            self.lut.channels[0].as_ptr(),
+            self.lut.channels[1].as_ptr(),
+            self.lut.channels[2].as_ptr(),
+        ];
+        let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        let mut prev_x = [_mm256_setzero_si256(); 2];
+        let mut prev_y = [_mm256_setzero_si256(); 2];
+        let mut idx_x = [_mm256_setzero_si256(); 2];
+        let mut idx_y = [_mm256_setzero_si256(); 2];
+        let mut xtmp = [0i32; 8];
+        let mut ytmp = [0i32; 8];
+        for row in 0..TILE {
+            let yr = _mm256_set1_ps((y0 + row as i32) as f32 + 0.5);
+            let dy = _mm256_sub_ps(yr, cy);
+            let row_off = row as usize * TILE as usize * 4;
+            let mut first = true;
+            for block in 0..(TILE as usize / 8) {
+                let col = block * 8;
+                let xv = _mm256_add_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_set1_epi32(x0 + col as i32), lane)), half);
+                let dx = _mm256_sub_ps(xv, cx);
+                let rx = _mm256_add_ps(_mm256_mul_ps(dx, cos), _mm256_mul_ps(dy, sin));
+                let ry = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(_mm256_setzero_ps(), dx), sin), _mm256_mul_ps(dy, cos));
+                let tx = _mm256_sub_ps(_mm256_mul_ps(_mm256_add_ps(rx, cx), inv_scale), half);
+                let ty = _mm256_sub_ps(_mm256_mul_ps(_mm256_add_ps(ry, cy), inv_scale), half);
+                let xf = _mm256_floor_ps(tx);
+                let yf = _mm256_floor_ps(ty);
+                let fxw = _mm256_sub_ps(tx, xf);
+                let fyw = _mm256_sub_ps(ty, yf);
+                let xfi = _mm256_cvttps_epi32(xf);
+                let yfi = _mm256_cvttps_epi32(yf);
+                for l in 0..nlev {
+                    if first {
+                        _mm256_storeu_si256(xtmp.as_mut_ptr() as *mut __m256i, xfi);
+                        _mm256_storeu_si256(ytmp.as_mut_ptr() as *mut __m256i, yfi);
+                        let w = lw[l];
+                        let h = lh[l];
+                        for k in 0..8 {
+                            xtmp[k] = xtmp[k].rem_euclid(w);
+                            ytmp[k] = ytmp[k].rem_euclid(h);
+                        }
+                        idx_x[l] = _mm256_loadu_si256(xtmp.as_ptr() as *const __m256i);
+                        idx_y[l] = _mm256_loadu_si256(ytmp.as_ptr() as *const __m256i);
+                    } else {
+                        let w = _mm256_set1_epi32(lw[l]);
+                        let h = _mm256_set1_epi32(lh[l]);
+                        let mut ix = _mm256_add_epi32(idx_x[l], _mm256_sub_epi32(xfi, prev_x[l]));
+                        let mut iy = _mm256_add_epi32(idx_y[l], _mm256_sub_epi32(yfi, prev_y[l]));
+                        loop {
+                            let lt = _mm256_cmpgt_epi32(izero, ix);
+                            let ge = _mm256_or_si256(_mm256_cmpgt_epi32(ix, _mm256_sub_epi32(w, ione)), _mm256_cmpeq_epi32(ix, w));
+                            if _mm256_testz_si256(_mm256_or_si256(lt, ge), _mm256_or_si256(lt, ge)) != 0 {
+                                break;
+                            }
+                            ix = _mm256_add_epi32(ix, _mm256_and_si256(lt, w));
+                            ix = _mm256_sub_epi32(ix, _mm256_and_si256(ge, w));
+                        }
+                        loop {
+                            let lt = _mm256_cmpgt_epi32(izero, iy);
+                            let ge = _mm256_or_si256(_mm256_cmpgt_epi32(iy, _mm256_sub_epi32(h, ione)), _mm256_cmpeq_epi32(iy, h));
+                            if _mm256_testz_si256(_mm256_or_si256(lt, ge), _mm256_or_si256(lt, ge)) != 0 {
+                                break;
+                            }
+                            iy = _mm256_add_epi32(iy, _mm256_and_si256(lt, h));
+                            iy = _mm256_sub_epi32(iy, _mm256_and_si256(ge, h));
+                        }
+                        idx_x[l] = ix;
+                        idx_y[l] = iy;
+                    }
+                    prev_x[l] = xfi;
+                    prev_y[l] = yfi;
+                }
+                first = false;
+                let mut mark = [zero; 3];
+                if rgb {
+                    let mut c0 = [zero; 3];
+                    let mut c1 = [zero; 3];
+                    for l in 0..nlev {
+                        let w = lw[l];
+                        let ix = idx_x[l];
+                        let iy = idx_y[l];
+                        let ix1 = _mm256_andnot_si256(_mm256_cmpeq_epi32(ix, _mm256_set1_epi32(w - 1)), _mm256_add_epi32(ix, ione));
+                        let iy1 = _mm256_andnot_si256(_mm256_cmpeq_epi32(iy, _mm256_set1_epi32(lh[l] - 1)), _mm256_add_epi32(iy, ione));
+                        let rowa = _mm256_mullo_epi32(iy, _mm256_set1_epi32(w));
+                        let rowb = _mm256_mullo_epi32(iy1, _mm256_set1_epi32(w));
+                        let a_off = _mm256_mullo_epi32(_mm256_add_epi32(rowa, ix), _mm256_set1_epi32(3));
+                        let b_off = _mm256_mullo_epi32(_mm256_add_epi32(rowa, ix1), _mm256_set1_epi32(3));
+                        let c_off = _mm256_mullo_epi32(_mm256_add_epi32(rowb, ix), _mm256_set1_epi32(3));
+                        let d_off = _mm256_mullo_epi32(_mm256_add_epi32(rowb, ix1), _mm256_set1_epi32(3));
+                        for k in 0..3 {
+                            let base = rptr[l].add(k);
+                            let a = _mm256_i32gather_ps::<4>(base, a_off);
+                            let b = _mm256_i32gather_ps::<4>(base, b_off);
+                            let c = _mm256_i32gather_ps::<4>(base, c_off);
+                            let d = _mm256_i32gather_ps::<4>(base, d_off);
+                            let top = _mm256_add_ps(a, _mm256_mul_ps(_mm256_sub_ps(b, a), fxw));
+                            let bot = _mm256_add_ps(c, _mm256_mul_ps(_mm256_sub_ps(d, c), fxw));
+                            let v = _mm256_add_ps(top, _mm256_mul_ps(_mm256_sub_ps(bot, top), fyw));
+                            if l == 0 {
+                                c0[k] = v;
+                            } else {
+                                c1[k] = v;
+                            }
+                        }
+                    }
+                    if blend {
+                        for k in 0..3 {
+                            mark[k] = _mm256_add_ps(c0[k], _mm256_mul_ps(_mm256_sub_ps(c1[k], c0[k]), fv));
+                        }
+                    } else {
+                        mark = c0;
+                    }
+                } else {
+                    let mut g0v = zero;
+                    let mut g1v = zero;
+                    for l in 0..nlev {
+                        let w = lw[l];
+                        let ix = idx_x[l];
+                        let iy = idx_y[l];
+                        let ix1 = _mm256_andnot_si256(_mm256_cmpeq_epi32(ix, _mm256_set1_epi32(w - 1)), _mm256_add_epi32(ix, ione));
+                        let iy1 = _mm256_andnot_si256(_mm256_cmpeq_epi32(iy, _mm256_set1_epi32(lh[l] - 1)), _mm256_add_epi32(iy, ione));
+                        let rowb = _mm256_mullo_epi32(iy1, _mm256_set1_epi32(w));
+                        let row0 = _mm256_mullo_epi32(iy, _mm256_set1_epi32(w));
+                        let a_off = _mm256_add_epi32(row0, ix);
+                        let b_off = _mm256_add_epi32(row0, ix1);
+                        let c_off = _mm256_add_epi32(rowb, ix);
+                        let d_off = _mm256_add_epi32(rowb, ix1);
+                        let base = gptr[l];
+                        let a = _mm256_i32gather_ps::<4>(base, a_off);
+                        let b = _mm256_i32gather_ps::<4>(base, b_off);
+                        let c = _mm256_i32gather_ps::<4>(base, c_off);
+                        let d = _mm256_i32gather_ps::<4>(base, d_off);
+                        let top = _mm256_add_ps(a, _mm256_mul_ps(_mm256_sub_ps(b, a), fxw));
+                        let bot = _mm256_add_ps(c, _mm256_mul_ps(_mm256_sub_ps(d, c), fxw));
+                        let v = _mm256_add_ps(top, _mm256_mul_ps(_mm256_sub_ps(bot, top), fyw));
+                        if l == 0 {
+                            g0v = v;
+                        } else {
+                            g1v = v;
+                        }
+                    }
+                    let g = if blend { _mm256_add_ps(g0v, _mm256_mul_ps(_mm256_sub_ps(g1v, g0v), fv)) } else { g0v };
+                    mark = [g, g, g];
+                }
+                // Кривые силы + линейный затемнитель по точкам.
+                let p0 = rgba.as_ptr().add(row_off + col * 4) as *const __m256i;
+                let orig = _mm256_loadu_si256(p0);
+                let ai = _mm256_srli_epi32::<24>(orig);
+                let ri = _mm256_and_si256(orig, _mm256_set1_epi32(0xff));
+                let gi = _mm256_and_si256(_mm256_srli_epi32::<8>(orig), _mm256_set1_epi32(0xff));
+                let bi = _mm256_and_si256(_mm256_srli_epi32::<16>(orig), _mm256_set1_epi32(0xff));
+                let mut new_word = orig;
+                let nonzero = _mm256_cmpgt_epi32(ai, izero);
+                if _mm256_testz_si256(nonzero, nonzero) == 0 {
+                    let mut out_rgb = [izero; 3];
+                    let bases = [ri, gi, bi];
+                    for k in 0..3 {
+                        let tx = _mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(mark[k], zero), one), c255);
+                        let tf = _mm256_floor_ps(tx);
+                        let ii = _mm256_min_epi32(_mm256_cvttps_epi32(tf), i254);
+                        let ff = _mm256_sub_ps(tx, _mm256_cvtepi32_ps(ii));
+                        let lptr = lut_ptr[k];
+                        let l0v = _mm256_i32gather_ps::<4>(lptr, ii);
+                        let l1v = _mm256_i32gather_ps::<4>(lptr, _mm256_add_epi32(ii, ione));
+                        let m = _mm256_add_ps(l0v, _mm256_mul_ps(_mm256_sub_ps(l1v, l0v), ff));
+                        let base = _mm256_div_ps(_mm256_cvtepi32_ps(bases[k]), c255);
+                        let burned = _mm256_max_ps(_mm256_sub_ps(_mm256_add_ps(base, m), one), zero);
+                        let cl = _mm256_min_ps(_mm256_max_ps(burned, zero), one);
+                        let u = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(cl, c255), half));
+                        out_rgb[k] = u;
+                    }
+                    let word = _mm256_or_si256(
+                        _mm256_or_si256(out_rgb[0], _mm256_slli_epi32::<8>(out_rgb[1])),
+                        _mm256_or_si256(_mm256_slli_epi32::<16>(out_rgb[2]), _mm256_slli_epi32::<24>(ai)),
+                    );
+                    new_word = _mm256_blendv_epi8(orig, word, nonzero);
+                }
+                _mm256_storeu_si256(rgba.as_mut_ptr().add(row_off + col * 4) as *mut __m256i, new_word);
+            }
+        }
+    }
+}
+
+/// Заворот индекса текселя по модулю размера уровня без деления на каждую точку:
+/// пол индекса меняется от точки к точке на единицы, поэтому храним прошлый пол и
+/// прошлый завернутый индекс, а к `rem_euclid` прибегаем только на границе.
+#[inline]
+fn wrap_step(prev_floor: i32, prev_idx: i32, cur_floor: i32, size: i32) -> i32 {
+    let mut idx = prev_idx + (cur_floor - prev_floor);
+    if (idx as u32) < size as u32 {
+        return idx;
+    }
+    idx = idx.rem_euclid(size);
+    idx
+}
+
+/// Состояние построчной выборки: завернутые индексы для уровней mip.
+struct ScanState {
+    l0: usize,
+    l1: usize,
+    rgb: bool,
+    // x0, y0 завернутые индексы для уровня l0 и (если нужно) l1
+    x0: [i32; 2],
+    y0: [i32; 2],
+    px: [i32; 2],
+    py: [i32; 2],
+    first: bool,
+}
+
+impl ScanState {
+    #[inline]
+    fn new(_fx: &CanvasPaperFx, l0: usize, l1: usize, rgb: bool) -> Self {
+        Self { l0, l1, rgb, x0: [0; 2], y0: [0; 2], px: [0; 2], py: [0; 2], first: true }
+    }
+
+    #[inline]
+    fn start_row(&mut self) {
+        self.first = true;
+    }
+
+    #[inline]
+    fn sample(&mut self, fx: &CanvasPaperFx, x: f32, y: f32, blend: bool, f: f32) -> [f32; 3] {
+        let dx = x - fx.cx;
+        let dy = y - fx.cy;
+        let rx = dx * fx.cos + dy * fx.sin;
+        let ry = -dx * fx.sin + dy * fx.cos;
+        let tx = (rx + fx.cx) * fx.inv_scale - 0.5;
+        let ty = (ry + fx.cy) * fx.inv_scale - 0.5;
+        let xf = tx.floor();
+        let yf = ty.floor();
+        let fxw = tx - xf;
+        let fyw = ty - yf;
+        let xfi = xf as i32;
+        let yfi = yf as i32;
+        if self.rgb {
+            let levels = fx.mips.rgb.as_ref().unwrap();
+            let mut c0 = [0.0f32; 3];
+            let mut c1 = [0.0f32; 3];
+            for l in 0..=if blend { 1usize } else { 0usize } {
+                let li = if l == 0 { self.l0 } else { self.l1 };
+                let level = &levels[li];
+                let (w, h) = (level.w as i32, level.h as i32);
+                let ix;
+                let iy;
+                if self.first {
+                    ix = xfi.rem_euclid(w);
+                    iy = yfi.rem_euclid(h);
+                    self.px[l] = xfi;
+                    self.py[l] = yfi;
+                    self.x0[l] = ix;
+                    self.y0[l] = iy;
+                } else {
+                    ix = wrap_step(self.px[l], self.x0[l], xfi, w);
+                    iy = wrap_step(self.py[l], self.y0[l], yfi, h);
+                    self.px[l] = xfi;
+                    self.py[l] = yfi;
+                    self.x0[l] = ix;
+                    self.y0[l] = iy;
+                }
+                let x1 = if ix + 1 == w { 0 } else { ix + 1 };
+                let y1 = if iy + 1 == h { 0 } else { iy + 1 };
+                let d = &level.data;
+                let a = d[iy as usize * w as usize + ix as usize];
+                let b = d[iy as usize * w as usize + x1 as usize];
+                let c = d[y1 as usize * w as usize + ix as usize];
+                let e = d[y1 as usize * w as usize + x1 as usize];
+                if l == 0 {
+                    for k in 0..3 {
+                        let top = a[k] + (b[k] - a[k]) * fxw;
+                        let bot = c[k] + (e[k] - c[k]) * fxw;
+                        c0[k] = top + (bot - top) * fyw;
+                    }
+                } else {
+                    for k in 0..3 {
+                        let top = a[k] + (b[k] - a[k]) * fxw;
+                        let bot = c[k] + (e[k] - c[k]) * fxw;
+                        c1[k] = top + (bot - top) * fyw;
+                    }
+                }
+            }
+            self.first = false;
+            if blend {
+                return [
+                    c0[0] + (c1[0] - c0[0]) * f,
+                    c0[1] + (c1[1] - c0[1]) * f,
+                    c0[2] + (c1[2] - c0[2]) * f,
+                ];
+            }
+            return c0;
+        }
+        let mut g0 = 0.0f32;
+        let mut g1 = 0.0f32;
+        for l in 0..=if blend { 1usize } else { 0usize } {
+            let li = if l == 0 { self.l0 } else { self.l1 };
+            let level = &fx.mips.gray[li];
+            let (w, h) = (level.w as i32, level.h as i32);
+            let ix;
+            let iy;
+            if self.first {
+                ix = xfi.rem_euclid(w);
+                iy = yfi.rem_euclid(h);
+                self.px[l] = xfi;
+                self.py[l] = yfi;
+                self.x0[l] = ix;
+                self.y0[l] = iy;
+            } else {
+                ix = wrap_step(self.px[l], self.x0[l], xfi, w);
+                iy = wrap_step(self.py[l], self.y0[l], yfi, h);
+                self.px[l] = xfi;
+                self.py[l] = yfi;
+                self.x0[l] = ix;
+                self.y0[l] = iy;
+            }
+            let x1 = if ix + 1 == w { 0 } else { ix + 1 };
+            let y1 = if iy + 1 == h { 0 } else { iy + 1 };
+            let d = &level.data;
+            let (a, b, c, e) = (
+                d[iy as usize * w as usize + ix as usize],
+                d[iy as usize * w as usize + x1 as usize],
+                d[y1 as usize * w as usize + ix as usize],
+                d[y1 as usize * w as usize + x1 as usize],
+            );
+            let top = a + (b - a) * fxw;
+            let bot = c + (e - c) * fxw;
+            let g = top + (bot - top) * fyw;
+            if l == 0 {
+                g0 = g;
+            } else {
+                g1 = g;
+            }
+        }
+        self.first = false;
+        let g = if blend { g0 + (g1 - g0) * f } else { g0 };
+        [g, g, g]
     }
 }
 
@@ -431,5 +844,54 @@ mod tests {
         // mark = (1,0,0) → LinearBurn: R = 1.6−1 = 0.6, G/B = 0.6+0−1 → 0
         assert!((buf[0][0] - 0.6).abs() < 0.02, "{:?}", buf[0]);
         assert!(buf[0][1].abs() < 0.02, "{:?}", buf[0]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn canvas_paper_avx2_matches_scalar_exactly() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let (w, h) = (37usize, 29usize);
+        let mut gray = Vec::with_capacity(w * h);
+        let mut rgb = Vec::with_capacity(w * h);
+        let mut s: u32 = 0x1234_5678;
+        let mut next = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 24) as u8
+        };
+        for _ in 0..w * h {
+            gray.push(next());
+            rgb.push([next(), next(), next()]);
+        }
+        let t = Arc::new(PaperTexture { width: w, height: h, gray, rgb: Some(rgb) });
+        for &(mode, scale, rot) in &[
+            (TexColorMode::Original, 85u16, 0.0f32),
+            (TexColorMode::Original, 85, 0.37),
+            (TexColorMode::Original, 50, 0.21),
+            (TexColorMode::Original, 143, -0.15),
+            (TexColorMode::Mono, 85, 0.33),
+            (TexColorMode::Mono, 50, 0.0),
+            (TexColorMode::Mono, 33, -0.4),
+        ] {
+            let mut p = paper(t.clone());
+            p.tex_color = mode;
+            p.scale = scale;
+            p.rotation = rot;
+            let fx = CanvasPaperFx::new(Some(&p), 300, 220).unwrap();
+            let mut base = vec![0u8; TILE_LEN * 4];
+            for i in 0..TILE_LEN {
+                let a = if i % 7 == 0 { 0 } else if i % 5 == 0 { 128 } else { 255 };
+                base[i * 4] = next();
+                base[i * 4 + 1] = next();
+                base[i * 4 + 2] = next();
+                base[i * 4 + 3] = a;
+            }
+            let mut a = base.clone();
+            let mut b = base;
+            fx.apply_rgba_tile_scalar(&mut a, 128, 64);
+            unsafe { fx.apply_rgba_tile_avx2(&mut b, 128, 64) };
+            assert_eq!(a, b, "mode={mode:?} scale={scale} rot={rot}");
+        }
     }
 }

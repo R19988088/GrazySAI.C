@@ -2364,6 +2364,9 @@ struct PaintApp {
     /// Точка холста, которая показана в левом верхнем углу области просмотра.
     offset: Vec2,
     fit_pending: bool,
+    /// Только что открыт документ: первый показ рисуем целиком за один кадр, без
+    /// «проявляющихся» полосами плиток.
+    open_burst: bool,
     tool: Tool,
     brushes: Vec<BrushTool>,
     /// Группы инструментов (вкладки над сеткой) и открытая вкладка.
@@ -2918,6 +2921,7 @@ impl PaintApp {
             zoom: 1.0,
             offset: Vec2::ZERO,
             fit_pending: true,
+            open_burst: true,
             tool: Tool::Brush,
             brushes,
             tool_groups: groups,
@@ -8817,6 +8821,13 @@ app.open_canvas_dialog(d == "resolution")
     /// посчитаются в первом же кадре `canvas()` уже по новому документу.
     fn reset_for_new_doc(&mut self) {
         self.fit_pending = true;
+        self.open_burst = true;
+        // Прогрев mip-пирамиды холстовой текстуры здесь, на потоке интерфейса: если
+        // строить её лениво из первого параллельного залпа показа, потоки пула
+        // простаивают на мьютексе кэша и первый кадр открытия растягивается втрое.
+        if self.doc.canvas_paper_active() {
+            let _ = self.doc.canvas_paper_fx();
+        }
         self.disp_level = 0;
         self.view_tiles = None;
         self.filled_view = None;
@@ -10155,15 +10166,11 @@ app.open_canvas_dialog(d == "resolution")
                     self.display.insert(dk, DisplayTile { pixels, texture: None, gpu: None, dirty: (1 << (SUB * SUB)) - 1, options: None, shown });
                 }
             }
-            // Преобразование байтов RGBA в Color32 и усреднение уменьшенного уровня —
-            // самая тяжёлая часть сборки кадра на потоке интерфейса. Раскладываем её по
-            // плиткам на рабочие потоки (результат побитово прежний), а здесь только копируем
-            // готовые куски в экранные плитки.
+            // Раскладываем её по плиткам на рабочие потоки (результат побитово прежний),
+            // а здесь только копируем готовые куски в экранные плитки. Порог небольшой:
+            // даже 8 плиток с холстовой текстурой «小p» на UI-потоке стоят миллисекунды.
             let t_dec0 = Instant::now();
-            // Небольшую пачку (одна волна штриха — 48 плиток) быстрее разобрать прямо здесь:
-// пробуждение пула потоков на 12 задач дороже самой работы (усреднение 64×64 — микросекунды
-// на плитку), а на редуцированном уровне — ещё и меньше.
-            let decoded: Vec<(Key, Vec<Color32>)> = if rendered.len() <= 64 {
+            let decoded: Vec<(Key, Vec<Color32>)> = if rendered.len() <= 8 || threads < 2 {
                 rendered
                     .iter()
                     .map(|(k, r)| {
@@ -16693,6 +16700,13 @@ app.open_canvas_dialog(d == "resolution")
         }
         // всё, что видно и ещё не сведено, — в очередь (панорама, смена уровня, правки)
         self.fill_view_queue();
+        if self.open_burst {
+            // Открытие файла/вкладки: сводим весь видимый холст до первой отрисовки,
+            // чтобы кадр появился целиком, а не полосами плиток по мере готовности.
+            self.open_burst = false;
+            self.render_pending_ex(Duration::from_millis(200), false);
+            self.fill_view_queue();
+        }
         if self.gpu_live_hold && !self.gpu_live_active && !self.queue.is_empty() {
             // Панорама открыла ещё не сведённые CPU-плитки: снимаем GPU-показ, обычный путь
             // догонит и устаревшие ключи, и новые.

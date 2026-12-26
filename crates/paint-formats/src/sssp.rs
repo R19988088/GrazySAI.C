@@ -93,9 +93,17 @@ pub fn load(path: &Path) -> Res<Loaded> {
             return Err(format!("версия SSSP {version} не поддерживается").into());
         }
         let head = resolve_head(&connection)?;
+        let timing = std::env::var_os("PAINT_SSSP_TIMING").is_some();
+        let t0 = std::time::Instant::now();
         let metadata = read_metadata(&connection, &head)?;
+        let t1 = std::time::Instant::now();
         let tiles = read_tiles(&connection, &head)?;
-        build(metadata, Some((&connection, &tiles)))
+        let t2 = std::time::Instant::now();
+        let out = build(metadata, Some((&connection, &tiles)));
+        if timing {
+            eprintln!("sssp: metadata {:.1} мс, tiles чтение {:.1} мс, сборка {:.1} мс", (t1 - t0).as_secs_f64() * 1000.0, (t2 - t1).as_secs_f64() * 1000.0, t2.elapsed().as_secs_f64() * 1000.0);
+        }
+        out
     } else {
         let bytes = std::fs::read(path)?;
         let metadata: Value = serde_json::from_slice(&bytes)?;
@@ -550,12 +558,15 @@ fn build(metadata: Value, container: Option<(&Connection, &[TileRecord])>) -> Re
     ids.reverse();
 
     let container_by_layer = container.map(|(_, tiles)| {
-        let mut map: BTreeMap<&str, Vec<&TileRecord>> = BTreeMap::new();
-        for tile in tiles {
-            map.entry(tile.layer_id.as_str()).or_default().push(tile);
+        let mut map: BTreeMap<&str, Vec<(usize, &TileRecord)>> = BTreeMap::new();
+        for (i, tile) in tiles.iter().enumerate() {
+            map.entry(tile.layer_id.as_str()).or_default().push((i, tile));
         }
         map
     });
+    let timing = std::env::var_os("PAINT_SSSP_TIMING").is_some();
+    let tw0 = std::time::Instant::now();
+    let td0 = std::cell::Cell::new(std::time::Duration::ZERO);
 
     for id in ids {
         let meta = by_id.get(&id).cloned().unwrap_or(Value::Null);
@@ -598,8 +609,27 @@ fn build(metadata: Value, container: Option<(&Connection, &[TileRecord])>) -> Re
             if let Some((connection, _)) = container {
                 let _ = connection;
                 if let Some(tiles) = container_by_layer.as_ref().and_then(|m| m.get(id.as_str())) {
-                    for tile in tiles {
-                        fill_tile(&mut layer, width, height, tile, &mut warnings);
+                    // Разбор плиток (lzfse + f16 → Px) — самая долгая часть открытия
+                    // контейнера: режем по 32 плитки и разбираем залпом пула потоков
+                    // (пик временной памяти ~16 МБ независимо от размера холста).
+                    for part in tiles.chunks(48) {
+                        let t = std::time::Instant::now();
+                        let dec: Vec<TilePixels> = paint_core::par::collect(part.len(), |i| {
+                            decode_tile_pixels(part[i].1, width, height)
+                        });
+                        td0.set(td0.get() + t.elapsed());
+                        for (&(_, tile), d) in part.iter().zip(dec.iter()) {
+                            if let Some(err) = &d.err {
+                                warnings.push(format!("{}: {err}", layer.name));
+                                continue;
+                            }
+                            if d.w == 0 || d.h == 0 {
+                                continue;
+                            }
+                            if let Some(px) = &d.px {
+                                layer.pixels.write_rect((tile.x * TILE_SIZE) as i32, (tile.y * TILE_SIZE) as i32, d.w as usize, d.h as usize, px);
+                            }
+                        }
                     }
                 }
             } else if let Some(base64) = text(&meta, "imageDataBase64").filter(|s| !s.is_empty()) {
@@ -617,14 +647,29 @@ fn build(metadata: Value, container: Option<(&Connection, &[TileRecord])>) -> Re
         };
         doc.layers.push(layer);
     }
+    if timing {
+        eprintln!(
+            "sssp build: декод плиток {:.1} мс, слои/запись {:.1} мс",
+            td0.get().as_secs_f64() * 1000.0,
+            tw0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     Ok(Loaded { document: doc, warnings, dpi })
 }
 
-fn fill_tile(layer: &mut Layer, canvas_w: u32, canvas_h: u32, tile: &TileRecord, warnings: &mut Vec<String>) {
+struct TilePixels {
+    w: u32,
+    h: u32,
+    /// `None` — плитка целиком прозрачная (нечего вносить в слой).
+    px: Option<Vec<Px>>,
+    err: Option<String>,
+}
+
+fn decode_tile_pixels(tile: &TileRecord, canvas_w: u32, canvas_h: u32) -> TilePixels {
     let w = tile.width.min(canvas_w.saturating_sub(tile.x * TILE_SIZE));
     let h = tile.height.min(canvas_h.saturating_sub(tile.y * TILE_SIZE));
     if w == 0 || h == 0 {
-        return;
+        return TilePixels { w: 0, h: 0, px: None, err: None };
     }
     let expected = w as usize * h as usize * 8;
     let raw = match tile.codec.as_str() {
@@ -632,32 +677,37 @@ fn fill_tile(layer: &mut Layer, canvas_w: u32, canvas_h: u32, tile: &TileRecord,
         "lzfse" => {
             let mut raw = Vec::with_capacity(expected);
             if let Err(e) = lzfse_rust::decode_bytes(&tile.data, &mut raw) {
-                warnings.push(format!("{}: lzfse не распакован ({e})", layer.name));
-                return;
+                return TilePixels { w, h, px: None, err: Some(format!("lzfse не распакован ({e})")) };
             }
             raw
         }
         other => {
-            warnings.push(format!("{}: неизвестное сжатие плитки {other}", layer.name));
-            return;
+            return TilePixels { w, h, px: None, err: Some(format!("неизвестное сжатие плитки {other}")) };
         }
     };
     if raw.len() != expected {
-        warnings.push(format!("{}: плитка {}×{} неполная ({} из {} байт)", layer.name, w, h, raw.len(), expected));
-        return;
+        return TilePixels {
+            w,
+            h,
+            px: None,
+            err: Some(format!("плитка {}×{} неполная ({} из {} байт)", w, h, raw.len(), expected)),
+        };
     }
-    let mut px = Vec::with_capacity(w as usize * h as usize);
-    for i in 0..(w as usize * h as usize) {
-        let base = i * 8;
-        let c = [
-            f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]])),
-            f16_to_f32(u16::from_le_bytes([raw[base + 2], raw[base + 3]])),
-            f16_to_f32(u16::from_le_bytes([raw[base + 4], raw[base + 5]])),
-            f16_to_f32(u16::from_le_bytes([raw[base + 6], raw[base + 7]])),
+    let n = w as usize * h as usize;
+    let mut px: Vec<Px> = Vec::with_capacity(n);
+    let mut any = false;
+    for c in raw.chunks_exact(8) {
+        let f = [
+            f16_to_f32(u16::from_le_bytes([c[0], c[1]])),
+            f16_to_f32(u16::from_le_bytes([c[2], c[3]])),
+            f16_to_f32(u16::from_le_bytes([c[4], c[5]])),
+            f16_to_f32(u16::from_le_bytes([c[6], c[7]])),
         ];
-        px.push(from_f32(c));
+        let p = from_f32(f);
+        any |= p[3] != 0;
+        px.push(p);
     }
-    layer.pixels.write_rect((tile.x * TILE_SIZE) as i32, (tile.y * TILE_SIZE) as i32, w as usize, h as usize, &px);
+    TilePixels { w, h, px: if any { Some(px) } else { None }, err: None }
 }
 
 fn fill_png(layer: &mut Layer, encoded: &str) -> Res<()> {
@@ -1546,6 +1596,12 @@ fn f32_to_f16(v: f32) -> u16 {
 }
 
 fn f16_to_f32(bits: u16) -> f32 {
+    static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| (0..=u16::MAX).map(f16_to_f32_bits).collect());
+    table[bits as usize]
+}
+
+fn f16_to_f32_bits(bits: u16) -> f32 {
     let sign = ((bits & 0x8000) as u32) << 16;
     let exp = (bits >> 10) & 0x1F;
     let mant = (bits & 0x3FF) as u32;

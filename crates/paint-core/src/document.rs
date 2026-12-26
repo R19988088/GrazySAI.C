@@ -2949,18 +2949,34 @@ impl Document {
         }
         if transparent && out.len() >= TILE_LEN * 4 {
             let (x0, y0) = (key.0 * TILE, key.1 * TILE);
+            // Шашка постоянна внутри клетки 16 px (x0 кратен 64), поэтому фон клетки
+            // берём раз на строку и блок, а не считаем `display_bg` + float на каждую точку.
+            let mut bg = [[0u8; 3]; 4];
             for row in 0..TILE {
+                if row & 15 == 0 {
+                    for (b, c) in bg.iter_mut().enumerate() {
+                        let p = self.display_bg_rgba(x0 + b as i32 * 16, y0 + row);
+                        *c = [p[0], p[1], p[2]];
+                    }
+                }
                 for col in 0..TILE {
                     let i = (row as usize * TILE as usize + col as usize) * 4;
-                    let a = out[i + 3] as f32 / 255.0;
-                    if a >= 0.999 {
+                    let au = out[i + 3];
+                    if au == 255 {
+                        continue;
+                    }
+                    let cell = bg[(col as usize) >> 4];
+                    if au == 0 {
+                        out[i] = cell[0];
+                        out[i + 1] = cell[1];
+                        out[i + 2] = cell[2];
                         out[i + 3] = 255;
                         continue;
                     }
-                    let bg = to_rgba8(from_f32(self.display_bg(x0 + col, y0 + row)));
+                    let a = au as f32 / 255.0;
                     let inv = 1.0 - a;
                     for c in 0..3 {
-                        out[i + c] = (out[i + c] as f32 * a + bg[c] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                        out[i + c] = (out[i + c] as f32 * a + cell[c] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
                     }
                     out[i + 3] = 255;
                 }
