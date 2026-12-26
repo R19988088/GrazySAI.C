@@ -9566,6 +9566,12 @@ app.open_canvas_dialog(d == "resolution")
         // Смешивающие/влажные кисти тоже пишут готовые плитки активного слоя в документ
         // каждый кадр — путь показа тот же, поэтому GPU-сведение им тоже доступно.
         let _ = live;
+        self.gpu_live_eligible_view()
+    }
+
+    /// Готов ли GPU-показ для текущего вида (без привязки к обычному штриху): им пользуется
+    /// и «Пластика», которая иначе пересчитывала бы правки на CPU.
+    fn gpu_live_eligible_view(&self) -> bool {
         gpu_live::ready()
             && !self.doc.canvas_paper_active()
             && std::env::var("PAINT_GPU_LIVE").as_deref() != Ok("off")
@@ -9588,6 +9594,15 @@ app.open_canvas_dialog(d == "resolution")
             return;
         }
         self.gpu_live_layer_keys.entry(uid).or_default().extend(keys.iter().copied());
+        self.gpu_live_note_dirty(keys);
+    }
+
+    /// Пометить готовые экранные плитки к пересчёту на видеокарте, не меняя атлас слоёв
+    /// (например, соседям «линий», у которых меняется поле у края плитки).
+    fn gpu_live_note_dirty(&mut self, keys: &[Key]) {
+        if !self.gpu_live_active || keys.is_empty() {
+            return;
+        }
         let mut added = false;
         for &k in keys {
             let dk = self.disp_key(k);
@@ -9711,6 +9726,9 @@ app.open_canvas_dialog(d == "resolution")
     fn gpu_live_sync(&mut self, options: egui::TextureOptions) -> bool {
         let sync_stack0 = Instant::now();
         if self.doc.gpu_stack_with(self.render_adjusts.as_deref()).is_none() {
+            if self.gpu_live_active && self.liquify_session.as_ref().is_some_and(|s| s.live_pending()) {
+                self.liquify_finish_live();
+            }
             if self.live.as_ref().is_some_and(|l| l.stroke.plain_vram_active()) {
                 self.flush_live_plain_preview();
             }
@@ -9769,8 +9787,16 @@ app.open_canvas_dialog(d == "resolution")
             st.set_params(bg, &stack, isolate);
             let mut entries: Vec<[u32; 6]> = Vec::new();
             let mut la_keys: Vec<Key> = Vec::new();
-            let mut la_slots: Vec<[u32; 9]> = Vec::new();
+            let mut la_slots: Vec<Vec<u32>> = Vec::new();
             let mut la_map: std::collections::HashMap<Key, u32> = std::collections::HashMap::new();
+            // Слои под «линиями» (в порядке стопки) — их слоты нужны для поля 84×84.
+            let below_layer_uids: Vec<u64> = match stack.iter().position(|o| matches!(o, paint_core::document::GpuOp::LineArt(_))) {
+                Some(p) => stack[..p].iter().filter_map(|o| match o {
+                    paint_core::document::GpuOp::Layer(l, _, _) => Some(l.uid),
+                    _ => None,
+                }).collect(),
+                None => Vec::new(),
+            };
             let mut instances: Vec<[u32; 8]> = Vec::new();
             let mut passes: Vec<(std::sync::Arc<gpu_live::GpuTileInner>, usize, usize)> = Vec::new();
             let mut n_new = 0usize;
@@ -9831,28 +9857,24 @@ app.open_canvas_dialog(d == "resolution")
                                 let idx = if let Some(&i) = la_map.get(&k) {
                                     i
                                 } else {
-                                    let l_uid = stack.iter().find_map(|o| match o {
-                                        paint_core::document::GpuOp::Layer(l, _, _) => Some(l.uid),
-                                        _ => None,
-                                    }).unwrap_or(0);
-                                    let mut slots = [u32::MAX; 9];
-                                    for dy in -1..=1i32 {
-                                        for dx in -1..=1i32 {
-                                            let nk = (k.0 + dx, k.1 + dy);
-                                            if nk.0 < 0 || nk.1 < 0 || (nk.0 as i64) * TILE as i64 >= doc.width as i64 || (nk.1 as i64) * TILE as i64 >= doc.height as i64 {
-                                                continue;
-                                            }
-                                            let slot = if Some(l_uid) == preview_uid && preview_keys.contains(&nk) {
-                                                st.ensure_preview_tile(l_uid, nk)
-                                            } else {
-                                                let tile = stack.iter().find_map(|o| match o {
-                                                    paint_core::document::GpuOp::Layer(l, _, _) if l.uid == l_uid => l.pixels.tiles.get(&nk),
-                                                    _ => None,
-                                                });
-                                                st.ensure_tile(l_uid, nk, tile)
-                                            };
-                                            if let Some(slot) = slot {
-                                                slots[((dy + 1) * 3 + (dx + 1)) as usize] = slot;
+                                    let mut slots: Vec<u32> = Vec::with_capacity(9 * below_layer_uids.len());
+                                    for &l_uid in &below_layer_uids {
+                                        for dy in -1..=1i32 {
+                                            for dx in -1..=1i32 {
+                                                let nk = (k.0 + dx, k.1 + dy);
+                                                let mut slot = u32::MAX;
+                                                if nk.0 >= 0 && nk.1 >= 0 && (nk.0 as i64) * (TILE as i64) < (doc.width as i64) && (nk.1 as i64) * (TILE as i64) < (doc.height as i64) {
+                                                    slot = if Some(l_uid) == preview_uid && preview_keys.contains(&nk) {
+                                                        st.ensure_preview_tile(l_uid, nk).unwrap_or(u32::MAX)
+                                                    } else {
+                                                        let tile = stack.iter().find_map(|o| match o {
+                                                            paint_core::document::GpuOp::Layer(l, _, _) if l.uid == l_uid => l.pixels.tiles.get(&nk),
+                                                            _ => None,
+                                                        });
+                                                        st.ensure_tile(l_uid, nk, tile).unwrap_or(u32::MAX)
+                                                    };
+                                                }
+                                                slots.push(slot);
                                             }
                                         }
                                     }
@@ -9896,6 +9918,9 @@ app.open_canvas_dialog(d == "resolution")
         // Синк не смог отрисовать изменившиеся экранные плитки — не оставляем старый GPU-показ
         // без финальных пикселей: возвращаем устаревшие ключи в CPU-очередь.
         if dirty_any && !has_pending {
+            if self.gpu_live_active && self.liquify_session.as_ref().is_some_and(|s| s.live_pending()) {
+                self.liquify_finish_live();
+            }
             if preview_uid.is_some() {
                 self.flush_live_plain_preview();
             }

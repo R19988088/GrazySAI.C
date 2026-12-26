@@ -2861,28 +2861,23 @@ impl Document {
         let mut out = Vec::new();
         add(&self.layers, &mut out, adjust)?;
         let isolate = out.iter().any(|op| matches!(op, GpuOp::Brightness { .. } | GpuOp::Curves { .. }));
-        // «线条强化» на GPU: ровно один слой и только живой поток — одна пиксельная
-        // плитка снизу (первой в стопке), затем точечные CMYK/«сетка». Несколько слоёв
-        // или другие коррекции под линиями — честный запасной путь CPU.
+        // «线条强化» на GPU: один слой «линий» и произвольное число обычных слоёв и
+        // точечных CMYK/«сетка» под ним (в порядке стопки). Другие коррекции под линиями
+        // (яркость/кривые) — честный запасной путь CPU.
         let n_la = out.iter().filter(|op| matches!(op, GpuOp::LineArt(_))).count();
         if n_la > 1 {
             return None;
         }
         if let Some(pos) = out.iter().position(|op| matches!(op, GpuOp::LineArt(_))) {
             let mut n_layer = 0usize;
-            for (i, op) in out[..pos].iter().enumerate() {
+            for op in &out[..pos] {
                 match op {
-                    GpuOp::Layer(..) => {
-                        n_layer += 1;
-                        if i != 0 || n_layer > 1 {
-                            return None;
-                        }
-                    }
+                    GpuOp::Layer(..) => n_layer += 1,
                     GpuOp::Cmyk(_) | GpuOp::Halftone(_) => {}
                     _ => return None,
                 }
             }
-            if n_layer != 1 {
+            if n_layer == 0 {
                 return None;
             }
         }

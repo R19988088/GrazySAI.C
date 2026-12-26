@@ -5,6 +5,7 @@ use crate::gpu_liquify;
 use crate::i18n::{tr, tr_any, trf};
 use eframe::egui::{self, Vec2};
 use crate::{PaintApp, Tool};
+use paint_core::tile::Key;
 use paint_core::Layer;
 use paint_brush::ToolKind;
 
@@ -96,6 +97,10 @@ impl PaintApp {
         match gpu_liquify::Session::new(gpu.device.clone(), gpu.queue.clone(), &self.doc, layers, self.selected.clone(), self.liquify_target, self.active_tab) {
             Ok(mut session) => {
                 session.mode = self.liquify_mode;
+                // Первая отправка шейдеров компилируется драйвером десятки мс: прогреваем
+                // оба конвейера при включении инструмента, а не в первом кадре мазка.
+                session.warmup();
+                let _ = crate::gpu_live::with_state(|st| st.warmup());
                 self.liquify_session = Some(session);
                 true
             }
@@ -155,6 +160,9 @@ impl PaintApp {
             return;
         }
         let keys = session.restore(&mut self.doc);
+        if self.gpu_live_active || self.gpu_live_hold || self.gpu_live_end_frame {
+            self.gpu_live_release_to_cpu();
+        }
         self.invalidate(keys);
         self.dirty = true;
         self.thumbs.clear();
@@ -217,33 +225,138 @@ impl PaintApp {
             return;
         }
         let steps = ((distance / 64.0).ceil() as usize).clamp(1, 2);
+        let points: Vec<([f32; 2], [f32; 2])> = (1..=steps)
+            .map(|i| {
+                let center = [last.x + dx * (i as f32 / steps as f32), last.y + dy * (i as f32 / steps as f32)];
+                (center, [dx / steps as f32, dy / steps as f32])
+            })
+            .collect();
+        // Показ «пластики» ведёт видеокарта тем же путём, что и обычный мазок: иначе каждый
+        // шаг пересчитывал бы все затронутые плитки на CPU (с «линиями» это десятки мс).
+        if !self.gpu_live_active && self.gpu_live_eligible_view() && self.view_disp_ready() {
+            self.gpu_live_active = true;
+            self.gpu_live_end_frame = false;
+            if std::env::var("PAINT_GPU_LIVE_DEBUG").as_deref() == Ok("1") {
+                crate::dlog::line(String::from("gpu_live: on (liquify)"));
+            }
+        }
+        let want_live = self.gpu_live_active;
+        let used_live = want_live;
         let mut changed = Vec::new();
         {
             let Some(session) = self.liquify_session.as_mut() else { return };
-            for i in 1..=steps {
-                let center = [last.x + dx * (i as f32 / steps as f32), last.y + dy * (i as f32 / steps as f32)];
-                let delta = [dx / steps as f32, dy / steps as f32];
-                match session.step(&mut self.doc, center, delta, radius, hardness, strength, self.liquify_mode) {
-                    Ok(list) => changed.extend(list),
-                    Err(e) => {
-                        self.status = status_text(&e);
-                        break;
-                    }
+            // В режиме GPU-показа искажённые плитки пишутся прямо в атлас видеокарты:
+            // без чтения на процессор, без обратной загрузки и без ожидания GPU в кадре.
+            let res = if want_live {
+                session.steps_live(&points, radius, hardness, strength, self.liquify_mode)
+            } else {
+                session.steps(&mut self.doc, &points, radius, hardness, strength, self.liquify_mode)
+            };
+            match res {
+                Ok(list) => changed.extend(list),
+                Err(e) => {
+                    self.status = status_text(&e);
+                    self.liquify_last = Some(p);
+                    return;
                 }
             }
         }
-        for (_, keys) in changed {
-            self.invalidate(keys);
+        if changed.is_empty() {
+            self.liquify_last = Some(p);
+            return;
         }
+        let gpu_on = self.gpu_live_active;
+        let has_la = paint_core::document::has_line_art_visible(&self.doc.layers);
+        let (tw, th) = (self.doc.width.div_ceil(64) as i32, self.doc.height.div_ceil(64) as i32);
+        let mut all_keys: Vec<Key> = Vec::new();
+        if gpu_on {
+            for (path, keys) in &changed {
+                if !used_live {
+                    if let Some(uid) = self.doc.layer(path).map(|l| l.uid) {
+                        self.gpu_live_note_layer(uid, keys);
+                    }
+                }
+                all_keys.extend(keys.iter().copied());
+            }
+            if used_live {
+                self.gpu_live_note_dirty(&all_keys);
+            }
+        } else {
+            for (_, keys) in &changed {
+                all_keys.extend(keys.iter().copied());
+            }
+        }
+        // У «линий» поле плитки берёт 10 px соседей: при сдвиге пикселей у края плитки
+        // нужно пересчитать и соседей, иначе на стыке остаётся старая линия (разрыв).
+        if has_la {
+            let mut extra: Vec<Key> = Vec::new();
+            for &(x, y) in &all_keys {
+                for dy in -1..=1i32 {
+                    for dx in -1..=1i32 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let (nx, ny) = (x + dx, y + dy);
+                        if nx >= 0 && ny >= 0 && nx < tw && ny < th {
+                            extra.push((nx, ny));
+                        }
+                    }
+                }
+            }
+            extra.sort_unstable();
+            extra.dedup();
+            if gpu_on {
+                self.gpu_live_note_dirty(&extra);
+            }
+            all_keys.extend(extra);
+        }
+        all_keys.sort_unstable();
+        all_keys.dedup();
+        self.invalidate(all_keys);
         self.dirty = true;
         self.thumbs.clear();
         self.liquify_last = Some(p);
     }
 
+    /// Перенести показанные с видеокарты плитки текущего мазка в документ (одно чтение).
+    /// Вызывается на отпускании кисти и при вынужденном возврате к CPU-показу.
+    pub(crate) fn liquify_finish_live(&mut self) {
+        if !self.liquify_session.as_ref().is_some_and(|s| s.live_pending()) {
+            return;
+        }
+        let res = {
+            let Some(session) = self.liquify_session.as_mut() else { return };
+            session.finish_live(&mut self.doc)
+        };
+        match res {
+            Ok(list) => {
+                let mut keys: Vec<Key> = Vec::new();
+                for (_, ks) in &list {
+                    keys.extend(ks.iter().copied());
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                if !keys.is_empty() {
+                    self.invalidate(keys);
+                    self.dirty = true;
+                    self.thumbs.clear();
+                }
+            }
+            Err(e) => self.status = status_text(&e),
+        }
+    }
+
     pub(crate) fn liquify_end(&mut self) {
         self.liquify_last = None;
+        self.liquify_finish_live();
         // каждый мазок (нажал–протянул–отпустил) — отдельный шаг истории
         self.liquify_commit_step();
+        if self.gpu_live_active {
+            self.gpu_live_end_frame = true;
+            if let Some(c) = &self.ctx {
+                c.request_repaint();
+            }
+        }
     }
 
     /// Панель настроек: только размер, жёсткость и область действия.
@@ -255,9 +368,9 @@ impl PaintApp {
         crate::sai_ui::row(ui, tr("Размер"), lw, true, |ui| {
             let mut v = params.size;
             let text = format!("{v:.0}");
-            let r = crate::sai_ui::bar(ui, &mut v, 1.0, 1000.0, text, w, true);
+            let r = crate::sai_ui::bar(ui, &mut v, 1.0, 2000.0, text, w, true);
             if r.changed() {
-                params.size = v.round().clamp(1.0, 1000.0);
+                params.size = v.round().clamp(1.0, 2000.0);
             }
             if r.changed() || r.is_pointer_button_down_on() {
                 size_drag = true;

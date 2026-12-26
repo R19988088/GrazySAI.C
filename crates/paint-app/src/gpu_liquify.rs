@@ -18,7 +18,7 @@ use eframe::wgpu::util::DeviceExt;
 use paint_core::pixel::Px;
 use paint_core::tile::{ColorMap, Key, Tile};
 use paint_core::Document;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -245,6 +245,7 @@ impl Uni {
 
 struct LayerCache {
     path: Vec<usize>,
+    uid: u64,
     atlas: wgpu::Texture,
     atlas_view: wgpu::TextureView,
     lookup: wgpu::Buffer,
@@ -349,6 +350,9 @@ pub struct Session {
     grid: [u32; 2],
     canvas: [u32; 2],
     layers: Vec<LayerCache>,
+    /// Плитки, показанные во время текущего мазка прямо с видеокарты (без чтения на
+    /// процессор); на отпускании кисти пересчитываются и переносятся в документ одним разом.
+    live_touched: HashSet<Key>,
     disp: wgpu::Texture,
     disp_view: wgpu::TextureView,
     disp_table: wgpu::Buffer,
@@ -468,7 +472,7 @@ impl Session {
                 contents: &lookup.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-            layers.push(LayerCache { path, atlas, atlas_view, lookup, slots_row, baseline: HashMap::new() });
+            layers.push(LayerCache { path, uid: layer.uid, atlas, atlas_view, lookup, slots_row, baseline: HashMap::new() });
         }
         if layers.is_empty() {
             return Err("Нет пикселей для пластики".into());
@@ -520,7 +524,7 @@ impl Session {
         });
 
         let session = Self {
-            device, queue, disp_slots_row, grid, canvas: [doc.width, doc.height], layers, disp, disp_view, disp_table, disp_map, disp_slots, disp_cap,
+            device, queue, disp_slots_row, grid, canvas: [doc.width, doc.height], layers, live_touched: HashSet::new(), disp, disp_view, disp_table, disp_map, disp_slots, disp_cap,
             clear_pipeline, clear_layout, clear_uniform, update_pipeline, update_layout, copy_pipeline, copy_layout, warp_pipeline, warp_layout,
             tile_buf: None, tmp_field: None, out_buf: None, read_buf: None,
             mark: doc.history_mark(), changed: false, selected, target, mode: 0, tab,
@@ -575,8 +579,8 @@ impl Session {
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("liquify_u"), contents: &u.bytes(), usage: wgpu::BufferUsages::UNIFORM })
     }
 
-    /// Один шаг пластики: сдвиг поля и пересчёт плиток вокруг кисти.
-    pub fn step(&mut self, doc: &mut Document, center: [f32; 2], delta: [f32; 2], radius: f32, hardness: f32, strength: f32, mode: u8) -> Result<Vec<(Vec<usize>, Vec<Key>)>, String> {
+    /// Плитки, которых касается круг кисти в этот шаг.
+    fn step_tiles(&self, center: [f32; 2], delta: [f32; 2], radius: f32) -> Vec<Key> {
         // Плитки, которых круг кисти не касается, не меняют поле смещения (d = 0),
         // поэтому их можно не обновлять и не перерисовывать. Запас 1 px страхует
         // границу круга от разницы округления.
@@ -586,7 +590,7 @@ impl Session {
         let x1 = ((center[0] + padding).ceil() as i32).div_euclid(TILE).min(self.grid[0] as i32 - 1);
         let y1 = ((center[1] + padding).ceil() as i32).div_euclid(TILE).min(self.grid[1] as i32 - 1);
         if x0 > x1 || y0 > y1 {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let reach = radius + 1.0;
         let reach2 = reach * reach;
@@ -604,10 +608,12 @@ impl Session {
                 }
             }
         }
-        if tiles.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.ensure_disp(&tiles)?;
+        tiles
+    }
+
+    /// Обновить поле смещения для одного шага (без чтения результата на процессор).
+    fn update_field(&mut self, tiles: &[Key], center: [f32; 2], delta: [f32; 2], radius: f32, hardness: f32, strength: f32, mode: u8) -> Result<(), String> {
+        self.ensure_disp(tiles)?;
         let list_bytes = tiles.len() as u64 * 8;
         if !grow_buffer(&mut self.tile_buf, &self.device, list_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "liquify_tiles") {
             return Err("Слишком много плиток для пластики".into());
@@ -664,7 +670,212 @@ impl Session {
             pass.dispatch_workgroups(tiles.len() as u32, 8, 8);
         }
         self.queue.submit(Some(enc.finish()));
-        self.warp_layers(doc, &tiles, center, delta, radius, hardness, strength, mode)
+        Ok(())
+    }
+
+    /// Несколько шагов пластики за один кадр: поле смещения обновляется на GPU для каждого
+    /// шага, а искажённые плитки пересчитываются и читаются на процессор один раз — по
+    /// объединению затронутых плиток (искажение всегда берётся из исходного слоя и итогового поля).
+    pub fn steps(&mut self, doc: &mut Document, points: &[([f32; 2], [f32; 2])], radius: f32, hardness: f32, strength: f32, mode: u8) -> Result<Vec<(Vec<usize>, Vec<Key>)>, String> {
+        let mut union: Vec<Key> = Vec::new();
+        for &(center, delta) in points {
+            let tiles = self.step_tiles(center, delta, radius);
+            if tiles.is_empty() {
+                continue;
+            }
+            self.update_field(&tiles, center, delta, radius, hardness, strength, mode)?;
+            union.extend_from_slice(&tiles);
+        }
+        if union.is_empty() {
+            return Ok(Vec::new());
+        }
+        union.sort_unstable();
+        union.dedup();
+        let list_bytes = union.len() as u64 * 8;
+        if !grow_buffer(&mut self.tile_buf, &self.device, list_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "liquify_tiles") {
+            return Err("Слишком много плиток для пластики".into());
+        }
+        let tile_data: Vec<u8> = union.iter().flat_map(|k| [k.0 as u32, k.1 as u32]).flat_map(|v| v.to_le_bytes()).collect();
+        self.queue.write_buffer(&self.tile_buf.as_ref().unwrap().0, 0, &tile_data);
+        let last = points.last().copied().unwrap_or(([0.0, 0.0], [0.0, 0.0]));
+        self.warp_layers(doc, &union, last.0, last.1, radius, hardness, strength, mode)
+    }
+
+    /// Один шаг пластики: сдвиг поля и пересчёт плиток вокруг кисти.
+    pub fn step(&mut self, doc: &mut Document, center: [f32; 2], delta: [f32; 2], radius: f32, hardness: f32, strength: f32, mode: u8) -> Result<Vec<(Vec<usize>, Vec<Key>)>, String> {
+        self.steps(doc, &[(center, delta)], radius, hardness, strength, mode)
+    }
+
+    /// Шаги пластики для показа силами видеокарты: поле смещения обновляется на GPU, а
+    /// искажённые плитки пишутся прямо в атлас GPU-показа (без чтения на процессор и без
+    /// обратной загрузки). Документ при этом не меняется — пиксели переносятся в него на
+    /// отпускании кисти одним чтением (`finish_live`).
+    pub fn steps_live(&mut self, points: &[([f32; 2], [f32; 2])], radius: f32, hardness: f32, strength: f32, mode: u8) -> Result<Vec<(Vec<usize>, Vec<Key>)>, String> {
+        let mut union: Vec<Key> = Vec::new();
+        for &(center, delta) in points {
+            let tiles = self.step_tiles(center, delta, radius);
+            if tiles.is_empty() {
+                continue;
+            }
+            self.update_field(&tiles, center, delta, radius, hardness, strength, mode)?;
+            union.extend_from_slice(&tiles);
+        }
+        if union.is_empty() {
+            return Ok(Vec::new());
+        }
+        union.sort_unstable();
+        union.dedup();
+        let list_bytes = union.len() as u64 * 8;
+        if !grow_buffer(&mut self.tile_buf, &self.device, list_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "liquify_tiles") {
+            return Err("Слишком много плиток для пластики".into());
+        }
+        let tile_data: Vec<u8> = union.iter().flat_map(|k| [k.0 as u32, k.1 as u32]).flat_map(|v| v.to_le_bytes()).collect();
+        self.queue.write_buffer(&self.tile_buf.as_ref().unwrap().0, 0, &tile_data);
+        let last = points.last().copied().unwrap_or(([0.0, 0.0], [0.0, 0.0]));
+        let _ = (last.0, last.1);
+        self.warp_to_gpu_live(&union)
+    }
+
+    fn warp_to_gpu_live(&mut self, tiles: &[Key]) -> Result<Vec<(Vec<usize>, Vec<Key>)>, String> {
+        let layer_count = self.layers.len();
+        let layer_bytes = tiles.len() as u64 * TILE_BYTES as u64;
+        let total_bytes = layer_bytes * layer_count as u64;
+        let list_bytes = tiles.len() as u64 * 8;
+        let limits = self.device.limits();
+        if layer_bytes > limits.max_storage_buffer_binding_size as u64 || total_bytes > limits.max_buffer_size {
+            return Err("Слишком много плиток для пластики".into());
+        }
+        if !grow_buffer(&mut self.out_buf, &self.device, total_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, "liquify_out") {
+            return Err("Слишком много плиток для пластики".into());
+        }
+        let mut targets = Vec::with_capacity(layer_count);
+        for layer in &self.layers {
+            let Some(entry) = crate::gpu_live::reserve_live_slots(layer.uid, tiles) else {
+                return Err("GPU-показ недоступен для пластики".into());
+            };
+            targets.push(entry);
+        }
+        let out = &self.out_buf.as_ref().unwrap().0;
+        let list = &self.tile_buf.as_ref().unwrap().0;
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for li in 0..layer_count {
+            let layer = &self.layers[li];
+            let u = self.uniform(self.uni([0.0, 0.0], [0.0, 0.0], 1.0, 0.5, 0.8, 0, layer.slots_row));
+            let out_slice = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: out,
+                offset: li as u64 * layer_bytes,
+                size: NonZeroU64::new(layer_bytes),
+            });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("liquify_warp_live"),
+                layout: &self.warp_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&layer.atlas_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: layer.lookup.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.disp_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.disp_table.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: buffer_slice(list, 0, list_bytes) },
+                    wgpu::BindGroupEntry { binding: 5, resource: out_slice },
+                    wgpu::BindGroupEntry { binding: 6, resource: u.as_entire_binding() },
+                ],
+            });
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.warp_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(tiles.len() as u32, 8, 8);
+        }
+        for (li, (atlas, slots)) in targets.iter().enumerate() {
+            for (ti, &slot) in slots.iter().enumerate() {
+                let offset = (li as u64 * tiles.len() as u64 + ti as u64) * TILE_BYTES as u64;
+                let origin = wgpu::Origin3d { x: (slot % 64) * 64, y: ((slot / 64) % 64) * 64, z: slot / 4096 };
+                enc.copy_buffer_to_texture(
+                    wgpu::ImageCopyBuffer {
+                        buffer: out,
+                        layout: wgpu::ImageDataLayout { offset, bytes_per_row: Some(64 * 8), rows_per_image: Some(64) },
+                    },
+                    wgpu::ImageCopyTexture { texture: &atlas.texture, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+                );
+            }
+        }
+        self.queue.submit(Some(enc.finish()));
+        self.live_touched.extend(tiles.iter().copied());
+        self.changed = true;
+        let mut changed = Vec::with_capacity(layer_count);
+        for layer in &self.layers {
+            changed.push((layer.path.clone(), tiles.to_vec()));
+        }
+        Ok(changed)
+    }
+
+    /// Прогрев конвейера `warp`: первая отправка компилирует шейдер на драйвере (на Windows
+    /// это десятки мс). Делаем одну холостую диспетчеризацию заранее, при включении инструмента,
+    /// чтобы первый кадр мазка не подвисал. Результат никуда не копируется.
+    pub fn warmup(&mut self) {
+        let Some(layer) = self.layers.first() else { return };
+        let layer_bytes = TILE_BYTES as u64;
+        let total_bytes = layer_bytes * self.layers.len() as u64;
+        if !grow_buffer(&mut self.out_buf, &self.device, total_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, "liquify_out") {
+            return;
+        }
+        if !grow_buffer(&mut self.tile_buf, &self.device, 8, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "liquify_tiles") {
+            return;
+        }
+        self.queue.write_buffer(&self.tile_buf.as_ref().unwrap().0, 0, &[0u8; 8]);
+        let out = &self.out_buf.as_ref().unwrap().0;
+        let list = &self.tile_buf.as_ref().unwrap().0;
+        let u = self.uniform(self.uni([0.0, 0.0], [0.0, 0.0], 1.0, 0.5, 0.8, 0, layer.slots_row));
+        let out_slice = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: out,
+            offset: 0,
+            size: NonZeroU64::new(layer_bytes),
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("liquify_warp_warmup"),
+            layout: &self.warp_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&layer.atlas_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: layer.lookup.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.disp_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.disp_table.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: buffer_slice(list, 0, 8) },
+                wgpu::BindGroupEntry { binding: 5, resource: out_slice },
+                wgpu::BindGroupEntry { binding: 6, resource: u.as_entire_binding() },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.warp_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(1, 8, 8);
+        }
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    pub fn live_pending(&self) -> bool {
+        !self.live_touched.is_empty()
+    }
+
+    /// Конец мазка: пересчитать все тронутые за мазок плитки по итоговому полю и один раз
+    /// прочитать их на процессор (обновляет документ и ленивый снимок истории).
+    pub fn finish_live(&mut self, doc: &mut Document) -> Result<Vec<(Vec<usize>, Vec<Key>)>, String> {
+        if self.live_touched.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tiles: Vec<Key> = self.live_touched.iter().copied().collect();
+        tiles.sort_unstable();
+        let list_bytes = tiles.len() as u64 * 8;
+        if !grow_buffer(&mut self.tile_buf, &self.device, list_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "liquify_tiles") {
+            return Err("Слишком много плиток для пластики".into());
+        }
+        let tile_data: Vec<u8> = tiles.iter().flat_map(|k| [k.0 as u32, k.1 as u32]).flat_map(|v| v.to_le_bytes()).collect();
+        self.queue.write_buffer(&self.tile_buf.as_ref().unwrap().0, 0, &tile_data);
+        let res = self.warp_layers(doc, &tiles, [0.0, 0.0], [0.0, 0.0], 1.0, 0.5, 0.8, 0);
+        if res.is_ok() {
+            self.live_touched.clear();
+        }
+        res
     }
 
     fn warp_layers(&mut self, doc: &mut Document, tiles: &[Key], center: [f32; 2], delta: [f32; 2], radius: f32, hardness: f32, strength: f32, mode: u8) -> Result<Vec<(Vec<usize>, Vec<Key>)>, String> {
@@ -731,14 +942,23 @@ impl Session {
                 let path = self.layers[li].path.clone();
                 let Some(target) = doc.layer_mut(&path) else { continue };
                 let layer = &mut self.layers[li];
-                let mut keys = Vec::with_capacity(tiles.len());
-                for (ti, key) in tiles.iter().enumerate() {
-                    let off = li as u64 * layer_bytes + ti as u64 * TILE_BYTES as u64;
-                    let bytes = &data[off as usize..off as usize + TILE_BYTES];
+                let base_off = li as u64 * layer_bytes;
+                // Разбор и проверка пустоты плиток параллельно: на 1000-пиксельной кисти
+                // это сотни плиток за шаг, и однопоточная копия 32 КБ на плитку заметна.
+                let data: &[u8] = &data;
+                let converted: Vec<(bool, Tile<Px>)> = paint_core::par::collect(tiles.len(), |ti| {
+                    let off = (base_off + ti as u64 * TILE_BYTES as u64) as usize;
+                    let bytes = &data[off..off + TILE_BYTES];
                     let tile = tile_from_bytes(bytes);
                     let is_empty = tile.0.iter().all(|p| *p == [0; 4]);
-                    let prev = target.pixels.tiles.get(key).cloned();
-                    layer.baseline.entry(*key).or_insert(prev);
+                    (is_empty, tile)
+                });
+                let mut keys = Vec::with_capacity(tiles.len());
+                for (key, (is_empty, tile)) in tiles.iter().zip(converted.into_iter()) {
+                    if !layer.baseline.contains_key(key) {
+                        let prev = target.pixels.tiles.get(key).cloned();
+                        layer.baseline.insert(*key, prev);
+                    }
                     if is_empty {
                         target.pixels.tiles.remove(key);
                     } else {
@@ -969,6 +1189,105 @@ mod tests {
         }
         let changes = session.take_changes(&doc);
         assert!(!changes.is_empty());
+    }
+
+    #[test]
+    #[ignore = "замер"]
+    fn liquify_with_adjust_probe() {
+        use paint_core::adjust::{Adjust, CmykScreen, Halftone, LineArt};
+        use paint_core::layer::Layer;
+        let Some((device, queue)) = step_probe_device() else {
+            eprintln!("skip: no gpu");
+            return;
+        };
+        if let Some(g) = paint_gpu_lineart::Gpu::new(device.clone(), queue.clone()) {
+            paint_core::document::set_line_art_field_gpu(Some(Arc::new(g)));
+        }
+        let adj = |a: Adjust| {
+            let mut l = Layer::new("adj");
+            l.adjust = Some(a);
+            l
+        };
+        let med = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        for (label, kind, n_layers, radius) in [
+            ("LineArt-1L-r180", 1usize, 1usize, 180.0f32),
+            ("3adj-1L-r180", 3, 1, 180.0),
+            ("3adj-4L-r350", 3, 4, 350.0),
+            ("3adj-4L-r500", 3, 4, 500.0),
+            ("3adj-1L-r500", 3, 1, 500.0),
+            ("none-4L-r500", 0, 4, 500.0),
+        ] {
+            let mut doc = Document::new(3000, 2000);
+            for li in 0..n_layers {
+                if li > 0 {
+                    doc.layers.push(Layer::new("paint"));
+                }
+                step_probe_fill(&mut doc, li, li as u32 + 1);
+            }
+            if kind == 1 {
+                doc.layers.push(adj(Adjust::LineArt(LineArt::default())));
+            } else if kind == 3 {
+                doc.layers.push(adj(Adjust::CmykScreenPrint(CmykScreen::default())));
+                doc.layers.push(adj(Adjust::Halftone(Halftone::default())));
+                doc.layers.push(adj(Adjust::LineArt(LineArt::default())));
+            }
+            let dr0 = doc.display_render();
+            for y in 12..19 {
+                for x in 18..29 {
+                    std::hint::black_box(doc.render_tile_with((x, y), &dr0));
+                }
+            }
+            let mut session = Session::new(device.clone(), queue.clone(), &doc, vec![vec![0]], vec![0], 0, 0).unwrap();
+            let (mut step_v, mut render_v, mut total_v, mut r3x3_v) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut last_keys = 0usize;
+            for i in 0..8 {
+                let cx = 1500.0 + i as f32 * 24.0;
+                let t0 = std::time::Instant::now();
+                let changed = session.step(&mut doc, [cx, 1000.0], [24.0, 0.0], radius, 0.6, 0.8, 0).unwrap();
+                let t_step = t0.elapsed();
+                let keys: Vec<Key> = changed.into_iter().flat_map(|(_, ks)| ks).collect();
+                last_keys = keys.len();
+                let t1 = std::time::Instant::now();
+                if !keys.is_empty() {
+                    let dr = doc.display_render_with(None);
+                    std::hint::black_box(doc.render_tiles_with(&keys, &dr));
+                }
+                let t_render = t1.elapsed();
+                let mut expanded = keys.clone();
+                for &(x, y) in &keys {
+                    for dy in -1..=1i32 {
+                        for dx in -1..=1i32 {
+                            expanded.push((x + dx, y + dy));
+                        }
+                    }
+                }
+                expanded.sort_unstable();
+                expanded.dedup();
+                let t2 = std::time::Instant::now();
+                if !expanded.is_empty() {
+                    let dr = doc.display_render_with(None);
+                    std::hint::black_box(doc.render_tiles_with(&expanded, &dr));
+                }
+                let t_3x3 = t2.elapsed();
+                step_v.push(t_step.as_secs_f64() * 1000.0);
+                render_v.push(t_render.as_secs_f64() * 1000.0);
+                r3x3_v.push(t_3x3.as_secs_f64() * 1000.0);
+                total_v.push((t_step + t_render).as_secs_f64() * 1000.0);
+            }
+            let total_worst = total_v.iter().cloned().fold(0.0f64, f64::max);
+            eprintln!(
+                "{label}: keys={last_keys} шаг p50 {:.2} мс, показ CPU p50 {:.2} мс, соседи3x3 p50 {:.2} мс, итого p50 {:.2} мс, худший {:.2} мс",
+                med(&mut step_v),
+                med(&mut render_v),
+                med(&mut r3x3_v),
+                med(&mut total_v),
+                total_worst
+            );
+        }
+        paint_core::document::set_line_art_field_gpu(None);
     }
 
     #[test]
