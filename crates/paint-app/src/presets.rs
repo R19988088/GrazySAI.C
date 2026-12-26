@@ -603,8 +603,8 @@ mod tests {
         assert!(r.grain.tex == TexChoice::Paper);
         assert!(!r.grain.tex_on);
         // выключенные разделы не попадают в штрих
-        let paper = std::sync::Arc::new(paint_core::paper::PaperTexture { width: 2, height: 2, gray: vec![128, 128, 128, 128] });
-        let paper_of = || Some((paper.clone(), 100u16));
+        let paper = std::sync::Arc::new(paint_core::paper::PaperTexture { width: 2, height: 2, gray: vec![128, 128, 128, 128], rgb: None });
+        let paper_of = || Some((paper.clone(), 100u16, 0.0f32));
         let st = r.stroke(None);
         assert!(st.params.scatter.is_none() && st.params.wet.is_none() && st.params.mix.is_none());
         let g = r.stroke_grain(paper_of());

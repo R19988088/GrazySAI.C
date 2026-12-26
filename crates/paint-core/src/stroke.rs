@@ -8055,7 +8055,7 @@ mod stamp_density_tests {
                 ((x * 13 + y * 29 + ((x * y) % 17)) % 256) as u8
             })
             .collect();
-        let tex = Arc::new(PaperTexture { width: n, height: n, gray });
+        let tex = Arc::new(PaperTexture { width: n, height: n, gray, rgb: None });
         // картинка-отпечаток 48×64 с мягким краем (не квадрат — проверяет и hw/hh, и ratio)
         let (sw, sh) = (48usize, 64usize);
         let mut alpha = vec![0u8; sw * sh];

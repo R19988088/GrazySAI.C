@@ -45,7 +45,7 @@ fn blot_tex() -> Arc<PaperTexture> {
             gray[y * n + x] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         }
     }
-    Arc::new(PaperTexture { width: n, height: n, gray })
+    Arc::new(PaperTexture { width: n, height: n, gray, rgb: None })
 }
 
 /// Отпечаток-картинка: пятно с рваным краем (как кисти `tips`).

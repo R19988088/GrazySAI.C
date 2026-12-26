@@ -48,6 +48,7 @@ mod mac_gesture;
 mod lassofill;
 mod liquify;
 mod layer_style;
+mod canvas_settings;
 mod layer_row_ui;
 mod new_canvas;
 mod home_calendar;
@@ -1358,6 +1359,17 @@ fn decode_tile_level(bytes: &[u8], level: u32) -> Vec<Color32> {
     }
 }
 
+/// Полноразмерная базовая плитка `px` (без холстовой текстуры «小p») → точки экранного
+/// уровня: при активной «小p» сначала накладываем текстуру и шашку, как при обычном выводе.
+fn decode_screen_tile(doc: &Document, k: Key, px: &[u8], level: u32) -> Vec<Color32> {
+    if doc.canvas_paper_active() {
+        let full = doc.canvas_paper_display_bytes(k, px);
+        decode_tile_level(&full, level)
+    } else {
+        decode_tile_level(px, level)
+    }
+}
+
 /// Вложить готовый блок точки уровня `level` в карту экранных плиток.
 fn insert_display_block(map: &mut DisplayMap, level: u32, key: Key, block: &[Color32]) {
     let span = DT << level;
@@ -2225,6 +2237,10 @@ struct PaintApp {
     open_path: String,
     /// Найденные в корневой папке программы имена текстур бумаги (`papertex`).
     paper_names: Option<Vec<String>>,
+    /// Окно «Настройки холста» (бумага слоя: текстура, масштаб, поворот, режим).
+    show_canvas_settings: bool,
+    /// Миниатюры текстур бумаги для сетки окна «Настройки холста».
+    paper_thumbs: HashMap<String, egui::TextureHandle>,
     /// Имена форм (`blotmap`) и текстур кисти (`brushtex`) из папки SAI.
     grain_names: Option<GrainNames>,
     /// Слепок папок `tips` и время последней проверки: новые картинки видны без перезапуска.
@@ -2829,6 +2845,8 @@ impl PaintApp {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             paper_names: None,
+            show_canvas_settings: false,
+            paper_thumbs: HashMap::new(),
             grain_names: None,
             tip_stamp: None,
             tip_scan_at: None,
@@ -4349,7 +4367,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn grain_for(&self, tool: usize) -> Option<paint_core::stroke::Grain> {
-        let paper = self.doc.layer(&self.selected).and_then(|l| l.paper.as_ref()).and_then(|p| Some((p.texture.clone()?, p.scale)));
+        let paper = self.doc.layer(&self.selected).and_then(|l| l.paper.as_ref()).and_then(|p| Some((p.texture.clone()?, p.scale, p.rotation)));
         self.brushes[tool].stroke_grain(paper)
     }
 
@@ -8882,6 +8900,105 @@ app.open_canvas_dialog(d == "resolution")
         self.fill_view_queue();
     }
 
+    /// Быстрое обновление экрана при смене параметров холстовой текстуры «小p» (масштаб,
+/// поворот, цвет, кривые): базовые плитки слоёв (`full_tiles`) не пересчитываются —
+/// из них параллельно заново собираются только экранные плитки текущего масштаба.
+    fn refresh_canvas_paper_display(&mut self) {
+        if self.gpu_live_active || self.gpu_live_end_frame || self.gpu_live_hold {
+            self.gpu_live_release_to_cpu();
+        }
+        self.hold = None;
+        let level = self.disp_level;
+        // Все базовые плитки, из которых сейчас собраны экранные.
+        let mut needed: HashSet<Key> = HashSet::new();
+        for t in self.display.values() {
+            needed.extend(t.shown.iter().copied());
+        }
+        let mut bases: HashMap<Key, std::sync::Arc<Vec<u8>>> = HashMap::with_capacity(needed.len());
+        for k in &needed {
+            if let Some(px) = self.full_tiles.get(*k) {
+                bases.insert(*k, px);
+            }
+        }
+        let doc = &self.doc;
+        let mut jobs: Vec<((i32, i32), Vec<(Key, std::sync::Arc<Vec<u8>>)>)> = Vec::with_capacity(self.display.len());
+        let mut drop_dks: Vec<(i32, i32)> = Vec::new();
+        for (&dk, t) in self.display.iter() {
+            let mut items = Vec::with_capacity(t.shown.len());
+            let mut ok = !t.shown.is_empty();
+            for &k in &t.shown {
+                match bases.get(&k) {
+                    Some(px) => items.push((k, px.clone())),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                jobs.push((dk, items));
+            } else {
+                drop_dks.push(dk);
+            }
+        }
+        let span = DT << level;
+        let cs = if level == 0 { TILE as usize } else { (TILE >> level) as usize };
+        let build = |dk: (i32, i32), items: &[(Key, std::sync::Arc<Vec<u8>>)]| -> Vec<Color32> {
+            let mut pixels = vec![Color32::TRANSPARENT; (DT * DT) as usize];
+            for (k, base) in items {
+                let k = *k;
+                let kdk = ((k.0 * TILE).div_euclid(span), (k.1 * TILE).div_euclid(span));
+                if kdk != dk {
+                    continue;
+                }
+                let (ox, oy) = ((k.0 * TILE - kdk.0 * span) >> level, (k.1 * TILE - kdk.1 * span) >> level);
+                let full = doc.canvas_paper_display_bytes(k, base.as_slice());
+                let block = decode_tile_level(&full, level);
+                for y in 0..cs {
+                    let dst = ((oy + y as i32) * DT + ox) as usize;
+                    pixels[dst..dst + cs].copy_from_slice(&block[y * cs..y * cs + cs]);
+                }
+            }
+            pixels
+        };
+        let results: Vec<((i32, i32), Vec<Color32>)> = if jobs.len() < 2 {
+            jobs.iter().map(|(dk, items)| (*dk, build(*dk, items))).collect()
+        } else {
+            paint_core::par::collect(jobs.len(), |i| {
+                let (dk, items) = &jobs[i];
+                (*dk, build(*dk, items))
+            })
+        };
+        for (dk, pixels) in results {
+            if let Some(t) = self.display.get_mut(&dk) {
+                t.pixels = pixels;
+                t.dirty = (1u64 << (SUB * SUB)) - 1;
+                t.gpu = None;
+            }
+        }
+        for dk in drop_dks {
+            self.display.remove(&dk);
+        }
+        if self.display.is_empty() || !needed.iter().all(|k| bases.contains_key(k)) {
+            self.refill_view = true;
+            self.fill_view_queue();
+        }
+        // Пирамида других уровней и fallback устарели — пересоберутся из базовых плиток фоном.
+        self.reset_pyramid();
+        self.dirty = true;
+    }
+
+    /// Смена «小p» включена/выключена (или режим холстовой текстуры изменился): базовый кэш
+    /// меняет смысл (альфа против шашки), поэтому его нужно собрать заново.
+    fn canvas_paper_structure_changed(&mut self) {
+        if self.gpu_live_active || self.gpu_live_end_frame || self.gpu_live_hold {
+            self.gpu_live_release_to_cpu();
+        }
+        self.clear_full_tiles();
+        self.refresh_all_keep();
+        self.dirty = true;
+    }
+
     /// Выполнить отложенные правки интерфейса одним заходом перед рендером кадра.
     fn apply_pending_refresh(&mut self) {
         if self.adjust_version != self.pass_adjust_version {
@@ -9231,7 +9348,10 @@ app.open_canvas_dialog(d == "resolution")
             return more;
         }
         let doc = &self.doc;
-        let dr = doc.display_render_with(self.render_adjusts.clone());
+        let mut dr = doc.display_render_with(self.render_adjusts.clone());
+        // «小p» — холстовая текстура: в кэше храним базовые плитки без неё, а накладываем
+        // при выводе (`canvas_paper_display_bytes`), чтобы смена её параметров не трогала кэш.
+        dr.skip_canvas_paper = doc.canvas_paper_active();
         let done: Vec<(Key, std::sync::Arc<Vec<u8>>)> = if keys.len() < 2 {
             keys.iter().map(|k| (*k, std::sync::Arc::new(doc.render_tile_with(*k, &dr)))).collect()
         } else {
@@ -9309,12 +9429,22 @@ app.open_canvas_dialog(d == "resolution")
                 self.prefetch_pos = 0;
                 return true;
             }
+            let doc = &self.doc;
+            let canvas_on = doc.canvas_paper_active();
+            let decode_base = |k: Key, px: &[u8]| -> Vec<Color32> {
+                if canvas_on {
+                    let full = doc.canvas_paper_display_bytes(k, px);
+                    decode_tile_level(&full, level)
+                } else {
+                    decode_tile_level(px, level)
+                }
+            };
             let blocks: Vec<(Key, Vec<Color32>)> = if source.len() < 2 {
-                source.iter().map(|(k, px)| (*k, decode_tile_level(px, level))).collect()
+                source.iter().map(|(k, px)| (*k, decode_base(*k, px.as_slice()))).collect()
             } else {
                 paint_core::par::collect(source.len(), |i| {
                     let (k, px) = &source[i];
-                    (*k, decode_tile_level(px, level))
+                    (*k, decode_base(*k, px.as_slice()))
                 })
             };
             if level == self.disp_level {
@@ -9422,6 +9552,7 @@ app.open_canvas_dialog(d == "resolution")
         // каждый кадр — путь показа тот же, поэтому GPU-сведение им тоже доступно.
         let _ = live;
         gpu_live::ready()
+            && !self.doc.canvas_paper_active()
             && std::env::var("PAINT_GPU_LIVE").as_deref() != Ok("off")
             && self.gpu_prewarm_level == self.disp_level
             && self.gpu_prewarm_displen == self.display.len()
@@ -9479,6 +9610,7 @@ app.open_canvas_dialog(d == "resolution")
         if self.gpu_live_active
             || self.gpu_live_hold
             || self.live.is_some()
+            || self.doc.canvas_paper_active()
             || !self.queue.is_empty()
             || !self.queued.is_empty()
             || !gpu_live::ready()
@@ -9802,7 +9934,9 @@ app.open_canvas_dialog(d == "resolution")
             }
             // пачка плиток — по нескольку на поток; свежие правки стоят в начале очереди
             let mut batch = Vec::new();
-            let use_gpu = self.gpu_race.wanted(self.queue.len());
+            // «小p» — холстовая текстура поверх всего: GPU-сводка старого образца её не знает
+            // (и отдаёт непрозрачную плитку), поэтому при ней считаем базовые плитки CPU-путём.
+            let use_gpu = self.gpu_race.wanted(self.queue.len()) && !self.doc.canvas_paper_active();
             let base = if use_gpu {
                 gpu_composite::BATCH
             } else if self.queue.len() >= gpu_composite::MIN_QUEUE {
@@ -9852,7 +9986,9 @@ app.open_canvas_dialog(d == "resolution")
             dbg_tiles += batch.len();
             let level = self.disp_level;
             let doc = &self.doc;
-            let dr = doc.display_render_with(self.render_adjusts.clone());
+            let canvas_on = doc.canvas_paper_active();
+            let mut dr = doc.display_render_with(self.render_adjusts.clone());
+            dr.skip_canvas_paper = canvas_on;
             let chunk = batch.len().div_ceil(threads);
             // Полноразмерные RGBA: сначала из кэша (переход между уровнями LOD и возврат
             // масштаба не пересчитывают уже сведённые плитки), недостающие — считаем.
@@ -9979,23 +10115,33 @@ app.open_canvas_dialog(d == "resolution")
                             if let Some(&i) = pos.get(&k) {
                                 match &rendered[i].1 {
                                     Rendered::Full(bytes) => {
+                                        let screen = if canvas_on {
+                                            std::borrow::Cow::Owned(doc.canvas_paper_display_bytes(k, bytes.as_slice()))
+                                        } else {
+                                            std::borrow::Cow::Borrowed(bytes.as_slice())
+                                        };
                                         for y in 0..TILE {
                                             let dst = ((oy + y) * DT + ox) as usize;
                                             let src = (y * TILE) as usize * 4;
                                             for x in 0..TILE as usize {
                                                 let i = src + x * 4;
-                                                pixels[dst + x] = Color32::from_rgb(bytes[i], bytes[i + 1], bytes[i + 2]);
+                                                pixels[dst + x] = Color32::from_rgb(screen[i], screen[i + 1], screen[i + 2]);
                                             }
                                         }
                                     }
                                 }
                             } else if let Some(bytes) = extra.get(&k) {
+                                let screen = if canvas_on {
+                                    std::borrow::Cow::Owned(doc.canvas_paper_display_bytes(k, bytes))
+                                } else {
+                                    std::borrow::Cow::Borrowed(bytes.as_slice())
+                                };
                                 for y in 0..TILE {
                                     let dst = ((oy + y) * DT + ox) as usize;
                                     let src = (y * TILE) as usize * 4;
                                     for x in 0..TILE as usize {
                                         let i = src + x * 4;
-                                        pixels[dst + x] = Color32::from_rgb(bytes[i], bytes[i + 1], bytes[i + 2]);
+                                        pixels[dst + x] = Color32::from_rgb(screen[i], screen[i + 1], screen[i + 2]);
                                     }
                                 }
                             }
@@ -10018,14 +10164,14 @@ app.open_canvas_dialog(d == "resolution")
                     .iter()
                     .map(|(k, r)| {
                         let Rendered::Full(bytes) = r;
-                        (*k, decode_tile_level(bytes, level))
+                        (*k, decode_screen_tile(doc, *k, bytes.as_slice(), level))
                     })
                     .collect()
             } else {
                 paint_core::par::collect(rendered.len(), |i| {
                     let (k, r) = &rendered[i];
                     let Rendered::Full(bytes) = r;
-                    (*k, decode_tile_level(bytes, level))
+                    (*k, decode_screen_tile(doc, *k, bytes.as_slice(), level))
                 })
             };
             let dec_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
@@ -14838,7 +14984,6 @@ app.open_canvas_dialog(d == "resolution")
         }
         if sai_ui::section_open(ui, "sec_special_effect", tr("Спецэффект")) {
             let mut special_changed = false;
-            special_changed |= self.paper_panel(ui, lw_fx);
             special_changed |= self.effect_panel(ui, lw_fx);
             special_changed |= self.additional_panel(ui, lw_fx);
             if special_changed {
@@ -14952,7 +15097,7 @@ app.open_canvas_dialog(d == "resolution")
             }
         });
         ui.horizontal(|ui| {
-            let gap = ((ui.available_width() - 4.0 * b2.x) / 3.0).max(2.0);
+            let gap = ((ui.available_width() - 5.0 * b2.x) / 4.0).max(2.0);
             ui.spacing_mut().item_spacing.x = gap;
             for (g, tip, action) in [
                 ("down", &keys::hint(tr("Перенести на нижний (F)")), LayerAction::Transfer),
@@ -14963,6 +15108,10 @@ app.open_canvas_dialog(d == "resolution")
                 if sai_ui::icon_button_flat(ui, b2, false, true, tip, |p, r, c| sai_ui::glyph_or_bmp(p, r, c, g)).clicked() {
                     self.layer_action(action);
                 }
+            }
+            // пятая кнопка ряда — вход в «Настройки холста» (бумага слоя), как на макете
+            if sai_ui::icon_button_flat(ui, b2, self.show_canvas_settings, true, tr("Настройки холста"), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "params")).clicked() {
+                self.show_canvas_settings = !self.show_canvas_settings;
             }
         });
             });
@@ -15305,85 +15454,6 @@ app.open_canvas_dialog(d == "resolution")
             changed = true;
         }
         changed |= cc;
-        changed
-    }
-
-    /// Бумага выбранного слоя: текстура, масштаб, сила. Текстуры — из папки `papertex` SAI.
-    fn paper_panel(&mut self, ui: &mut egui::Ui, lw: f32) -> bool {
-        let mut changed = false;
-        if self.paper_names.is_none() {
-            self.paper_names = Some(paint_core::paper::names());
-        }
-        let names = self.paper_names.clone().unwrap_or_default();
-        let path = self.selected.clone();
-        let Some(layer) = self.doc.layer_mut(&path) else { return changed };
-        let current = layer.paper.as_ref().map_or(tr("[ Нет ]").to_string(), |p| p.name.clone());
-        sai_ui::row(ui, tr("   Бумага"), lw + 10.0, true, |ui| {
-            egui::ComboBox::from_id_salt("paper").selected_text(&current).width(100.0).height(400.0).show_ui(ui, |ui| {
-                if ui.selectable_label(layer.paper.is_none(), tr("[ Нет ]")).clicked() {
-                    layer.paper = None;
-                    changed = true;
-                }
-                for n in &names {
-                    if ui.selectable_label(current == *n, n).clicked() {
-                        // по умолчанию как у SAI: сила 15 %, масштаб 100 %
-                        let (s, k, f) = layer.paper.as_ref().map_or((15, 100, 0), |p| (p.strength, p.scale, p.flag));
-                        layer.paper = Some(paint_core::paper::Paper::new(n, s, k, f));
-                        changed = true;
-                    }
-                }
-            });
-        });
-        // Даже без выбранной бумаги строки остаются на местах и просто серые: набор
-        // параметров не прыгает при выборе/снятии текстуры (как в SAI 2).
-        let has = layer.paper.is_some();
-        let mut strength = layer.paper.as_ref().map_or(0, |p| p.strength);
-        let mut scale = layer.paper.as_ref().map_or(10, |p| p.scale);
-        let mut flag = layer.paper.as_ref().is_some_and(|p| p.flag != 0);
-        let w = ui.available_width() - lw - 18.0;
-        ui.add_space(2.0);
-        sai_ui::row(ui, tr("   Сила"), lw + 10.0, has, |ui| {
-            let mut v = strength as f32;
-            if sai_ui::bar(ui, &mut v, 0.0, 100.0, format!("{}", strength), w, has).changed() {
-                strength = v.round().clamp(0.0, 100.0) as u16;
-                changed = true;
-            }
-        });
-        ui.add_space(6.0);
-        let mut sv = scale as f32;
-        let slider_w = (ui.available_width() - 4.0).max(80.0);
-        let slider_changed = ui
-            .add_enabled_ui(has, |ui| {
-                sai_ui::nav_slider(ui, tr("   МасштабБумаги"), &mut sv, 10.0, 500.0, format!("{}%", scale), slider_w)
-            })
-            .inner
-            .changed();
-        if slider_changed {
-            scale = sv.round().clamp(10.0, 500.0) as u16;
-            changed = true;
-        }
-        let mut cb = flag;
-        if sai_ui::check_enabled(ui, has, &mut cb, tr("Применить к перу")).changed() {
-            flag = cb;
-            changed = true;
-        }
-        if has {
-            if let Some(p) = layer.paper.as_mut() {
-                if p.strength != strength {
-                    p.strength = strength;
-                }
-                if p.scale != scale {
-                    p.scale = scale;
-                }
-                let f = if flag { 1 } else { 0 };
-                if p.flag != f {
-                    p.flag = f;
-                }
-                if p.texture.is_none() {
-                    ui.label(trf("Файл «{0}.bmp» не найден", &[&p.name]));
-                }
-            }
-        }
         changed
     }
 
@@ -17767,6 +17837,7 @@ impl PaintApp {
         self.record_export_window(ctx);
         self.s3d_window(ctx);
         self.style_window(ctx);
+        self.canvas_settings_window(ctx);
         self.actions_window(ctx);
         self.customize_windows(ctx);
         self.timeline_window(ctx);

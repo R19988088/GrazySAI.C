@@ -19,12 +19,14 @@ use paint_core::blend::BlendMode;
 use paint_core::document::Document;
 use paint_core::filters::{BrightnessContrast, HueSaturation, Levels};
 use paint_core::layer::Layer;
+use paint_core::paper::{self, Paper, PaperColorMode, PaperTexture, TexColorMode};
 use paint_core::pixel::{from_f32, from_rgba8, Px, ONE};
 use paint_core::style::{Paint, Stroke, StrokePos};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -262,6 +264,236 @@ fn boolean(v: &Value, key: &str, fallback: bool) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(fallback)
 }
 
+/// Кривые из JSON C3: точки `{x, y}` в шкале 0…255 (канальные) или 0…1 (старая
+/// `brightnessCurvePoints`). Всегда приводим к 4 узлам GrazySAI.
+fn curve_points_from_json(v: &Value, scale: f32) -> Option<Vec<paint_core::curves::CurvePoint>> {
+    let arr = v.as_array()?;
+    let mut pts = Vec::new();
+    for p in arr {
+        let x = p.get("x")?.as_f64()? as f32 / scale;
+        let y = p.get("y")?.as_f64()? as f32 / scale;
+        if x.is_finite() && y.is_finite() {
+            pts.push(paint_core::curves::CurvePoint::new(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
+        }
+    }
+    (pts.len() >= 2).then(|| paint_core::paper::sanitize_curve(&pts))
+}
+
+fn canvas_curve_to_json(points: &[paint_core::curves::CurvePoint], scale: f32) -> Value {
+    Value::Array(
+        paint_core::paper::sanitize_curve(points)
+            .iter()
+            .map(|p| json!({ "x": p.input * scale, "y": p.output * scale }))
+            .collect(),
+    )
+}
+
+fn canvas_texture_name_id(name: &str) -> String {
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    let cleaned: String = stem
+        .chars()
+        .map(|c| if c.is_whitespace() || c == '/' || c == '\\' { '-' } else { c })
+        .collect();
+    format!("grazysai-canvas-{}", if cleaned.is_empty() { "texture" } else { &cleaned })
+}
+
+/// `canvasTexture` из C3 / SSSP → холстовая текстура «小p». Формат читаем по контракту
+/// `CanvasV1Settings.resolvedForOpening`: `v1.preset.settings`, встроенная `v1Texture`
+/// (если её `id` совпадает с `preset.textureId`), иначе — файл из локальной `papertex`.
+fn canvas_paper_from_sssp(metadata: &Value) -> Option<Paper> {
+    let ct = metadata.get("canvasTexture")?;
+    let v1 = ct.get("v1")?;
+    if !boolean(v1, "enabled", false) {
+        return None;
+    }
+    let preset = v1.get("preset")?;
+    let settings = preset.get("settings")?;
+    if text(preset, "textureId").is_none_or(str::is_empty) {
+        return None;
+    }
+    let texture_id = text(preset, "textureId").unwrap_or("");
+    let preset_name = text(preset, "name").unwrap_or("");
+    let mut name = preset_name.to_string();
+    let mut tex: Option<Arc<PaperTexture>> = None;
+    if let Some(vt) = ct.get("v1Texture") {
+        if text(vt, "id") == Some(texture_id) {
+            if let Some(tn) = text(vt, "name").filter(|s| !s.is_empty()) {
+                name = tn.to_string();
+            }
+            if let Some(data) = text(vt, "data") {
+                if let Ok(bytes) = BASE64.decode(data) {
+                    if let Ok((w, h, rgba)) = paint_core::io::decode_image(&bytes) {
+                        if let Some(t) = PaperTexture::from_rgba(w as usize, h as usize, &rgba) {
+                            let t = Arc::new(t);
+                            paint_core::paper::remember_source_bytes(&t, bytes);
+                            tex = Some(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if tex.is_none() {
+        for cand in [Some(texture_id), Some(preset_name)].into_iter().flatten() {
+            if let Some(t) = paper::texture(cand) {
+                tex = Some(t);
+                name = cand.to_string();
+                break;
+            }
+        }
+    }
+    if name.is_empty() {
+        name = "canvas".into();
+    }
+    let scale = number(settings, "scale").unwrap_or(100.0).clamp(10.0, 500.0).round() as u16;
+    let mut p = Paper::new(&name, 15, scale, 1);
+    p.color_mode = PaperColorMode::XiaoP;
+    p.texture = tex;
+    // В шейдере C3 поворот берётся с другим знаком, чем в нашем R(-θ): храним одинаковую
+    // картинку при обмене файлами, поэтому при чтении/записи меняем знак.
+    let rot = -(number(settings, "rotation").unwrap_or(0.0) as f32);
+    p.rotation = if rot.is_finite() { rot.clamp(-180.0, 180.0) } else { 0.0 };
+    p.tex_color = if text(settings, "textureColorMode") == Some("original") { TexColorMode::Original } else { TexColorMode::Mono };
+    let channels = settings.get("colorModeCurvePointsByChannel");
+    let master = channels.and_then(|c| c.get("rgb")).and_then(|v| curve_points_from_json(v, 255.0));
+    if let Some(pts) = master {
+        p.curve.master = pts;
+    } else if let Some(pts) = settings.get("brightnessCurvePoints").and_then(|v| curve_points_from_json(v, 1.0)) {
+        p.curve.master = pts;
+    }
+    for (i, key) in ["r", "g", "b"].iter().enumerate() {
+        if let Some(pts) = channels.and_then(|c| c.get(*key)).and_then(|v| curve_points_from_json(v, 255.0)) {
+            p.curve.per_channel[i] = pts;
+        }
+    }
+    Some(p)
+}
+
+/// Собрать `canvasTexture` для записи в SSSP: обновляем поля, которыми управляет GrazySAI,
+/// сохраняя чужие поля/формат/имя пресета из уже открытого файла C3.
+fn canvas_texture_to_json(existing: Option<&Value>, paper: Option<&Paper>) -> Value {
+    let mut ct = existing.and_then(Value::as_object).cloned().unwrap_or_default();
+    let Some(paper) = paper.filter(|p| p.color_mode == PaperColorMode::XiaoP) else {
+        if let Some(v1) = ct.get_mut("v1").and_then(Value::as_object_mut) {
+            v1.insert("enabled".into(), json!(false));
+        }
+        if ct.is_empty() {
+            return json!({ "presetID": "blank", "textureID": Value::Null, "opacity": 1.0, "blendMode": "normal" });
+        }
+        return Value::Object(ct);
+    };
+    let old_v1 = ct.get("v1").and_then(Value::as_object).cloned().unwrap_or_default();
+    let old_preset = old_v1.get("preset").and_then(Value::as_object).cloned().unwrap_or_default();
+    let old_settings = old_preset.get("settings").and_then(Value::as_object).cloned().unwrap_or_default();
+    let old_tex = ct.get("v1Texture").and_then(Value::as_object).cloned();
+    let reuse_tex = old_tex
+        .as_ref()
+        .and_then(|t| t.get("name"))
+        .and_then(Value::as_str)
+        .is_some_and(|n| n == paper.name)
+        && old_tex.as_ref().and_then(|t| t.get("data")).is_some_and(Value::is_string);
+    let preset_id = ct
+        .get("presetID")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| old_preset.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| canvas_texture_name_id(&paper.name));
+    let texture_id = old_preset
+        .get("textureId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if reuse_tex {
+                old_tex.as_ref().and_then(|t| t.get("id")).and_then(Value::as_str).map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| canvas_texture_name_id(&paper.name));
+
+    let mut settings = old_settings;
+    let mut put_num = |key: &str, val: f64| {
+        settings.insert(key.into(), json!(val));
+    };
+    put_num("scale", paper.scale as f64);
+    put_num("rotation", -(paper.rotation as f64));
+    put_num("opacity", 100.0);
+    for (key, def) in [
+        ("heightStrength", 100.0),
+        ("displacementStrength", 120.0),
+        ("pigmentHeightGain", 100.0),
+        ("brightness", 0.0),
+        ("contrast", 0.0),
+        ("roundness", 70.0),
+        ("selfShadow", 55.0),
+        ("lightAngleDegrees", -54.0),
+        ("lightDistance", 0.62),
+    ] {
+        settings.entry(key.to_string()).or_insert_with(|| json!(def));
+    }
+    settings.insert("blendMode".into(), json!("linearBurn"));
+    settings.entry("invertHeight").or_insert_with(|| json!(false));
+    settings.entry("debugHeightMap").or_insert_with(|| json!(false));
+    settings.insert(
+        "brightnessCurvePoints".into(),
+        canvas_curve_to_json(&paper.curve.master, 1.0),
+    );
+    settings.insert(
+        "textureColorMode".into(),
+        json!(if paper.tex_color == TexColorMode::Original { "original" } else { "monochrome" }),
+    );
+    settings.insert(
+        "colorModeCurvePointsByChannel".into(),
+        json!({
+            "rgb": canvas_curve_to_json(&paper.curve.master, 255.0),
+            "r": canvas_curve_to_json(&paper.curve.per_channel[0], 255.0),
+            "g": canvas_curve_to_json(&paper.curve.per_channel[1], 255.0),
+            "b": canvas_curve_to_json(&paper.curve.per_channel[2], 255.0),
+        }),
+    );
+
+    let mut preset = old_preset;
+    preset.insert("id".into(), json!(preset_id));
+    let preset_name = if reuse_tex {
+        preset.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&paper.name).to_string()
+    } else {
+        paper.name.clone()
+    };
+    preset.insert("name".into(), json!(preset_name));
+    preset.insert("textureId".into(), json!(texture_id));
+    preset.insert("settings".into(), Value::Object(settings));
+
+    let mut v1 = old_v1;
+    v1.insert("enabled".into(), json!(true));
+    v1.insert("algorithmRevision".into(), json!(1));
+    v1.insert("preset".into(), Value::Object(preset));
+
+    ct.insert("presetID".into(), json!(preset_id));
+    ct.insert("textureID".into(), json!(texture_id));
+    ct.insert("opacity".into(), json!(1.0));
+    ct.insert("blendMode".into(), json!("linearBurn"));
+    ct.insert("v1".into(), Value::Object(v1));
+    let tex = if reuse_tex {
+        old_tex.map(Value::Object)
+    } else if let Some(t) = &paper.texture {
+        // Не перекодируем полноразмерную RGBA-картинку: берём исходные байты текстуры
+        // (файл papertex / встроенная C3), и только в крайнем случае кодируем PNG.
+        let encoded = paint_core::paper::source_bytes(t).or_else(|| {
+            let rgba = t.to_rgba();
+            paint_core::io::encode_png(t.width as u32, t.height as u32, &rgba).ok()
+        });
+        encoded.map(|bytes| json!({ "id": texture_id, "name": paper.name, "data": BASE64.encode(bytes) }))
+    } else {
+        None
+    };
+    if let Some(tex) = tex {
+        ct.insert("v1Texture".into(), tex);
+    }
+    Value::Object(ct)
+}
+
 fn build(metadata: Value, container: Option<(&Connection, &[TileRecord])>) -> Res<Loaded> {
     let width = metadata.get("canvasWidth").and_then(Value::as_u64).unwrap_or(3508) as u32;
     let height = metadata.get("canvasHeight").and_then(Value::as_u64).unwrap_or(2480) as u32;
@@ -283,6 +515,13 @@ fn build(metadata: Value, container: Option<(&Connection, &[TileRecord])>) -> Re
         }
         Some(serde_json::to_string(&root)?)
     };
+    doc.canvas_paper = canvas_paper_from_sssp(&metadata);
+    if let Some(p) = doc.canvas_paper.as_ref() {
+        if p.texture.is_none() {
+            // Текстуры нет ни во встроенном v1Texture, ни в локальной papertex.
+            doc.canvas_paper = None;
+        }
+    }
 
     let mut warnings = Vec::new();
     if metadata.get("groups").and_then(Value::as_array).is_some_and(|g| !g.is_empty()) {
@@ -1049,12 +1288,19 @@ pub fn save(doc: &Document, path: &Path) -> Res<Vec<String>> {
 fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize>)], warnings: &mut Vec<String>) -> Res<()> {
     let _ = std::fs::remove_file(path);
     let connection = Connection::open(path)?;
+    // Файл пишется во временный путь и переименовывается после успешной записи, поэтому
+    // журнал на диске не нужен: MEMORY-журнал убирает отдельные fsync на каждом шаге.
     connection.execute_batch(&format!(
         "PRAGMA application_id={APPLICATION_ID};\n\
          PRAGMA user_version={SCHEMA_VERSION};\n\
-         PRAGMA journal_mode=DELETE;\n\
-         PRAGMA synchronous=FULL;\n\
-         CREATE TABLE document(id INTEGER PRIMARY KEY CHECK(id=1),document_id TEXT NOT NULL);\n\
+         PRAGMA journal_mode=MEMORY;\n\
+         PRAGMA synchronous=OFF;"
+    ))?;
+    // Одна транзакция на весь файл: иначе каждый INSERT — отдельный fsync (на новом
+    // документе с холстовой текстурой это давало несколько секунд ожидания).
+    connection.execute_batch("BEGIN IMMEDIATE;")?;
+    connection.execute_batch(
+        "CREATE TABLE document(id INTEGER PRIMARY KEY CHECK(id=1),document_id TEXT NOT NULL);\n\
          CREATE TABLE heads(kind TEXT PRIMARY KEY CHECK(kind IN ('manual','automatic')),generation TEXT NOT NULL,saved_at REAL NOT NULL);\n\
          CREATE TABLE metadata(head TEXT NOT NULL REFERENCES heads(kind) ON DELETE CASCADE,scope TEXT NOT NULL,entity_id TEXT NOT NULL,json BLOB NOT NULL,PRIMARY KEY(head,scope,entity_id)) WITHOUT ROWID;\n\
          CREATE TABLE tile_payloads(version_id TEXT PRIMARY KEY,width INTEGER NOT NULL,height INTEGER NOT NULL,tile_size INTEGER NOT NULL,codec TEXT NOT NULL,data BLOB NOT NULL);\n\
@@ -1065,7 +1311,7 @@ fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize
          CREATE INDEX resource_refs_payload ON resource_refs(payload_id);\n\
          CREATE TABLE previews(head TEXT PRIMARY KEY REFERENCES heads(kind) ON DELETE CASCADE,generation TEXT NOT NULL,data BLOB NOT NULL);\n\
          CREATE TABLE color_identity(head TEXT NOT NULL, layer_id TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(head,layer_id,x,y)) WITHOUT ROWID;"
-    ))?;
+    )?;
     let head = "manual";
     let document_id = doc
         .sssp_root
@@ -1102,9 +1348,21 @@ fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize
     root.insert("canvasWidth".into(), json!(doc.width));
     root.insert("canvasHeight".into(), json!(doc.height));
     root.insert("canvasDPI".into(), json!((doc.resolution as f64 / 65536.0 * 2.54).round() as u32));
-    root.entry("canvasTexture").or_insert_with(|| {
-        json!({ "presetID": "blank", "textureID": Value::Null, "opacity": 1.0, "blendMode": "normal" })
-    });
+    let existing_ct = root.get("canvasTexture");
+    let ct = canvas_texture_to_json(existing_ct, doc.canvas_paper.as_ref());
+    root.insert("canvasTexture".into(), ct);
+    // Как C3: данные встроенной текстуры (`v1Texture.data`) выносим в resource-таблицу,
+    // а в metadata оставляем ссылку `$ssspResource`.
+    let mut canvas_resource: Option<(String, Vec<u8>)> = None;
+    if let Some(v1tex) = root.get_mut("canvasTexture").and_then(|v| v.get_mut("v1Texture")).and_then(Value::as_object_mut) {
+        if let Some(data) = v1tex.get("data").and_then(Value::as_str) {
+            if let Ok(bytes) = BASE64.decode(data) {
+                let rid = "canvasTexture/v1Texture/data".to_string();
+                v1tex.insert("data".into(), json!({ "$ssspResource": rid }));
+                canvas_resource = Some((rid, bytes));
+            }
+        }
+    }
 
     let mut layer_values: Vec<Value> = Vec::new();
     let mut tile_rows: Vec<(String, u32, u32, Vec<u8>, u32, u32)> = Vec::new();
@@ -1148,6 +1406,17 @@ fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize
             params![head, scope, entity, serde_json::to_vec(&value)?],
         )?;
     }
+    if let Some((rid, bytes)) = canvas_resource {
+        let pid = format!("{rid}-payload");
+        connection.execute(
+            "INSERT INTO resource_payloads(payload_id, data) VALUES(?, ?)",
+            params![&pid, &bytes],
+        )?;
+        connection.execute(
+            "INSERT INTO resource_refs(head, resource_id, payload_id) VALUES(?, ?, ?)",
+            params![head, &rid, &pid],
+        )?;
+    }
     for (index, (layer_id, x, y, bytes, w, h)) in tile_rows.iter().enumerate() {
         let version = format!("{layer_id}-{x}-{y}-{index}");
         let (payload, codec) = encode_tile(bytes);
@@ -1171,6 +1440,7 @@ fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize
             params![head, &generation, png],
         )?;
     }
+    connection.execute_batch("COMMIT;")?;
     Ok(())
 }
 
@@ -1494,6 +1764,146 @@ mod tests {
         assert_eq!(again.document.layers.len(), 2);
         assert!(again.document.layers[1].adjust.is_some());
         println!("перезаписано: {} байт", std::fs::metadata(&out).unwrap().len());
+        std::fs::remove_file(out).ok();
+    }
+}
+
+#[cfg(test)]
+mod canvas_paper_format_tests {
+    use super::*;
+    use paint_core::curves::CurvePoint as P;
+    use paint_core::paper::{default_curve, PaperColorMode, TexColorMode};
+    use std::sync::Arc;
+
+    fn sample_paper() -> Paper {
+        let w = 4usize;
+        let h = 4usize;
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                rgba.extend_from_slice(&[(x * 60) as u8, (y * 60) as u8, ((x + y) * 30) as u8, 255]);
+            }
+        }
+        let mut p = Paper::new("dgb01", 15, 140, 1);
+        p.texture = Some(Arc::new(PaperTexture::from_rgba(w, h, &rgba).unwrap()));
+        p.color_mode = PaperColorMode::XiaoP;
+        p.rotation = 30.0;
+        p.tex_color = TexColorMode::Original;
+        p.curve = default_curve();
+        p.curve.master = vec![P::new(0.0, 0.0), P::new(1.0 / 3.0, 0.25), P::new(2.0 / 3.0, 0.75), P::new(1.0, 1.0)];
+        p.curve.per_channel[0] = vec![P::new(0.0, 0.1), P::new(0.33, 0.4), P::new(0.66, 0.7), P::new(1.0, 0.9)];
+        p
+    }
+
+    #[test]
+    fn c3_canvas_texture_roundtrip_and_resource_storage() {
+        let p = sample_paper();
+        let ct = canvas_texture_to_json(None, Some(&p));
+        assert_eq!(ct["v1"]["enabled"], true);
+        assert_eq!(ct["v1"]["preset"]["settings"]["scale"], 140.0);
+        assert_eq!(ct["v1"]["preset"]["settings"]["rotation"], -30.0);
+        assert_eq!(ct["v1"]["preset"]["settings"]["textureColorMode"], "original");
+        assert_eq!(ct["v1"]["preset"]["settings"]["colorModeCurvePointsByChannel"]["rgb"].as_array().unwrap().len(), 4);
+        let wrapped = json!({ "canvasTexture": ct });
+        let back = canvas_paper_from_sssp(&wrapped).expect("разобран");
+        assert_eq!(back.name, "dgb01");
+        assert_eq!(back.scale, 140);
+        assert!((back.rotation - 30.0).abs() < 1e-5);
+        assert_eq!(back.tex_color, TexColorMode::Original);
+        assert_eq!(back.color_mode, PaperColorMode::XiaoP);
+        assert_eq!(back.curve.master.len(), 4);
+        assert!((back.curve.master[1].output - 0.25).abs() < 0.02);
+        assert_eq!(back.texture.as_ref().unwrap().to_rgba(), p.texture.as_ref().unwrap().to_rgba());
+
+        let dir = std::env::temp_dir();
+        let out = dir.join(format!("gs-canvas-paper-{}.sssp", std::process::id()));
+        let mut doc = Document::new(64, 64);
+        doc.canvas_paper = Some(p.clone());
+        save(&doc, &out).expect("sssp сохранён");
+        let loaded = load(&out).expect("sssp прочитан");
+        let got = loaded.document.canvas_paper.as_ref().expect("холстовая текстура");
+        assert_eq!(got.name, "dgb01");
+        assert_eq!(got.scale, 140);
+        assert!((got.rotation - 30.0).abs() < 1e-5);
+        assert_eq!(got.texture.as_ref().unwrap().to_rgba(), p.texture.as_ref().unwrap().to_rgba());
+
+        // В контейнере данные текстуры лежат в resource-таблице, как пишет C3.
+        let conn = Connection::open(&out).unwrap();
+        let raw: Vec<u8> = conn
+            .query_row("SELECT json FROM metadata WHERE scope='root' AND entity_id='canvasTexture'", [], |r| r.get(0))
+            .unwrap();
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["v1Texture"]["data"]["$ssspResource"], "canvasTexture/v1Texture/data");
+        let payload1: Vec<u8> = conn
+            .query_row("SELECT data FROM resource_payloads WHERE payload_id='canvasTexture/v1Texture/data-payload'", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+
+        // Повторное сохранение после смены только параметров переиспользует v1Texture.
+        let mut doc2 = loaded.document;
+        if let Some(pp) = doc2.canvas_paper.as_mut() {
+            pp.scale = 220;
+        }
+        let out2 = dir.join(format!("gs-canvas-paper-2-{}.sssp", std::process::id()));
+        save(&doc2, &out2).expect("sssp#2 сохранён");
+        let loaded2 = load(&out2).expect("sssp#2 прочитан");
+        let got2 = loaded2.document.canvas_paper.as_ref().unwrap();
+        assert_eq!(got2.scale, 220);
+        assert_eq!(got2.texture.as_ref().unwrap().to_rgba(), p.texture.as_ref().unwrap().to_rgba());
+        let conn2 = Connection::open(&out2).unwrap();
+        let payload2: Vec<u8> = conn2
+            .query_row("SELECT data FROM resource_payloads WHERE payload_id='canvasTexture/v1Texture/data-payload'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(payload1, payload2, "встроенная текстура должна переиспользоваться без перекодирования");
+        drop(conn2);
+        std::fs::remove_file(out).ok();
+        std::fs::remove_file(out2).ok();
+    }
+
+    #[test]
+    fn sssp_embeds_original_texture_bytes_without_reencode() {
+        // Исходный PNG текстуры должен попасть в resource как есть: сохранение не строит
+        // полноразмерную RGBA-картинку и не перекодирует её.
+        let mut rgba = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                rgba.extend_from_slice(&[(x * 60) as u8, (y * 60) as u8, ((x + y) * 30) as u8, 255]);
+            }
+        }
+        let png = paint_core::io::encode_png(4, 4, &rgba).unwrap();
+        let mut p = Paper::new("dgb01", 15, 100, 0);
+        let tex = Arc::new(PaperTexture::from_rgba(4, 4, &rgba).unwrap());
+        paint_core::paper::remember_source_bytes(&tex, png.clone());
+        p.texture = Some(tex);
+        p.color_mode = PaperColorMode::XiaoP;
+        let mut doc = Document::new(64, 64);
+        doc.canvas_paper = Some(p);
+        let out = std::env::temp_dir().join(format!("gs-canvas-paper-src-{}.sssp", std::process::id()));
+        save(&doc, &out).expect("sssp сохранён");
+        let conn = Connection::open(&out).unwrap();
+        let payload: Vec<u8> = conn
+            .query_row("SELECT data FROM resource_payloads WHERE payload_id='canvasTexture/v1Texture/data-payload'", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+        assert_eq!(payload, png, "исходные байты текстуры не должны перекодироваться");
+        std::fs::remove_file(out).ok();
+    }
+
+    #[test]
+    fn sai2_gscp_keeps_canvas_paper_and_embedded_texture() {
+        let p = sample_paper();
+        let mut doc = Document::new(64, 64);
+        doc.canvas_paper = Some(p.clone());
+        doc.layers = vec![Layer::new("Слой 1")];
+        let out = std::env::temp_dir().join(format!("gs-canvas-paper-{}.sai2", std::process::id()));
+        crate::sai2_write::save(&doc, &out).expect("sai2 сохранён");
+        let loaded = crate::sai2_doc::load(&out).expect("sai2 прочитан");
+        let got = loaded.document.canvas_paper.as_ref().expect("gscp прочитан");
+        assert_eq!(got.name, "dgb01");
+        assert_eq!(got.scale, 140);
+        assert!((got.rotation - 30.0).abs() < 1e-5);
+        assert_eq!(got.tex_color, TexColorMode::Original);
+        assert_eq!(got.texture.as_ref().unwrap().to_rgba(), p.texture.as_ref().unwrap().to_rgba());
         std::fs::remove_file(out).ok();
     }
 }

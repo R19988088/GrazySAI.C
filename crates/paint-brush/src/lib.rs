@@ -862,8 +862,8 @@ pub fn safe_name(s: &str) -> String {
 
 impl Brush {
     /// Форма, текстура, щетина и отпечаток для движка. `paper` — бумага текущего слоя (для
-    /// текстуры «бумага слоя»): текстура и масштаб.
-    pub fn stroke_grain(&self, paper: Option<(Arc<paint_core::paper::PaperTexture>, u16)>) -> Option<paint_core::stroke::Grain> {
+    /// текстуры «бумага слоя»): текстура, масштаб и поворот в градусах.
+    pub fn stroke_grain(&self, paper: Option<(Arc<paint_core::paper::PaperTexture>, u16, f32)>) -> Option<paint_core::stroke::Grain> {
         let g = &self.grain;
         // «渗化» — узор `blotmap/<blot>` (по умолчанию встроенный «渗化»): универсальный
         // параметр, работает с любым отпечатком (круг, картинка из `tips`), сила 0 — выключено.
@@ -879,7 +879,7 @@ impl Brush {
                 TexChoice::None => None,
                 TexChoice::Canvas => paint_core::paper::texture_of("papertex", "画布")
                     .map(|t| (t, g.tex_strength, g.tex_scale, g.tex_rotate)),
-                TexChoice::Paper => paper.map(|(t, scale)| (t, g.tex_strength, scale, 0.0)),
+                TexChoice::Paper => paper.map(|(t, scale, rotation)| (t, g.tex_strength, scale, rotation)),
                 TexChoice::File(n) => paint_core::paper::texture_of("brushtex", n).map(|t| (t, g.tex_strength, g.tex_scale, g.tex_rotate)),
             }
         } else {
@@ -932,7 +932,7 @@ impl Brush {
     }
 
     /// Мазок этой кистью (без цвета): параметры, форма и динамика.
-    pub fn stroke(&self, paper: Option<(Arc<paint_core::paper::PaperTexture>, u16)>) -> paint_core::Stroke {
+    pub fn stroke(&self, paper: Option<(Arc<paint_core::paper::PaperTexture>, u16, f32)>) -> paint_core::Stroke {
         let mut st = paint_core::Stroke::new(self.params);
         st.set_grain(self.stroke_grain(paper));
         st.dynamics = self.dynamics.clone();
@@ -1275,7 +1275,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gs-brush-blot-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("blotmap")).unwrap();
         paint_core::paper::set_user_dir(Some(dir.clone()));
-        let dark = paint_core::paper::PaperTexture { width: 2, height: 2, gray: vec![7; 4] };
+        let dark = paint_core::paper::PaperTexture { width: 2, height: 2, gray: vec![7; 4], rgb: None };
         let name = paint_core::paper::save_blot("проба-узор", &dark).unwrap();
         let mut b = ToolKind::Brush.new_brush();
         // сила 0 — поля нет, даже если узор выбран

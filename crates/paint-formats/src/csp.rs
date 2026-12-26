@@ -203,7 +203,7 @@ fn gray_of_png(png: &[u8]) -> Option<PaperTexture> {
             ((l * a + 255 * (255 - a)) / 255) as u8
         })
         .collect();
-    Some(PaperTexture { width: w, height: h, gray })
+    Some(PaperTexture { width: w, height: h, gray, rgb: None })
 }
 
 /// Файлы tar (ustar, pax, длинные имена GNU): имя и содержимое.

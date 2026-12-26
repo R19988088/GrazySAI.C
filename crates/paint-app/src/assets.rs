@@ -130,7 +130,7 @@ pub fn create(kind: Kind, name: &str, w: usize, h: usize, rgba: &[u8], t: ImageT
             paint_core::io::save_image(&path, w as u32, h as u32, &out).map_err(|e| e.to_string())
         }
         _ => {
-            let tex = paint_core::paper::PaperTexture { width: w, height: h, gray: inks.iter().map(|&v| 255 - v).collect() };
+            let tex = paint_core::paper::PaperTexture { width: w, height: h, gray: inks.iter().map(|&v| 255 - v).collect(), rgb: None };
             paint_core::io::write_atomic(&path, &tex.to_bmp()).map_err(|e| e.to_string())
         }
     };

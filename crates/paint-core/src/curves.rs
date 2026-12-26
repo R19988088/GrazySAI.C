@@ -139,6 +139,52 @@ pub fn curve_samples(points: &[CurvePoint], out: &mut [f32]) {
     }
 }
 
+/// Быстрое вычисление значения кривой в произвольной точке (для LUT «小p»: сначала мастер,
+/// затем кривая канала, как в C3). Сплайн строится один раз.
+pub(crate) struct CurveFn {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    m: Vec<f64>,
+}
+
+impl CurveFn {
+    pub(crate) fn new(points: &[CurvePoint]) -> Self {
+        let pts = sanitize(points);
+        let xs: Vec<f64> = pts.iter().map(|p| p.input as f64).collect();
+        let ys: Vec<f64> = pts.iter().map(|p| p.output as f64).collect();
+        let m = spline_second_derivatives(&xs, &ys);
+        Self { xs, ys, m }
+    }
+
+    pub(crate) fn at(&self, x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0) as f64;
+        let n = self.xs.len();
+        if n == 0 {
+            return 0.0;
+        }
+        if n == 1 {
+            return self.ys[0].clamp(0.0, 1.0) as f32;
+        }
+        let y = if x <= self.xs[0] {
+            self.ys[0]
+        } else if x >= self.xs[n - 1] {
+            self.ys[n - 1]
+        } else {
+            let mut lo = 0usize;
+            while lo + 2 < n && x > self.xs[lo + 1] {
+                lo += 1;
+            }
+            let h = self.xs[lo + 1] - self.xs[lo];
+            let a = self.xs[lo + 1] - x;
+            let b = x - self.xs[lo];
+            self.ys[lo] * a / h
+                + self.ys[lo + 1] * b / h
+                + ((a * a * a - h * h * a) * self.m[lo] + (b * b * b - h * h * b) * self.m[lo + 1]) / (6.0 * h)
+        };
+        y.clamp(0.0, 1.0) as f32
+    }
+}
+
 /// Готовая таблица кривых: три таблицы по `LUT_LEN` значений 0…ONE (вход → выход).
 #[derive(Debug)]
 pub struct CurveLuts {

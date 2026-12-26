@@ -510,6 +510,12 @@ fn layer_record(f: &Flat, id: u32, order: u32, rect: [i32; 4], mask_id: Option<u
     if let Some(st) = l.styles.as_deref().filter(|s| !s.is_empty()) {
         own.push((*b"gsst", st.to_text().into_bytes()));
     }
+    if let Some(p) = &l.paper {
+        let extra = p.extras_text();
+        if !extra.is_empty() {
+            own.push((*b"gspa", extra.into_bytes()));
+        }
+    }
     if let Some(a) = &l.adjust {
         own.push((*b"gsad", a.to_text().into_bytes()));
     }
@@ -555,6 +561,10 @@ pub fn save_with_blocks(doc: &Document, path: &Path, own: Vec<([u8; 4], u32, Vec
     let (thum, intg) = flat_blocks(doc, w, h, opaque, planes);
     blocks.extend(thum.map(|t| (*b"thum", 0, t)));
     blocks.push((*b"intg", 0, intg));
+    // Холстовая текстура «小p» (своя, понятная только GrazySAI; SAI её пропускает).
+    if let Some(p) = doc.canvas_paper.as_ref().filter(|p| p.color_mode == paint_core::paper::PaperColorMode::XiaoP) {
+        blocks.push((*b"gscp", 0, p.canvas_block_text().into_bytes()));
+    }
     // маски — свои блоки с номерами после слоёв
     let mut mask_ids = vec![None; flat.len()];
     let mut next_id = flat.len() as u32 + 2;

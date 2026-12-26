@@ -1660,3 +1660,13 @@ A3, 300 dpi (альбом) = A3, 300 dpi (landscape)
 # Кисть: отпечаток
 Округлость = Roundness
 Дрожание угла = Jitter
+
+# Canvas settings (layer paper)
+Настройки холста = Canvas Settings
+Режим текстуры = Texture Mode
+Монохромная = Monochrome
+Исходные цвета = Original Color
+Режим цвета = Color Mode
+Кривая силы = Strength Curve
+Сброс = Reset
+Убрать бумагу = Remove Paper

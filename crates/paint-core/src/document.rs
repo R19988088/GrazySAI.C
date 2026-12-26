@@ -707,6 +707,10 @@ pub struct Document {
     /// Корень JSON проекта C3 (`.sssp`) без списка слоёв: бумага холста и прочие поля
     /// сохраняются и пишутся обратно при сохранении в `.sssp`.
     pub sssp_root: Option<String>,
+    /// Холстовая текстура «小p» (C3 `canvasTexture`): накладывается на итоговое сведение
+    /// целиком (все видимые слои, режимы смешивания, коррекции и пустые места). В этом
+    /// режиме `Layer.paper` с `color_mode == XiaoP` не применяется попиксельно.
+    pub canvas_paper: Option<crate::paper::Paper>,
     undo: Vec<HistoryEntry>,
     /// Сколько шагов записано в историю с начала (метки автодействий).
     pushes: u64,
@@ -838,6 +842,7 @@ impl Document {
             resolution: (96.0f64 / 2.54 * 65536.0).round() as u32,
             selection: Selection::default(),
             sssp_root: None,
+            canvas_paper: None,
             undo: Vec::new(),
             pushes: 0,
             redo: Vec::new(),
@@ -861,6 +866,7 @@ impl Document {
             resolution: self.resolution,
             selection: self.selection.clone(),
             sssp_root: self.sssp_root.clone(),
+            canvas_paper: self.canvas_paper.clone(),
             undo: Vec::new(),
             pushes: 0,
             redo: Vec::new(),
@@ -2604,6 +2610,7 @@ impl Document {
         let isolate_adjust = self.has_adjust();
         let paper = self.paper_backdrop();
         let render_bg = paper.unwrap_or(if isolate_adjust { [0.0; 4] } else { bg });
+        let canvas_fx = self.canvas_paper_fx();
         // размер — в usize: w·h·4 в i32 переполнялся уже на холсте 23170×23170
         let mut out = vec![0u8; w as usize * h as usize * 4];
         for ty in 0..(h + TILE - 1) / TILE {
@@ -2612,6 +2619,9 @@ impl Document {
                 render_group(&self.layers, (tx, ty), &mut buf, &cx);
                 if isolate_adjust {
                     composite_background(&mut buf, paper.unwrap_or(bg));
+                }
+                if let Some(fx) = &canvas_fx {
+                    fx.apply_f32_tile(&mut buf, tx * TILE, ty * TILE);
                 }
                 for y in 0..TILE {
                     let py = ty * TILE + y;
@@ -2878,6 +2888,86 @@ impl Document {
         Some((self.background_f32(), out, isolate))
     }
 
+    /// Включена ли холстовая текстура «小p» с найденной текстурой.
+    /// Прозрачный холст с активной «小p»: базовые плитки хранят настоящую альфу, а шашка
+    /// подмешивается только при выводе на экран (`canvas_paper_display_bytes`).
+    pub fn canvas_paper_transparent_base(&self) -> bool {
+        self.display_transparent_with_paper()
+    }
+
+    pub fn canvas_paper_active(&self) -> bool {
+        self.canvas_paper.as_ref().is_some_and(|p| {
+            p.color_mode == crate::paper::PaperColorMode::XiaoP && p.texture.is_some()
+        })
+    }
+
+    /// Совместимость со старыми файлами: слой с бумагой «小p» переносится в холстовую
+    /// текстуру (`canvas_paper`), чтобы применяться ко всем слоям сразу; SAI-бумага слоёв
+    /// остаётся на местах без изменений.
+    pub fn promote_legacy_canvas_paper(&mut self) {
+        fn walk(layers: &mut [Layer], found: &mut Option<crate::paper::Paper>) {
+            for l in layers {
+                if let Some(p) = l.paper.take() {
+                    if p.color_mode == crate::paper::PaperColorMode::XiaoP {
+                        if found.is_none() {
+                            *found = Some(p);
+                        }
+                    } else {
+                        l.paper = Some(p);
+                    }
+                }
+                if let Some(children) = l.children.as_mut() {
+                    walk(children, found);
+                }
+            }
+        }
+        let have = self.canvas_paper.is_some();
+        let mut found = self.canvas_paper.take();
+        walk(&mut self.layers, &mut found);
+        if have && found.is_some() {
+            // Уже была холстовая текстура: убираем дублирующие послойные «小p», оставляя её.
+            // (found получил первую слойную копию только если canvas_paper был None — здесь он Some.)
+        }
+        self.canvas_paper = found;
+    }
+
+    /// Готовый к наложению эффект холстовой текстуры (если он включён).
+    pub fn canvas_paper_fx(&self) -> Option<crate::canvas_paper::CanvasPaperFx> {
+        crate::canvas_paper::CanvasPaperFx::new(self.canvas_paper.as_ref(), self.width, self.height)
+    }
+
+    /// Довести базовую плитку (`DisplayRender::skip_canvas_paper`) до экранного вида:
+    /// наложить холстовую текстуру «小p» и, на прозрачном холсте, шашку под ней.
+    /// Для прозрачного холста с «小p» базовая плитка хранит настоящую альфу слоёв.
+    pub fn canvas_paper_display_bytes(&self, key: Key, base: &[u8]) -> Vec<u8> {
+        let mut out = base.to_vec();
+        let fx = self.canvas_paper_fx();
+        let transparent = self.display_transparent_with_paper();
+        if let Some(fx) = &fx {
+            fx.apply_rgba_tile(&mut out, key.0 * TILE, key.1 * TILE);
+        }
+        if transparent && out.len() >= TILE_LEN * 4 {
+            let (x0, y0) = (key.0 * TILE, key.1 * TILE);
+            for row in 0..TILE {
+                for col in 0..TILE {
+                    let i = (row as usize * TILE as usize + col as usize) * 4;
+                    let a = out[i + 3] as f32 / 255.0;
+                    if a >= 0.999 {
+                        out[i + 3] = 255;
+                        continue;
+                    }
+                    let bg = to_rgba8(from_f32(self.display_bg(x0 + col, y0 + row)));
+                    let inv = 1.0 - a;
+                    for c in 0..3 {
+                        out[i + c] = (out[i + c] as f32 * a + bg[c] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                    out[i + 3] = 255;
+                }
+            }
+        }
+        out
+    }
+
     /// Предрасчёт для показа: флаги стопки одинаковы для всех плиток кадра. Считать их на
     /// каждую плитку (обход всех слоёв) дорого на больших холстах — берём один раз на пачку.
     pub fn display_render(&self) -> DisplayRender {
@@ -2889,6 +2979,7 @@ impl Document {
             line_art: has_line_art(&self.layers),
             gpu: line_art_field_gpu(),
             blank: self.blank_color(),
+            skip_canvas_paper: false,
         }
     }
 
@@ -2928,9 +3019,15 @@ impl Document {
     /// То же, с предрасчётом пачки (`display_render`).
     pub fn render_tile_with(&self, key: Key, r: &DisplayRender) -> Vec<u8> {
         // Пустая плитка: ни один видимый слой её не касается. Фон известен заранее, сведение
-        // не нужно — на больших холстах это подавляющая часть плиток.
-        if r.blank(self, key) {
+        // не нужно — на больших холстах это подавляющая часть плиток. Если включена
+        // холстовая текстура «小p» (и её не просили пропустить для кэша слоёв), плитку
+        // всё равно нужно провести через финальное наложение.
+        if r.blank(self, key) && (r.skip_canvas_paper || !self.canvas_paper_active()) {
             let mut out = vec![0u8; TILE_LEN * 4];
+            if r.blank.is_none() && r.skip_canvas_paper && self.display_transparent_with_paper() {
+                // База для показа с «小p»: прозрачный пиксель, шашка и текстура — потом.
+                return out;
+            }
             if let Some(c) = r.blank {
                 let c = to_rgba8(from_f32(c));
                 for px in out.chunks_exact_mut(4) {
@@ -2986,6 +3083,13 @@ impl Document {
         })
     }
 
+    /// Прозрачный холст с холстовой текстурой «小p» без печатной бумаги: пиксели
+    /// считаются прозрачными (текстура не должна ложиться на шашку), шашка показывается
+    /// только при выводе на экран, уже под рисунком и текстурой.
+    fn display_transparent_with_paper(&self) -> bool {
+        self.canvas_paper_active() && self.background.is_none() && self.paper_backdrop().is_none()
+    }
+
     /// Исходное содержимое плитки до сведения: фон холста, бумага или прозрачная шашка.
     fn init_display_buf(&self, key: Key, r: &DisplayRender, buf: &mut Vec<[f32; 4]>) {
         buf.clear();
@@ -3000,8 +3104,13 @@ impl Document {
                 match self.paper_backdrop() {
                     Some(p) => buf.fill(p),
                     None => {
-                        for (i, b) in buf.iter_mut().enumerate() {
-                            *b = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+                        if self.display_transparent_with_paper() {
+                            // «小p»: альфа сохраняется, шашка ляжет после текстуры
+                            buf.fill([0.0; 4]);
+                        } else {
+                            for (i, b) in buf.iter_mut().enumerate() {
+                                *b = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+                            }
                         }
                     }
                 }
@@ -3009,8 +3118,20 @@ impl Document {
         }
     }
 
-    /// Хвост показа плитки: бумага под изолированной коррекцией и вывод RGBA по 8 бит.
+    /// Наложить шашку прозрачного холста под уже готовые пиксели (только для показа).
+    fn composite_display_checker(&self, key: Key, buf: &mut [[f32; 4]]) {
+        for (i, b) in buf.iter_mut().enumerate() {
+            let bg = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
+            composite_background(std::slice::from_mut(b), bg);
+        }
+    }
+
+    /// Хвост показа плитки: бумага под изолированной коррекцией, холстовая текстура «小p»
+    /// (после всей стопки и коррекций) и вывод RGBA по 8 бит.
     fn finish_display_tile(&self, key: Key, r: &DisplayRender, buf: &mut [[f32; 4]]) -> Vec<u8> {
+        let canvas_fx = if r.skip_canvas_paper { None } else { self.canvas_paper_fx() };
+        let canvas_on = self.canvas_paper_active();
+        let transparent_paper = canvas_on && self.display_transparent_with_paper();
         if r.isolate_adjust {
             // Коррекция уже применена к рисунку; бумага ложится под него и не печатается.
             // Цветовой баланс не должен тонировать сам лист, поэтому бумага для показа
@@ -3018,11 +3139,17 @@ impl Document {
             match r.display_paper.or(r.paper) {
                 Some(paper) => composite_background(buf, paper),
                 None => {
-                    for (i, b) in buf.iter_mut().enumerate() {
-                        let bg = self.display_bg(key.0 * TILE + i as i32 % TILE, key.1 * TILE + i as i32 / TILE);
-                        composite_background(std::slice::from_mut(b), bg);
+                    // При «小p» на прозрачном холсте шашка — после наложения текстуры.
+                    if !transparent_paper {
+                        self.composite_display_checker(key, buf);
                     }
                 }
+            }
+        }
+        if let Some(fx) = &canvas_fx {
+            fx.apply_f32_tile(buf, key.0 * TILE, key.1 * TILE);
+            if transparent_paper {
+                self.composite_display_checker(key, buf);
             }
         }
         let mut out = vec![0u8; TILE_LEN * 4];
@@ -3625,6 +3752,7 @@ impl Document {
         let isolate_adjust = self.has_adjust();
         let paper = self.paper_backdrop();
         let render_bg = paper.unwrap_or(if isolate_adjust { [0.0; 4] } else { bg });
+        let canvas_fx = self.canvas_paper_fx();
         // полосы по высоте плитки — каждая в своём потоке
         let threads = crate::threads();
         let next = std::sync::atomic::AtomicI32::new(0);
@@ -3644,6 +3772,9 @@ impl Document {
                             render_group(&self.layers, (tx, y0 / TILE + ty), &mut buf, &self.rcx());
                             if isolate_adjust {
                                 composite_background(&mut buf, paper.unwrap_or(bg));
+                            }
+                            if let Some(fx) = &canvas_fx {
+                                fx.apply_f32_tile(&mut buf, tx * TILE, y0 + ty * TILE);
                             }
                             for y in 0..TILE {
                                 if ty * TILE + y >= h {
@@ -3742,6 +3873,10 @@ pub struct DisplayRender {
     gpu: Option<std::sync::Arc<dyn LineArtFieldGpu>>,
     /// Цвет, которым можно класть пустую плитку, не сводя стопку (`None` — только без коррекции).
     blank: Option<[f32; 4]>,
+    /// Отдать сведение без холстовой текстуры «小p» (кэш `full_tiles` в окне; эффект
+    /// накладывается отдельно при показе/экспорте, чтобы правка его параметров не сбрасывала
+    /// кэш слоёв).
+    pub skip_canvas_paper: bool,
 }
 
 impl DisplayRender {
@@ -4556,12 +4691,34 @@ fn anim_content(layer: &Layer, children: &[Layer], key: Key, cx: &Rcx, over: Opt
 }
 
 /// Бумага слоя на его плитку.
-fn apply_paper(layer: &Layer, key: Key, buf: &mut [[f32; 4]], fx: u8) {
+fn apply_paper(layer: &Layer, key: Key, buf: &mut [[f32; 4]], cx: &Rcx) {
     let Some(paper) = &layer.paper else { return };
     let Some(tex) = &paper.texture else { return };
-    if paper.strength > 0 {
-        let vals = crate::paper::sample(tex, paper.scale, key.0 * TILE, key.1 * TILE, TILE as usize, TILE as usize);
-        crate::paper::apply(buf, &vals, paper.strength, fx);
+    let (x0, y0) = (key.0 * TILE, key.1 * TILE);
+    let (w, h) = (TILE as usize, TILE as usize);
+    // Центр холста в координатах текселей (точка `x` попадает в тексель `x`): середина
+    // между крайними пикселями `0..size-1`, а не `size * 0.5` — иначе поворот на 180°
+    // сдвигал бы рисунок на пиксель.
+    let center = ((cx.size.0 as f32 - 1.0) * 0.5, (cx.size.1 as f32 - 1.0) * 0.5);
+    match paper.color_mode {
+        crate::paper::PaperColorMode::Sai => {
+            // Прежний алгоритм SAI по альфе не меняется: при повороте 0 — та же `sample`
+            // бит в бит, поворот только меняет координаты выборки.
+            if paper.strength == 0 {
+                return;
+            }
+            let vals = if paper.rotation.abs() < 0.0005 {
+                crate::paper::sample(tex, paper.scale, x0, y0, w, h)
+            } else {
+                crate::paper::sample_rot_center(tex, paper.scale, paper.rotation, center, x0, y0, w, h)
+            };
+            crate::paper::apply(buf, &vals, paper.strength, cx.fx);
+        }
+        crate::paper::PaperColorMode::XiaoP => {
+            // «小p» теперь холстовая текстура (`Document::canvas_paper`): накладывается один
+            // раз на итоговое сведение, а не на каждый слой. Старые файлы с `layer.paper`
+            // в этом режиме переводятся в `canvas_paper` при загрузке.
+        }
     }
 }
 
@@ -4859,7 +5016,7 @@ fn render_group_over_base(
         let Some(mut src) = src else { continue };
         // эффект и бумага — до прикреплённых слоёв (бумага сверена со сведённой картинкой образца)
         crate::effects::apply(base_layer, key, &mut src, cx.size, cx.fx);
-        apply_paper(base_layer, key, &mut src, cx.fx);
+        apply_paper(base_layer, key, &mut src, cx);
         crate::style::overlay(base_layer, &mut src);
         for clip in clips.iter().filter(|c| c.visible && c.opacity > 0.0) {
             let clip_adj = cx.adjust.as_ref().and_then(|m| m.get(&clip.uid)).or(clip.adjust.as_ref());
@@ -4870,7 +5027,7 @@ fn render_group_over_base(
             }
             let Some(mut top) = layer_source(clip, key, cx, over) else { continue };
             crate::effects::apply(clip, key, &mut top, cx.size, cx.fx);
-            apply_paper(clip, key, &mut top, cx.fx);
+            apply_paper(clip, key, &mut top, cx);
             for (b, t) in src.iter_mut().zip(top.iter()) {
                 if b[3] <= 0.0 || t[3] <= 0.0 {
                     continue;

@@ -7067,7 +7067,7 @@ mod tests {
                     (((x * 37 + y * 53 + ((x * y + seed) % 29) * 7 + seed * 11) % 200) + 28) as u8
                 })
                 .collect();
-            Arc::new(PaperTexture { width: n, height: n, gray })
+            Arc::new(PaperTexture { width: n, height: n, gray, rgb: None })
         };
         let t1 = tex(3);
         let t2 = tex(17);

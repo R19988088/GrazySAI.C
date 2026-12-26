@@ -3,18 +3,38 @@
 //! 10–500 %, светлее середины — краска светлеет, темнее — густеет; сила 0–100 % задаёт, насколько
 //! далеко пиксель уходит к этим двум крайним значениям (не больше чем на половину пути).
 //!
-//! Сами текстуры — файлы BMP из папки `papertex` программы SAI; в проект они не входят. Где
-//! искать: `GRAZYSAI_PAPERTEX` (папка), иначе `papertex` рядом с программой.
+//! Сами текстуры — картинки из папки `papertex` программы SAI (BMP, PNG, JPEG, TGA, TIFF,
+//! WebP, QOI); в проект они не входят. Где искать: `GRAZYSAI_PAPERTEX` (папка), иначе
+//! `papertex` рядом с программой.
 
+use crate::curves::{CurvePoint, Curves};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/// Режим цвета текстуры холста: серый (как у SAI) или исходные цвета файла (C3 / «小p»).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TexColorMode {
+    #[default]
+    Mono,
+    Original,
+}
+
+/// Режим цвета бумаги: прежний SAI (по альфе, `apply`) или «小p» (линейный затемнитель +
+/// кривая силы, как в C3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaperColorMode {
+    #[default]
+    Sai,
+    XiaoP,
+}
 
 /// Бумага слоя: имя текстуры и параметры, как в файле.
 #[derive(Clone, Debug)]
 pub struct Paper {
     pub name: String,
-    /// Сила, 0–100 %.
+    /// Сила, 0–100 % (режим SAI).
     pub strength: u16,
     /// Масштаб, 10–500 %.
     pub scale: u16,
@@ -22,6 +42,114 @@ pub struct Paper {
     pub flag: u16,
     /// Текстура, если файл найден.
     pub texture: Option<Arc<PaperTexture>>,
+    /// Поворот текстуры вокруг центра холста, градусы −180…180.
+    pub rotation: f32,
+    /// Серый или исходные цвета текстуры.
+    pub tex_color: TexColorMode,
+    /// Алгоритм цвета: SAI (по альфе) или «小p» (линейный затемнитель по кривой).
+    pub color_mode: PaperColorMode,
+    /// Кривая силы для режима «小p»: вход — значение текстуры, выход — доля затемнения.
+    /// Как у слоя коррекции «Кривые»: общая (RGB) и отдельные кривые R, G, B.
+    pub curve: Curves,
+}
+
+/// Число узлов кривой силы: ровно 4 (два конца и два промежуточных), как в макете.
+pub const CURVE_POINTS: usize = 4;
+
+/// Тождественная кривая силы: диагональ с двумя промежуточными узлами (шаг 1/3).
+pub fn default_curve_points() -> Vec<CurvePoint> {
+    vec![
+        CurvePoint::new(0.0, 0.0),
+        CurvePoint::new(1.0 / 3.0, 1.0 / 3.0),
+        CurvePoint::new(2.0 / 3.0, 2.0 / 3.0),
+        CurvePoint::new(1.0, 1.0),
+    ]
+}
+
+/// Тождественные кривые силы во всех четырёх каналах (RGB + R, G, B).
+pub fn default_curve() -> Curves {
+    Curves {
+        master: default_curve_points(),
+        per_channel: [default_curve_points(), default_curve_points(), default_curve_points()],
+    }
+}
+
+/// Кривая силы лежит на диагонали (тождественна): концы в (0,0) и (1,1), все узлы y≈x.
+pub fn is_identity_curve(points: &[CurvePoint]) -> bool {
+    let pts = crate::curves::sanitize(points);
+    let Some(first) = pts.first() else { return true };
+    let Some(last) = pts.last() else { return true };
+    if first.input > 1e-4 || (first.output - first.input).abs() > 1e-4 {
+        return false;
+    }
+    if (last.input - 1.0).abs() > 1e-4 || (last.output - last.input).abs() > 1e-4 {
+        return false;
+    }
+    pts.iter().all(|p| (p.output - p.input).abs() <= 1e-4)
+}
+
+/// Все четыре кривые тождественны.
+pub fn is_identity_curves(c: &Curves) -> bool {
+    is_identity_curve(&c.master) && c.per_channel.iter().all(|p| is_identity_curve(p))
+}
+
+/// Привести узлы кривой силы к редактору: 0…1, по возрастанию входа, ровно 4 узла.
+/// У готовой кривой из 4 узлов сохраняются их позиции (концы по краям шкалы);
+/// старые кривые с другим числом узлов пересчитываются в 4 равномерные точки.
+pub fn sanitize_curve(points: &[CurvePoint]) -> Vec<CurvePoint> {
+    let mut pts = crate::curves::sanitize(points);
+    if pts.len() == CURVE_POINTS {
+        let last = pts.len() - 1;
+        let gap = 1.0 / 255.0;
+        pts[0].input = 0.0;
+        pts[last].input = 1.0;
+        pts[1].input = pts[1].input.clamp(gap, 1.0 - 3.0 * gap);
+        pts[2].input = pts[2].input.clamp(pts[1].input + gap, 1.0 - gap);
+        return pts;
+    }
+    // Как у слоя «Кривые»: натуральный сплайн по старым узлам, снятый в 4 точках шкалы.
+    let mut out = [0.0f32; CURVE_POINTS];
+    crate::curves::curve_samples(&pts, &mut out);
+    out.iter()
+        .enumerate()
+        .map(|(i, &y)| CurvePoint::new(i as f32 / (CURVE_POINTS - 1) as f32, y))
+        .collect()
+}
+
+/// То же для набора кривых: общая и три канальные.
+pub fn sanitize_curves(c: &Curves) -> Curves {
+    Curves {
+        master: sanitize_curve(&c.master),
+        per_channel: [
+            sanitize_curve(&c.per_channel[0]),
+            sanitize_curve(&c.per_channel[1]),
+            sanitize_curve(&c.per_channel[2]),
+        ],
+    }
+}
+
+fn push_curve_text(key: &str, points: &[CurvePoint], out: &mut String) {
+    let pts: Vec<String> = sanitize_curve(points).iter().map(|p| format!("{:.5}:{:.5}", p.input, p.output)).collect();
+    out.push_str(key);
+    out.push('=');
+    out.push_str(&pts.join(";"));
+    out.push('\n');
+}
+
+fn parse_curve_text(value: &str) -> Option<Vec<CurvePoint>> {
+    let mut pts = Vec::new();
+    for pair in value.trim().split(';') {
+        let Some((x, y)) = pair.split_once(':') else { continue };
+        let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) else { continue };
+        if x.is_finite() && y.is_finite() {
+            pts.push(CurvePoint::new(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
+        }
+    }
+    if pts.len() >= 2 {
+        Some(sanitize_curve(&pts))
+    } else {
+        None
+    }
 }
 
 impl Paper {
@@ -32,16 +160,153 @@ impl Paper {
             scale: scale.clamp(10, 500),
             flag: u16::from(flag != 0),
             texture: texture(name),
+            rotation: 0.0,
+            tex_color: TexColorMode::Mono,
+            color_mode: PaperColorMode::Sai,
+            curve: default_curve(),
+        }
+    }
+
+    /// Дополнительные параметры бумаги, которых нет в `ptex` SAI (свой блок `gspa`).
+    /// Пусто, если всё по умолчанию.
+    pub fn extras_text(&self) -> String {
+        let mut s = String::new();
+        if self.rotation.abs() > 0.0005 {
+            s.push_str(&format!("rot={:.3}\n", self.rotation.clamp(-180.0, 180.0)));
+        }
+        if self.tex_color == TexColorMode::Original {
+            s.push_str("tex=1\n");
+        }
+        if self.color_mode == PaperColorMode::XiaoP {
+            s.push_str("mode=1\n");
+        }
+        if !is_identity_curve(&self.curve.master) {
+            push_curve_text("curve", &self.curve.master, &mut s);
+        }
+        for (key, pts) in [("curve_r", &self.curve.per_channel[0]), ("curve_g", &self.curve.per_channel[1]), ("curve_b", &self.curve.per_channel[2])] {
+            if !is_identity_curve(pts) {
+                push_curve_text(key, pts, &mut s);
+            }
+        }
+        s
+    }
+
+    /// Полный текст холстовой текстуры «小p» для своего блока `.sai2` (`gscp`): имя текстуры,
+    /// масштаб, сила/флаг (для совместимости с `ptex`) и `extras_text` (поворот, режим
+    /// текстуры, кривые). Глобальная текстура холста всегда работает в режиме «小p».
+    pub fn canvas_block_text(&self) -> String {
+        let mut s = format!(
+            "name={}\nstrength={}\nscale={}\nflag={}\n",
+            self.name, self.strength, self.scale, self.flag
+        );
+        s.push_str(&self.extras_text());
+        if self.color_mode != PaperColorMode::XiaoP {
+            s.push_str("mode=1\n");
+        }
+        // Текстура внутри блока: так холстовая текстура из C3 (встроенная в `.sssp`) не теряется
+        // при сохранении в `.sai2`, даже если её файла нет в папке `papertex`.
+        // Берём исходные закодированные байты (PNG/JPEG из файла или из C3), а не заново
+        // кодируем полноразмерную RGBA-картинку: сохранение не должно строить её в памяти.
+        if let Some(tex) = &self.texture {
+            let encoded = source_bytes(tex).or_else(|| {
+                let rgba = tex.to_rgba();
+                crate::io::encode_png(tex.width as u32, tex.height as u32, &rgba).ok()
+            });
+            if let Some(bytes) = encoded {
+                // Ключ оставлен `tex_png` для совместимости со старыми `.sai2`; внутри —
+                // исходные байты картинки (PNG/JPEG/…), которые разбирает `decode_image`.
+                s.push_str("tex_png=");
+                s.push_str(&B64.encode(&bytes));
+                s.push('\n');
+            }
+        }
+        s
+    }
+
+    /// Прочитать блок `gscp` (см. [`Self::canvas_block_text`]).
+    pub fn from_canvas_block(text: &str) -> Option<Paper> {
+        let mut name = String::new();
+        let mut strength = 15u16;
+        let mut scale = 100u16;
+        let mut flag = 0u16;
+        let mut tex_img: Option<String> = None;
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            match key.trim() {
+                "name" => name = value.trim_end_matches(['\r', '\n']).to_string(),
+                "strength" => strength = value.trim().parse::<u16>().unwrap_or(15).min(100),
+                "scale" => scale = value.trim().parse::<u16>().unwrap_or(100).clamp(10, 500),
+                "flag" => flag = u16::from(value.trim().parse::<u16>().unwrap_or(0) != 0),
+                "tex_png" | "tex_img" => tex_img = Some(value.trim().to_string()),
+                _ => {}
+            }
+        }
+        if name.is_empty() {
+            return None;
+        }
+        let mut p = Paper::new(&name, strength, scale, flag);
+        p.apply_extras_text(text);
+        if let Some(b64) = tex_img {
+            if let Ok(img) = B64.decode(b64.as_bytes()) {
+                if let Ok((w, h, rgba)) = crate::io::decode_image(&img) {
+                    if let Some(tex) = PaperTexture::from_rgba(w as usize, h as usize, &rgba) {
+                        let tex = Arc::new(tex);
+                        remember_source_bytes(&tex, img);
+                        p.texture = Some(tex);
+                    }
+                }
+            }
+        }
+        p.color_mode = PaperColorMode::XiaoP;
+        Some(p)
+    }
+
+    /// Прочитать блок `gspa` (см. [`Self::extras_text`]); испорченные строки пропускаются.
+    pub fn apply_extras_text(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            match key.trim() {
+                "rot" => {
+                    if let Ok(v) = value.trim().parse::<f32>() {
+                        self.rotation = if v.is_finite() { v.clamp(-180.0, 180.0) } else { 0.0 };
+                    }
+                }
+                "tex" => self.tex_color = if value.trim() == "1" { TexColorMode::Original } else { TexColorMode::Mono },
+                "mode" => self.color_mode = if value.trim() == "1" { PaperColorMode::XiaoP } else { PaperColorMode::Sai },
+                "curve" => {
+                    if let Some(pts) = parse_curve_text(value) {
+                        self.curve.master = pts;
+                    }
+                }
+                "curve_r" => {
+                    if let Some(pts) = parse_curve_text(value) {
+                        self.curve.per_channel[0] = pts;
+                    }
+                }
+                "curve_g" => {
+                    if let Some(pts) = parse_curve_text(value) {
+                        self.curve.per_channel[1] = pts;
+                    }
+                }
+                "curve_b" => {
+                    if let Some(pts) = parse_curve_text(value) {
+                        self.curve.per_channel[2] = pts;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
 
-/// Серая текстура, 8 бит на точку.
+/// Серая текстура (8 бит на точку); у цветных BMP — ещё и исходные цвета точек.
 #[derive(Clone)]
 pub struct PaperTexture {
     pub width: usize,
     pub height: usize,
     pub gray: Vec<u8>,
+    /// Исходный цвет каждой точки (RGB) для режима «原色»; `None` — текстура серая.
+    pub rgb: Option<Vec<[u8; 3]>>,
 }
 
 impl std::fmt::Debug for PaperTexture {
@@ -74,23 +339,119 @@ impl PaperTexture {
         }
         let width = width as usize;
         let row = (width * bits as usize).div_ceil(32) * 4;
+        // У 8-битных текстур SAI номер цвета — это значение, палитра не смотрится (серый
+        // остаётся прежним). Но если палитра цветная, исходные цвета точек сохраняем для
+        // режима «原色».
+        let mut palette: Option<Vec<[u8; 3]>> = None;
+        if bits == 8 {
+            let hdr = le32(b, 14)? as usize;
+            let pal_off = 14 + hdr;
+            let used = le32(b, 46)? as usize;
+            let count = if used == 0 || used > 256 { 256 } else { used };
+            if pal_off + count * 4 <= b.len() {
+                let mut colored = false;
+                let mut pal = Vec::with_capacity(256);
+                for i in 0..256 {
+                    let e = pal_off + i * 4;
+                    let [bl, g, r] = if e + 3 <= b.len() { [b[e], b[e + 1], b[e + 2]] } else { [0, 0, 0] };
+                    if r.abs_diff(g) > 4 || g.abs_diff(bl) > 4 {
+                        colored = true;
+                    }
+                    pal.push([r, g, bl]);
+                }
+                if colored {
+                    palette = Some(pal);
+                }
+            }
+        }
+        let color_bmp = matches!(bits, 24 | 32) || palette.is_some();
         let mut gray = vec![0u8; width * height];
+        let mut rgb = color_bmp.then(|| vec![[0u8; 3]; width * height]);
         let lum = |r: u8, g: u8, bl: u8| ((r as u32 * 77 + g as u32 * 150 + bl as u32 * 29 + 128) >> 8) as u8;
         for y in 0..height {
             // строки снизу вверх, если высота положительная
             let src = if h > 0 { height - 1 - y } else { y };
             let line = b.get(off + src * row..off + src * row + row)?;
             for x in 0..width {
-                gray[y * width + x] = match bits {
+                let i = y * width + x;
+                match bits {
                     // как в SAI: номер цвета и есть значение, палитра не смотрится
-                    8 => line[x],
-                    24 => lum(line[x * 3 + 2], line[x * 3 + 1], line[x * 3]),
-                    32 => lum(line[x * 4 + 2], line[x * 4 + 1], line[x * 4]),
+                    8 => {
+                        let v = line[x];
+                        gray[i] = v;
+                        if let (Some(rgb), Some(pal)) = (rgb.as_mut(), palette.as_ref()) {
+                            rgb[i] = pal[v as usize];
+                        }
+                    }
+                    24 => {
+                        let (r, g, bl) = (line[x * 3 + 2], line[x * 3 + 1], line[x * 3]);
+                        gray[i] = lum(r, g, bl);
+                        if let Some(rgb) = rgb.as_mut() {
+                            rgb[i] = [r, g, bl];
+                        }
+                    }
+                    32 => {
+                        let (r, g, bl) = (line[x * 4 + 2], line[x * 4 + 1], line[x * 4]);
+                        gray[i] = lum(r, g, bl);
+                        if let Some(rgb) = rgb.as_mut() {
+                            rgb[i] = [r, g, bl];
+                        }
+                    }
                     _ => return None,
-                };
+                }
             }
         }
-        Some(Self { width, height, gray })
+        Some(Self { width, height, gray, rgb })
+    }
+
+    /// Текстура из произвольной картинки RGBA (PNG, JPEG, TGA, TIFF, WebP, QOI): яркость
+    /// считается той же формулой 77/150/29, что и у цветных BMP; если в картинке есть цвет,
+    /// сохраняются исходные цвета для режима «原色». Полупрозрачные точки подмешиваются к
+    /// белому — прозрачный фон означает белую бумагу и ничего не затемняет.
+    pub fn from_rgba(width: usize, height: usize, rgba: &[u8]) -> Option<Self> {
+        if width == 0 || height == 0 || width > 8192 || height > 8192 || rgba.len() < width * height * 4 {
+            return None;
+        }
+        let n = width * height;
+        let mut gray = vec![0u8; n];
+        let mut rgb: Vec<[u8; 3]> = vec![[0u8; 3]; n];
+        let mut colored = false;
+        let lum = |r: u32, g: u32, bl: u32| ((r * 77 + g * 150 + bl * 29 + 128) >> 8) as u8;
+        for i in 0..n {
+            let p = &rgba[i * 4..i * 4 + 4];
+            let a = p[3] as u32;
+            let over_white = |c: u8| -> u8 {
+                if a == 255 {
+                    c
+                } else {
+                    ((c as u32 * a + 255 * (255 - a) + 127) / 255) as u8
+                }
+            };
+            let (r, g, b) = (over_white(p[0]), over_white(p[1]), over_white(p[2]));
+            if r.abs_diff(g) > 4 || g.abs_diff(b) > 4 {
+                colored = true;
+            }
+            gray[i] = lum(r as u32, g as u32, b as u32);
+            rgb[i] = [r, g, b];
+        }
+        Some(Self { width, height, gray, rgb: colored.then_some(rgb) })
+    }
+
+    /// RGBA8 (непрозрачный) для сохранения текстуры в контейнеры (в т.ч. C3 `v1Texture`).
+    pub fn to_rgba(&self) -> Vec<u8> {
+        let n = self.width * self.height;
+        let mut out = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let [r, g, b] = match &self.rgb {
+                Some(rgb) if rgb.len() >= n => rgb[i],
+                _ => {
+                    let v = self.gray.get(i).copied().unwrap_or(0);
+                    [v, v, v]
+                }
+            };
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+        out
     }
 
     /// BMP 8 бит с серой палитрой — так, как его читает [`Self::from_bmp`] (номер цвета — значение).
@@ -313,6 +674,200 @@ pub fn sample_rot(tex: &PaperTexture, scale: u16, angle: f32, x0: i32, y0: i32, 
     out
 }
 
+/// То же, что [`sample`], но с поворотом на `rotation` градусов вокруг точки `center` (центр
+/// холста), как в C3: положительный угол поворачивает рисунок текстуры по часовой стрелке.
+/// Масштаб — как у `sample` (100 % — точка в точку). Нужен прежнему алгоритму SAI, когда
+/// поворот не нулевой; при нуле зовётся `sample` бит в бит.
+pub fn sample_rot_center(tex: &PaperTexture, scale: u16, rotation: f32, center: (f32, f32), x0: i32, y0: i32, w: usize, h: usize) -> Vec<u8> {
+    let s = scale.clamp(10, 500) as f32 / 100.0;
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    let mut out = vec![0u8; w * h];
+    if tex.width == 0 || tex.height == 0 || tex.gray.len() < tex.width * tex.height {
+        return out;
+    }
+    for row in 0..h {
+        let y = (y0 + row as i32) as f32;
+        for col in 0..w {
+            let x = (x0 + col as i32) as f32;
+            let dx = x - center.0;
+            let dy = y - center.1;
+            let fx = (dx * cos + dy * sin + center.0) / s;
+            let fy = (-dx * sin + dy * cos + center.1) / s;
+            out[row * w + col] = bilinear_gray_f(tex, fx, fy).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Двулинейное значение серой текстуры (0…255, дробное), тексели заворачиваются.
+fn bilinear_gray_f(tex: &PaperTexture, fx: f32, fy: f32) -> f32 {
+    let (w, h) = (tex.width, tex.height);
+    let xf = fx.floor();
+    let yf = fy.floor();
+    let tx = fx - xf;
+    let ty = fy - yf;
+    let x0 = (xf as i64).rem_euclid(w as i64) as usize;
+    let y0 = (yf as i64).rem_euclid(h as i64) as usize;
+    let x1 = if x0 + 1 == w { 0 } else { x0 + 1 };
+    let y1 = if y0 + 1 == h { 0 } else { y0 + 1 };
+    let g = &tex.gray;
+    let top = g[y0 * w + x0] as f32 * (1.0 - tx) + g[y0 * w + x1] as f32 * tx;
+    let bot = g[y1 * w + x0] as f32 * (1.0 - tx) + g[y1 * w + x1] as f32 * tx;
+    top * (1.0 - ty) + bot * ty
+}
+
+/// Двулинейный цвет текстуры в долях 1 (0…1): серое значение или исходный цвет точки.
+fn bilinear_color_f(tex: &PaperTexture, fx: f32, fy: f32, original: bool) -> [f32; 3] {
+    let (w, h) = (tex.width, tex.height);
+    let xf = fx.floor();
+    let yf = fy.floor();
+    let tx = fx - xf;
+    let ty = fy - yf;
+    let x0 = (xf as i64).rem_euclid(w as i64) as usize;
+    let y0 = (yf as i64).rem_euclid(h as i64) as usize;
+    let x1 = if x0 + 1 == w { 0 } else { x0 + 1 };
+    let y1 = if y0 + 1 == h { 0 } else { y0 + 1 };
+    let get = |x: usize, y: usize| -> [f32; 3] {
+        let i = y * w + x;
+        if original {
+            if let Some(rgb) = &tex.rgb {
+                if let Some(c) = rgb.get(i) {
+                    return [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
+                }
+            }
+        }
+        let v = tex.gray[i] as f32 / 255.0;
+        [v, v, v]
+    };
+    let (c00, c10, c01, c11) = (get(x0, y0), get(x1, y0), get(x0, y1), get(x1, y1));
+    let mut out = [0.0f32; 3];
+    for (ch, o) in out.iter_mut().enumerate() {
+        let top = c00[ch] + (c10[ch] - c00[ch]) * tx;
+        let bot = c01[ch] + (c11[ch] - c01[ch]) * tx;
+        *o = top + (bot - top) * ty;
+    }
+    out
+}
+
+/// Цвет текстуры в плавающей точке (0…1) для режима «小p»: без 8-битного округления между
+/// выборкой, кривой и линейным затемнителем (как в C3). При масштабе меньше 100 % берётся
+/// среднее четырёх подсэмплов, чтобы уменьшенная текстура не рябила.
+pub fn sample_color_f(
+    tex: &PaperTexture,
+    scale: u16,
+    rotation: f32,
+    center: (f32, f32),
+    tex_color: TexColorMode,
+    x0: i32,
+    y0: i32,
+    w: usize,
+    h: usize,
+) -> Vec<[f32; 3]> {
+    let s = scale.clamp(10, 500) as f32 / 100.0;
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    let original = tex_color == TexColorMode::Original;
+    let mut out = vec![[0.0f32; 3]; w * h];
+    if tex.width == 0 || tex.height == 0 || tex.gray.len() < tex.width * tex.height {
+        return out;
+    }
+    let sample_at = |px: f32, py: f32| -> [f32; 3] {
+        let dx = px - center.0;
+        let dy = py - center.1;
+        // Точка поворачивается обратно: R(-θ)·(p − c) + c, как canvasV1OverlayColor в C3.
+        let rx = dx * cos + dy * sin + center.0;
+        let ry = -dx * sin + dy * cos + center.1;
+        bilinear_color_f(tex, rx / s, ry / s, original)
+    };
+    let sub = s < 0.999;
+    for row in 0..h {
+        let y = (y0 + row as i32) as f32;
+        for col in 0..w {
+            let x = (x0 + col as i32) as f32;
+            out[row * w + col] = if sub {
+                let mut acc = [0.0f32; 3];
+                for (ox, oy) in [(-0.25f32, -0.25f32), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] {
+                    let c = sample_at(x + ox, y + oy);
+                    acc[0] += c[0];
+                    acc[1] += c[1];
+                    acc[2] += c[2];
+                }
+                [acc[0] * 0.25, acc[1] * 0.25, acc[2] * 0.25]
+            } else {
+                sample_at(x, y)
+            };
+        }
+    }
+    out
+}
+
+/// Таблицы кривой силы на 256 отсчётов для каждого канала (R, G, B): вход 0…1 через равные
+/// шаги, значения f32 0…1. Как в C3 (`CanvasV1GPUResources`): сначала общая (RGB) кривая,
+/// затем кривая своего канала (R/G/B); всё в float, без промежуточного 8-битного округления.
+#[derive(Clone, Debug)]
+pub struct PaperCurveLuts {
+    pub channels: [[f32; 256]; 3],
+}
+
+pub fn curve_lut(curves: &Curves) -> Arc<PaperCurveLuts> {
+    let curves = sanitize_curves(curves);
+    static CACHE: OnceLock<Mutex<Vec<(Curves, Arc<PaperCurveLuts>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some((_, hit)) = cache.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == curves) {
+        return hit.clone();
+    }
+    let master = crate::curves::CurveFn::new(&curves.master);
+    let mut out = PaperCurveLuts { channels: [[0.0f32; 256]; 3] };
+    for ch in 0..3 {
+        let pts = &curves.per_channel[ch];
+        let chan = if is_identity_curve(pts) { None } else { Some(crate::curves::CurveFn::new(pts)) };
+        for (i, dst) in out.channels[ch].iter_mut().enumerate() {
+            let m = master.at(i as f32 / 255.0);
+            *dst = match &chan {
+                Some(f) => f.at(m),
+                None => m,
+            };
+        }
+    }
+    let out = Arc::new(out);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, hit)) = guard.iter().find(|(k, _)| *k == curves) {
+        return hit.clone();
+    }
+    if guard.len() >= 8 {
+        guard.remove(0);
+    }
+    guard.push((curves, out.clone()));
+    out
+}
+
+/// Значение кривой силы в точке `x` (0…1): линейная интерполяция между отсчётами таблицы.
+#[inline]
+pub fn curve_value(lut: &[f32; 256], x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0) * 255.0;
+    let i = (t.floor() as usize).min(254);
+    let f = t - i as f32;
+    lut[i] + (lut[i + 1] - lut[i]) * f
+}
+
+/// Режим «小p»: линейный затемнитель (`base + mark − 1`, как `LinearBurn` из C3) по
+/// текстуре, пропущенной через кривые силы своего канала. Цвет — прямой (распаковывается из
+/// предумноженного на альфу), альфа не меняется: прозрачные точки не трогаются.
+pub fn apply_linear_burn(buf: &mut [[f32; 4]], vals: &[[f32; 3]], curve: &PaperCurveLuts) {
+    for (px, v) in buf.iter_mut().zip(vals) {
+        let a = px[3];
+        if a <= 0.0 {
+            continue;
+        }
+        let inv = 1.0 / a;
+        for ch in 0..3 {
+            let base = (px[ch] * inv).clamp(0.0, 1.0);
+            let mark = curve_value(&curve.channels[ch], v[ch]);
+            let burned = crate::blend::channel(crate::blend::BlendMode::LinearBurn, base, mark);
+            px[ch] = burned.clamp(0.0, 1.0) * a;
+        }
+    }
+}
+
 /// Накладывает бумагу на пиксель: предумноженный RGBA в долях 1/16384 (`0x4000` — единица).
 /// `g` — значение текстуры, `strength` — сила 0–100.
 pub fn apply_q14(p: [i32; 4], g: u8, strength: u16) -> [i32; 4] {
@@ -526,35 +1081,107 @@ pub fn blot_names() -> Vec<String> {
     out
 }
 
-/// Имена текстур бумаги (файлы `.bmp`) в первой найденной папке, по алфавиту.
+/// Имена текстур бумаги в первой найденной папке, по алфавиту.
 pub fn names() -> Vec<String> {
     names_of("papertex")
 }
 
 /// Имена текстур вида `kind`: из первой найденной папки (корень программы рядом с .exe).
+/// Для `papertex` понимаются все форматы картинок, которые открывает программа
+/// (`io::IMAGE_EXTS`: PNG, JPEG, BMP, TGA, TIFF, WebP, QOI); прочие виды — только BMP.
 pub fn names_of(kind: &str) -> Vec<String> {
+    let any_format = kind == "papertex";
     let list = |d: &Path| -> Vec<String> {
         let Ok(rd) = std::fs::read_dir(d) else { return Vec::new() };
-        rd.flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                let bmp = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bmp"));
-                bmp.then(|| p.file_stem()?.to_str().map(str::to_string)).flatten()
-            })
-            .collect()
+        let mut out: Vec<String> = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            let ext = p.extension().and_then(|x| x.to_str());
+            let ok = if any_format {
+                ext.is_some_and(|x| crate::io::IMAGE_EXTS.iter().any(|e| e.eq_ignore_ascii_case(x)))
+            } else {
+                ext.is_some_and(|x| x.eq_ignore_ascii_case("bmp"))
+            };
+            if !ok {
+                continue;
+            }
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if !out.iter().any(|o| o == stem) {
+                    out.push(stem.to_string());
+                }
+            }
+        }
+        out
     };
     let mut out = dirs(kind).iter().map(|d| list(d)).find(|v| !v.is_empty()).unwrap_or_default();
     out.sort_by_key(|n| n.to_lowercase());
     out
 }
 
-/// Текстура бумаги по имени (имя файла без `.bmp`).
+/// Найти файл текстуры `name` в папке `d` среди поддерживаемых форматов. BMP важнее прочих
+/// (его читаем прежним путём, побитово как SAI); из остальных берётся первый по порядку
+/// [`crate::io::IMAGE_EXTS`].
+fn find_texture_file(d: &Path, name: &str) -> Option<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(d) else { return None };
+    let mut best: Option<(usize, PathBuf)> = None;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.file_stem().and_then(|s| s.to_str()) != Some(name) {
+            continue;
+        }
+        let Some(ext) = p.extension().and_then(|s| s.to_str()) else { continue };
+        if ext.eq_ignore_ascii_case("bmp") {
+            return Some(p);
+        }
+        if let Some(pos) = crate::io::IMAGE_EXTS.iter().position(|x| x.eq_ignore_ascii_case(ext)) {
+            if best.as_ref().map_or(true, |(b, _)| pos < *b) {
+                best = Some((pos, p));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Исходные закодированные байты текстуры (PNG/JPEG/и т.п.), если она прочитана из файла
+/// или пришла встроенной из C3. Нужны для сохранения в контейнеры без перекодирования
+/// полноразмерной картинки. Привязка по адресу `Arc` с проверкой живости слабой ссылки.
+static SOURCE_BYTES: OnceLock<Mutex<Vec<(Weak<PaperTexture>, Vec<u8>)>>> = OnceLock::new();
+
+/// Запомнить исходные байты текстуры (например, содержимое файла `papertex`).
+pub fn remember_source_bytes(tex: &Arc<PaperTexture>, bytes: Vec<u8>) {
+    let cache = SOURCE_BYTES.get_or_init(Default::default);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let ptr = Arc::as_ptr(tex);
+    guard.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, data)) = guard.iter_mut().find(|(weak, _)| weak.as_ptr() == ptr) {
+        *data = bytes;
+        return;
+    }
+    if guard.len() >= 32 {
+        guard.remove(0);
+    }
+    guard.push((Arc::downgrade(tex), bytes));
+}
+
+/// Исходные закодированные байты текстуры, если они известны.
+pub fn source_bytes(tex: &Arc<PaperTexture>) -> Option<Vec<u8>> {
+    let cache = SOURCE_BYTES.get_or_init(Default::default);
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let ptr = Arc::as_ptr(tex);
+    guard
+        .iter()
+        .find(|(weak, _)| weak.as_ptr() == ptr && weak.strong_count() > 0)
+        .map(|(_, data)| data.clone())
+}
+
+/// Текстура бумаги по имени (имя файла без расширения).
 pub fn texture(name: &str) -> Option<Arc<PaperTexture>> {
     texture_of("papertex", name)
 }
 
 /// Текстура вида `kind` по имени; прочитанные держатся в памяти, ненайденные ищутся снова в
-/// следующий раз (папку могли указать позже).
+/// следующий раз (папку могли указать позже). BMP читается прежним [`PaperTexture::from_bmp`],
+/// остальные форматы (PNG, JPEG, TGA, TIFF, WebP, QOI) — через `io::load_image`.
 pub fn texture_of(kind: &str, name: &str) -> Option<Arc<PaperTexture>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Arc<PaperTexture>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -563,8 +1190,18 @@ pub fn texture_of(kind: &str, name: &str) -> Option<Arc<PaperTexture>> {
         return Some(t.clone());
     }
     let found = dirs(kind).into_iter().find_map(|d| {
-        let bytes = std::fs::read(d.join(format!("{name}.bmp"))).ok()?;
-        PaperTexture::from_bmp(&bytes).map(Arc::new)
+        let path = find_texture_file(&d, name)?;
+        let is_bmp = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("bmp"));
+        let tex = if is_bmp {
+            std::fs::read(&path).ok().and_then(|b| PaperTexture::from_bmp(&b)).map(Arc::new)
+        } else {
+            let (w, h, rgba) = crate::io::load_image(&path).ok()?;
+            PaperTexture::from_rgba(w as usize, h as usize, &rgba).map(Arc::new)
+        }?;
+        if let Ok(bytes) = std::fs::read(&path) {
+            remember_source_bytes(&tex, bytes);
+        }
+        Some(tex)
     });
     if let Some(t) = &found {
         cache.lock().unwrap().insert(key, t.clone());
@@ -589,7 +1226,7 @@ pub fn noise_texture() -> Arc<PaperTexture> {
                 s ^= s >> 27;
                 *v = (s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
             }
-            Arc::new(PaperTexture { width: N, height: N, gray })
+            Arc::new(PaperTexture { width: N, height: N, gray, rgb: None })
         })
         .clone()
 }
@@ -755,7 +1392,7 @@ pub fn blot_texture_from_rgba(w: usize, h: usize, rgba: &[u8]) -> Option<PaperTe
         src[i] = ((lum * a + 255 * (255 - a) + 127) / 255) as u8;
     }
     if w == N && h == N {
-        return Some(PaperTexture { width: N, height: N, gray: src });
+        return Some(PaperTexture { width: N, height: N, gray: src, rgb: None });
     }
     let mut gray = vec![0u8; N * N];
     for y in 0..N {
@@ -773,7 +1410,7 @@ pub fn blot_texture_from_rgba(w: usize, h: usize, rgba: &[u8]) -> Option<PaperTe
             gray[y * N + x] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
         }
     }
-    Some(PaperTexture { width: N, height: N, gray })
+    Some(PaperTexture { width: N, height: N, gray, rgb: None })
 }
 
 /// Сохранить узор «渗化» в свою папку программы (`blotmap/<имя>.bmp`, 8 бит) под свободным
@@ -858,7 +1495,7 @@ pub fn hairs_from_bmp(d: &[u8]) -> Option<Vec<(f32, f32)>> {
 mod tests {
     #[test]
     fn gray_bmp_round_trip() {
-        let t = super::PaperTexture { width: 3, height: 2, gray: vec![0, 10, 20, 200, 254, 255] };
+        let t = super::PaperTexture { width: 3, height: 2, gray: vec![0, 10, 20, 200, 254, 255], rgb: None };
         let back = super::PaperTexture::from_bmp(&t.to_bmp()).unwrap();
         assert_eq!((back.width, back.height, back.gray), (3, 2, t.gray));
     }
@@ -898,13 +1535,13 @@ mod tests {
 
     #[test]
     fn full_scale_repeats_texture_exactly() {
-        let t = PaperTexture { width: 4, height: 2, gray: (0..8).collect() };
+        let t = PaperTexture { width: 4, height: 2, gray: (0..8).collect(), rgb: None };
         let v = sample(&t, 100, -2, 0, 8, 3);
         assert_eq!(&v[0..8], &[2, 3, 0, 1, 2, 3, 0, 1]);
         assert_eq!(&v[8..16], &[6, 7, 4, 5, 6, 7, 4, 5]);
         assert_eq!(&v[16..24], &v[0..8]);
         // вдвое крупнее: соседние точки — между значениями текстуры
-        let t = PaperTexture { width: 2, height: 1, gray: vec![0, 200] };
+        let t = PaperTexture { width: 2, height: 1, gray: vec![0, 200], rgb: None };
         let v = sample(&t, 200, 0, 0, 4, 1);
         assert!(v.iter().any(|&g| g > 0 && g < 200), "{v:?}");
     }
@@ -912,7 +1549,7 @@ mod tests {
     #[test]
     fn rotated_texture_turns_the_axis() {
         // полосы вдоль X: при повороте на 90° они идут вдоль Y — в строке значения равны
-        let t = PaperTexture { width: 4, height: 4, gray: (0..16).map(|i| (i % 4) as u8 * 40).collect() };
+        let t = PaperTexture { width: 4, height: 4, gray: (0..16).map(|i| (i % 4) as u8 * 40).collect(), rgb: None };
         let flat = sample(&t, 100, 0, 0, 4, 4);
         assert!(flat.chunks(4).all(|r| r.windows(2).any(|w| w[0] != w[1])));
         let turned = sample_rot(&t, 100, 90.0, 0, 0, 4, 4);
@@ -987,6 +1624,7 @@ mod tests {
             width: 37,
             height: 29,
             gray: (0..37 * 29).map(|i| ((i * 53 + 17) % 256) as u8).collect(),
+            rgb: None,
         };
         for &scale in &[10u16, 13, 37, 75, 99, 100, 101, 133, 250, 400, 500] {
             for &(x0, y0, w, h) in &[(0, 0, 64, 48), (-45, -17, 64, 48), (110, 205, 70, 33)] {
@@ -996,7 +1634,7 @@ mod tests {
             }
         }
         // квадратная текстура 256×256 и нечётные размеры
-        let sq = PaperTexture { width: 64, height: 64, gray: (0..4096).map(|i| ((i * 7 + 3) % 256) as u8).collect() };
+        let sq = PaperTexture { width: 64, height: 64, gray: (0..4096).map(|i| ((i * 7 + 3) % 256) as u8).collect(), rgb: None };
         for &scale in &[10u16, 50, 100, 200, 500] {
             let got = sample(&sq, scale, -13, 29, 40, 40);
             let want = reference(&sq, scale, -13, 29, 40, 40);
@@ -1049,6 +1687,48 @@ mod tests {
         set_user_dir(None);
     }
 
+    /// Текстуры бумаги читаются из всех форматов картинок (PNG, JPEG, BMP, TGA, TIFF, WebP,
+    /// QOI): серый канал — яркость, цвет сохраняется для режима «原色», прозрачность
+    /// подмешивается к белому.
+    #[test]
+    fn paper_texture_reads_all_image_formats() {
+        let _guard = USER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("gs-paper-fmt-{}", std::process::id()));
+        let tex_dir = dir.join("papertex");
+        std::fs::create_dir_all(&tex_dir).unwrap();
+        let rgba = [10u8, 10, 10, 255, 240, 240, 240, 255, 200, 20, 40, 255, 80, 80, 80, 128];
+        for f in ["fmt_png.png", "fmt_jpg.jpg", "fmt_bmp.bmp", "fmt_tga.tga", "fmt_tiff.tiff", "fmt_webp.webp", "fmt_qoi.qoi"] {
+            crate::io::save_image(&tex_dir.join(f), 2, 2, &rgba).unwrap_or_else(|e| panic!("{f}: {e}"));
+        }
+        let gray_rgba = [40u8, 40, 40, 255, 220, 220, 220, 255, 90, 90, 90, 255, 160, 160, 160, 255];
+        crate::io::save_image(&tex_dir.join("fmt_gray.png"), 2, 2, &gray_rgba).unwrap();
+        set_folder(Some(dir.clone()));
+        let names = names_of("papertex");
+        for n in ["fmt_png", "fmt_jpg", "fmt_bmp", "fmt_tga", "fmt_tiff", "fmt_webp", "fmt_qoi", "fmt_gray"] {
+            assert!(names.iter().any(|x| x == n), "нет {n}: {names:?}");
+        }
+        // PNG: яркость по 77/150/29, исходный цвет сохранён, альфа подмешана к белому.
+        let png = texture_of("papertex", "fmt_png").unwrap();
+        assert_eq!((png.width, png.height), (2, 2));
+        assert_eq!(png.gray[0], 10);
+        assert_eq!(png.gray[1], 240);
+        assert_eq!(png.rgb.as_ref().unwrap()[2], [200, 20, 40]);
+        assert_eq!(png.gray[3], ((80u32 * 128 + 255 * 127 + 127) / 255) as u8);
+        assert_eq!(png.rgb.as_ref().unwrap()[3], [167, 167, 167]);
+        // Остальные форматы (JPEG с потерями — только размер и наличие цвета).
+        for n in ["fmt_jpg", "fmt_bmp", "fmt_tga", "fmt_tiff", "fmt_webp", "fmt_qoi"] {
+            let t = texture_of("papertex", n).unwrap_or_else(|| panic!("{n} не прочитан"));
+            assert_eq!((t.width, t.height), (2, 2), "{n}");
+            assert!(t.rgb.is_some(), "{n}: цветная картинка должна помнить цвет");
+        }
+        // Серая PNG — без rgb (только «монохромная»), значения как в файле.
+        let g = texture_of("papertex", "fmt_gray").unwrap();
+        assert_eq!(g.gray, vec![40, 220, 90, 160]);
+        assert!(g.rgb.is_none());
+        set_folder(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Пользовательский узор «渗化»: картинка пишется в свою папку (`blotmap`, 256×256 BMP),
     /// находится по имени, повторный импорт не плодит копий, старый общий узор скрыт.
     #[test]
@@ -1067,7 +1747,7 @@ mod tests {
         assert_eq!(save_blot_rgba("проба узора", 2, 2, &ink).unwrap(), n);
         let other = [255u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255];
         assert_eq!(save_blot_rgba("проба узора", 2, 2, &other).unwrap(), "проба узора 2");
-        std::fs::write(dir.join("blotmap/渗化和杂色.bmp"), PaperTexture { width: 2, height: 2, gray: vec![0; 4] }.to_bmp()).unwrap();
+        std::fs::write(dir.join("blotmap/渗化和杂色.bmp"), PaperTexture { width: 2, height: 2, gray: vec![0; 4], rgb: None }.to_bmp()).unwrap();
         assert!(!blot_names().iter().any(|x| x == "渗化和杂色"));
         std::fs::remove_dir_all(&dir).ok();
         set_user_dir(None);
@@ -1088,5 +1768,185 @@ mod tests {
             assert!(s.width > 0 && s.height > 0 && s.alpha.iter().any(|&a| a > 0));
         }
         set_user_dir(None);
+    }
+
+    #[test]
+    fn xiao_p_linear_burn_keeps_alpha_and_uses_curve() {
+        // Прямой (не предумноженный) линейный затемнитель: base + mark − 1, альфа не меняется.
+        let mut buf = [
+            [0.5f32, 0.75, 0.25, 1.0],
+            [0.2, 0.3, 0.1, 0.5],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        let vals = [[0.25f32, 0.5, 0.4], [0.5, 0.5, 0.5], [1.0, 0.0, 0.5]];
+        let identity = curve_lut(&default_curve());
+        apply_linear_burn(&mut buf, &vals, &identity);
+        assert!((buf[0][0] - 0.0).abs() < 1e-6);
+        assert!((buf[0][1] - 0.25).abs() < 1e-6);
+        assert!((buf[0][2] - 0.0).abs() < 1e-6);
+        assert_eq!(buf[0][3], 1.0);
+        // полупрозрачный: прямой цвет [0.4, 0.6, 0.2] + 0.5 − 1 → [0, 0.1, 0], умножается на 0.5
+        assert!((buf[1][0] - 0.0).abs() < 1e-6);
+        assert!((buf[1][1] - 0.05).abs() < 1e-6);
+        assert!((buf[1][2] - 0.0).abs() < 1e-6);
+        assert_eq!(buf[1][3], 0.5);
+        assert_eq!(buf[2], [0.0, 0.0, 0.0, 0.0]);
+
+        // Своя кривая: f(x) = x² по таблице, значение берётся из интерполяции f32.
+        let sq_points: Vec<CurvePoint> = vec![
+            CurvePoint::new(0.0, 0.0),
+            CurvePoint::new(1.0 / 3.0, 1.0 / 9.0),
+            CurvePoint::new(2.0 / 3.0, 4.0 / 9.0),
+            CurvePoint::new(1.0, 1.0),
+        ];
+        let sq = curve_lut(&Curves { master: sq_points.clone(), per_channel: [default_curve_points(), default_curve_points(), default_curve_points()] });
+        let mut one = [[1.0f32, 1.0, 1.0, 1.0]];
+        apply_linear_burn(&mut one, &[[0.5, 0.5, 0.5]], &sq);
+        assert!((one[0][0] - 0.25).abs() < 0.01, "{:?}", one[0]);
+
+        // R-канал идёт по своей кривой x², G/B — по тождественной; общая — тоже.
+        let rgb = curve_lut(&Curves {
+            master: default_curve_points(),
+            per_channel: [sq_points.clone(), default_curve_points(), default_curve_points()],
+        });
+        let mut c = [[1.0f32, 1.0, 1.0, 1.0]];
+        apply_linear_burn(&mut c, &[[0.5, 0.5, 0.5]], &rgb);
+        assert!((c[0][0] - 0.25).abs() < 0.01, "R {:?}", c[0]);
+        assert!((c[0][1] - 0.5).abs() < 1e-5 && (c[0][2] - 0.5).abs() < 1e-5, "GB {:?}", c[0]);
+
+        // Как в C3: сначала общая кривая (0.25), затем R-канал x² → 0.0625; G/B остаются 0.25.
+        let flat = vec![CurvePoint::new(0.0, 0.25), CurvePoint::new(1.0 / 3.0, 0.25), CurvePoint::new(2.0 / 3.0, 0.25), CurvePoint::new(1.0, 0.25)];
+        let composed = curve_lut(&Curves {
+            master: flat,
+            per_channel: [sq_points, default_curve_points(), default_curve_points()],
+        });
+        let mut m = [[1.0f32, 1.0, 1.0, 1.0]];
+        apply_linear_burn(&mut m, &[[0.5, 0.5, 0.5]], &composed);
+        assert!((m[0][0] - 0.0625).abs() < 0.01 && (m[0][1] - 0.25).abs() < 1e-4 && (m[0][2] - 0.25).abs() < 1e-4, "{:?}", m[0]);
+    }
+
+    #[test]
+    fn strength_curve_interpolates_in_float_without_steps() {
+        let identity = curve_lut(&default_curve());
+        for ch in 0..3 {
+            for i in 0..=255 {
+                assert_eq!(identity.channels[ch][i], i as f32 / 255.0);
+            }
+        }
+        let curve = Curves {
+            master: vec![
+                CurvePoint::new(0.0, 0.0),
+                CurvePoint::new(1.0 / 3.0, 1.0 / 9.0),
+                CurvePoint::new(2.0 / 3.0, 4.0 / 9.0),
+                CurvePoint::new(1.0, 1.0),
+            ],
+            per_channel: [default_curve_points(), default_curve_points(), default_curve_points()],
+        };
+        let lut = curve_lut(&curve);
+        let lut = &lut.channels[0];
+        let a = curve_value(lut, 100.0 / 255.0);
+        let b = curve_value(lut, 100.5 / 255.0);
+        let c = curve_value(lut, 101.0 / 255.0);
+        // Между отсчётами значение меняется плавно, а не ступенькой: середина ≈ среднее.
+        assert!((b - (a + c) * 0.5).abs() < 2e-4, "{a} {b} {c}");
+        assert!(b > a && c > b);
+        // Вне диапазона — крайние значения без паники.
+        assert_eq!(curve_value(lut, -1.0), 0.0);
+        assert_eq!(curve_value(lut, 2.0), 1.0);
+    }
+
+    #[test]
+    fn color_sampler_uses_original_rgb_and_float_bilinear() {
+        let tex = PaperTexture {
+            width: 2,
+            height: 1,
+            gray: vec![10, 240],
+            rgb: Some(vec![[255, 0, 0], [0, 0, 255]]),
+        };
+        let orig = sample_color_f(&tex, 100, 0.0, (0.5, 0.0), TexColorMode::Original, 0, 0, 2, 1);
+        assert_eq!(orig[0], [1.0, 0.0, 0.0]);
+        assert_eq!(orig[1], [0.0, 0.0, 1.0]);
+        // Вдвое крупнее: в центре между красным и синим — плавная смесь без 8-битного округления.
+        let big = sample_color_f(&tex, 200, 0.0, (1.0, 0.0), TexColorMode::Original, 0, 0, 4, 1);
+        assert!((big[1][0] - 0.5).abs() < 1e-6 && (big[1][2] - 0.5).abs() < 1e-6, "{:?}", big[1]);
+        assert!(big[1][1] == 0.0);
+        // Монохромный режим — по серому значению, а не по исходному цвету.
+        let mono = sample_color_f(&tex, 100, 0.0, (0.5, 0.0), TexColorMode::Mono, 0, 0, 2, 1);
+        assert!((mono[0][0] - 10.0 / 255.0).abs() < 1e-6);
+        assert_eq!(mono[0][0], mono[0][1]);
+        assert!((mono[1][2] - 240.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rotation_about_canvas_center_maps_texels_losslessly() {
+        // Холст 2×2, текстура 2×2: поворот 0 — точка в точку.
+        let tex = PaperTexture { width: 2, height: 2, gray: vec![10, 30, 20, 40], rgb: None };
+        let center = (0.5, 0.5);
+        let flat = sample_color_f(&tex, 100, 0.0, center, TexColorMode::Mono, 0, 0, 2, 2);
+        assert!((flat[0][0] - 10.0 / 255.0).abs() < 1e-6);
+        assert!((flat[1][0] - 30.0 / 255.0).abs() < 1e-6);
+        assert!((flat[2][0] - 20.0 / 255.0).abs() < 1e-6);
+        assert!((flat[3][0] - 40.0 / 255.0).abs() < 1e-6);
+        // +90° по часовой: верхний левый угол уходит наверх-направо.
+        let cw = sample_color_f(&tex, 100, 90.0, center, TexColorMode::Mono, 0, 0, 2, 2);
+        let g = |c: [f32; 3]| (c[0] * 255.0).round() as i32;
+        assert_eq!([g(cw[0]), g(cw[1]), g(cw[2]), g(cw[3])], [20, 10, 40, 30]);
+        // 180°: без сдвига на полтекселя — просто разворот.
+        let half = sample_color_f(&tex, 100, 180.0, center, TexColorMode::Mono, 0, 0, 2, 2);
+        assert_eq!([g(half[0]), g(half[1]), g(half[2]), g(half[3])], [40, 20, 30, 10]);
+        // У SAI-выборки с поворотом 90° то же направление.
+        let rot = sample_rot_center(&tex, 100, 90.0, center, 0, 0, 2, 2);
+        assert_eq!(rot, vec![20, 10, 40, 30]);
+    }
+
+    #[test]
+    fn paper_extras_text_round_trip() {
+        let mut p = Paper::new("水彩1", 28, 260, 1);
+        // По умолчанию — тождественные кривые (по 4 узла), и лишних полей в тексте нет.
+        assert_eq!(p.extras_text(), "");
+        assert!(is_identity_curves(&p.curve));
+        assert_eq!(p.curve.master.len(), 4);
+        p.rotation = -37.0;
+        p.tex_color = TexColorMode::Original;
+        p.color_mode = PaperColorMode::XiaoP;
+        p.curve.master = vec![
+            CurvePoint::new(0.0, 0.0),
+            CurvePoint::new(0.2, 0.35),
+            CurvePoint::new(0.7, 0.85),
+            CurvePoint::new(1.0, 1.0),
+        ];
+        p.curve.per_channel[2] = vec![
+            CurvePoint::new(0.0, 0.1),
+            CurvePoint::new(1.0 / 3.0, 0.25),
+            CurvePoint::new(2.0 / 3.0, 0.7),
+            CurvePoint::new(1.0, 0.9),
+        ];
+        let text = p.extras_text();
+        assert!(text.contains("curve=") && text.contains("curve_b=") && !text.contains("curve_r="));
+        let mut back = Paper::new("水彩1", 0, 100, 0);
+        back.apply_extras_text(&text);
+        assert!((back.rotation - -37.0).abs() < 1e-3);
+        assert_eq!(back.tex_color, TexColorMode::Original);
+        assert_eq!(back.color_mode, PaperColorMode::XiaoP);
+        assert_eq!(back.curve.master.len(), 4);
+        assert!((back.curve.master[1].input - 0.2).abs() < 1e-3 && (back.curve.master[1].output - 0.35).abs() < 1e-3);
+        assert_eq!(back.curve.per_channel[2].len(), 4);
+        assert!((back.curve.per_channel[2][2].input - 2.0 / 3.0).abs() < 1e-3 && (back.curve.per_channel[2][2].output - 0.7).abs() < 1e-3);
+        assert!(is_identity_curve(&back.curve.per_channel[0]));
+        // Значения вне диапазона приводятся к допустимым; старая кривая из 2 узлов даёт 4 узла.
+        let mut bad = Paper::new("x", 15, 100, 0);
+        bad.apply_extras_text("rot=999;tex=9;mode=x;curve=0.5:1.5;0.2:0.2");
+        assert!((-180.0..=180.0).contains(&bad.rotation));
+        assert_eq!(bad.tex_color, TexColorMode::Mono);
+        assert_eq!(bad.color_mode, PaperColorMode::Sai);
+        assert_eq!(bad.curve.master.len(), 4);
+        assert!(bad.curve.master.windows(2).all(|w| w[0].input <= w[1].input));
+        assert!(bad.curve.master.iter().all(|q| (0.0..=1.0).contains(&q.output)));
+        // Старая кривая с 5 узлами тоже сжимается до 4.
+        let mut old = Paper::new("x", 15, 100, 0);
+        old.apply_extras_text("curve=0.1:0.1;0.3:0.5;0.5:0.2;0.7:0.8;0.9:0.9");
+        assert_eq!(old.curve.master.len(), 4);
+        assert_eq!(old.curve.master[0].input, 0.0);
+        assert_eq!(old.curve.master[3].input, 1.0);
     }
 }

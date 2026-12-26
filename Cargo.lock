@@ -2409,6 +2409,7 @@ dependencies = [
 name = "paint-core"
 version = "1.4.6"
 dependencies = [
+ "base64 0.22.1",
  "image-webp",
  "jpeg-encoder",
  "lz4_flex",

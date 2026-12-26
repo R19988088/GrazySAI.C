@@ -8,6 +8,7 @@ license.workspace = true
 image-webp = "0.2"
 jpeg-encoder = "0.6"
 lz4_flex = "0.14"
+base64 = "0.22"
 png = "0.17"
 tiff = "0.9"
 zune-core = "0.4"

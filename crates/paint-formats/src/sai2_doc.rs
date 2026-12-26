@@ -81,6 +81,13 @@ fn build(infos: &[LayerInfo], pos: &mut usize, depth: u8, file: &mut File, info:
                 layer.styles = (!st.is_empty()).then(|| Box::new(st));
                 continue;
             }
+            if tag == b"gspa" {
+                // свои параметры бумаги (поворот, цвет текстуры, режим «小p», кривая силы)
+                if let Some(p) = layer.paper.as_mut() {
+                    p.apply_extras_text(&String::from_utf8_lossy(body));
+                }
+                continue;
+            }
             if *tag == crate::sai2_3d::PUPPET_TAG {
                 match crate::sai2_3d::puppet_from_block(body) {
                     Some(p) => layer.puppet = Some(Box::new(p)),
@@ -367,6 +374,18 @@ pub fn load(path: &Path) -> io::Result<Loaded> {
     if let Some(t) = timeline {
         document.timeline.read_text(&t);
     }
+    if let Some(e) = info.entries.iter().find(|e| &e.tag == b"gscp") {
+        if e.len <= 64 << 20 {
+            let mut data = vec![0u8; e.len as usize];
+            if file.seek(SeekFrom::Start(e.offset)).is_ok() && file.read_exact(&mut data).is_ok() {
+                if let Some(p) = paint_core::paper::Paper::from_canvas_block(&String::from_utf8_lossy(&data)) {
+                    document.canvas_paper = Some(p);
+                }
+            }
+        }
+    }
+    // Старые файлы с послойной «小p» → одна холстовая текстура; SAI-бумага слоёв остаётся.
+    document.promote_legacy_canvas_paper();
     Ok(Loaded { document, info, warnings: notes.into_iter().collect(), vector_layers })
 }
 

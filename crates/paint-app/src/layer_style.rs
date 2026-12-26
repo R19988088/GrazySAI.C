@@ -81,8 +81,18 @@ struct CurvesState {
 /// График кривых: общая кривая (RGB) и отдельные R, G, B, как в PhotoCraft.
 /// Щелчок по полю добавляет узел, перетаскивание двигает, правый клик или двойной
 /// щелчок по внутреннему узлу убирает его. Концы закреплены по краям шкалы.
-fn curves_editor(ui: &mut egui::Ui, c: &mut Curves, changed: &mut bool) {
-    let id = ui.make_persistent_id("curves_editor");
+pub(crate) fn curves_editor(ui: &mut egui::Ui, c: &mut Curves, changed: &mut bool) {
+    curves_editor_mode(ui, c, changed, false, true, "curves_editor", None);
+}
+
+/// Кривая силы холста в том же виде и с теми же вкладками RGB/R/G/B, но ровно с 4 узлами:
+/// узлы только перетаскиваются, щелчок по полю не добавляет и не удаляет узлы.
+pub(crate) fn curves_editor_fixed4(ui: &mut egui::Ui, c: &mut Curves, changed: &mut bool, enabled: bool, side: f32) {
+    curves_editor_mode(ui, c, changed, true, enabled, "canvas_strength_curves_editor", Some(side));
+}
+
+fn curves_editor_mode(ui: &mut egui::Ui, c: &mut Curves, changed: &mut bool, fixed_four: bool, enabled: bool, id_salt: &str, side_override: Option<f32>) {
+    let id = ui.make_persistent_id(id_salt);
     let mut st = ui
         .data(|d| d.get_temp::<CurvesState>(id))
         .unwrap_or(CurvesState { channel: 0, selected: None, dragging: false });
@@ -92,15 +102,18 @@ fn curves_editor(ui: &mut egui::Ui, c: &mut Curves, changed: &mut bool) {
     ui.horizontal(|ui| {
         for (i, name) in ["RGB", "R", "G", "B"].iter().enumerate() {
             let text = egui::RichText::new(*name).color(curve_color(i)).strong();
-            if ui.selectable_label(st.channel == i, text).clicked() && st.channel != i {
+            if enabled && ui.selectable_label(st.channel == i, text).clicked() && st.channel != i {
                 st.channel = i;
                 st.selected = None;
                 st.dragging = false;
             }
         }
     });
-    let side = ui.available_width().max(120.0);
-    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click_and_drag());
+    let side = side_override.unwrap_or_else(|| ui.available_width().max(120.0));
+    let (rect, _resp) = ui.allocate_exact_size(
+        egui::vec2(side, side),
+        if enabled { egui::Sense::click_and_drag() } else { egui::Sense::hover() },
+    );
     let to_uv = |pos: egui::Pos2| -> (f32, f32) {
         (((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0), (1.0 - (pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0))
     };
@@ -123,13 +136,22 @@ fn curves_editor(ui: &mut egui::Ui, c: &mut Curves, changed: &mut bool) {
     let secondary = ui.input(|i| i.pointer.secondary_pressed());
     let double = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     let inside = ptr.is_some_and(|p| rect.contains(p));
-    {
+    if !enabled {
+        st.dragging = false;
+    }
+    if enabled {
         let points: &mut Vec<CurvePoint> = if st.channel == 0 { &mut c.master } else { &mut c.per_channel[st.channel - 1] };
-        if points.len() < 2 {
+        if fixed_four {
+            if points.len() != paint_core::paper::CURVE_POINTS {
+                *points = paint_core::paper::sanitize_curve(points);
+                st.selected = None;
+                st.dragging = false;
+            }
+        } else if points.len() < 2 {
             *points = paint_core::curves::identity_points();
         }
         let mut removed_now = false;
-        if (double || secondary) && inside {
+        if !fixed_four && (double || secondary) && inside {
             if let Some(pos) = ptr {
                 if let Some(i) = nearest(points, pos) {
                     if i > 0 && i + 1 < points.len() {
@@ -147,7 +169,7 @@ fn curves_editor(ui: &mut egui::Ui, c: &mut Curves, changed: &mut bool) {
                 if let Some(i) = nearest(points, pos) {
                     st.selected = Some(i);
                     st.dragging = true;
-                } else {
+                } else if !fixed_four {
                     let (u, v) = to_uv(pos);
                     let y = snap(v);
                     if let Some(i) = points.iter().position(|p| (p.input - snap(u)).abs() < 1e-4) {
