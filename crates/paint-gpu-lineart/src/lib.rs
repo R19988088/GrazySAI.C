@@ -213,119 +213,23 @@ struct Head {
     gx: u32, gy: u32, chunks: u32, n: u32,
     slot0: u32, pad0: u32, pad1: u32, pad2: u32,
 };
-@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> luma_plane: array<f32>;
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read> taps: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> out: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> params: array<vec4<u32>>;
 @group(0) @binding(4) var<uniform> head: Head;
 
-var<private> g_dims: vec4<i32>;
-var<private> g_origin: vec4<i32>;
-var<private> g_param: vec4<f32>;   // sharpness, clarity, dehaze, structure (норм. -1..1)
-var<private> g_center: vec4<f32>;  // center, paper_r, paper_g, paper_b
+var<private> g_pw: i32;
+var<private> g_pad: i32;
 var<private> g_src_base: u32;
 var<private> g_out_base: u32;
-var<private> g_luma_base: u32;
 var<private> g_clarity_r: i32;
 var<private> g_structure_r: i32;
 var<private> g_far_clarity: i32;
 var<private> g_far_structure: i32;
 
-fn luma(v: vec3<f32>) -> f32 { return 0.2126 * v.r + 0.7152 * v.g + 0.0722 * v.b; }
-
 fn plane(cx: i32, cy: i32) -> f32 {
-    return luma_plane[g_luma_base + u32(cy * g_dims.x + cx)];
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let wi = id.x / 8u;
-    let tx = id.x % 8u;
-    let job = wi / head.gx;
-    if (job >= head.n) { return; }
-    let wx = wi - job * head.gx;
-    let x = i32(wx * 8u + tx);
-    let y = i32(id.y);
-    let slot = head.slot0 + job;
-    g_dims = bitcast<vec4<i32>>(params[slot * 16u]);
-    g_origin = bitcast<vec4<i32>>(params[slot * 16u + 1u]);
-    g_param = bitcast<vec4<f32>>(params[slot * 16u + 2u]);
-    g_center = bitcast<vec4<f32>>(params[slot * 16u + 3u]);
-    let info = params[slot * 16u + 4u];
-    let lum_info = params[slot * 16u + 5u];
-    g_src_base = info.x;
-    g_out_base = info.y;
-    g_luma_base = lum_info.x;
-    g_clarity_r = max(i32(info.z), 1);
-    g_structure_r = max(i32(info.w), 1);
-    g_far_clarity = max(i32(floor(f32(g_clarity_r) * 1.5 + 0.5)), 1);
-    g_far_structure = max(i32(floor(f32(g_structure_r) * 1.5 + 0.5)), 1);
-    let w = g_dims.x - 2 * g_dims.z;
-    let oi = u32(y * w + x);
-    let centre = src[g_src_base + u32((y + g_dims.z) * g_dims.x + (x + g_dims.z))];
-    if (centre.a <= 1e-6) {
-        out[g_out_base + oi] = centre;
-        return;
-    }
-    let alpha = centre.a;
-    let base = centre.rgb / alpha;
-    let ax = g_origin.x + x;
-    let ay = g_origin.y + y;
-    let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
-    let base_luma = luma(base);
-    let sharpness = clamp(g_param.x, -1.0, 1.0);
-    let clarity = clamp(g_param.y, -1.0, 1.0);
-    let dehaze = clamp(g_param.z, -1.0, 1.0);
-    let structure = clamp(g_param.w, -1.0, 1.0);
-    let center_amount = clamp(g_center.x, -1.0, 1.0);
-    let needs_micro = abs(sharpness) > 1e-6;
-    let needs_clarity = abs(clarity) > 1e-6 || abs(dehaze) > 1e-6 || abs(center_amount) > 1e-6;
-    let needs_structure = abs(structure) > 1e-6 || abs(dehaze) > 1e-6;
-    let cx = x + g_dims.z;
-    let cy = y + g_dims.z;
-    var sharp_delta = 0.0;
-    if (needs_micro) {
-        let row0 = plane(cx - 1, cy - 1) + 2.0 * plane(cx, cy - 1) + plane(cx + 1, cy - 1);
-        let row1 = plane(cx - 1, cy) + 2.0 * plane(cx, cy) + plane(cx + 1, cy);
-        let row2 = plane(cx - 1, cy + 1) + 2.0 * plane(cx, cy + 1) + plane(cx + 1, cy + 1);
-        let micro_blur = (row0 + 2.0 * row1 + row2) * 0.0625;
-        let d = base_luma - micro_blur;
-        let tau = 0.004;
-        let ad = abs(d);
-        let sgn = select(select(-1.0, 0.0, d == 0.0), 1.0, d > 0.0);
-        let cor = select(sgn * (ad - 0.5 * tau), d * ad / (2.0 * tau), ad <= tau);
-        sharp_delta = clamp(sharpness * 0.55 * cor, -0.15, 0.15);
-    }
-    var clarity_detail = 0.0;
-    if needs_clarity {
-        clarity_detail = base_luma - blur_at(cx, cy, g_clarity_r, g_far_clarity);
-    }
-    var structure_detail = 0.0;
-    if needs_structure {
-        structure_detail = base_luma - blur_at(cx, cy, g_structure_r, g_far_structure);
-    }
-    let center = vec2<f32>(f32(max(g_origin.z, 1)) * 0.5, f32(max(g_origin.w, 1)) * 0.5);
-    let abs_pos = vec2<f32>(f32(ax) + 0.5, f32(ay) + 0.5);
-    let center_dist = length(abs_pos - center) / max(length(center), 1.0);
-    let t = clamp((center_dist - 0.18) / (1.0 - 0.18), 0.0, 1.0);
-    let center_mask = 1.0 - t * t * (3.0 - 2.0 * t);
-    let center_strength = center_amount * (2.0 * center_mask - 1.0) * 0.9;
-    let center_detail = clarity_detail * center_strength;
-    let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
-    let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18)
-        + structure_detail * (structure * 0.95 + dehaze * 0.24);
-    let goal = clamp(base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift, 0.0, 1.0);
-    var rgb = base;
-    if base_luma <= 1e-4 {
-        let d = goal - base_luma;
-        rgb = clamp(base + vec3<f32>(d), vec3<f32>(0.0), vec3<f32>(1.0));
-    } else {
-        let max_c = max(base.r, max(base.g, base.b));
-        let k_max = select(1.0 / max_c, 1e6, max_c <= 1e-6);
-        let k = clamp(goal / base_luma, 0.0, k_max);
-        rgb = base * k;
-    }
-    out[g_out_base + oi] = vec4<f32>(rgb * alpha, alpha);
+    return src[g_src_base + u32(cy * g_pw + cx)];
 }
 
 fn blur_at(cx: i32, cy: i32, radius: i32, far: i32) -> f32 {
@@ -338,21 +242,55 @@ fn blur_at(cx: i32, cy: i32, radius: i32, far: i32) -> f32 {
     s += (plane(cx + f, cy + f) + plane(cx + f, cy - f) + plane(cx - f, cy + f) + plane(cx - f, cy - f)) * 0.03;
     return s * (1.0 / 1.2);
 }
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let wi = id.x / 8u;
+    let tx = id.x % 8u;
+    let job = wi / head.gx;
+    if (job >= head.n) { return; }
+    let wx = wi - job * head.gx;
+    let x = i32(wx * 8u + tx);
+    let y = i32(id.y);
+    let slot = head.slot0 + job;
+    let dims = bitcast<vec4<i32>>(params[slot * 16u]);
+    let info = params[slot * 16u + 4u];
+    g_pw = dims.x;
+    g_pad = dims.z;
+    g_src_base = info.x;
+    g_out_base = info.y;
+    g_clarity_r = max(i32(info.z), 1);
+    g_structure_r = max(i32(info.w), 1);
+    g_far_clarity = max(i32(floor(f32(g_clarity_r) * 1.5 + 0.5)), 1);
+    g_far_structure = max(i32(floor(f32(g_structure_r) * 1.5 + 0.5)), 1);
+    let w = g_pw - 2 * g_pad;
+    let oi = u32(y * w + x);
+    let cx = x + g_pad;
+    let cy = y + g_pad;
+    let row0 = plane(cx - 1, cy - 1) + 2.0 * plane(cx, cy - 1) + plane(cx + 1, cy - 1);
+    let row1 = plane(cx - 1, cy) + 2.0 * plane(cx, cy) + plane(cx + 1, cy);
+    let row2 = plane(cx - 1, cy + 1) + 2.0 * plane(cx, cy + 1) + plane(cx + 1, cy + 1);
+    let micro_blur = (row0 + 2.0 * row1 + row2) * 0.0625;
+    let clarity_blur = blur_at(cx, cy, g_clarity_r, g_far_clarity);
+    let structure_blur = blur_at(cx, cy, g_structure_r, g_far_structure);
+    out[g_out_base + oi] = vec4<f32>(micro_blur, clarity_blur, structure_blur, 0.0);
+}
 "#;
 const DETAILS_FAST_SHADER: &str = r#"
 struct Head {
     gx: u32, gy: u32, chunks: u32, n: u32,
     slot0: u32, pad0: u32, pad1: u32, pad2: u32,
 };
-@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(0) var<storage, read> src: array<f32>;
 @group(0) @binding(1) var<storage, read> taps: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> out: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> params: array<vec4<u32>>;
 @group(0) @binding(4) var<uniform> head: Head;
 
-var<workgroup> sh: array<f32, 2304>;
-
-fn luma(v: vec3<f32>) -> f32 { return 0.2126 * v.r + 0.7152 * v.g + 0.0722 * v.b; }
+// Рабочая группа 16×16 потоков считает блок 16×16 пикселей (по пикселю на поток)
+// и один раз загружает в общую память область с запасом: (16+2p)^2 <= 56^2 = 3136.
+// Вход — уже готовая плоскость яркости (вчетверо меньше байт, чем RGBA).
+var<workgroup> sh: array<f32, 3136>;
 
 fn sh_at(x: i32, y: i32, s: i32) -> f32 {
     return sh[u32(y * s + x)];
@@ -367,126 +305,52 @@ fn blur_sh(cx: i32, cy: i32, n: i32, f: i32, s: i32) -> f32 {
     return acc * (1.0 / 1.2);
 }
 
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let wi = id.x / 8u;
-    let tx = id.x % 8u;
+    let wi = id.x / 16u;
+    let tx = id.x % 16u;
     let job = wi / head.gx;
     if (job >= head.n) { return; }
     let wx = wi - job * head.gx;
-    let out_x = i32(wx * 8u + tx);
-    let out_y = i32(id.y);
+    let ty = id.y % 16u;
+    let wy = id.y / 16u;
+    let bx = i32(wx * 16u);
+    let by = i32(wy * 16u);
     let slot = head.slot0 + job;
     let dims = bitcast<vec4<i32>>(params[slot * 16u]);
-    let origin = bitcast<vec4<i32>>(params[slot * 16u + 1u]);
-    let param = bitcast<vec4<f32>>(params[slot * 16u + 2u]);
-    let center = bitcast<vec4<f32>>(params[slot * 16u + 3u]);
     let info = params[slot * 16u + 4u];
     let pad = dims.z;
     let clarity_r = max(i32(info.z), 1);
     let structure_r = max(i32(info.w), 1);
     let far_c = max(i32(floor(f32(clarity_r) * 1.5 + 0.5)), 1);
     let far_s = max(i32(floor(f32(structure_r) * 1.5 + 0.5)), 1);
-    let far = max(pad, max(far_c, far_s));
-    let s = 8 + 2 * far;
-    let bx = i32(wx * 8u);
-    let by = (out_y / 8) * 8;
-    let tid = i32(tx) + (out_y & 7) * 8;
-    let area = s * s;
-    let cw = max(origin.z, 1);
-    let ch = max(origin.w, 1);
-    let paper_l = luma(vec3<f32>(center.y, center.z, center.w));
+    let sw = 16 + 2 * pad;
+    let area = sw * sw;
+    let tid = i32(ty * 16u + tx);
+    let pw_i = dims.x;
     var k = tid;
     loop {
         if (k >= area) { break; }
-        let sx = k % s;
-        let sy = k / s;
-        let lx = bx + sx;
-        let ly = by + sy;
-        let ax = clamp(origin.x + lx - pad, 0, cw - 1);
-        let ay = clamp(origin.y + ly - pad, 0, ch - 1);
-        let rlx = ax - origin.x + pad;
-        let rly = ay - origin.y + pad;
-        var v = paper_l;
-        if (rlx >= 0 && rly >= 0 && rlx < dims.x && rly < dims.y) {
-            let p = src[info.x + u32(rly * dims.x + rlx)];
-            if (p.a > 1e-6) {
-                v = luma(p.rgb / p.a);
-            }
-        }
-        sh[u32(k)] = v;
-        k += 64;
+        let sx = k % sw;
+        let sy = k / sw;
+        sh[u32(k)] = src[info.x + u32((by + sy) * pw_i + (bx + sx))];
+        k += 256;
     }
     workgroupBarrier();
+    let out_x = bx + i32(tx);
+    let out_y = by + i32(ty);
     let oi = u32(out_y * 64 + out_x);
-    let centre = src[info.x + u32((out_y + pad) * dims.x + (out_x + pad))];
-    if (centre.a <= 1e-6) {
-        out[info.y + oi] = centre;
-        return;
-    }
-    let alpha = centre.a;
-    let base = centre.rgb / alpha;
-    let base_luma = luma(base);
-    let sharpness = clamp(param.x, -1.0, 1.0);
-    let clarity = clamp(param.y, -1.0, 1.0);
-    let dehaze = clamp(param.z, -1.0, 1.0);
-    let structure = clamp(param.w, -1.0, 1.0);
-    let center_amount = clamp(center.x, -1.0, 1.0);
-    let needs_micro = abs(sharpness) > 1e-6;
-    let needs_clarity = abs(clarity) > 1e-6 || abs(dehaze) > 1e-6 || abs(center_amount) > 1e-6;
-    let needs_structure = abs(structure) > 1e-6 || abs(dehaze) > 1e-6;
-    let scx = out_x - bx + far;
-    let scy = out_y - by + far;
-    var sharp_delta = 0.0;
-    if (needs_micro) {
-        let row0 = sh_at(scx - 1, scy - 1, s) + 2.0 * sh_at(scx, scy - 1, s) + sh_at(scx + 1, scy - 1, s);
-        let row1 = sh_at(scx - 1, scy, s) + 2.0 * sh_at(scx, scy, s) + sh_at(scx + 1, scy, s);
-        let row2 = sh_at(scx - 1, scy + 1, s) + 2.0 * sh_at(scx, scy + 1, s) + sh_at(scx + 1, scy + 1, s);
-        let micro_blur = (row0 + 2.0 * row1 + row2) * 0.0625;
-        let d = base_luma - micro_blur;
-        let tau = 0.004;
-        let ad = abs(d);
-        let sgn = select(select(-1.0, 0.0, d == 0.0), 1.0, d > 0.0);
-        let cor = select(sgn * (ad - 0.5 * tau), d * ad / (2.0 * tau), ad <= tau);
-        sharp_delta = clamp(sharpness * 0.55 * cor, -0.15, 0.15);
-    }
-    var clarity_blur = 0.0;
-    if (needs_clarity) {
-        clarity_blur = blur_sh(scx, scy, clarity_r, far_c, s);
-    }
-    var structure_blur = 0.0;
-    if (needs_structure) {
-        structure_blur = blur_sh(scx, scy, structure_r, far_s, s);
-    }
-    let clarity_detail = select(0.0, base_luma - clarity_blur, needs_clarity);
-    let structure_detail = select(0.0, base_luma - structure_blur, needs_structure);
-    let ax = origin.x + out_x;
-    let ay = origin.y + out_y;
-    let ctr = vec2<f32>(f32(max(origin.z, 1)) * 0.5, f32(max(origin.w, 1)) * 0.5);
-    let abs_pos = vec2<f32>(f32(ax) + 0.5, f32(ay) + 0.5);
-    let center_dist = length(abs_pos - ctr) / max(length(ctr), 1.0);
-    let t = clamp((center_dist - 0.18) / (1.0 - 0.18), 0.0, 1.0);
-    let center_mask = 1.0 - t * t * (3.0 - 2.0 * t);
-    let center_strength = center_amount * (2.0 * center_mask - 1.0) * 0.9;
-    let center_detail = clarity_detail * center_strength;
-    let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
-    let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18)
-        + structure_detail * (structure * 0.95 + dehaze * 0.24);
-    let goal = clamp(base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift, 0.0, 1.0);
-    var rgb = base;
-    if base_luma <= 1e-4 {
-        let d = goal - base_luma;
-        rgb = clamp(base + vec3<f32>(d), vec3<f32>(0.0), vec3<f32>(1.0));
-    } else {
-        let max_c = max(base.r, max(base.g, base.b));
-        let k_max = select(1.0 / max_c, 1e6, max_c <= 1e-6);
-        let kk = clamp(goal / base_luma, 0.0, k_max);
-        rgb = base * kk;
-    }
-    out[info.y + oi] = vec4<f32>(rgb * alpha, alpha);
+    let scx = i32(tx) + pad;
+    let scy = i32(ty) + pad;
+    let r0 = sh_at(scx - 1, scy - 1, sw) + 2.0 * sh_at(scx, scy - 1, sw) + sh_at(scx + 1, scy - 1, sw);
+    let r1 = sh_at(scx - 1, scy, sw) + 2.0 * sh_at(scx, scy, sw) + sh_at(scx + 1, scy, sw);
+    let r2 = sh_at(scx - 1, scy + 1, sw) + 2.0 * sh_at(scx, scy + 1, sw) + sh_at(scx + 1, scy + 1, sw);
+    let micro_blur = (r0 + 2.0 * r1 + r2) * 0.0625;
+    let clarity_blur = blur_sh(scx, scy, clarity_r, far_c, sw);
+    let structure_blur = blur_sh(scx, scy, structure_r, far_s, sw);
+    out[info.y + oi] = vec4<f32>(micro_blur, clarity_blur, structure_blur, 0.0);
 }
-"#;
-const SHADER: &str = r#"
+"#;const SHADER: &str = r#"
 struct Head {
     gx: u32, gy: u32, chunks: u32, n: u32,
     slot0: u32, pad0: u32, pad1: u32, pad2: u32,
@@ -747,7 +611,7 @@ struct Bufs {
 enum Kind {
     Field { pw: usize, ph: usize, ox: usize, oy: usize, w: usize, h: usize, thickness: f32 },
     Chroma { pw: usize, ph: usize, pad: usize, key: (i32, i32), canvas: (i32, i32), paper: [f32; 3], ca: paint_core::adjust::ChromaticAberration },
-    Details { pw: usize, ph: usize, pad: usize, key: (i32, i32), canvas: (i32, i32), paper: [f32; 3], details: paint_core::adjust::Details },
+    Details { pw: usize, ph: usize, pad: usize, key: (i32, i32), canvas: (i32, i32), paper: [f32; 3] },
 }
 
 enum Out {
@@ -762,7 +626,8 @@ enum Out {
 /// буферы вызывающего живы и не меняются — копировать 113 КБ на плитку не нужно).
 enum SrcBuf {
     Owned(Vec<[f32; 4]>),
-    Borrowed { ptr: *const [f32; 4], len: usize },
+    OwnedLuma(Vec<f32>),
+    Borrowed { ptr: *const u8, len_bytes: usize },
 }
 
 // SAFETY: заимствованный указатель используется только пока `field_many` не вернулся,
@@ -772,11 +637,16 @@ unsafe impl Sync for SrcBuf {}
 
 impl SrcBuf {
     #[inline]
-    fn as_slice(&self) -> &[[f32; 4]] {
+    fn bytes(&self) -> &[u8] {
         match self {
-            SrcBuf::Owned(v) => v.as_slice(),
-            SrcBuf::Borrowed { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+            SrcBuf::Owned(v) => unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 16) },
+            SrcBuf::OwnedLuma(v) => unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) },
+            SrcBuf::Borrowed { ptr, len_bytes } => unsafe { std::slice::from_raw_parts(*ptr, *len_bytes) },
         }
+    }
+    #[inline]
+    fn len_bytes(&self) -> usize {
+        self.bytes().len()
     }
 }
 
@@ -1100,7 +970,7 @@ impl GpuInner {
             _ => true,
         }) && batch.iter().any(|job| matches!(job.kind, Kind::Details { .. }));
         for (i, job) in batch.iter().enumerate() {
-            let sb = (job.src.as_slice().len() * 16) as u64;
+            let sb = job.src.len_bytes() as u64;
             if sb == 0 {
                 continue;
             }
@@ -1144,8 +1014,8 @@ impl GpuInner {
                         }
                     }
                 }
-                Kind::Chroma { pw, ph, .. } => *pw > 0 && *ph > 0 && job.src.as_slice().len() == pw * ph,
-                Kind::Details { pw, ph, .. } => *pw > 0 && *ph > 0 && job.src.as_slice().len() == pw * ph,
+                Kind::Chroma { pw, ph, .. } => *pw > 0 && *ph > 0 && job.src.len_bytes() == pw * ph * 16,
+                Kind::Details { pw, ph, .. } => *pw > 0 && *ph > 0 && job.src.len_bytes() == pw * ph * 4,
             };
             if !ok {
                 continue;
@@ -1164,12 +1034,7 @@ impl GpuInner {
             };
             fin_len[i] = fl;
             out_total += align256(fl);
-            luma_off[i] = luma_total;
-            if let Kind::Details { pw, ph, .. } = &job.kind {
-                if !details_fast {
-                    luma_total += align256((*pw * *ph * 4) as u64);
-                }
-            }
+            luma_off[i] = 0;
             read_off[i] = read_total;
             read_total += fl;
         }
@@ -1219,7 +1084,7 @@ impl GpuInner {
         let ualign = self.ualign();
         // У полевых групп две «головы»: поле (16×16 потоков по 4 пикселя = 64 столбца)
         // и reduce (16×16 потоков по 1 пикселю). Хроматика и «Детали» — по одной в конце.
-        let n_heads = groups.len() * 2 + usize::from(!chroma_jobs.is_empty()) + if details_jobs.is_empty() { 0 } else if details_fast { 1 } else { 2 };
+        let n_heads = groups.len() * 2 + usize::from(!chroma_jobs.is_empty()) + usize::from(!details_jobs.is_empty());
         let head_len = n_heads as u64 * ualign;
         let params_len = n_slots as u64 * SLOT as u64;
         // Параметры заданий: слот 256 байт, 4 vec4 (поле) или 5 vec4 (хроматика).
@@ -1286,7 +1151,7 @@ impl GpuInner {
                         put_u32(&mut params_bytes, at + k * 4, *v);
                     }
                 }
-                Kind::Details { pw, ph, pad, key, canvas, paper, details } => {
+                Kind::Details { pw, ph, pad, key, canvas, paper } => {
                     let bits = |v: f32| v.to_bits();
                     let (clarity_r, structure_r) = paint_core::adjust::details_radii(*canvas);
                     let p: [u32; 24] = [
@@ -1298,11 +1163,11 @@ impl GpuInner {
                         (key.1 * paint_core::tile::TILE) as u32,
                         canvas.0.max(1) as u32,
                         canvas.1.max(1) as u32,
-                        bits((details.sharpness.clamp(-100.0, 100.0)) / 100.0),
-                        bits((details.clarity.clamp(-100.0, 100.0)) / 100.0),
-                        bits((details.dehaze.clamp(-100.0, 100.0)) / 100.0),
-                        bits((details.structure.clamp(-100.0, 100.0)) / 100.0),
-                        bits((details.center.clamp(-100.0, 100.0)) / 100.0),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
                         bits(paper[0]),
                         bits(paper[1]),
                         bits(paper[2]),
@@ -1337,17 +1202,8 @@ impl GpuInner {
         }
         if !details_jobs.is_empty() {
             let base = groups.len() * 2 + usize::from(!chroma_jobs.is_empty());
-            let first = details_jobs[0];
-            let (pw, ph) = match &batch[first].kind {
-                Kind::Details { pw, ph, .. } => (*pw, *ph),
-                _ => (TILE as usize, TILE as usize),
-            };
-            if details_fast {
-                put_head(base, (TILE as u32).div_ceil(8), (TILE as u32).div_ceil(8), 1, details_jobs.len() as u32, details_slot0);
-            } else {
-                put_head(base, (pw as u32).div_ceil(8), (ph as u32).div_ceil(8), 1, details_jobs.len() as u32, details_slot0);
-                put_head(base + 1, (TILE as u32).div_ceil(8), (TILE as u32).div_ceil(8), 1, details_jobs.len() as u32, details_slot0);
-            }
+            let gx = if details_fast { 4 } else { 8 };
+            put_head(base, gx, 4, 1, details_jobs.len() as u32, details_slot0);
         }
         let mut slot = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
         let fits = slot.as_ref().is_some_and(|b| {
@@ -1447,10 +1303,10 @@ impl GpuInner {
                 if !valid[i] {
                     continue;
                 }
-                let bytes = job.src.as_slice().len() * 16;
-                // SAFETY: [f32;4] — простые данные без указателей; dst не меньше src_total.
+                let bytes = job.src.len_bytes();
+                // SAFETY: простые данные без указателей; dst не меньше src_total.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(job.src.as_slice().as_ptr() as *const u8, dst.as_mut_ptr().add(src_off[i] as usize), bytes);
+                    std::ptr::copy_nonoverlapping(job.src.bytes().as_ptr(), dst.as_mut_ptr().add(src_off[i] as usize), bytes);
                 }
             }
             wrote = true;
@@ -1461,9 +1317,9 @@ impl GpuInner {
                 if !valid[i] {
                     continue;
                 }
-                let bytes = job.src.as_slice().len() * 16;
+                let bytes = job.src.len_bytes();
                 unsafe {
-                    std::ptr::copy_nonoverlapping(job.src.as_slice().as_ptr() as *const u8, src_stage.as_mut_ptr().add(src_off[i] as usize), bytes);
+                    std::ptr::copy_nonoverlapping(job.src.bytes().as_ptr(), src_stage.as_mut_ptr().add(src_off[i] as usize), bytes);
                 }
             }
             self.queue.write_buffer(&b.src, 0, &src_stage);
@@ -1515,25 +1371,20 @@ impl GpuInner {
                 Kind::Details { pw, ph, .. } => (*pw, *ph),
                 _ => (TILE as usize, TILE as usize),
             };
-            if details_fast {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.details_fast_pipeline);
-                pass.set_bind_group(0, &b.bg_chroma, &[(base as u64 * ualign) as u32]);
-                let g = (TILE as u32).div_ceil(8);
-                pass.dispatch_workgroups(g * details_jobs.len() as u32, g, 1);
-            } else {
-                {
-                    let mut pass = enc.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(&self.details_luma_pipeline);
-                    pass.set_bind_group(0, &b.bg_details_luma, &[(base as u64 * ualign) as u32]);
-                    pass.dispatch_workgroups((pw as u32).div_ceil(8) * details_jobs.len() as u32, (ph as u32).div_ceil(8), 1);
+            let mut pass = enc.begin_compute_pass(&Default::default());
+                if details_fast {
+                    pass.set_pipeline(&self.details_fast_pipeline);
+                } else {
+                    pass.set_pipeline(&self.details_pipeline);
                 }
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.details_pipeline);
-                pass.set_bind_group(0, &b.bg_details, &[((base + 1) as u64 * ualign) as u32]);
-                let g4 = (TILE as u32).div_ceil(8);
-                pass.dispatch_workgroups(g4 * details_jobs.len() as u32, g4, 1);
-            }
+                pass.set_bind_group(0, &b.bg_chroma, &[(base as u64 * ualign) as u32]);
+                if details_fast {
+                    // 4 блока по X × 4 блока по Y = вся плитка 64×64, вход — плоскость яркости.
+                    pass.dispatch_workgroups(4 * details_jobs.len() as u32, 4, 1);
+                } else {
+                    let g4 = (TILE as u32).div_ceil(8);
+                    pass.dispatch_workgroups(g4 * details_jobs.len() as u32, g4, 1);
+                }
         }
         if !groups.is_empty() {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -1785,25 +1636,33 @@ impl LineArtFieldGpu for Gpu {
         }
     }
 
-    fn details(
+    fn details_field(
         &self,
-        padded: &[[f32; 4]],
+        luma_plane: &[f32],
         pw: usize,
         ph: usize,
         pad: usize,
         key: (i32, i32),
         canvas: (i32, i32),
-        paper: [f32; 3],
-        details: &paint_core::adjust::Details,
     ) -> Option<Vec<[f32; 4]>> {
-        let r = self.submit_job(Kind::Details { pw, ph, pad, key, canvas, paper, details: *details }, padded);
+        if self.inner.is_failed() {
+            return None;
+        }
+        let job = Arc::new(Job {
+            kind: Kind::Details { pw, ph, pad, key, canvas, paper: [0.0; 3] },
+            src: SrcBuf::OwnedLuma(luma_plane.to_vec()),
+            out: Mutex::new(None),
+            ready: AtomicBool::new(false),
+            cv: Condvar::new(),
+        });
+        let r = self.inner.submit(job);
         match r {
             Out::Details(v) => Some(v),
             _ => None,
         }
     }
 
-    fn details_many(&self, qs: &[paint_core::document::DetailsQuery<'_>]) -> Vec<Option<Vec<[f32; 4]>>> {
+    fn details_field_many(&self, qs: &[paint_core::document::DetailsQuery<'_>]) -> Vec<Option<Vec<[f32; 4]>>> {
         if qs.is_empty() {
             return Vec::new();
         }
@@ -1814,8 +1673,8 @@ impl LineArtFieldGpu for Gpu {
             .iter()
             .map(|q| {
                 Arc::new(Job {
-                    kind: Kind::Details { pw: q.pw, ph: q.ph, pad: q.pad, key: q.key, canvas: q.canvas, paper: q.paper, details: q.details },
-                    src: SrcBuf::Borrowed { ptr: q.padded.as_ptr(), len: q.padded.len() },
+                    kind: Kind::Details { pw: q.pw, ph: q.ph, pad: q.pad, key: q.key, canvas: q.canvas, paper: q.paper },
+                    src: SrcBuf::Borrowed { ptr: q.padded.as_ptr() as *const u8, len_bytes: q.padded.len() * 4 },
                     out: Mutex::new(None),
                     ready: AtomicBool::new(false),
                     cv: Condvar::new(),
@@ -1844,7 +1703,7 @@ impl LineArtFieldGpu for Gpu {
                 Arc::new(Job {
                     kind: Kind::Chroma { pw: q.pw, ph: q.ph, pad: q.pad, key: q.key, canvas: q.canvas, paper: q.paper, ca: q.ca },
                     // заимствуем на время вызова: submit_many ждёт все задания до возврата
-                    src: SrcBuf::Borrowed { ptr: q.padded.as_ptr(), len: q.padded.len() },
+                    src: SrcBuf::Borrowed { ptr: q.padded.as_ptr() as *const u8, len_bytes: q.padded.len() * 16 },
                     out: Mutex::new(None),
                     ready: AtomicBool::new(false),
                     cv: Condvar::new(),
@@ -1881,7 +1740,7 @@ impl LineArtFieldGpu for Gpu {
                 Arc::new(Job {
                     kind: Kind::Field { pw: q.pw, ph: q.ph, ox: q.ox, oy: q.oy, w: q.w, h: q.h, thickness: q.thickness },
                     // заимствуем на время вызова: submit_many ждёт все задания до возврата
-                    src: SrcBuf::Borrowed { ptr: q.padded.as_ptr(), len: q.padded.len() },
+                    src: SrcBuf::Borrowed { ptr: q.padded.as_ptr() as *const u8, len_bytes: q.padded.len() * 16 },
                     out: Mutex::new(None),
                     ready: AtomicBool::new(false),
                     cv: Condvar::new(),
@@ -2088,28 +1947,79 @@ mod tests {
         eprintln!("процессор: {:?}", t.elapsed());
     }
 
-    /// Видеокарта считает те же «Детали», что процессор (без устройства — пропуск).
+    /// Видеокарта считает то же поле «Деталей», что процессор, для быстрого (pad<=20) и
+    /// общего (pad>20) путей; после общего `details_combine_tile` картинка совпадает с CPU.
     #[test]
     fn details_matches_cpu() {
         use paint_core::adjust::Details;
         let Some(g) = device() else { return };
-        let canvas = (3000, 2000);
-        let pad = paint_core::adjust::details_field_margin(canvas) as usize;
-        let n = 64 + pad * 2;
-        let px = padded(n);
         let cases = [
             Details { sharpness: 73.0, clarity: -41.0, dehaze: 26.0, structure: 88.0, center: -57.0 },
             Details { sharpness: 100.0, clarity: 100.0, dehaze: 100.0, structure: 100.0, center: 100.0 },
             Details { sharpness: -100.0, clarity: 15.0, dehaze: -30.0, structure: -60.0, center: 40.0 },
         ];
-        for (k, d) in cases.iter().enumerate() {
+        for canvas in [(3000, 2000), (6400, 6400)] {
+            let pad = paint_core::adjust::details_field_margin(canvas) as usize;
+            let n = 64 + pad * 2;
+            let px = padded(n);
             for key in [(0, 0), (23, 15)] {
-                let gpu = g.details(&px, n, n, pad, key, canvas, [1.0, 1.0, 1.0], d).expect("считается");
-                let mut cpu = vec![[0.0f32; 4]; 64 * 64];
-                paint_core::details_apply(&mut cpu, &px, n, pad, key, canvas, [1.0, 1.0, 1.0], d);
-                let worst = gpu.iter().zip(&cpu).flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max);
-                eprintln!("детали {k} key={key:?}: худшая разница {worst}");
-                assert!(worst < 0.002, "детали {k}: разница {worst}");
+                let paper = [1.0, 1.0, 1.0];
+                let cpu_field = paint_core::details_build_field(&px, n, pad, key, canvas, paper);
+                let luma = paint_core::details_build_luma(&px, n, pad, key, canvas, paper);
+                let gpu_field = g.details_field(&luma, n, n, pad, key, canvas).expect("считается");
+                let cpu_from_luma = paint_core::details_field_from_luma(&luma, n, pad, canvas);
+                let lw = cpu_field.iter().zip(&cpu_from_luma).flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max);
+                assert!(lw == 0.0, "яркостная плоскость расходится: {lw}");
+                let fworst = gpu_field.iter().zip(&cpu_field).flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max);
+                eprintln!("поле деталей canvas={canvas:?} pad={pad} key={key:?}: худшая разница {fworst}");
+                assert!(fworst < 1e-6, "поле деталей {canvas:?}: разница {fworst}");
+                for (k, d) in cases.iter().enumerate() {
+                    let mut base_tile = vec![[0.0f32; 4]; 64 * 64];
+                    for ty in 0..64usize {
+                        let row = (ty + pad) * n + pad;
+                        base_tile[ty * 64..(ty + 1) * 64].copy_from_slice(&px[row..row + 64]);
+                    }
+                    let mut gpu = vec![[0.0f32; 4]; 64 * 64];
+                    paint_core::details_combine_tile(&mut gpu, &base_tile, &gpu_field, key, canvas, d);
+                    let mut cpu = vec![[0.0f32; 4]; 64 * 64];
+                    paint_core::details_apply(&mut cpu, &px, n, pad, key, canvas, [1.0, 1.0, 1.0], d);
+                    let worst = gpu.iter().zip(&cpu).flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs())).fold(0.0f32, f32::max);
+                    eprintln!("детали canvas={canvas:?} {k} key={key:?}: худшая разница {worst}");
+                    assert!(worst < 1e-6, "детали {canvas:?} {k}: разница {worst}");
+                }
+            }
+        }
+    }
+
+    /// Замер пачки полей «Детали» (1/4/16/64 плитки).
+    #[test]
+    #[ignore = "замер"]
+    fn details_batch_speed() {
+        let Some(g) = device() else { return };
+        for (label, canvas) in [("fast", (3000, 2000)), ("generic", (6400, 6400))] {
+            let pad = paint_core::adjust::details_field_margin(canvas) as usize;
+            let n = 64 + pad * 2;
+            let lumas: Vec<Vec<f32>> = (0..64)
+                .map(|i| {
+                    let key = ((i % 8) as i32, (i / 8) as i32);
+                    let p = padded_with_seed(n, i);
+                    paint_core::details_build_luma(&p, n, pad, key, canvas, [1.0, 1.0, 1.0])
+                })
+                .collect();
+            let qs: Vec<paint_core::document::DetailsQuery<'_>> = lumas
+                .iter()
+                .enumerate()
+                .map(|(i, l)| paint_core::document::DetailsQuery {
+                    padded: l, pw: n, ph: n, pad, key: ((i % 8) as i32, (i / 8) as i32), canvas, paper: [1.0, 1.0, 1.0],
+                })
+                .collect();
+            let _ = g.details_field_many(&qs[..1]);
+            for cnt in [1usize, 4, 16, 64] {
+                let t = std::time::Instant::now();
+                let r = g.details_field_many(&qs[..cnt]);
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                assert!(r.iter().all(|x| x.is_some()));
+                eprintln!("details_field_many[{label} pad={pad}] {cnt}: {ms:.2} ms ({:.3} ms/плитка)", ms / cnt as f64);
             }
         }
     }
@@ -2118,22 +2028,23 @@ mod tests {
     #[test]
     #[ignore = "замер"]
     fn details_speed() {
-        use paint_core::adjust::Details;
         let Some(g) = device() else { return };
         let canvas = (3000, 2000);
         let pad = paint_core::adjust::details_field_margin(canvas) as usize;
         let n = 64 + pad * 2;
         let px = padded(n);
-        let d = Details::default();
+        let luma = paint_core::details_build_luma(&px, n, pad, (0, 0), canvas, [1.0, 1.0, 1.0]);
         for pass in 0..6 {
             let t = std::time::Instant::now();
-            std::hint::black_box(g.details(&px, n, n, pad, (0, 0), canvas, [1.0, 1.0, 1.0], &d).expect("считается"));
-            eprintln!("детали, проход {pass}: {:?}", t.elapsed());
+            std::hint::black_box(g.details_field(&luma, n, n, pad, (0, 0), canvas).expect("считается"));
+            eprintln!("поле деталей, проход {pass}: {:?}", t.elapsed());
         }
         let t = std::time::Instant::now();
-        let mut out = vec![[0.0f32; 4]; 64 * 64];
-        paint_core::details_apply(&mut out, &px, n, pad, (0, 0), canvas, [1.0, 1.0, 1.0], &d);
-        eprintln!("детали процессор: {:?}", t.elapsed());
+        std::hint::black_box(paint_core::details_build_field(&px, n, pad, (0, 0), canvas, [1.0, 1.0, 1.0]));
+        eprintln!("поле деталей процессор: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        std::hint::black_box(paint_core::details_field_from_luma(&luma, n, pad, canvas));
+        eprintln!("поле деталей процессор (по плоскости яркости): {:?}", t.elapsed());
     }
 
     /// Замер: `cargo test --release -p paint-app gpu_lineart_speed -- --ignored --nocapture`.
@@ -2378,5 +2289,60 @@ mod tests {
         });
         let all_c = t.elapsed().as_secs_f64() * 1000.0;
         eprintln!("chroma: одиночно {single_c:.3} ms/шт; 12 потоков × 4 = 48 шт за {all_c:.2} ms → {:.3} ms/шт", all_c / 48.0);
+    }
+
+    /// Полный путь показа на видеокарте: пачка 64 плиток и одна плитка после прогрева.
+    #[test]
+    #[ignore = "замер"]
+    fn app_details_speed() {
+        use paint_core::adjust::{Adjust, ChromaticAberration, Details};
+        let Some(g) = device() else { return };
+        paint_core::document::set_line_art_field_gpu(Some(Arc::new(g)));
+        let adj = |a: Adjust| {
+            let mut l = paint_core::Layer::new("adj");
+            l.adjust = Some(a);
+            l
+        };
+        let keys: Vec<(i32, i32)> = (0..8).flat_map(|y| (0..8).map(move |x| (x, y))).collect();
+        for (label, a) in [
+            ("Chromatic", Adjust::ChromaticAberration(ChromaticAberration::default())),
+            ("Details", Adjust::Details(Details::default())),
+        ] {
+            let mut doc = painted(2048, 2048, 4);
+            doc.layers.push(adj(a.clone()));
+            let dr = doc.display_render();
+            for pass in 0..3 {
+                let t = std::time::Instant::now();
+                let out = doc.render_tiles_with(&keys, &dr);
+                eprintln!("{label} app batch64 pass{pass}: {:.2} ms ({} tiles)", t.elapsed().as_secs_f64() * 1000.0, out.len());
+            }
+            if let Some(l) = doc.layers.last_mut() {
+                l.adjust = Some(match &l.adjust {
+                    Some(Adjust::Details(d)) => Adjust::Details(Details { clarity: 45.0, structure: 35.0, ..*d }),
+                    other => other.clone().unwrap(),
+                });
+            }
+            let drp = doc.display_render();
+            for pass in 0..2 {
+                let t = std::time::Instant::now();
+                let out = doc.render_tiles_with(&keys, &drp);
+                eprintln!("{label} app batch64 slider{pass}: {:.2} ms ({} tiles)", t.elapsed().as_secs_f64() * 1000.0, out.len());
+            }
+            // Новый документ — холодная плитка.
+            let mut doc2 = painted(2048, 2048, 4);
+            doc2.layers.push(adj(a));
+            let dr2 = doc2.display_render();
+            let t = std::time::Instant::now();
+            let _ = doc2.render_tile_with((3, 2), &dr2);
+            let first = t.elapsed().as_secs_f64() * 1000.0;
+            let mut worst = 0.0f64;
+            for k in [(4, 2), (5, 3), (6, 4), (7, 5)] {
+                let t = std::time::Instant::now();
+                let _ = doc2.render_tile_with(k, &dr2);
+                worst = worst.max(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            eprintln!("{label} app single: {first:.2} ms, worst next {worst:.2} ms");
+        }
+        paint_core::document::set_line_art_field_gpu(None);
     }
 }

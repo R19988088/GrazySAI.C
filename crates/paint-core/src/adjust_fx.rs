@@ -193,6 +193,337 @@ pub fn chromatic_apply(
     }
 }
 
+/// Поле «Детали» для одной плитки: `[micro, clarity, structure, 0]` по яркости.
+/// Поле не зависит от пяти параметров коррекции — его можно кэшировать и переиспользовать
+/// при перетаскивании ползунков (как общее поле `Field` в PhotoCraft).
+/// `padded` — предумноженное сведение стопки под слоем с запасом `pad` вокруг плитки `key`.
+/// Плоскость яркости буфера с запасом: крайние пиксели холста повторяются, прозрачные
+/// заменяются яркостью бумаги. Готовится один раз на плитку; и видеокарта, и процессор
+/// дальше читают только эту плоскость (вчетверо меньше байт, чем RGBA).
+#[allow(clippy::too_many_arguments)]
+pub fn details_build_luma(
+    padded: &[[f32; 4]],
+    pw: usize,
+    pad: usize,
+    key: (i32, i32),
+    canvas: (i32, i32),
+    paper: [f32; 3],
+) -> Vec<f32> {
+    let ph_buf = padded.len() / pw.max(1);
+    let (kx, ky) = (key.0 * TILE, key.1 * TILE);
+    let (cw, ch) = (canvas.0.max(1), canvas.1.max(1));
+    let pad_i = pad as i32;
+    let paper_luma = paper[0] * 0.2126 + paper[1] * 0.7152 + paper[2] * 0.0722;
+    let mut py = vec![0.0f32; pw * ph_buf];
+    for y in 0..ph_buf {
+        let ay = (ky + y as i32 - pad_i).clamp(0, ch - 1);
+        let ly = ay - ky + pad_i;
+        let row = y * pw;
+        for x in 0..pw {
+            let ax = (kx + x as i32 - pad_i).clamp(0, cw - 1);
+            let lx = ax - kx + pad_i;
+            let v = if lx >= 0 && ly >= 0 && (lx as usize) < pw && (ly as usize) < ph_buf {
+                let c = padded[ly as usize * pw + lx as usize];
+                if c[3] <= 1e-6 {
+                    paper_luma
+                } else {
+                    let inv = 1.0 / c[3];
+                    (c[0] * inv) * 0.2126 + (c[1] * inv) * 0.7152 + (c[2] * inv) * 0.0722
+                }
+            } else {
+                paper_luma
+            };
+            py[row + x] = v;
+        }
+    }
+    py
+}
+
+/// Яркостные размытия по уже готовой плоскости с запасом: `[micro, clarity, structure, 0]`.
+/// Не зависит от пяти параметров коррекции и от прозрачности центра (её проверяет combine).
+pub fn details_field_from_luma(luma_plane: &[f32], pw: usize, pad: usize, canvas: (i32, i32)) -> Vec<[f32; 4]> {
+    let (cw, ch) = (canvas.0.max(1), canvas.1.max(1));
+    let (clarity_r, structure_r) = crate::adjust::details_radii((cw, ch));
+    let far_clarity = crate::adjust::details_far_radius(clarity_r) as isize;
+    let far_structure = crate::adjust::details_far_radius(structure_r) as isize;
+    let cr = clarity_r as isize;
+    let sr = structure_r as isize;
+    let mut out = vec![[0.0f32; 4]; TILE as usize * TILE as usize];
+    for ty in 0..TILE as usize {
+        for tx in 0..TILE as usize {
+            let i = ty * TILE as usize + tx;
+            let cx = tx + pad;
+            let cy = ty + pad;
+            let at = |dx: isize, dy: isize| luma_plane[(cy as isize + dy) as usize * pw + (cx as isize + dx) as usize];
+            let row = |dy: isize| at(-1, dy) + 2.0 * at(0, dy) + at(1, dy);
+            let micro = (row(-1) + 2.0 * row(0) + row(1)) * 0.0625;
+            let blur = |r: isize, f: isize| -> f32 {
+                let mut s = at(0, 0) * 0.2;
+                s += (at(r, 0) + at(-r, 0) + at(0, r) + at(0, -r)) * 0.1;
+                s += (at(r, r) + at(r, -r) + at(-r, r) + at(-r, -r)) * 0.065;
+                s += (at(f, 0) + at(-f, 0) + at(0, f) + at(0, -f)) * 0.055;
+                s += (at(f, f) + at(f, -f) + at(-f, f) + at(-f, -f)) * 0.03;
+                s * (1.0 / 1.2)
+            };
+            let clarity = blur(cr, far_clarity);
+            let structure = blur(sr, far_structure);
+            out[i] = [micro, clarity, structure, 0.0];
+        }
+    }
+    out
+}
+
+/// Поле «Детали» для одной плитки по RGBA-буферу с запасом (удобная обёртка для тестов/CPU).
+#[allow(clippy::too_many_arguments)]
+pub fn details_build_field(
+    padded: &[[f32; 4]],
+    pw: usize,
+    pad: usize,
+    key: (i32, i32),
+    canvas: (i32, i32),
+    paper: [f32; 3],
+) -> Vec<[f32; 4]> {
+    let luma = details_build_luma(padded, pw, pad, key, canvas, paper);
+    details_field_from_luma(&luma, pw, pad, canvas)
+}
+
+/// Точечная часть «Деталей»: применить параметры к пикселям плитки, используя заранее
+/// посчитанное поле `[micro, clarity, structure, _]`. Цветовые отношения сохраняются
+/// единым множителем яркости; прозрачные пиксели не меняются.
+pub fn details_combine_tile(
+    out: &mut [[f32; 4]],
+    base_tile: &[[f32; 4]],
+    field: &[[f32; 4]],
+    key: (i32, i32),
+    canvas: (i32, i32),
+    p: &crate::adjust::Details,
+) {
+    if p.is_identity() {
+        out.copy_from_slice(base_tile);
+        return;
+    }
+    let (kx, ky) = (key.0 * TILE, key.1 * TILE);
+    let (cw, ch) = (canvas.0.max(1), canvas.1.max(1));
+    let sharpness = p.sharpness.clamp(-100.0, 100.0) / 100.0;
+    let clarity = p.clarity.clamp(-100.0, 100.0) / 100.0;
+    let dehaze = p.dehaze.clamp(-100.0, 100.0) / 100.0;
+    let structure = p.structure.clamp(-100.0, 100.0) / 100.0;
+    let center_amount = p.center.clamp(-100.0, 100.0) / 100.0;
+    let needs_micro = p.needs_micro();
+    let needs_clarity = p.needs_clarity();
+    let needs_structure = p.needs_structure();
+    let sharp_k = sharpness * 0.55;
+    let clarity_coef = clarity * 0.7 + dehaze * 0.18;
+    let structure_coef = structure * 0.95 + dehaze * 0.24;
+    let dehaze_k = dehaze * 0.22;
+    let center_k = center_amount * 0.9;
+    let has_dehaze = dehaze.abs() > 1e-6;
+    let has_center = center_amount.abs() > 1e-6;
+    let w = cw as f32;
+    let h = ch as f32;
+    let hc = w * 0.5;
+    let vc = h * 0.5;
+    let inv_max = 1.0 / (hc * hc + vc * vc).sqrt().max(1.0);
+    const TAU: f32 = 0.004;
+    // Частый случай (ползунки по умолчанию и большинство промежуточных): без резкости,
+    // тумана и веса центра — нет ветвлений и квадратного корня на пиксель.
+    if !needs_micro && !has_dehaze && !has_center {
+        #[cfg(target_arch = "x86_64")]
+        if details_combine_fast_sse(out, base_tile, field, clarity_coef, structure_coef, needs_clarity, needs_structure) {
+            return;
+        }
+        for i in 0..TILE as usize * TILE as usize {
+            details_combine_pixel(&mut out[i], base_tile[i], field[i], clarity_coef, structure_coef, needs_clarity, needs_structure);
+        }
+        return;
+    }
+    for ty in 0..TILE as usize {
+        for tx in 0..TILE as usize {
+            let i = ty * TILE as usize + tx;
+            let cpx = base_tile[i];
+            let alpha = cpx[3];
+            if alpha <= 1e-6 {
+                out[i] = cpx;
+                continue;
+            }
+            let inv = 1.0 / alpha;
+            let base = [cpx[0] * inv, cpx[1] * inv, cpx[2] * inv];
+            let base_luma = base[0] * 0.2126 + base[1] * 0.7152 + base[2] * 0.0722;
+            let f = field[i];
+            let sharp_delta = if needs_micro {
+                let d = base_luma - f[0];
+                let ad = d.abs();
+                let cor = if ad <= TAU { d * ad / (2.0 * TAU) } else { d.signum() * (ad - 0.5 * TAU) };
+                (sharp_k * cor).clamp(-0.15, 0.15)
+            } else {
+                0.0
+            };
+            let clarity_detail = if needs_clarity { base_luma - f[1] } else { 0.0 };
+            let structure_detail = if needs_structure { base_luma - f[2] } else { 0.0 };
+            let center_detail = if has_center {
+                let dx = (kx + tx as i32) as f32 + 0.5 - hc;
+                let dy = (ky + ty as i32) as f32 + 0.5 - vc;
+                let center_dist = (dx * dx + dy * dy).sqrt() * inv_max;
+                let t = ((center_dist - 0.18) * (1.0 / 0.82)).clamp(0.0, 1.0);
+                let center_mask = 1.0 - t * t * (3.0 - 2.0 * t);
+                clarity_detail * center_k * (2.0 * center_mask - 1.0)
+            } else {
+                0.0
+            };
+            let dehaze_lift = if has_dehaze { dehaze_k * (0.6 - base_luma) } else { 0.0 };
+            let luma_delta = clarity_detail * clarity_coef + structure_detail * structure_coef;
+            let target = (base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift).clamp(0.0, 1.0);
+            let rgb = if base_luma <= 1e-4 {
+                let d = target - base_luma;
+                [(base[0] + d).clamp(0.0, 1.0), (base[1] + d).clamp(0.0, 1.0), (base[2] + d).clamp(0.0, 1.0)]
+            } else {
+                let max_c = base[0].max(base[1]).max(base[2]);
+                let k_max = if max_c > 1e-6 { 1.0 / max_c } else { 1e6 };
+                let k = (target / base_luma).clamp(0.0, k_max);
+                [base[0] * k, base[1] * k, base[2] * k]
+            };
+            out[i] = [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha];
+        }
+    }
+}
+
+#[inline]
+fn details_combine_pixel(
+    out: &mut [f32; 4],
+    cpx: [f32; 4],
+    f: [f32; 4],
+    clarity_coef: f32,
+    structure_coef: f32,
+    needs_clarity: bool,
+    needs_structure: bool,
+) {
+    let alpha = cpx[3];
+    if alpha <= 1e-6 {
+        *out = cpx;
+        return;
+    }
+    let inv = 1.0 / alpha;
+    let base = [cpx[0] * inv, cpx[1] * inv, cpx[2] * inv];
+    let base_luma = base[0] * 0.2126 + base[1] * 0.7152 + base[2] * 0.0722;
+    let clarity_detail = if needs_clarity { base_luma - f[1] } else { 0.0 };
+    let structure_detail = if needs_structure { base_luma - f[2] } else { 0.0 };
+    let target = (base_luma + clarity_detail * clarity_coef + structure_detail * structure_coef).clamp(0.0, 1.0);
+    let rgb = if base_luma <= 1e-4 {
+        let d = target - base_luma;
+        [(base[0] + d).clamp(0.0, 1.0), (base[1] + d).clamp(0.0, 1.0), (base[2] + d).clamp(0.0, 1.0)]
+    } else {
+        let max_c = base[0].max(base[1]).max(base[2]);
+        let k_max = if max_c > 1e-6 { 1.0 / max_c } else { 1e6 };
+        let k = (target / base_luma).clamp(0.0, k_max);
+        [base[0] * k, base[1] * k, base[2] * k]
+    };
+    *out = [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha];
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn details_combine_fast_sse(
+    out: &mut [[f32; 4]],
+    base_tile: &[[f32; 4]],
+    field: &[[f32; 4]],
+    clarity_coef: f32,
+    structure_coef: f32,
+    needs_clarity: bool,
+    needs_structure: bool,
+) -> bool {
+    use std::arch::x86_64::*;
+    let n = TILE as usize * TILE as usize;
+    debug_assert!(base_tile.len() >= n && field.len() >= n && out.len() >= n);
+    let (cc, sc, zero, one, ones, eps_luma, eps_c, kc, kg, kb) = unsafe {
+        (
+            _mm_set1_ps(clarity_coef),
+            _mm_set1_ps(structure_coef),
+            _mm_setzero_ps(),
+            _mm_set1_ps(1.0),
+            _mm_set1_ps(1.0),
+            _mm_set1_ps(1e-4),
+            _mm_set1_ps(1e-6),
+            _mm_set1_ps(0.2126),
+            _mm_set1_ps(0.7152),
+            _mm_set1_ps(0.0722),
+        )
+    };
+    let bp = base_tile.as_ptr() as *const f32;
+    let fp = field.as_ptr() as *const f32;
+    let op = out.as_mut_ptr() as *mut f32;
+    let mut i = 0usize;
+    while i < n {
+        unsafe {
+            let x0 = _mm_loadu_ps(bp.add(i * 4));
+            let x1 = _mm_loadu_ps(bp.add(i * 4 + 4));
+            let x2 = _mm_loadu_ps(bp.add(i * 4 + 8));
+            let x3 = _mm_loadu_ps(bp.add(i * 4 + 12));
+            let t0 = _mm_shuffle_ps::<0x44>(x0, x1);
+            let t1 = _mm_shuffle_ps::<0xEE>(x0, x1);
+            let t2 = _mm_shuffle_ps::<0x44>(x2, x3);
+            let t3 = _mm_shuffle_ps::<0xEE>(x2, x3);
+            let r = _mm_shuffle_ps::<0x88>(t0, t2);
+            let g = _mm_shuffle_ps::<0xDD>(t0, t2);
+            let b = _mm_shuffle_ps::<0x88>(t1, t3);
+            let a = _mm_shuffle_ps::<0xDD>(t1, t3);
+            let luma = _mm_add_ps(_mm_add_ps(_mm_mul_ps(r, kc), _mm_mul_ps(g, kg)), _mm_mul_ps(b, kb));
+            let max_c = _mm_max_ps(_mm_max_ps(r, g), b);
+            let ok = _mm_movemask_ps(_mm_cmpeq_ps(a, ones)) == 0xF
+                && _mm_movemask_ps(_mm_cmpgt_ps(luma, eps_luma)) == 0xF
+                && _mm_movemask_ps(_mm_cmpgt_ps(max_c, eps_c)) == 0xF;
+            if ok {
+                let f0 = _mm_loadu_ps(fp.add(i * 4));
+                let f1 = _mm_loadu_ps(fp.add(i * 4 + 4));
+                let f2 = _mm_loadu_ps(fp.add(i * 4 + 8));
+                let f3 = _mm_loadu_ps(fp.add(i * 4 + 12));
+                let q0 = _mm_shuffle_ps::<0x44>(f0, f1);
+                let q1 = _mm_shuffle_ps::<0xEE>(f0, f1);
+                let q2 = _mm_shuffle_ps::<0x44>(f2, f3);
+                let q3 = _mm_shuffle_ps::<0xEE>(f2, f3);
+                let fc = _mm_shuffle_ps::<0xDD>(q0, q2);
+                let fs = _mm_shuffle_ps::<0x88>(q1, q3);
+                let cd = if needs_clarity { _mm_sub_ps(luma, fc) } else { zero };
+                let sd = if needs_structure { _mm_sub_ps(luma, fs) } else { zero };
+                let mut target = _mm_add_ps(_mm_add_ps(luma, _mm_mul_ps(cd, cc)), _mm_mul_ps(sd, sc));
+                target = _mm_max_ps(zero, _mm_min_ps(one, target));
+                let kmax = _mm_div_ps(ones, max_c);
+                let mut k = _mm_div_ps(target, luma);
+                k = _mm_min_ps(kmax, _mm_max_ps(zero, k));
+                let rr = _mm_mul_ps(r, k);
+                let gg = _mm_mul_ps(g, k);
+                let bb = _mm_mul_ps(b, k);
+                // Обратная упаковка SoA -> AoS (альфа = 1).
+                let u0 = _mm_shuffle_ps::<0x44>(rr, gg);
+                let u1 = _mm_shuffle_ps::<0xEE>(rr, gg);
+                let u2 = _mm_shuffle_ps::<0x44>(bb, one);
+                let u3 = _mm_shuffle_ps::<0xEE>(bb, one);
+                let o0 = _mm_shuffle_ps::<0x88>(u0, u2);
+                let o1 = _mm_shuffle_ps::<0xDD>(u0, u2);
+                let o2 = _mm_shuffle_ps::<0x88>(u1, u3);
+                let o3 = _mm_shuffle_ps::<0xDD>(u1, u3);
+                _mm_storeu_ps(op.add(i * 4), o0);
+                _mm_storeu_ps(op.add(i * 4 + 4), o1);
+                _mm_storeu_ps(op.add(i * 4 + 8), o2);
+                _mm_storeu_ps(op.add(i * 4 + 12), o3);
+            } else {
+                for k in 0..4 {
+                    details_combine_pixel(
+                        &mut out[i + k],
+                        base_tile[i + k],
+                        field[i + k],
+                        clarity_coef,
+                        structure_coef,
+                        needs_clarity,
+                        needs_structure,
+                    );
+                }
+            }
+        }
+        i += 4;
+    }
+    true
+}
+
 /// C3 «Детали»: коррекция только яркости с сохранением цветовых отношений.
 /// `padded` — предумноженное сведение стопки под слоем с запасом `pad` вокруг плитки `key`.
 /// `canvas` — размер холста; выборки за краем повторяют крайний пиксель, как в C3.
@@ -210,120 +541,13 @@ pub fn details_apply(
     if p.is_identity() {
         return;
     }
-    let ph = padded.len() / pw;
-    let (kx, ky) = (key.0 * TILE, key.1 * TILE);
-    let (cw, ch) = (canvas.0.max(1), canvas.1.max(1));
-    let pad_i = pad as i32;
-    let lum = [0.2126f32, 0.7152, 0.0722];
-    let paper_luma = paper[0] * lum[0] + paper[1] * lum[1] + paper[2] * lum[2];
-    // Плоскость яркости по буферу с запасом: выборка за краем холста уже заменена краем,
-    // поэтому размытие дальше читает плоскость без проверок координат.
-    let mut py = vec![0.0f32; pw * ph];
-    for y in 0..ph {
-        for x in 0..pw {
-            let ax = (kx + x as i32 - pad_i).clamp(0, cw - 1);
-            let ay = (ky + y as i32 - pad_i).clamp(0, ch - 1);
-            let lx = ax - kx + pad_i;
-            let ly = ay - ky + pad_i;
-            let v = if lx >= 0 && ly >= 0 && (lx as usize) < pw && (ly as usize) < ph {
-                let c = padded[ly as usize * pw + lx as usize];
-                if c[3] <= 1e-6 {
-                    paper_luma
-                } else {
-                    let inv = 1.0 / c[3];
-                    (c[0] * inv) * lum[0] + (c[1] * inv) * lum[1] + (c[2] * inv) * lum[2]
-                }
-            } else {
-                paper_luma
-            };
-            py[y * pw + x] = v;
-        }
-    }
-    let (clarity_r, structure_r) = crate::adjust::details_radii((cw, ch));
-    let needs_micro = p.needs_micro();
-    let needs_clarity = p.needs_clarity();
-    let needs_structure = p.needs_structure();
-    let sharpness = p.sharpness.clamp(-100.0, 100.0) / 100.0;
-    let clarity = p.clarity.clamp(-100.0, 100.0) / 100.0;
-    let dehaze = p.dehaze.clamp(-100.0, 100.0) / 100.0;
-    let structure = p.structure.clamp(-100.0, 100.0) / 100.0;
-    let center_amount = p.center.clamp(-100.0, 100.0) / 100.0;
-    let far_clarity = crate::adjust::details_far_radius(clarity_r) as usize;
-    let far_structure = crate::adjust::details_far_radius(structure_r) as usize;
-    let w = cw as f32;
-    let h = ch as f32;
-    let center = [w * 0.5, h * 0.5];
-    let max_dist = (center[0] * center[0] + center[1] * center[1]).sqrt().max(1.0);
+    let field = details_build_field(padded, pw, pad, key, canvas, paper);
+    let mut base = vec![[0.0f32; 4]; TILE as usize * TILE as usize];
     for ty in 0..TILE as usize {
-        for tx in 0..TILE as usize {
-            let i = ty * TILE as usize + tx;
-            let cpx = padded[(ty + pad) * pw + (tx + pad)];
-            let alpha = cpx[3];
-            if alpha <= 1e-6 {
-                continue;
-            }
-            let inv = 1.0 / alpha;
-            let base = [cpx[0] * inv, cpx[1] * inv, cpx[2] * inv];
-            let cx = tx + pad;
-            let cy = ty + pad;
-            // 3×3 биномиальное размытие [1,2,1]/4 по яркости.
-            let micro_blur = if needs_micro {
-                let at = |dx: isize, dy: isize| py[(cy as isize + dy) as usize * pw + (cx as isize + dx) as usize];
-                let row = |dy: isize| at(-1, dy) + 2.0 * at(0, dy) + at(1, dy);
-                (row(-1) + 2.0 * row(0) + row(1)) * 0.0625
-            } else {
-                0.0
-            };
-            let blur_at = |radius: usize, far: usize| -> f32 {
-                let n = radius as isize;
-                let f = far as isize;
-                let at = |dx: isize, dy: isize| py[(cy as isize + dy) as usize * pw + (cx as isize + dx) as usize];
-                let mut s = at(0, 0) * 0.2;
-                s += (at(n, 0) + at(-n, 0) + at(0, n) + at(0, -n)) * 0.1;
-                s += (at(n, n) + at(n, -n) + at(-n, n) + at(-n, -n)) * 0.065;
-                s += (at(f, 0) + at(-f, 0) + at(0, f) + at(0, -f)) * 0.055;
-                s += (at(f, f) + at(f, -f) + at(-f, f) + at(-f, -f)) * 0.03;
-                s * (1.0 / 1.2)
-            };
-            let clarity_blur = if needs_clarity { blur_at(clarity_r as usize, far_clarity) } else { 0.0 };
-            let structure_blur = if needs_structure { blur_at(structure_r as usize, far_structure) } else { 0.0 };
-            let base_luma = base[0] * lum[0] + base[1] * lum[1] + base[2] * lum[2];
-            let sharp_delta = if needs_micro {
-                let d = base_luma - micro_blur;
-                let tau = 0.004f32;
-                let ad = d.abs();
-                let cor = if ad <= tau { d * ad / (2.0 * tau) } else { d.signum() * (ad - 0.5 * tau) };
-                (sharpness * 0.55 * cor).clamp(-0.15, 0.15)
-            } else {
-                0.0
-            };
-            let clarity_detail = if needs_clarity { base_luma - clarity_blur } else { 0.0 };
-            let structure_detail = if needs_structure { base_luma - structure_blur } else { 0.0 };
-            let abs_pos = [(kx + tx as i32) as f32 + 0.5, (ky + ty as i32) as f32 + 0.5];
-            let dx = abs_pos[0] - center[0];
-            let dy = abs_pos[1] - center[1];
-            let dist = (dx * dx + dy * dy).sqrt();
-            let center_dist = dist / max_dist;
-            let t = ((center_dist - 0.18) / (1.0 - 0.18)).clamp(0.0, 1.0);
-            let center_mask = 1.0 - t * t * (3.0 - 2.0 * t);
-            let center_strength = center_amount * (2.0 * center_mask - 1.0) * 0.9;
-            let center_detail = clarity_detail * center_strength;
-            let dehaze_lift = dehaze * (0.6 - base_luma) * 0.22;
-            let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18)
-                + structure_detail * (structure * 0.95 + dehaze * 0.24);
-            let target = (base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift).clamp(0.0, 1.0);
-            let rgb = if base_luma <= 1e-4 {
-                let d = target - base_luma;
-                [(base[0] + d).clamp(0.0, 1.0), (base[1] + d).clamp(0.0, 1.0), (base[2] + d).clamp(0.0, 1.0)]
-            } else {
-                let max_c = base[0].max(base[1]).max(base[2]);
-                let k_max = if max_c > 1e-6 { 1.0 / max_c } else { 1e6 };
-                let k = (target / base_luma).clamp(0.0, k_max);
-                [base[0] * k, base[1] * k, base[2] * k]
-            };
-            out[i] = [rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha];
-        }
+        let row = (ty + pad) * pw + pad;
+        base[ty * TILE as usize..(ty + 1) * TILE as usize].copy_from_slice(&padded[row..row + TILE as usize]);
     }
+    details_combine_tile(out, &base, &field, key, canvas, p);
 }
 
 /// «Цветовой баланс» по буферу плитки (предумноженные точки).

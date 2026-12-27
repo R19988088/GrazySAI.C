@@ -290,11 +290,55 @@ const _: () = assert!(ONE == 32768);
 
 #[test]
 #[ignore = "замер"]
+fn details_combine_speed() {
+    let base: Vec<[f32; 4]> = (0..TILE * TILE)
+        .map(|i| {
+            let x = (i % 64) as f32 / 64.0;
+            let y = (i / 64) as f32 / 64.0;
+            [x, y, (x + y) * 0.5, 1.0]
+        })
+        .collect();
+    let field: Vec<[f32; 4]> = (0..TILE * TILE)
+        .map(|i| {
+            let v = (i % 97) as f32 / 97.0;
+            [v, v * 0.9, v * 0.8, 0.0]
+        })
+        .collect();
+    let p = Details::default();
+    // прогрев
+    let mut warm = base.clone();
+    paint_core::details_combine_tile(&mut warm, &base, &field, (0, 0), (1, 1), &p);
+    let mut outs: Vec<Vec<[f32; 4]>> = (0..64).map(|_| base.clone()).collect();
+    for round in 0..3 {
+        let t = Instant::now();
+        for o in outs.iter_mut() {
+            paint_core::details_combine_tile(o, &base, &field, (0, 0), (1, 1), &p);
+        }
+        std::hint::black_box(&outs);
+        let seq = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        paint_core::par::for_each(&mut outs, |o| {
+            paint_core::details_combine_tile(o, &base, &field, (0, 0), (1, 1), &p);
+        });
+        std::hint::black_box(&outs);
+        let par = t.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "details combine round{round}: 64 sequential={seq:.3} ms, 64 parallel={par:.3} ms, threads={}",
+            paint_core::threads()
+        );
+    }
+}
+
+#[test]
+#[ignore = "замер"]
 fn adjust_batch_speed() {
     let (w, h) = (2048u32, 2048u32);
     let keys: Vec<(i32, i32)> = (0..8).flat_map(|y| (0..8).map(move |x| (x, y))).collect();
     for (label, adj) in [
         ("Chromatic", Adjust::ChromaticAberration(ChromaticAberration::default())),
+        ("CMYK", Adjust::CmykScreenPrint(CmykScreen::default())),
+        ("Halftone", Adjust::Halftone(Halftone::default())),
+        ("LineArt", Adjust::LineArt(LineArt::default())),
         ("Details", Adjust::Details(Details::default())),
     ] {
         let mut doc = painted(w, h, 4);

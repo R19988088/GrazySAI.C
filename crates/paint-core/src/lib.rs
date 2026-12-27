@@ -45,6 +45,7 @@ pub mod wetedge;
 pub use blend::BlendMode;
 pub use adjust_fx::chromatic_apply;
 pub use adjust_fx::details_apply;
+pub use adjust_fx::{details_build_field, details_build_luma, details_combine_tile, details_field_from_luma};
 pub use brush::BrushParams;
 pub use document::{Change, Document, LiveStroke, StepInfo, StepKind};
 pub use layer::Layer;

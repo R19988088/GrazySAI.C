@@ -176,16 +176,16 @@ pub struct ChromaQuery<'a> {
     pub ca: crate::adjust::ChromaticAberration,
 }
 
-/// Запрос «Детали» для пачки плиток.
+/// Запрос поля «Детали» для пачки плиток. Поле хранит яркостные размытия
+/// `[micro, clarity, structure, 0]` и не зависит от пяти ползунков коррекции.
 pub struct DetailsQuery<'a> {
-    pub padded: &'a [[f32; 4]],
+    pub padded: &'a [f32],
     pub pw: usize,
     pub ph: usize,
     pub pad: usize,
     pub key: Key,
     pub canvas: (i32, i32),
     pub paper: [f32; 3],
-    pub details: crate::adjust::Details,
 }
 
 pub trait LineArtFieldGpu: Send + Sync {
@@ -220,26 +220,25 @@ pub trait LineArtFieldGpu: Send + Sync {
             .collect()
     }
 
-    /// «Детали» по готовому полю соседей. По умолчанию — `None`, считается процессором.
+    /// Поле «Детали» по буферу соседей: яркостные размытия `[micro, clarity, structure, 0]`,
+    /// не зависящие от параметров слоя. По умолчанию — `None`, считается процессором.
     #[allow(clippy::too_many_arguments)]
-    fn details(
+    fn details_field(
         &self,
-        _padded: &[[f32; 4]],
+        _luma_plane: &[f32],
         _pw: usize,
         _ph: usize,
         _pad: usize,
         _key: Key,
         _canvas: (i32, i32),
-        _paper: [f32; 3],
-        _details: &crate::adjust::Details,
     ) -> Option<Vec<[f32; 4]>> {
         None
     }
 
-    /// Несколько «Детали» за один проход устройства.
-    fn details_many(&self, qs: &[DetailsQuery<'_>]) -> Vec<Option<Vec<[f32; 4]>>> {
+    /// Несколько полей «Детали» за один проход устройства.
+    fn details_field_many(&self, qs: &[DetailsQuery<'_>]) -> Vec<Option<Vec<[f32; 4]>>> {
         qs.iter()
-            .map(|q| self.details(q.padded, q.pw, q.ph, q.pad, q.key, q.canvas, q.paper, &q.details))
+            .map(|q| self.details_field(q.padded, q.pw, q.ph, q.pad, q.key, q.canvas))
             .collect()
     }
 }
@@ -377,17 +376,95 @@ fn chroma_put(k: ChromaKey, v: std::sync::Arc<Vec<[f32; 4]>>) {
     CHROMA_ADJUSTED.put(k, v);
 }
 
-/// Готовый результат «Детали» по отпечатку заполнения с запасом и параметрам слоя.
+/// Готовый результат «Детали»: на плитку хранится ПОСЛЕДНИЙ результат с любыми параметрами
+/// (слот по uid/плитке/холсту/бумаге). При смене ползунка старый 64-КБ буфер переиспользуется
+/// на месте — без аллокаций и страничных отказов на каждый кадр перетаскивания.
 type DetailsKey = ChromaKey;
-static DETAILS_ADJUSTED: std::sync::LazyLock<Sharded<DetailsKey, std::sync::Arc<Vec<[f32; 4]>>>> =
+type DetailsSlotKey = (u64, Key, (i32, i32), [u32; 3]);
+#[derive(Clone)]
+struct DetailsStored {
+    key: DetailsKey,
+    buf: std::sync::Arc<Vec<[f32; 4]>>,
+}
+static DETAILS_ADJUSTED: std::sync::LazyLock<Sharded<DetailsSlotKey, DetailsStored>> =
     std::sync::LazyLock::new(|| Sharded::new(768));
 
+fn details_slot_key(k: &DetailsKey) -> DetailsSlotKey {
+    (k.0, k.2, k.3, k.4)
+}
+
 fn details_get(k: &DetailsKey) -> Option<std::sync::Arc<Vec<[f32; 4]>>> {
-    DETAILS_ADJUSTED.get(k)
+    let s = DETAILS_ADJUSTED.get(&details_slot_key(k))?;
+    (s.key == *k).then_some(s.buf)
 }
 
 fn details_put(k: DetailsKey, v: std::sync::Arc<Vec<[f32; 4]>>) {
-    DETAILS_ADJUSTED.put(k, v);
+    let sk = details_slot_key(&k);
+    DETAILS_ADJUSTED.put(sk, DetailsStored { key: k, buf: v });
+}
+
+/// Забрать буфер прошлого результата этой плитки под новые параметры (без новой аллокации).
+fn details_take_buffer(k: &DetailsKey) -> Vec<[f32; 4]> {
+    let sk = details_slot_key(k);
+    if let Some(old) = DETAILS_ADJUSTED.get(&sk) {
+        DETAILS_ADJUSTED.remove(&sk);
+        match std::sync::Arc::try_unwrap(old.buf) {
+            Ok(v) => return v,
+            Err(arc) => return arc.as_ref().clone(),
+        }
+    }
+    Vec::with_capacity(TILE_LEN)
+}
+
+enum DetailsAdjusted {
+    Shared(std::sync::Arc<Vec<[f32; 4]>>),
+}
+
+impl DetailsAdjusted {
+    fn as_slice(&self) -> &[[f32; 4]] {
+        match self {
+            DetailsAdjusted::Shared(v) => v.as_slice(),
+        }
+    }
+}
+/// Поле яркостных размытий «Деталей»: не зависит от пяти ползунков слоя, поэтому переживает
+/// их перетаскивание и пересчитывается только при изменении содержимого под слоем.
+type DetailsFieldKey = (u64, Key, (i32, i32), [u32; 3], u64);
+static DETAILS_FIELDS: std::sync::LazyLock<Sharded<DetailsFieldKey, std::sync::Arc<Vec<[f32; 4]>>>> =
+    std::sync::LazyLock::new(|| Sharded::new(1536));
+
+fn details_field_get(uid: u64, key: Key, canvas: (i32, i32), paper: [f32; 3], token: u64) -> Option<std::sync::Arc<Vec<[f32; 4]>>> {
+    DETAILS_FIELDS.get(&(uid, key, canvas, paper.map(f32::to_bits), token))
+}
+
+fn details_field_put(uid: u64, key: Key, canvas: (i32, i32), paper: [f32; 3], token: u64, field: std::sync::Arc<Vec<[f32; 4]>>) {
+    DETAILS_FIELDS.put((uid, key, canvas, paper.map(f32::to_bits), token), field);
+}
+
+/// Отпечаток всех плиток, читаемых «Деталями» (плитка и соседи в радиусе запаса). Считается
+/// по готовым отпечаткам нижней стопки ДО сборки буфера с запасом: при попадании в кэш поля
+/// не нужно ни копировать соседей, ни хэшировать весь буфер.
+fn details_content_sig(
+    layers: &[Layer],
+    index: usize,
+    key: Key,
+    base: &[[f32; 4]],
+    cx: &Rcx,
+    over: Option<&LiveOver>,
+    pad_px: i32,
+) -> Option<u64> {
+    let n = (pad_px.max(1) as usize).div_ceil(TILE as usize) as i32;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = hword(h, n as u64 + 1);
+    for dy in -n..=n {
+        for dx in -n..=n {
+            let nk = (key.0 + dx, key.1 + dy);
+            let th = cx.below_hash_memo(&layers[..index], nk, base, over)?;
+            h = hword(h, th);
+            h = hword(h, ((dx as u32 as u64) << 32) | dy as u32 as u64);
+        }
+    }
+    Some(h)
 }
 
 /// Кэш, разложенный по корзинам: потоки плиток бьют в него одновременно, и один общий
@@ -819,12 +896,17 @@ struct DetailsPrep {
     key: Key,
     details: crate::adjust::Details,
     ckey: DetailsKey,
+    content_token: u64,
     pad: usize,
     pw: usize,
-    buf: Vec<[f32; 4]>,
+    buf: std::sync::Arc<Vec<[f32; 4]>>,
     base: Vec<[f32; 4]>,
+    /// Готовый результат (попадание в кэш по параметрам) — сразу в RGBA.
     result: Option<std::sync::Arc<Vec<[f32; 4]>>>,
-    padded: Option<PadBuf>,
+    /// Готовое поле яркостных размытий (попадание в кэш поля или результат GPU).
+    field: Option<std::sync::Arc<Vec<[f32; 4]>>>,
+    /// Плоскость яркости с запасом — вход GPU/CPU поля, пока оно не посчитано.
+    padded: Option<Vec<f32>>,
 }
 
 struct DetailsSlot {
@@ -3242,6 +3324,28 @@ impl Document {
         self.canvas_paper_active() && self.background.is_none() && self.paper_backdrop().is_none()
     }
 
+    /// Первый пиксель исходного буфера плитки (ровно то же, что `init_display_buf` кладёт
+    /// в `buf[0]` — `below_hash` читает только его, не нужно заполнять все 64 КБ зря).
+    fn display_base_pixel(&self, key: Key, r: &DisplayRender) -> [f32; 4] {
+        if r.isolate_adjust {
+            return r.paper.unwrap_or([0.0; 4]);
+        }
+        let bg = self.background_f32();
+        if self.background.is_some() {
+            return bg;
+        }
+        match self.paper_backdrop() {
+            Some(p) => p,
+            None => {
+                if self.display_transparent_with_paper() {
+                    [0.0; 4]
+                } else {
+                    self.display_bg(key.0 * TILE, key.1 * TILE)
+                }
+            }
+        }
+    }
+
     /// Исходное содержимое плитки до сведения: фон холста, бумага или прозрачная шашка.
     fn init_display_buf(&self, key: Key, r: &DisplayRender, buf: &mut Vec<[f32; 4]>) {
         buf.clear();
@@ -3280,6 +3384,40 @@ impl Document {
 
     /// Хвост показа плитки: бумага под изолированной коррекцией, холстовая текстура «小p»
     /// (после всей стопки и коррекций) и вывод RGBA по 8 бит.
+    fn finish_rgba8(buf: &[[f32; 4]]) -> Vec<u8> {
+        let mut out = vec![0u8; TILE_LEN * 4];
+        let pt = prof::on();
+        let t0 = std::time::Instant::now();
+        #[cfg(target_arch = "x86_64")]
+        let simd_done = crate::adjust_simd::rgba8_from_f32_tile(buf, &mut out);
+        #[cfg(not(target_arch = "x86_64"))]
+        let simd_done = false;
+        if !simd_done {
+            for (px, o) in buf.iter().zip(out.as_chunks_mut::<4>().0) {
+                *o = to_rgba8(from_f32(*px));
+            }
+        }
+        if pt {
+            prof::add(16, t0);
+        }
+        out
+    }
+
+    /// Вывод плитки без копирования 64 КБ, когда хвост показа ничего не меняет:
+    /// нет холстовой текстуры и либо нет изоляции, либо буфер полностью непрозрачен
+    /// (тогда подкладка бумаги/шашки под него — тождество).
+    fn finish_display_tile_ref(&self, key: Key, r: &DisplayRender, buf: &[[f32; 4]]) -> Vec<u8> {
+        let canvas_fx = if r.skip_canvas_paper { None } else { self.canvas_paper_fx() };
+        if canvas_fx.is_none() {
+            let opaque = buf.iter().all(|p| p[3] >= 1.0);
+            if !r.isolate_adjust || opaque {
+                return Self::finish_rgba8(buf);
+            }
+        }
+        let mut tmp = buf.to_vec();
+        self.finish_display_tile(key, r, &mut tmp)
+    }
+
     fn finish_display_tile(&self, key: Key, r: &DisplayRender, buf: &mut [[f32; 4]]) -> Vec<u8> {
         let canvas_fx = if r.skip_canvas_paper { None } else { self.canvas_paper_fx() };
         let canvas_on = self.canvas_paper_active();
@@ -3304,22 +3442,7 @@ impl Document {
                 self.composite_display_checker(key, buf);
             }
         }
-        let mut out = vec![0u8; TILE_LEN * 4];
-        let pt = prof::on();
-        let t0 = std::time::Instant::now();
-        #[cfg(target_arch = "x86_64")]
-        let simd_done = crate::adjust_simd::rgba8_from_f32_tile(buf, &mut out);
-        #[cfg(not(target_arch = "x86_64"))]
-        let simd_done = false;
-        if !simd_done {
-            for (px, o) in buf.iter().zip(out.as_chunks_mut::<4>().0) {
-                *o = to_rgba8(from_f32(*px));
-            }
-        }
-        if pt {
-            prof::add(16, t0);
-        }
-        out
+        Self::finish_rgba8(buf)
     }
 
     /// Показать пачку плиток. Если в стопке ровно один слой «линий» и есть видеокарта,
@@ -3480,9 +3603,16 @@ impl Document {
     fn render_details_tiles(&self, keys: &[Key], r: &DisplayRender, li: usize, gpu: &dyn LineArtFieldGpu) -> Vec<Vec<u8>> {
         let t_all = std::time::Instant::now();
         let tp_time = std::env::var_os("PAINT_TP_TIME").is_some();
-        let reach = crate::adjust::details_field_margin(r.cx.size).max(1);
-        let n = (reach + TILE - 1) / TILE;
-        self.prewarm_spatial_neighbors(keys, r, li, n, gpu);
+        // Отпечатки всех соседей — один раз и параллельно, без повторного хэширования
+        // одних и тех же плиток из потоков подготовки и без сведения стеков соседей
+        // (последнее нужно только при промахе поля и делается лениво ниже).
+        let t_w0 = std::time::Instant::now();
+        if r.cx.memo.is_some() {
+            let reach = crate::adjust::details_field_margin(r.cx.size).max(1);
+            let n = (reach + TILE - 1) / TILE;
+            self.warm_details_hashes(keys, r, li, n);
+        }
+        let warm_ms = t_w0.elapsed().as_secs_f64() * 1000.0;
         let t_p1 = std::time::Instant::now();
         let mut slots: Vec<DetailsSlot> = crate::par::collect(keys.len(), |i| DetailsSlot {
             key: keys[i],
@@ -3494,39 +3624,32 @@ impl Document {
         let pending: Vec<usize> = slots
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| s.prep.as_ref().and_then(|p| p.result.is_none().then_some(i)))
+            .filter_map(|(i, s)| s.prep.as_ref().and_then(|p| (p.result.is_none() && p.field.is_none()).then_some(i)))
             .collect();
         if !pending.is_empty() {
+            let paper = [r.cx.paper[0], r.cx.paper[1], r.cx.paper[2]];
             let queries: Vec<DetailsQuery<'_>> = pending
                 .iter()
                 .map(|&i| {
                     let p = slots[i].prep.as_ref().unwrap();
-                    let padded = &p.padded.as_ref().expect("Детали без буфера с запасом").0;
-                    DetailsQuery {
-                        padded,
-                        pw: p.pw,
-                        ph: p.pw,
-                        pad: p.pad,
-                        key: p.key,
-                        canvas: r.cx.size,
-                        paper: [r.cx.paper[0], r.cx.paper[1], r.cx.paper[2]],
-                        details: p.details,
-                    }
+                    let padded = p.padded.as_deref().expect("Детали без плоскости яркости");
+                    DetailsQuery { padded, pw: p.pw, ph: p.pw, pad: p.pad, key: p.key, canvas: r.cx.size, paper }
                 })
                 .collect();
-            let mut res = gpu.details_many(&queries);
+            let mut res = gpu.details_field_many(&queries);
             drop(queries);
+            let uid = self.layers[li].uid;
             for (k, &i) in pending.iter().enumerate() {
-                if let Some(v) = res.get_mut(k).and_then(|x| x.take()) {
-                    if v.len() == TILE_LEN {
-                        let arc = std::sync::Arc::new(v);
-                        if let Some(p) = slots[i].prep.as_mut() {
-                            details_put(p.ckey, arc.clone());
-                            p.result = Some(arc);
-                            p.padded = None;
-                        }
-                    }
-                }
+                let Some(p) = slots[i].prep.as_mut() else { continue };
+                let padded = &p.padded.as_ref().expect("Детали без плоскости яркости");
+                let field = match res.get_mut(k).and_then(|x| x.take()) {
+                    Some(v) if v.len() == TILE_LEN => v,
+                    _ => crate::adjust_fx::details_field_from_luma(padded, p.pw, p.pad, r.cx.size),
+                };
+                let arc = std::sync::Arc::new(field);
+                details_field_put(uid, p.key, r.cx.size, paper, p.content_token, arc.clone());
+                p.field = Some(arc);
+                p.padded = None;
             }
         }
         let d_p2 = t_p2.elapsed();
@@ -3540,9 +3663,10 @@ impl Document {
         });
         if tp_time {
             eprintln!(
-                "detailsbatch tiles={} pend={} p1={:.2}ms p2={:.2}ms p3={:.2}ms all={:.2}ms",
+                "detailsbatch tiles={} pend={} warm={:.2}ms p1={:.2}ms p2={:.2}ms p3={:.2}ms all={:.2}ms",
                 keys.len(),
                 n_pending,
+                warm_ms,
                 d_p1.as_secs_f64() * 1000.0,
                 d_p2.as_secs_f64() * 1000.0,
                 t_p3.elapsed().as_secs_f64() * 1000.0,
@@ -3550,6 +3674,35 @@ impl Document {
             );
         }
         slots.into_iter().map(|s| s.out.unwrap_or_default()).collect()
+    }
+
+    /// Заполняет памятку отпечатков нижней стопки для всех плиток в радиусе запаса вокруг
+    /// запрошенных: каждая соседняя плитка хэшируется ровно один раз за проход.
+    fn warm_details_hashes(&self, keys: &[Key], r: &DisplayRender, li: usize, n: i32) {
+        let over = self.live_over.as_ref();
+        let mut all: Vec<Key> = Vec::with_capacity(keys.len() * 4);
+        let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::with_capacity(keys.len() * 4);
+        for &k in keys {
+            for dy in -n..=n {
+                for dx in -n..=n {
+                    let nk = (k.0 + dx, k.1 + dy);
+                    if seen.insert(nk) {
+                        all.push(nk);
+                    }
+                }
+            }
+        }
+        let layers = &self.layers;
+        let cx = &r.cx;
+        crate::par::for_each(&mut all, |k| {
+            let k = *k;
+            if r.blank(self, k) {
+                return;
+            }
+            let mut base: Vec<[f32; 4]> = Vec::with_capacity(TILE_LEN);
+            self.init_display_buf(k, r, &mut base);
+            let _ = cx.below_hash_memo(&layers[..li], k, &base, over);
+        });
     }
 
     fn prewarm_spatial_neighbors(&self, keys: &[Key], r: &DisplayRender, li: usize, n: i32, gpu: &dyn LineArtFieldGpu) {
@@ -3606,6 +3759,41 @@ impl Document {
         }
     }
 
+    /// Нижняя стопка и base для «Деталей» с дешёвым попаданием в кэш по одному пикселю
+    /// (полный base-буфер 64 КБ заполняется только при промахе или если он нужен слоям выше).
+    #[allow(clippy::too_many_arguments)]
+    fn details_stack_arc(
+        &self,
+        key: Key,
+        r: &DisplayRender,
+        li: usize,
+        base_px: &[[f32; 4]],
+        over: Option<&LiveOver>,
+        gpu: Option<&dyn LineArtFieldGpu>,
+        plain_top: bool,
+    ) -> (std::sync::Arc<Vec<[f32; 4]>>, Vec<[f32; 4]>) {
+        if self.prefix_split(li).is_none() {
+            let cached = r
+                .cx
+                .below_hash_memo(&self.layers[..li], key, base_px, over)
+                .and_then(|h| below_get(key, h));
+            if let Some(arc) = cached {
+                let base = if plain_top && self.layers[li + 1..].is_empty() {
+                    Vec::new()
+                } else {
+                    let mut b = Vec::with_capacity(TILE_LEN);
+                    self.init_display_buf(key, r, &mut b);
+                    b
+                };
+                return (arc, base);
+            }
+        }
+        let mut base = Vec::with_capacity(TILE_LEN);
+        self.init_display_buf(key, r, &mut base);
+        let arc = self.lower_stack_arc_for_tile(key, r, li, &base, over, gpu);
+        (arc, base)
+    }
+
     fn prepare_details(&self, key: Key, r: &DisplayRender, li: usize) -> Option<DetailsPrep> {
         if r.blank(self, key) {
             return None;
@@ -3619,55 +3807,138 @@ impl Document {
             return None;
         }
         let pt = prof::on();
-        let mut base: Vec<[f32; 4]> = Vec::with_capacity(TILE_LEN);
-        self.init_display_buf(key, r, &mut base);
         let over = self.live_over.as_ref();
         let gpu = r.gpu.as_deref();
-        let buf = self.lower_stack_for_tile(key, r, li, &base, over, gpu);
+        let pad_px = details.reach(r.cx.size);
+        let paper = [r.cx.paper[0], r.cx.paper[1], r.cx.paper[2]];
+        let base_px = [self.display_base_pixel(key, r)];
+        let plain_top = layer.mask.is_none() && layer.mode == crate::blend::BlendMode::Normal && layer.opacity == 1.0 && self.layers[li + 1..].is_empty();
+        // Сначала пробуем отпечаток по готовым отпечаткам соседей: при перетаскивании
+        // ползунков (параметры не входят в ключ поля) буфер с запасом вообще не собирается.
+        let sig = details_content_sig(&self.layers, li, key, &base_px, &r.cx, over, pad_px);
+        let mut content_token = sig;
+        if let Some(tok) = sig {
+            let ckey = details_key_of(layer.uid, &details, key, &r.cx, tok);
+            if let Some(v) = details_get(&ckey) {
+                return Some(DetailsPrep {
+                    li, key, details, ckey, content_token: tok, pad: 0, pw: 0,
+                    buf: std::sync::Arc::new(Vec::new()), base: Vec::new(),
+                    result: Some(v), field: None, padded: None,
+                });
+            }
+            if let Some(f) = details_field_get(layer.uid, key, r.cx.size, paper, tok) {
+                let (buf, base) = self.details_stack_arc(key, r, li, &base_px, over, gpu, plain_top);
+                return Some(DetailsPrep {
+                    li, key, details, ckey, content_token: tok, pad: 0, pw: 0, buf, base,
+                    result: None, field: Some(f), padded: None,
+                });
+            }
+        }
+        let mut base: Vec<[f32; 4]> = Vec::with_capacity(TILE_LEN);
+        self.init_display_buf(key, r, &mut base);
+        let buf = self.lower_stack_arc_for_tile(key, r, li, &base, over, gpu);
         let split = self.prefix_split(li);
         let (padbuf, pad, pw) = details_padded(&self.layers, li, split, key, &buf, &base, &details, &r.cx, over, gpu, pt);
-        let ph = hpadded(&padbuf.0);
-        let ckey = details_key_of(layer.uid, &details, key, &r.cx, ph);
+        let tok = match content_token {
+            Some(t) => t,
+            None => {
+                let h = hpadded(&padbuf.0);
+                content_token = Some(h);
+                h
+            }
+        };
+        let ckey = details_key_of(layer.uid, &details, key, &r.cx, tok);
         if let Some(v) = details_get(&ckey) {
-            return Some(DetailsPrep { li, key, details, ckey, pad, pw, buf, base, result: Some(v), padded: None });
+            return Some(DetailsPrep { li, key, details, ckey, content_token: tok, pad, pw, buf, base, result: Some(v), field: None, padded: None });
         }
-        Some(DetailsPrep { li, key, details, ckey, pad, pw, buf, base, result: None, padded: Some(padbuf) })
+        if let Some(f) = details_field_get(layer.uid, key, r.cx.size, paper, tok) {
+            return Some(DetailsPrep { li, key, details, ckey, content_token: tok, pad, pw, buf, base, result: None, field: Some(f), padded: None });
+        }
+        let luma = crate::adjust_fx::details_build_luma(&padbuf.0, pw, pad, key, r.cx.size, paper);
+        Some(DetailsPrep { li, key, details, ckey, content_token: tok, pad, pw, buf, base, result: None, field: None, padded: Some(luma) })
     }
 
     fn finish_details(&self, key: Key, r: &DisplayRender, mut p: DetailsPrep) -> Vec<u8> {
         let pt = prof::on();
         let layer = &self.layers[p.li];
+        let paper = [r.cx.paper[0], r.cx.paper[1], r.cx.paper[2]];
+        let plain_layer = layer.mask.is_none() && layer.mode == crate::blend::BlendMode::Normal && layer.opacity == 1.0;
+        let no_above = p.li + 1 == self.layers.len();
+        if (!plain_layer || !no_above) && (p.buf.is_empty() || p.base.is_empty()) {
+            let over = self.live_over.as_ref();
+            let gpu = r.gpu.as_deref();
+            if p.base.is_empty() {
+                let mut b = Vec::with_capacity(TILE_LEN);
+                self.init_display_buf(key, r, &mut b);
+                p.base = b;
+            }
+            if p.buf.is_empty() {
+                p.buf = self.lower_stack_arc_for_tile(key, r, p.li, &p.base, over, gpu);
+            }
+        }
         let adjusted = match p.result.take() {
-            Some(v) => v,
+            Some(v) => DetailsAdjusted::Shared(v),
             None => {
-                let padded = p.padded.take().expect("Детали без буфера с запасом");
-                let mut a = p.buf.clone();
-                crate::adjust_fx::details_apply(
-                    &mut a,
-                    &padded.0,
-                    p.pw,
-                    p.pad,
-                    key,
-                    r.cx.size,
-                    [r.cx.paper[0], r.cx.paper[1], r.cx.paper[2]],
-                    &p.details,
-                );
-                let v = std::sync::Arc::new(a);
-                details_put(p.ckey, v.clone());
-                v
+                if let Some(v) = details_get(&p.ckey) {
+                    DetailsAdjusted::Shared(v)
+                } else {
+                    let field = match p.field.take() {
+                        Some(f) => f,
+                        None => {
+                            let luma = p.padded.take().expect("Детали без плоскости яркости");
+                            if let Some(f) = details_field_get(layer.uid, key, r.cx.size, paper, p.content_token) {
+                                f
+                            } else {
+                                let f = std::sync::Arc::new(crate::adjust_fx::details_field_from_luma(
+                                    &luma, p.pw, p.pad, r.cx.size,
+                                ));
+                                details_field_put(layer.uid, key, r.cx.size, paper, p.content_token, f.clone());
+                                f
+                            }
+                        }
+                    };
+                    // Результат для новых параметров переиспользует буфер прошлого кадра этой плитки:
+                    // при перетаскивании ползунка нет аллокаций 64 КБ, а повторный показ с теми же
+                    // параметрами сразу попадает в кэш.
+                    let mut a = details_take_buffer(&p.ckey);
+                    a.clear();
+                    a.extend_from_slice(p.buf.as_slice());
+                    crate::adjust_fx::details_combine_tile(&mut a, p.buf.as_slice(), &field, key, r.cx.size, &p.details);
+                    let v = std::sync::Arc::new(a);
+                    details_put(p.ckey, v.clone());
+                    DetailsAdjusted::Shared(v)
+                }
             }
         };
-        apply_chroma_layer(layer, key, &mut p.buf, &adjusted, pt);
+        let a = adjusted.as_slice();
+        if plain_layer && no_above {
+            return self.finish_display_tile_ref(key, r, a);
+        }
+        if plain_layer {
+            let mut buf = a.to_vec();
+            render_group_over_base(
+                &self.layers[p.li + 1..],
+                key,
+                &mut buf,
+                &r.cx,
+                self.live_over.as_ref(),
+                Some(&p.base),
+                r.gpu.as_deref(),
+            );
+            return self.finish_display_tile(key, r, &mut buf);
+        }
+        let mut buf = p.buf.as_slice().to_vec();
+        apply_chroma_layer(layer, key, &mut buf, a, pt);
         render_group_over_base(
             &self.layers[p.li + 1..],
             key,
-            &mut p.buf,
+            &mut buf,
             &r.cx,
             self.live_over.as_ref(),
             Some(&p.base),
             r.gpu.as_deref(),
         );
-        self.finish_display_tile(key, r, &mut p.buf)
+        self.finish_display_tile(key, r, &mut buf)
     }
 
     /// Пачечный показ для слоя «色差»: (1) параллельно собираем буферы с запасом (нижние
@@ -3821,6 +4092,42 @@ impl Document {
             r.gpu.as_deref(),
         );
         self.finish_display_tile(key, r, &mut p.buf)
+    }
+
+    /// То же, что `lower_stack_for_tile`, но на попадании в кэш возвращает общий `Arc` без
+/// копирования 64 КБ: «Детали» читают нижнюю стопку только как основу для combine.
+    fn lower_stack_arc_for_tile(
+        &self,
+        key: Key,
+        r: &DisplayRender,
+        li: usize,
+        base: &[[f32; 4]],
+        over: Option<&LiveOver>,
+        gpu: Option<&dyn LineArtFieldGpu>,
+    ) -> std::sync::Arc<Vec<[f32; 4]>> {
+        if let Some(k) = self.prefix_split(li) {
+            if let Some(mut b) = self.cached_prefix_stack(key, r, k, base, over, gpu) {
+                render_group_over_base(&self.layers[k..li], key, &mut b, &r.cx, over, None, gpu);
+                let arc = std::sync::Arc::new(b);
+                if let Some(h) = r.cx.below_hash_memo(&self.layers[..li], key, base, over) {
+                    if below_get(key, h).is_none() {
+                        below_put(key, h, arc.clone());
+                    }
+                }
+                return arc;
+            }
+        }
+        let own_hash = r.cx.below_hash_memo(&self.layers[..li], key, base, over);
+        if let Some(v) = own_hash.and_then(|h| below_get(key, h)) {
+            return v;
+        }
+        let mut b = base.to_vec();
+        fill_below_for_tile(&self.layers, li, key, base, &mut b, &r.cx, over, gpu);
+        let arc = std::sync::Arc::new(b);
+        if let Some(h) = own_hash {
+            below_put(key, h, arc.clone());
+        }
+        arc
     }
 
     /// Нижняя стопка плитки до пространственной коррекции (слоя «линий»/«色差»).
@@ -4184,18 +4491,32 @@ pub struct Rcx {
 
 /// Памятка отпечатков нижней стопки в пределах одного прохода показа. Содержимое холста
 /// во время прохода не меняется, поэтому отпечаток по (срез слоёв, плитка) неизменен.
-#[derive(Default)]
+/// 16 корзин: подготовка пачки параллельно читает соседей из разных потоков.
 pub struct HashMemo {
-    map: std::sync::Mutex<HashMap<(usize, usize, Key), Option<u64>>>,
+    shards: [std::sync::Mutex<HashMap<(usize, usize, Key), Option<u64>>>; 16],
+}
+
+impl Default for HashMemo {
+    fn default() -> Self {
+        Self { shards: std::array::from_fn(|_| std::sync::Mutex::new(HashMap::new())) }
+    }
 }
 
 impl HashMemo {
+    #[inline]
+    fn shard(tag: &(usize, usize, Key)) -> usize {
+        let mut h = (tag.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= (tag.1 as u64).wrapping_mul(0x1656_67b1_9e37_79b9);
+        h ^= ((tag.2.0 as u32 as u64) << 32) | (tag.2.1 as u32 as u64);
+        ((h ^ (h >> 29)) as usize) & 15
+    }
+
     fn get(&self, tag: (usize, usize, Key)) -> Option<Option<u64>> {
-        self.map.lock().unwrap_or_else(|e| e.into_inner()).get(&tag).copied()
+        self.shards[Self::shard(&tag)].lock().unwrap_or_else(|e| e.into_inner()).get(&tag).copied()
     }
 
     fn put(&self, tag: (usize, usize, Key), v: Option<u64>) {
-        self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(tag, v);
+        self.shards[Self::shard(&tag)].lock().unwrap_or_else(|e| e.into_inner()).insert(tag, v);
     }
 }
 
@@ -5030,31 +5351,60 @@ fn details_into(
         return;
     }
     let pt = prof::on();
-    let (padbuf, pad, pw) = details_padded(layers, index, None, key, buf, base, d, cx, over, gpu, pt);
-    let padded: &[[f32; 4]] = &padbuf.0;
-    let ph = hpadded(padded);
-    let ckey = details_key_of(layer.uid, d, key, cx, ph);
-    let t_f = std::time::Instant::now();
     let paper = [cx.paper[0], cx.paper[1], cx.paper[2]];
+    let pad_px = d.reach(cx.size);
+    let sig = details_content_sig(layers, index, key, base, cx, over, pad_px);
+    let mut content_token = sig;
+    if let Some(tok) = sig {
+        let ckey = details_key_of(layer.uid, d, key, cx, tok);
+        if let Some(v) = details_get(&ckey) {
+            apply_chroma_layer(layer, key, buf, &v, pt);
+            return;
+        }
+    }
+    let mut field = content_token.and_then(|tok| details_field_get(layer.uid, key, cx.size, paper, tok));
+    if field.is_none() {
+        let (padbuf, pad, pw) = details_padded(layers, index, None, key, buf, base, d, cx, over, gpu, pt);
+        let padded: &[[f32; 4]] = &padbuf.0;
+        let tok = match content_token {
+            Some(t) => t,
+            None => {
+                let h = hpadded(padded);
+                content_token = Some(h);
+                h
+            }
+        };
+        let ckey = details_key_of(layer.uid, d, key, cx, tok);
+        if let Some(v) = details_get(&ckey) {
+            apply_chroma_layer(layer, key, buf, &v, pt);
+            return;
+        }
+        field = details_field_get(layer.uid, key, cx.size, paper, tok);
+        if field.is_none() {
+            let luma = crate::adjust_fx::details_build_luma(padded, pw, pad, key, cx.size, paper);
+            let v = gpu
+                .and_then(|g| g.details_field(&luma, pw, pw, pad, key, cx.size))
+                .filter(|v| v.len() == TILE_LEN)
+                .unwrap_or_else(|| crate::adjust_fx::details_field_from_luma(&luma, pw, pad, cx.size));
+            let arc = std::sync::Arc::new(v);
+            details_field_put(layer.uid, key, cx.size, paper, tok, arc.clone());
+            field = Some(arc);
+        }
+    }
+    let tok = content_token.unwrap_or(0);
+    let ckey = details_key_of(layer.uid, d, key, cx, tok);
+    let t_f = std::time::Instant::now();
     let adjusted: std::sync::Arc<Vec<[f32; 4]>> = match details_get(&ckey) {
         Some(v) => v,
         None => {
-            let v = gpu
-                .and_then(|g| g.details(padded, pw, pw, pad, key, cx.size, paper, d))
-                .filter(|v| v.len() == TILE_LEN)
-                .unwrap_or_else(|| {
-                    let mut a = buf.to_vec();
-                    crate::adjust_fx::details_apply(&mut a, padded, pw, pad, key, cx.size, paper, d);
-                    a
-                });
-            let v = std::sync::Arc::new(v);
+            let field = field.expect("поле Деталей");
+            let mut a = buf.to_vec();
+            crate::adjust_fx::details_combine_tile(&mut a, buf, &field, key, cx.size, d);
+            let v = std::sync::Arc::new(a);
             details_put(ckey, v.clone());
             v
         }
     };
-    if pt {
-        prof::add(14, t_f);
-    }
     if pt {
         prof::add(14, t_f);
     }
