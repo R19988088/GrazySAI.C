@@ -16,6 +16,7 @@ pub mod canvas_ops;
 pub mod canvas_paper;
 pub mod dab;
 pub mod document;
+pub mod enclose_fill;
 pub mod effects;
 pub mod filters;
 pub mod grain;

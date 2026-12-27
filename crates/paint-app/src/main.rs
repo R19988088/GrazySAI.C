@@ -46,6 +46,8 @@ mod customize;
 mod mac_menu;
 mod mac_gesture;
 mod lassofill;
+mod enclosefill;
+mod gpu_fill;
 mod liquify;
 mod layer_style;
 mod canvas_settings;
@@ -2088,7 +2090,7 @@ fn brush_tools() -> Vec<BrushTool> {
     use ToolKind::*;
     let mut out: Vec<BrushTool> = [Pencil, AirBrush, Brush, Water, Marker, Eraser, SelPen, SelErs, Gradient, Liquify, Willow].map(ToolKind::new_tool).into();
     // вторая группа — двоичные, как вкладка Binary в SAI 2
-    for k in [Binary, PixelPen, BinEraser, BinSelPen, BinSelErs, Bucket] {
+    for k in [Binary, PixelPen, BinEraser, BinSelPen, BinSelErs, Bucket, EncloseFill] {
         let mut t = k.new_tool();
         t.group = 1;
         out.push(t);
@@ -2773,6 +2775,8 @@ struct PaintApp {
     fill_expand: u32,
     /// Настройки заливки лассо.
     lassofill: lassofill::Settings,
+    /// Настройки «Обводки и заливки» (Enclose & Fill).
+    enclosefill: enclosefill::Settings,
     /// Пластика: куда действует (0 — текущий слой, 1 — группа, 2 — все слои).
     liquify_target: u8,
     /// Режим пластики: 0 — перемещение, 1 — расширение, 2 — сжатие.
@@ -3172,6 +3176,7 @@ impl PaintApp {
             fill_omissions: false,
             fill_expand: 0,
             lassofill: Default::default(),
+            enclosefill: Default::default(),
             liquify_target: 0,
             liquify_mode: 0,
             liquify_session: None,
@@ -3539,6 +3544,19 @@ app.open_canvas_dialog(d == "resolution")
                 self.brushes.push(t);
             }
         }
+        // «Обводка и заливка» появилась после старых профилей: добавляем в ту же
+        // группу, где лежит ведро, не меняя порядок и ключи уже настроенных инструментов.
+        if !self.brushes.iter().any(|b| b.kind == ToolKind::EncloseFill) {
+            let group = self
+                .brushes
+                .iter()
+                .find(|b| b.kind == ToolKind::Bucket)
+                .map_or(0, |b| b.group)
+                .min(self.tool_groups.len().saturating_sub(1));
+            let mut t = ToolKind::EncloseFill.new_tool();
+            t.group = group;
+            self.brushes.push(t);
+        }
         if let Some(i) = s.f32("brush").map(|v| v as usize).filter(|&i| i < self.brushes.len()) {
             if std::env::var_os("PAINT_BRUSH").is_none() {
                 self.brush = i;
@@ -3747,6 +3765,7 @@ app.open_canvas_dialog(d == "resolution")
         s.read_bool("gradient_reverse", &mut self.grad_opts.reverse);
         s.read_bool("gradient_s_curve", &mut self.grad_opts.s_curve);
         self.lassofill.load(&s);
+        self.enclosefill.load(&s);
         if let Some(v) = s.f32("liquify.mode") {
             self.liquify_mode = v.clamp(0.0, 2.0) as u8;
         }
@@ -3973,6 +3992,7 @@ app.open_canvas_dialog(d == "resolution")
         s.set("stabilizer", self.stabilizer.label());
         s.set("wand_tolerance", self.wand_tolerance);
         self.lassofill.save(&mut s);
+        self.enclosefill.save(&mut s);
         s.set("liquify.target", self.liquify_target);
         s.set("liquify.mode", self.liquify_mode);
         s.set("willow.opacity", self.willow_opacity);
@@ -13939,6 +13959,18 @@ app.open_canvas_dialog(d == "resolution")
                     if sai_ui::icon_button(ui, b, self.tool == Tool::Fill, true, &keys::hint(tr("Заливка (Alt+Delete — залить выделенное)")), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "bucket")).clicked() {
                         self.tool = Tool::Fill;
                     }
+                    if sai_ui::icon_button(ui, b, self.tool == Tool::Brush && self.kind() == ToolKind::EncloseFill, true, tr("Обводка и заливка: обвести область и залить замкнутое"), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "enclosefill")).clicked() {
+                        if let Some(i) = self.brushes.iter().position(|b| b.kind == ToolKind::EncloseFill) {
+                            self.brush = i;
+                        } else {
+                            let group = self.brushes.get(self.brush).map_or(0, |b| b.group);
+                            let mut t = ToolKind::EncloseFill.new_tool();
+                            t.group = group;
+                            self.brushes.push(t);
+                            self.brush = self.brushes.len() - 1;
+                        }
+                        self.tool = Tool::Brush;
+                    }
                     if sai_ui::icon_button(ui, b, self.tool == Tool::Text, true, tr("Текст: щелчок — новая надпись, по текстовому слою — правка"), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "text")).clicked() {
                         self.tool = Tool::Text;
                     }
@@ -14216,6 +14248,10 @@ app.open_canvas_dialog(d == "resolution")
         self.font_scroll = true;
         if self.tool == Tool::Brush && self.kind() == ToolKind::LassoFill {
             self.lasso_fill_panel(ui, lw, w);
+            return;
+        }
+        if self.tool == Tool::Brush && self.kind() == ToolKind::EncloseFill {
+            self.enclose_fill_panel(ui, lw, w);
             return;
         }
         if self.tool == Tool::Brush && self.kind() == ToolKind::Bucket {
@@ -16241,6 +16277,7 @@ app.open_canvas_dialog(d == "resolution")
             && self.gradient.is_none()
             && self.line_plot.is_none()
             && self.sel_poly.is_none()
+            && self.sel_drag.is_none()
             && self.text_edit.is_none()
             && self.opts_edit.is_none()
             && !ui.ctx().wants_keyboard_input();
@@ -16698,6 +16735,13 @@ app.open_canvas_dialog(d == "resolution")
             let at = pointer.filter(|_| response.hovered()).map(|p| xf.to_canvas(p));
             let down = ui.input(|i| i.pointer.primary_down());
             self.lasso_fill_input(at, &pts, pressed && response.hovered(), released, response.double_clicked(), down);
+        } else if self.tool == Tool::Brush && self.kind() == ToolKind::EncloseFill && !ui.input(|i| i.modifiers.alt) {
+            let xf = ViewXf::new(rect, self.zoom, self.offset, vang, vflip);
+            let pts: Vec<Vec2> = moves.iter().map(|p| xf.to_canvas(*p)).collect();
+            let at = pointer.filter(|_| response.hovered()).map(|p| xf.to_canvas(p));
+            let down = ui.input(|i| i.pointer.primary_down());
+            let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.secondary_down());
+            self.enclose_fill_input(at, &pts, pressed && response.hovered(), released, cancel, down);
         } else if matches!(self.tool, Tool::Marquee | Tool::Lasso | Tool::Wand) {
             // Выделение: Shift — добавить, Alt — вычесть, Shift+Alt — пересечь.
             let poly = self.tool == Tool::Lasso && self.lasso_polygon;
@@ -17484,6 +17528,11 @@ impl PaintApp {
         let fill_poly = self.tool == Tool::Brush && self.kind() == ToolKind::LassoFill && self.lassofill.shape != 0;
         if self.sel_poly.as_ref().is_some_and(|d| !(if d.fill { fill_poly } else { self.tool == Tool::Lasso && self.lasso_polygon })) {
             self.sel_poly = None;
+        }
+        if self.sel_drag.as_ref().is_some_and(|d| d.fill)
+            && !(self.tool == Tool::Brush && matches!(self.kind(), ToolKind::LassoFill | ToolKind::EncloseFill))
+        {
+            self.sel_drag = None;
         }
         if let Some(i) = self.close_ask {
             let name = match self.tabs.get(i) {
@@ -19397,14 +19446,16 @@ impl eframe::App for PaintApp {
             gpu_wet::set_current(&rs.device, &rs.queue);
             gpu_tip::set_current(&rs.device, &rs.queue);
             paint_gpu_lineart::set_current(&rs.device, &rs.queue);
+            gpu_fill::set_current(&rs.device, &rs.queue);
             gpu_live::set_current(&rs.device, &rs.queue, rs.renderer.clone());
-        } else if gpu_filter::current().is_none() || gpu_wet::current().is_none() || paint_gpu_lineart::current().is_none() {
+        } else if gpu_filter::current().is_none() || gpu_wet::current().is_none() || paint_gpu_lineart::current().is_none() || gpu_fill::current().is_none() {
             // окно рисуется через glow: вычисления всё равно должны получить wgpu-устройство
             if let Some((device, queue)) = gpu_device::device() {
                 gpu_filter::set_current(&device, &queue);
                 gpu_wet::set_current(&device, &queue);
                 gpu_tip::set_current(&device, &queue);
                 paint_gpu_lineart::set_current(&device, &queue);
+                gpu_fill::set_current(&device, &queue);
             }
         }
         if !self.wet_checked {

@@ -257,6 +257,58 @@ pub fn run(report: Option<PathBuf>) -> bool {
             }
             Ok("ок".into())
         })),
+        ("обводка и заливка: замкнутая область с зазором", Box::new(|_| {
+            use paint_core::enclose_fill::{
+                build_and_commit_with_data, close_barrier_cpu, ClosedMask, EncloseFillOptions, ReferMode,
+            };
+            let mut doc = Document::new(200, 200);
+            for y in 0..200u32 {
+                for x in 0..200u32 {
+                    let (dx, dy) = (x as f64 - 100.0, y as f64 - 100.0);
+                    let r = (dx * dx + dy * dy).sqrt();
+                    if (58.0..=62.0).contains(&r) && dy.atan2(dx).to_degrees().abs() > 8.0 {
+                        doc.layers[0].pixels.set(x as i32, y as i32, paint_core::pixel::from_rgba8([0, 0, 0, 255]));
+                    }
+                }
+            }
+            let pts = [[10.0, 10.0], [190.0, 10.0], [190.0, 190.0], [10.0, 190.0]];
+            let opts = EncloseFillOptions { refer: ReferMode::Active, close_gap: 20, ..Default::default() };
+            let keys = build_and_commit_with_data(&mut doc, &[0], &pts, [255, 0, 0], &opts, |b, w, h, gap| {
+                ClosedMask::Bytes(close_barrier_cpu(b, w, h, gap))
+            });
+            let at = |x: i32, y: i32| paint_core::pixel::to_rgba8(doc.layers[0].pixels.get(x, y));
+            let c = at(100, 100);
+            if c[3] < 200 || c[0] < 200 || at(20, 20)[3] != 0 || keys.is_empty() {
+                return Err(format!("залито не то: center={c:?} outside={:?}", at(20, 20)).into());
+            }
+            Ok("ок".into())
+        })),
+        ("обводка и заливка: скорость 800×800", Box::new(|_| {
+            use paint_core::enclose_fill::{
+                build_and_commit_with_data, close_barrier_cpu, ClosedMask, EncloseFillOptions, ReferMode,
+            };
+            let mut doc = Document::new(800, 800);
+            for y in 0..800u32 {
+                for x in 0..800u32 {
+                    let (dx, dy) = (x as f64 - 400.0, y as f64 - 400.0);
+                    let r = (dx * dx + dy * dy).sqrt();
+                    if (278.0..=282.0).contains(&r) {
+                        doc.layers[0].pixels.set(x as i32, y as i32, paint_core::pixel::from_rgba8([0, 0, 0, 255]));
+                    }
+                }
+            }
+            let pts = [[10.0, 10.0], [790.0, 10.0], [790.0, 790.0], [10.0, 790.0]];
+            let opts = EncloseFillOptions { refer: ReferMode::Active, ..Default::default() };
+            let t = std::time::Instant::now();
+            let keys = build_and_commit_with_data(&mut doc, &[0], &pts, [255, 0, 0], &opts, |b, w, h, gap| {
+                ClosedMask::Bytes(close_barrier_cpu(b, w, h, gap))
+            });
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            if keys.is_empty() {
+                return Err("нет заливки".into());
+            }
+            Ok(format!("{ms:.1} мс (CPU)"))
+        })),
         ("симметрия по кругу: 4 части с отражением", Box::new(|_| {
             let mut doc = Document::new(200, 200);
             let mut s = Stroke::new(BrushParams { size: 6.0, hardness: 1.0, size_by_pressure: false, ..Default::default() });

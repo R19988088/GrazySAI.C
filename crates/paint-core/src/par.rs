@@ -166,7 +166,7 @@ impl<T> Ptr<T> {
 }
 
 /// `f` для каждого элемента, куски — по потокам. Порядок вызовов не определён.
-pub fn for_each<T: Send + 'static>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
+pub fn for_each<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
     let n = workers_now();
     if n < 2 || items.len() < 2 {
         items.iter_mut().for_each(f);

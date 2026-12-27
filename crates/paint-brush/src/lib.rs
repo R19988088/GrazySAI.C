@@ -130,6 +130,9 @@ pub enum ToolKind {
     /// Заливка лассо (SAI 2026): обвести — залить; с «замкнутыми областями» — только то, что
     /// замкнуто линиями внутри обводки (docs/41).
     LassoFill,
+    /// «Обводка и заливка» (Enclose & Fill из Ink Studio): обвести регион и залить
+    /// замкнутые области по барьеру линий, с补缝隙/масштабом площади/AA.
+    EncloseFill,
     /// «Россыпь» — Scatter в SAI 2018+: несколько форм на шаг со случайными сдвигом, размером, углом и цветом.
     Scatter,
     /// «Перо эффектов» (SAI 2019+): мазок ложится выбранным режимом наложения.
@@ -149,7 +152,7 @@ pub enum ToolKind {
 
 impl ToolKind {
     /// В порядке меню SAI.
-    pub const ALL: [ToolKind; 22] = [
+    pub const ALL: [ToolKind; 23] = [
         ToolKind::Pencil,
         ToolKind::AirBrush,
         ToolKind::Brush,
@@ -164,6 +167,7 @@ impl ToolKind {
         ToolKind::Blur,
         ToolKind::Smudge,
         ToolKind::LassoFill,
+        ToolKind::EncloseFill,
         ToolKind::Scatter,
         ToolKind::EffectPen,
         ToolKind::PixelPen,
@@ -190,6 +194,7 @@ impl ToolKind {
             ToolKind::Blur => "blur",
             ToolKind::Smudge => "smudge",
             ToolKind::LassoFill => "lassofill",
+            ToolKind::EncloseFill => "enclosefill",
             ToolKind::Scatter => "scatter",
             ToolKind::EffectPen => "effectpen",
             ToolKind::PixelPen => "pixelpen",
@@ -222,6 +227,7 @@ impl ToolKind {
             ToolKind::Blur => "Размытие",
             ToolKind::Smudge => "Растушёвка",
             ToolKind::LassoFill => "Заливка лассо",
+            ToolKind::EncloseFill => "Обводка и заливка",
             ToolKind::Scatter => "Россыпь",
             ToolKind::EffectPen => "Перо эффектов",
             ToolKind::PixelPen => "Пиксельное перо",
@@ -286,6 +292,7 @@ impl ToolKind {
             ToolKind::SelPen => ("Выд.К.", "selpen", BrushParams { size_by_pressure: false, ..b(10.0, 1.0, 1.0) }),
             ToolKind::SelErs => ("Выд.Л.", "selers", BrushParams { size_by_pressure: false, ..b(10.0, 1.0, 1.0) }),
             ToolKind::LassoFill => ("Зал.лассо", "lassofill", b(10.0, 1.0, 1.0)),
+            ToolKind::EncloseFill => ("Обводка+заливка", "enclosefill", BrushParams { size_by_pressure: false, ..b(10.0, 1.0, 1.0) }),
             // «Размытие» в SAI 2026: 50 px, самая мягкая ступень, плотность от нажима (мин. 0 %),
             // ширина размытия 50 %, резкость 50
             // «Растушёвка» в SAI 2026: 50 px, самая мягкая ступень, нажим на размер и плотность

@@ -2190,6 +2190,14 @@ pub fn glyph(p: &Painter, r: Rect, c: Color32, name: &str) {
             p.circle_filled(ctr + Vec2::new(-k * 0.1, -k * 0.15), k * 0.4, c);
             glyph(p, r, c, "lasso");
         }
+        "enclosefill" => {
+            // замкнутый контур и залитая внутренность (Enclose & Fill)
+            p.circle_filled(ctr, k * 0.42, c);
+            p.circle_stroke(ctr, k * 0.78, s);
+            // небольшой разрыв-«щель» сверху справа, который закрывает инструмент
+            let a = ctr + Vec2::angled(-0.55) * k * 0.78;
+            p.circle_filled(a, k * 0.12, Color32::from_gray(245));
+        }
         "pixelpen" => {
             // клетки пикселей лесенкой
             let q = k * 0.32;

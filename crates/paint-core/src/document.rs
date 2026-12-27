@@ -2021,6 +2021,455 @@ impl Document {
         keys
     }
 
+    /// Заливка с произвольной непрозрачностью и стиранием (для «Обхвата и заливки»).
+    /// `area` — покрытие 0..=ONE; `opacity` умножает его; `erase` вычитает из альфы.
+    /// Запись покрытия 0..255 напрямую в плитки слоя (без промежуточной MaskMap).
+    pub fn fill_coverage_ex(
+        &mut self,
+        path: &[usize],
+        rect_x: i32,
+        rect_y: i32,
+        rect_w: usize,
+        rect_h: usize,
+        coverage: &[u8],
+        rgb: [u8; 3],
+        clip: bool,
+        erase: bool,
+        opacity: f32,
+    ) -> Vec<Key> {
+        let op = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 };
+        if op <= 0.0 || rect_w == 0 || rect_h == 0 || coverage.len() != rect_w * rect_h {
+            return Vec::new();
+        }
+        let Some(layer) = self.layer(path) else { return Vec::new() };
+        if layer.children.is_some() || !layer.paintable() {
+            return Vec::new();
+        }
+        let preserve = layer.preserve_opacity;
+        if erase && preserve {
+            return Vec::new();
+        }
+        let sel_active = clip && !self.selection.mask.tiles.is_empty();
+        let sel_tiles = &self.selection.mask.tiles;
+        let layer_tiles = &layer.pixels.tiles;
+        let color_rgb: [u32; 3] = [
+            (rgb[0] as u32 * ONE + 127) / 255,
+            (rgb[1] as u32 * ONE + 127) / 255,
+            (rgb[2] as u32 * ONE + 127) / 255,
+        ];
+        let full_px: Px = [color_rgb[0] as u16, color_rgb[1] as u16, color_rgb[2] as u16, ONE as u16];
+        let fast_path = !sel_active && !erase && !preserve && op == 1.0;
+        let (kx0, ky0) = crate::tile::key_of(rect_x, rect_y);
+        let (kx1, ky1) = crate::tile::key_of(rect_x + rect_w as i32 - 1, rect_y + rect_h as i32 - 1);
+        let tw = (kx1 - kx0 + 1) as usize;
+        let th = (ky1 - ky0 + 1) as usize;
+        let changed: Vec<Option<(Key, Tile<Px>)>> = crate::par::collect(tw * th, |ti| {
+            let kx = kx0 + (ti % tw) as i32;
+            let ky = ky0 + (ti / tw) as i32;
+            let key = (kx, ky);
+            let sel = if sel_active {
+                match sel_tiles.get(&key) {
+                    Some(s) => Some(s),
+                    None => return None,
+                }
+            } else {
+                None
+            };
+            let tx = kx * TILE as i32;
+            let ty = ky * TILE as i32;
+            let xs = rect_x.max(tx);
+            let xe = (rect_x + rect_w as i32).min(tx + TILE as i32);
+            let ys = rect_y.max(ty);
+            let ye = (rect_y + rect_h as i32).min(ty + TILE as i32);
+            if xs >= xe || ys >= ye {
+                return None;
+            }
+            let compact = layer_tiles.get(&key).is_none()
+                && fast_path
+                && xs == tx
+                && xe == tx + TILE
+                && ys == ty
+                && ye == ty + TILE;
+            if compact {
+                let mut all255 = true;
+                'rows: for gy in ys..ye {
+                    let cov_row = &coverage[(gy - rect_y) as usize * rect_w + (xs - rect_x) as usize..][..TILE as usize];
+                    let mut k = 0usize;
+                    while k + 8 <= TILE as usize {
+                        if u64::from_le_bytes(cov_row[k..k + 8].try_into().unwrap()) != u64::MAX {
+                            all255 = false;
+                            break 'rows;
+                        }
+                        k += 8;
+                    }
+                    while k < TILE as usize {
+                        if cov_row[k] != 255 {
+                            all255 = false;
+                            break 'rows;
+                        }
+                        k += 1;
+                    }
+                }
+                if all255 {
+                    return Some((key, Tile::filled(full_px)));
+                }
+            }
+            let mut has_cov = false;
+            'scan: for gy in ys..ye {
+                let cov_row = &coverage[(gy - rect_y) as usize * rect_w + (xs - rect_x) as usize..][..(xe - xs) as usize];
+                for &cov in cov_row {
+                    if cov != 0 {
+                        has_cov = true;
+                        break 'scan;
+                    }
+                }
+            }
+            if !has_cov {
+                return None;
+            }
+            let mut t = layer_tiles.get(&key).cloned().unwrap_or_else(|| Tile::filled([0u16; 4]));
+            let mut any = false;
+            for gy in ys..ye {
+                let cov_row = &coverage[(gy - rect_y) as usize * rect_w + (xs - rect_x) as usize..][..(xe - xs) as usize];
+                let dst_row = ((gy - ty) * TILE + (xs - tx)) as usize;
+                for (i, &cov) in cov_row.iter().enumerate() {
+                    if cov == 0 {
+                        continue;
+                    }
+                    let idx = dst_row + i;
+                    if fast_path {
+                        if cov == 255 {
+                            t.0[idx] = full_px;
+                            any = true;
+                            continue;
+                        }
+                        let m = (((cov as u32 * ONE + 127) / 255).min(ONE)) as u32;
+                        if m == 0 {
+                            continue;
+                        }
+                        any = true;
+                        let px = &mut t.0[idx];
+                        let inv = ONE - m;
+                        px[0] = ((color_rgb[0] * m + px[0] as u32 * inv + ONE / 2) / ONE) as u16;
+                        px[1] = ((color_rgb[1] * m + px[1] as u32 * inv + ONE / 2) / ONE) as u16;
+                        px[2] = ((color_rgb[2] * m + px[2] as u32 * inv + ONE / 2) / ONE) as u16;
+                        px[3] = (m + (px[3] as u32 * inv + ONE / 2) / ONE).min(ONE) as u16;
+                        continue;
+                    }
+                    let base = (((cov as u32 * ONE + 127) / 255).min(ONE)) as u16;
+                    let m = match sel {
+                        Some(s) => crate::selection::limit(base as u32, s.0[idx]),
+                        None => base as u32,
+                    };
+                    if m == 0 {
+                        continue;
+                    }
+                    let m = if op < 1.0 { ((m as f32) * op).round().min(ONE as f32) as u32 } else { m };
+                    if m == 0 {
+                        continue;
+                    }
+                    any = true;
+                    let px = &mut t.0[idx];
+                    if erase {
+                        let inv = ONE - m;
+                        for c in px.iter_mut() {
+                            *c = ((*c as u32 * inv + ONE / 2) / ONE) as u16;
+                        }
+                    } else {
+                        *px = blend_paint(*px, rgb, m, preserve);
+                    }
+                }
+            }
+            any.then_some((key, t))
+        });
+        let mut tiles: Vec<(Key, Option<Tile<Px>>)> = Vec::with_capacity(changed.len());
+        for c in changed.into_iter().flatten() {
+            tiles.push((c.0, Some(c.1)));
+        }
+        if tiles.is_empty() {
+            return Vec::new();
+        }
+        let keys = tiles.iter().map(|(k, _)| *k).collect();
+        self.perform(vec![Op::Tiles { path: path.to_vec(), tiles }]);
+        keys
+    }
+
+    /// Записать заливку, считая сглаженное покрытие прямо из маски и барьера на плитках
+    /// (без отдельного массива покрытия 0..255).
+    pub fn fill_computed_ex(
+        &mut self,
+        path: &[usize],
+        rect_x: i32,
+        rect_y: i32,
+        rect_w: usize,
+        rect_h: usize,
+        mask: crate::enclose_fill::MaskView<'_>,
+        barrier: &[u8],
+        softness: &[u8],
+        rgb: [u8; 3],
+        clip: bool,
+        erase: bool,
+        opacity: f32,
+        anti_alias: bool,
+    ) -> Vec<Key> {
+        let op = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 };
+        let n = rect_w * rect_h;
+        if op <= 0.0 || rect_w == 0 || rect_h == 0 || !mask.valid(rect_w, rect_h) || barrier.len() != n {
+            return Vec::new();
+        }
+        let Some(layer) = self.layer(path) else { return Vec::new() };
+        if layer.children.is_some() || !layer.paintable() {
+            return Vec::new();
+        }
+        let preserve = layer.preserve_opacity;
+        if erase && preserve {
+            return Vec::new();
+        }
+        let sel_active = clip && !self.selection.mask.tiles.is_empty();
+        let sel_tiles = &self.selection.mask.tiles;
+        let layer_tiles = &layer.pixels.tiles;
+        let color_rgb: [u32; 3] = [
+            (rgb[0] as u32 * ONE + 127) / 255,
+            (rgb[1] as u32 * ONE + 127) / 255,
+            (rgb[2] as u32 * ONE + 127) / 255,
+        ];
+        let full_px: Px = [color_rgb[0] as u16, color_rgb[1] as u16, color_rgb[2] as u16, ONE as u16];
+        let fast_path = !sel_active && !erase && !preserve && op == 1.0;
+        let has_soft = anti_alias && softness.len() == n;
+        let (kx0, ky0) = crate::tile::key_of(rect_x, rect_y);
+        let (kx1, ky1) = crate::tile::key_of(rect_x + rect_w as i32 - 1, rect_y + rect_h as i32 - 1);
+        let tw = (kx1 - kx0 + 1) as usize;
+        let th = (ky1 - ky0 + 1) as usize;
+        let changed: Vec<Option<(Key, Tile<Px>)>> = crate::par::collect(tw * th, |ti| {
+            let kx = kx0 + (ti % tw) as i32;
+            let ky = ky0 + (ti / tw) as i32;
+            let key = (kx, ky);
+            let tx = kx * TILE;
+            let ty = ky * TILE;
+            let xs = rect_x.max(tx);
+            let xe = (rect_x + rect_w as i32).min(tx + TILE);
+            let ys = rect_y.max(ty);
+            let ye = (rect_y + rect_h as i32).min(ty + TILE);
+            if xs >= xe || ys >= ye {
+                return None;
+            }
+            let full_tile = fast_path && xs == tx && xe == tx + TILE && ys == ty && ye == ty + TILE;
+            if full_tile {
+                let mut all_one = true;
+                let xl = (xs - rect_x) as usize;
+                for ly in 0..TILE as usize {
+                    if !mask.row_all_one((ys - rect_y) as usize + ly, xl, TILE as usize) {
+                        all_one = false;
+                        break;
+                    }
+                }
+                if all_one {
+                    return Some((key, Tile::filled(full_px)));
+                }
+            }
+            let mut has_any = false;
+            'scan: for gy in ys..ye {
+                let ly = (gy - rect_y) as usize;
+                let xl = (xs - rect_x) as usize;
+                let len = (xe - xs) as usize;
+                if mask.row_has_any(ly, xl, len) {
+                    has_any = true;
+                    break 'scan;
+                }
+                let start = ly * rect_w + xl;
+                let brow = &barrier[start..start + len];
+                let mut k = 0usize;
+                while k + 8 <= len {
+                    if u64::from_le_bytes(brow[k..k + 8].try_into().unwrap()) != 0 {
+                        has_any = true;
+                        break 'scan;
+                    }
+                    k += 8;
+                }
+                if brow[k..].iter().any(|&v| v != 0) {
+                    has_any = true;
+                    break 'scan;
+                }
+            }
+            if !has_any {
+                return None;
+            }
+            let sel = if sel_active {
+                match sel_tiles.get(&key) {
+                    Some(s) => Some(s),
+                    None => return None,
+                }
+            } else {
+                None
+            };
+            let mut t = layer_tiles.get(&key).cloned().unwrap_or_else(|| Tile::filled([0u16; 4]));
+            let mut any = false;
+            for gy in ys..ye {
+                let ly = (gy - rect_y) as usize;
+                let has_up = ly > 0;
+                let has_dn = ly + 1 < rect_h;
+                let row_base = ly * rect_w;
+                let dst_row = ((gy - ty) * TILE + (xs - tx)) as usize;
+                for gx in xs..xe {
+                    let lx = (gx - rect_x) as usize;
+                    let i = row_base + lx;
+                    let cov = if mask.get(ly, lx) {
+                        255u8
+                    } else if anti_alias && barrier[i] != 0 {
+                        let has_l = lx > 0;
+                        let has_r = lx + 1 < rect_w;
+                        let mut n4 = 0u32;
+                        if has_l && mask.get(ly, lx - 1) {
+                            n4 += 1;
+                        }
+                        if has_r && mask.get(ly, lx + 1) {
+                            n4 += 1;
+                        }
+                        if has_up && mask.get(ly - 1, lx) {
+                            n4 += 1;
+                        }
+                        if has_dn && mask.get(ly + 1, lx) {
+                            n4 += 1;
+                        }
+                        if n4 == 0 {
+                            0u8
+                        } else {
+                            let mut nd = 0u32;
+                            if has_up && has_l && mask.get(ly - 1, lx - 1) {
+                                nd += 1;
+                            }
+                            if has_up && has_r && mask.get(ly - 1, lx + 1) {
+                                nd += 1;
+                            }
+                            if has_dn && has_l && mask.get(ly + 1, lx - 1) {
+                                nd += 1;
+                            }
+                            if has_dn && has_r && mask.get(ly + 1, lx + 1) {
+                                nd += 1;
+                            }
+                            let geom = ((n4 * 2 + nd) * 255 + 8) / 16;
+                            let geom = geom.min(210) as u8;
+                            let tol = if has_soft { softness[i] } else { 0 };
+                            geom.max(tol)
+                        }
+                    } else {
+                        0u8
+                    };
+                    if cov == 0 {
+                        continue;
+                    }
+                    let idx = dst_row + (gx - xs) as usize;
+                    if fast_path {
+                        if cov == 255 {
+                            t.0[idx] = full_px;
+                            any = true;
+                            continue;
+                        }
+                        let m = (((cov as u32 * ONE + 127) / 255).min(ONE)) as u32;
+                        if m == 0 {
+                            continue;
+                        }
+                        any = true;
+                        let px = &mut t.0[idx];
+                        let inv = ONE - m;
+                        px[0] = ((color_rgb[0] * m + px[0] as u32 * inv + ONE / 2) / ONE) as u16;
+                        px[1] = ((color_rgb[1] * m + px[1] as u32 * inv + ONE / 2) / ONE) as u16;
+                        px[2] = ((color_rgb[2] * m + px[2] as u32 * inv + ONE / 2) / ONE) as u16;
+                        px[3] = (m + (px[3] as u32 * inv + ONE / 2) / ONE).min(ONE) as u16;
+                        continue;
+                    }
+                    let base = (((cov as u32 * ONE + 127) / 255).min(ONE)) as u16;
+                    let m = match sel {
+                        Some(s) => crate::selection::limit(base as u32, s.0[idx]),
+                        None => base as u32,
+                    };
+                    if m == 0 {
+                        continue;
+                    }
+                    let m = if op < 1.0 { ((m as f32) * op).round().min(ONE as f32) as u32 } else { m };
+                    if m == 0 {
+                        continue;
+                    }
+                    any = true;
+                    let px = &mut t.0[idx];
+                    if erase {
+                        let inv = ONE - m;
+                        for c in px.iter_mut() {
+                            *c = ((*c as u32 * inv + ONE / 2) / ONE) as u16;
+                        }
+                    } else {
+                        *px = blend_paint(*px, rgb, m, preserve);
+                    }
+                }
+            }
+            any.then_some((key, t))
+        });
+        let mut tiles: Vec<(Key, Option<Tile<Px>>)> = Vec::with_capacity(changed.len());
+        for c in changed.into_iter().flatten() {
+            tiles.push((c.0, Some(c.1)));
+        }
+        if tiles.is_empty() {
+            return Vec::new();
+        }
+        let keys = tiles.iter().map(|(k, _)| *k).collect();
+        self.perform(vec![Op::Tiles { path: path.to_vec(), tiles }]);
+        keys
+    }
+
+    pub fn fill_mask_ex(&mut self, path: &[usize], area: &MaskMap, rgb: [u8; 3], clip: bool, erase: bool, opacity: f32) -> Vec<Key> {
+        let op = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 };
+        if op <= 0.0 {
+            return Vec::new();
+        }
+        let Some(layer) = self.layer(path) else { return Vec::new() };
+        if layer.children.is_some() || !layer.paintable() {
+            return Vec::new();
+        }
+        let preserve = layer.preserve_opacity;
+        let mut tiles: TileBackup = Vec::new();
+        for (key, a) in &area.tiles {
+            let sel = if clip { self.selection.tile(*key) } else { None };
+            let mut t = self.document_layer_tile(path, *key);
+            let mut any = false;
+            for (i, px) in t.0.iter_mut().enumerate() {
+                let m = match &sel {
+                    Some(s) => crate::selection::limit(a.0[i] as u32, s.0[i]),
+                    None => a.0[i] as u32,
+                };
+                if m == 0 {
+                    continue;
+                }
+                let m = if op < 1.0 { ((m as f32) * op).round().min(ONE as f32) as u32 } else { m };
+                if m == 0 {
+                    continue;
+                }
+                any = true;
+                if erase {
+                    let inv = ONE - m;
+                    for c in px.iter_mut() {
+                        *c = ((*c as u32 * inv + ONE / 2) / ONE) as u16;
+                    }
+                } else {
+                    *px = blend_paint(*px, rgb, m, preserve);
+                }
+            }
+            if any {
+                tiles.push((*key, Some(t)));
+            }
+        }
+        let keys = tiles.iter().map(|(k, _)| *k).collect();
+        if !tiles.is_empty() {
+            self.perform(vec![Op::Tiles { path: path.to_vec(), tiles }]);
+        }
+        keys
+    }
+
+    fn document_layer_tile(&self, path: &[usize], key: Key) -> Tile<Px> {
+        self.layer(path)
+            .and_then(|l| l.pixels.tiles.get(&key).cloned())
+            .unwrap_or_else(|| Tile::filled([0; 4]))
+    }
+
     /// Показ заливки без записи в историю: плитки слоя меняются, как при `fill_with`, а в
     /// `originals` копятся плитки, какими они были до показа (чтобы вернуть их и повторить).
     pub fn fill_preview(&mut self, path: &[usize], area: &MaskMap, rgb: [u8; 3], clip: bool, originals: &mut HashMap<Key, Option<Tile<Px>>>) -> Vec<Key> {
@@ -2123,7 +2572,65 @@ impl Document {
         out
     }
 
-    /// Сведённое изображение всех видимых слоёв (без фона холста) — плитками.
+    /// Сведение видимых слоёв (или только опорных листьев) в прямоугольник `rect` — для
+    /// опорных пикселей «Обхвата и заливки». Без фона холста, без полного холста.
+    pub(crate) fn render_fill_reference_rect(
+        &self,
+        x0: i32,
+        y0: i32,
+        w: usize,
+        h: usize,
+        source_only: Option<std::sync::Arc<std::collections::HashSet<u64>>>,
+    ) -> Vec<[u8; 4]> {
+        let mut out = vec![[0u8; 4]; w * h];
+        if w == 0 || h == 0 {
+            return out;
+        }
+        let cx = Rcx { source_only, ..self.rcx() };
+        let (x1, y1) = (x0 + w as i32, y0 + h as i32);
+        let (k0, k1) = (crate::tile::key_of(x0, y0), crate::tile::key_of(x1 - 1, y1 - 1));
+        // Рендерим плитками параллельно (по полосам плиточных строк), затем собираем результат.
+        let bands: Vec<Vec<(i32, i32, usize, usize, Vec<[u8; 4]>)>> =
+            crate::par::collect((k1.1 - k0.1 + 1) as usize, |bi| {
+                let ky = k0.1 + bi as i32;
+                let mut buf = vec![[0.0f32; 4]; TILE_LEN];
+                let mut parts = Vec::new();
+                for kx in k0.0..=k1.0 {
+                    buf.fill([0.0f32; 4]);
+                    render_group(&self.layers, (kx, ky), &mut buf, &cx);
+                    let (tx, ty) = (kx * TILE, ky * TILE);
+                    let (xs, xe) = (x0.max(tx), x1.min(tx + TILE));
+                    let (ys, ye) = (y0.max(ty), y1.min(ty + TILE));
+                    if xs >= xe || ys >= ye {
+                        continue;
+                    }
+                    let sx0 = (xs - tx) as usize;
+                    let sw = (xe - xs) as usize;
+                    let sh = (ye - ys) as usize;
+                    let mut crop = vec![[0u8; 4]; sw * sh];
+                    for y in ys..ye {
+                        let src_row = ((y - ty) * TILE) as usize;
+                        let dst_row = (y - ys) as usize * sw;
+                        for i in 0..sw {
+                            crop[dst_row + i] = to_rgba8(from_f32(buf[src_row + sx0 + i]));
+                        }
+                    }
+                    parts.push(((xs - x0), (ys - y0), sw, sh, crop));
+                }
+                parts
+            });
+        for band in bands {
+            for (xs, ys, sw, sh, crop) in band {
+                for row in 0..sh {
+                    let dst = (ys as usize + row) * w + xs as usize;
+                    out[dst..dst + sw].copy_from_slice(&crop[row * sw..(row + 1) * sw]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Сведение сведённых слоёв всех видимых слоёв (без фона холста) — плитками.
     pub fn merged_pixels(&self) -> ColorMap {
         let mut out = ColorMap::new();
         let (tw, th) = ((self.width as i32 + TILE - 1) / TILE, (self.height as i32 + TILE - 1) / TILE);
@@ -2751,6 +3258,7 @@ impl Document {
             adjust: None,
             memo: None,
             sample_allowed: None,
+            source_only: None,
         }
     }
 
@@ -3305,6 +3813,7 @@ impl Document {
             adjust: None,
             memo: None,
             sample_allowed: Some(Arc::new(allowed)),
+            source_only: None,
         };
         let mut buf = vec![[0.0f32; 4]; TILE_LEN];
         render_group_over(&self.layers, key, &mut buf, &cx, None);
@@ -4554,6 +5063,9 @@ pub struct Rcx {
     /// коррекции и слои вне набора пропускаются, а пространственные быстрые пути (линии,
     /// цветовая аберрация, кэш нижних стопок) отключаются.
     pub sample_allowed: Option<std::sync::Arc<std::collections::HashSet<u64>>>,
+    /// Фильтр опорных пикселей заливки: только листья-источники выбора (папки-контейнеры
+    /// проходятся, чтобы дойти до них).
+    pub source_only: Option<std::sync::Arc<std::collections::HashSet<u64>>>,
 }
 
 /// Памятка отпечатков нижней стопки в пределах одного прохода показа. Содержимое холста
@@ -4594,6 +5106,15 @@ impl Rcx {
         match &self.sample_allowed {
             None => false,
             Some(set) => l.adjust.is_some() || !set.contains(&l.uid),
+        }
+    }
+
+    /// Лист не входит в выбранные опорные слои заливки.
+    #[inline]
+    fn reference_skip(&self, l: &Layer) -> bool {
+        match &self.source_only {
+            None => false,
+            Some(set) => l.children.is_none() && !set.contains(&l.uid),
         }
     }
 
@@ -5650,12 +6171,13 @@ fn composite_background(buf: &mut [[f32; 4]], bg: [f32; 4]) {
 }
 
 fn render_group_over(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: &Rcx, over: Option<&LiveOver>) {
-    let base = (cx.sample_allowed.is_none() && has_line_art(layers)).then(|| backdrop.to_vec());
+    let base = (cx.sample_allowed.is_none() && cx.source_only.is_none() && has_line_art(layers)).then(|| backdrop.to_vec());
     render_group_over_base(layers, key, backdrop, cx, over, base.as_deref(), None)
 }
 
 fn is_line_like(cx: &Rcx, l: &Layer) -> bool {
     cx.sample_allowed.is_none()
+        && cx.source_only.is_none()
         && l.visible
         && l.opacity > 0.0
         && l.children.is_none()
@@ -5749,7 +6271,7 @@ fn render_group_over_base(
         }
         let clips = &layers[i + 1..end];
         i = end;
-        if !base_layer.visible || base_layer.opacity <= 0.0 || cx.sample_skip(base_layer) {
+        if !base_layer.visible || base_layer.opacity <= 0.0 || cx.sample_skip(base_layer) || cx.reference_skip(base_layer) {
             continue;
         }
         if base_layer.children.is_some() && base_layer.pass_through && clips.is_empty() {
@@ -5844,6 +6366,7 @@ fn render_group_over_base(
                     || l.clipping
                     || l.adjust.is_some()
                     || cx.sample_skip(l)
+                    || cx.reference_skip(l)
                     || l.children.is_some()
                     || l.mask.is_some()
                     || l.effect.is_some()
@@ -5925,7 +6448,7 @@ fn render_group_over_base(
         crate::effects::apply(base_layer, key, &mut src, cx.size, cx.fx);
         apply_paper(base_layer, key, &mut src, cx);
         crate::style::overlay(base_layer, &mut src);
-        for clip in clips.iter().filter(|c| c.visible && c.opacity > 0.0 && !cx.sample_skip(c)) {
+        for clip in clips.iter().filter(|c| c.visible && c.opacity > 0.0 && !cx.sample_skip(c) && !cx.reference_skip(c)) {
             let clip_adj = cx.adjust.as_ref().and_then(|m| m.get(&clip.uid)).or(clip.adjust.as_ref());
             if let (Some(a), None) = (clip_adj, &clip.children) {
                 // коррекция с обтравкой — только рисунок слоя под ней
