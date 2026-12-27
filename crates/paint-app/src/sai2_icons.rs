@@ -30,8 +30,13 @@ const ICONS: &[(&str, &[u8])] = &[
     ("delete", include_bytes!("../assets/sai2_icons/delete.png")),
     // кисти и состояния слоя: источников в exe нет (или это не те картинки), рисованы вручную
     ("pen", include_bytes!("../assets/sai2_icons/pen.png")),
+    ("airbrush", include_bytes!("../assets/sai2_icons/airbrush.png")),
     ("brush", include_bytes!("../assets/sai2_icons/brush.png")),
     ("water", include_bytes!("../assets/sai2_icons/water.png")),
+    ("marker", include_bytes!("../assets/sai2_icons/marker.png")),
+    ("eraser", include_bytes!("../assets/sai2_icons/eraser.png")),
+    ("selpen", include_bytes!("../assets/sai2_icons/selpen.png")),
+    ("selers", include_bytes!("../assets/sai2_icons/selers.png")),
     ("gradient", include_bytes!("../assets/sai2_icons/gradient.png")),
     ("liquify", include_bytes!("../assets/sai2_icons/liquify.png")),
     ("willow", include_bytes!("../assets/sai2_icons/willow.png")),
