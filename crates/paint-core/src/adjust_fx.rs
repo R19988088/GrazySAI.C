@@ -2025,4 +2025,45 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn details_combine_sse_matches_scalar() {
+        let n = TILE as usize * TILE as usize;
+        let mut base = vec![[0.0f32; 4]; n];
+        let mut field = vec![[0.0f32; 4]; n];
+        for i in 0..n {
+            let x = i as f32;
+            base[i] = [
+                (x * 0.013).sin().abs() * 0.8 + 0.1,
+                (x * 0.031).cos().abs() * 0.7 + 0.15,
+                (x * 0.017).sin().abs() * 0.5 + 0.05,
+                1.0,
+            ];
+            field[i] = [
+                (x * 0.007).sin(),
+                0.2 + (x * 0.011).sin().abs() * 0.3,
+                0.3 + (x * 0.019).cos().abs() * 0.2,
+                0.0,
+            ];
+        }
+        for (clarity, structure) in [(15.0, 10.0), (-30.0, 20.0), (0.0, 0.0), (80.0, -50.0)] {
+            let d = crate::adjust::Details { clarity, structure, ..Default::default() };
+            let cc = d.clarity / 100.0 * 0.7;
+            let sc = d.structure / 100.0 * 0.95;
+            let mut got = vec![[0.0f32; 4]; n];
+            details_combine_tile(&mut got, &base, &field, (0, 0), (64, 64), &d);
+            for i in 0..n {
+                let mut want = [0.0f32; 4];
+                details_combine_pixel(&mut want, base[i], field[i], cc, sc, d.needs_clarity(), d.needs_structure());
+                for c in 0..4 {
+                    assert!(
+                        (got[i][c] - want[c]).abs() < 1e-6,
+                        "clarity={clarity} structure={structure} i={i} c={c}: {} vs {}",
+                        got[i][c],
+                        want[c]
+                    );
+                }
+            }
+        }
+    }
 }

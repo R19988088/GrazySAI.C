@@ -1171,7 +1171,8 @@ impl GpuInner {
                         bits(paper[0]),
                         bits(paper[1]),
                         bits(paper[2]),
-                        (src_off[i] / 16) as u32,
+                        // Плоскость яркости — array<f32>, а не vec4: смещение в элементах вчетверо больше.
+                        (src_off[i] / 4) as u32,
                         (out_off[i] / 16) as u32,
                         clarity_r as u32,
                         structure_r as u32,
@@ -1989,6 +1990,42 @@ mod tests {
                 }
             }
         }
+        // Пачка из нескольких заданий: смещения исходников в общем буфере должны считаться
+        // в элементах f32, иначе каждая плитка после первой читает чужую плоскость яркости.
+        for canvas in [(3000, 2000), (6400, 6400)] {
+            let pad = paint_core::adjust::details_field_margin(canvas) as usize;
+            let n = 64 + pad * 2;
+            let lumas: Vec<Vec<f32>> = (0..4)
+                .map(|i| {
+                    let key = ((i % 2) as i32, (i / 2) as i32);
+                    paint_core::details_build_luma(&padded_with_seed(n, i), n, pad, key, canvas, [1.0, 1.0, 1.0])
+                })
+                .collect();
+            let qs: Vec<paint_core::document::DetailsQuery<'_>> = lumas
+                .iter()
+                .enumerate()
+                .map(|(i, l)| paint_core::document::DetailsQuery {
+                    padded: l,
+                    pw: n,
+                    ph: n,
+                    pad,
+                    key: ((i % 2) as i32, (i / 2) as i32),
+                    canvas,
+                    paper: [1.0, 1.0, 1.0],
+                })
+                .collect();
+            let batch = g.details_field_many(&qs);
+            for (i, q) in qs.iter().enumerate() {
+                let got = batch[i].as_ref().expect("поле пачки");
+                let want = paint_core::details_field_from_luma(q.padded, n, pad, canvas);
+                let worst = got
+                    .iter()
+                    .zip(&want)
+                    .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()))
+                    .fold(0.0f32, f32::max);
+                assert!(worst < 1e-6, "пачка деталей canvas={canvas:?} задание {i}: разница {worst}");
+            }
+        }
     }
 
     /// Замер пачки полей «Детали» (1/4/16/64 плитки).
@@ -2292,6 +2329,48 @@ mod tests {
     }
 
     /// Полный путь показа на видеокарте: пачка 64 плиток и одна плитка после прогрева.
+    #[test]
+    fn details_batch_cache_matches_fresh() {
+        use paint_core::adjust::{Adjust, Details};
+        let Some(g) = device() else { return };
+        paint_core::document::set_line_art_field_gpu(Some(Arc::new(g)));
+        let adj = |d: Details| {
+            let mut l = paint_core::Layer::new("adj");
+            l.adjust = Some(Adjust::Details(d));
+            l
+        };
+        let d1 = Details::default();
+        let d2 = Details { clarity: 45.0, structure: 35.0, ..d1 };
+        let keys: Vec<(i32, i32)> = (0..8).flat_map(|y| (0..8).map(move |x| (x, y))).collect();
+        let mut doc = painted(512, 512, 2);
+        doc.layers.push(adj(d1));
+        let dr = doc.display_render();
+        let _ = doc.render_tiles_with(&keys, &dr);
+        doc.layers.last_mut().unwrap().adjust = Some(Adjust::Details(d2));
+        let dr2 = doc.display_render();
+        let got = doc.render_tiles_with(&keys, &dr2);
+        let mut fresh = painted(512, 512, 2);
+        fresh.layers.push(adj(d2));
+        let drf = fresh.display_render();
+        let want = fresh.render_tiles_with(&keys, &drf);
+        let mut worst = 0i32;
+        let mut bad = 0;
+        for (k, a, b) in keys.iter().zip(&got).zip(&want).map(|((k, a), b)| (k, a, b)) {
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                let d = (*x as i32 - *y as i32).abs();
+                if d > worst {
+                    worst = d;
+                    if d > 4 && bad < 5 {
+                        bad += 1;
+                        eprintln!("bad tile {k:?} byte {i}: {x} vs {y} (delta {d})");
+                    }
+                }
+            }
+        }
+        paint_core::document::set_line_art_field_gpu(None);
+        assert!(worst <= 2, "Details batch vs fresh: max diff {worst}");
+    }
+
     #[test]
     #[ignore = "замер"]
     fn app_details_speed() {
