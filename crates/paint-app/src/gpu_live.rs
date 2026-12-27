@@ -446,6 +446,7 @@ fn shade(r: vec2<u32>, lx: u32, ly: u32) -> u32 {
     }
     for (var i = r.x; i < r.x + r.y; i++) {
         let e = entries[i];
+        if (e.slot == 4294967289u) { continue; }
         if (e.slot == 4294967295u) { c = apply_bc(c); continue; }
         if (e.slot == 4294967294u) { c = apply_curves(c); continue; }
         if (e.slot == 4294967293u) {
@@ -1024,6 +1025,7 @@ const TAG_CMYK: u32 = u32::MAX - 2;
 const TAG_HALFTONE: u32 = u32::MAX - 3;
 const TAG_LINEART: u32 = u32::MAX - 4;
 const TAG_DETAILS: u32 = u32::MAX - 5;
+const TAG_NOOP: u32 = u32::MAX - 6;
 
 fn sc_deg(deg: f32) -> (f32, f32) {
     (deg * 3.141_592_7f32 / 180.0).sin_cos()
@@ -2256,6 +2258,241 @@ pub(crate) fn state_step_clear_used(st: &mut GpuState) {
 pub(crate) fn state_new_display_tile(pixels: &[egui::Color32], options: egui::TextureOptions) -> Option<GpuTileTex> {
     with_state(|st| st.new_display_tile(pixels, options)).flatten()
 }
+
+/// Пакетное сведение произвольных плиток холста на видеокарте с возвратом готовых RGBA
+/// (64×64). Использует тот же шейдер и поля, что и живой показ кисти: слои, «Яркость»,
+/// «Кривые», CMYK/«сетка»/«линии»/«детали», холстовая текстура «小p» (когда `base_only`
+/// false — полный экранный вид, при `base_only` true — базовые плитки без холстовой
+/// текстуры, как их отдаёт CPU-путь `skip_canvas_paper`). `None` — вызывающий считает CPU.
+pub(crate) fn render_tile_batch(
+    doc: &Document,
+    keys: &[Key],
+    adjust: Option<&HashMap<u64, paint_core::adjust::Adjust>>,
+    base_only: bool,
+) -> Option<Vec<Vec<u8>>> {
+    with_state(|st| render_tile_batch_state(st, doc, keys, adjust, base_only)).flatten()
+}
+
+fn render_tile_batch_state(
+    st: &mut GpuState,
+    doc: &Document,
+    keys: &[Key],
+    adjust: Option<&HashMap<u64, paint_core::adjust::Adjust>>,
+    base_only: bool,
+) -> Option<Vec<Vec<u8>>> {
+    if keys.is_empty() {
+        return Some(Vec::new());
+    }
+    let (bg, stack, isolate) = doc.gpu_stack_with(adjust)?;
+    let paper_fx = if base_only { None } else { doc.canvas_paper_fx() };
+    let stack_adjust = stack.iter().any(|op| !matches!(op, GpuOp::Layer(..)));
+    let post = if base_only { (0u32, [0.0f32; 4], [0.0f32; 4]) } else { doc.gpu_live_post(stack_adjust) };
+    {
+        if st.pending.is_some() {
+            return None;
+        }
+        let layers = stack.iter().filter(|op| matches!(op, GpuOp::Layer(..))).count();
+        if !st.ensure_atlas(doc_tile_count(doc), layers) {
+            return None;
+        }
+        st.step();
+        st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), paper_fx.as_ref(), post);
+
+        let below_layer_uids: Vec<u64> = match stack.iter().position(|o| matches!(o, GpuOp::LineArt(_) | GpuOp::Details(_))) {
+            Some(p) => stack[..p]
+                .iter()
+                .filter_map(|o| match o {
+                    GpuOp::Layer(l, _, _) => Some(l.uid),
+                    _ => None,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let mut entries: Vec<[u32; 6]> = Vec::new();
+        let mut la_keys: Vec<Key> = Vec::new();
+        let mut la_slots: Vec<Vec<u32>> = Vec::new();
+        let mut la_map: HashMap<Key, u32> = HashMap::new();
+        let mut det_keys: Vec<Key> = Vec::new();
+        let mut det_slots: Vec<Vec<u32>> = Vec::new();
+        let mut det_map: HashMap<Key, u32> = HashMap::new();
+        let mut instances: Vec<[u32; 8]> = Vec::new();
+        let mut targets: Vec<Arc<GpuTileInner>> = Vec::new();
+        let mut passes: Vec<(Arc<GpuTileInner>, usize, usize)> = Vec::new();
+        for chunk in keys.chunks(16) {
+            let texture = st.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gpu_live_batch"),
+                size: wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let render_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let target = Arc::new(GpuTileInner { texture, render_view });
+            let inst_start = instances.len();
+            for (j, &k) in chunk.iter().enumerate() {
+                let start = entries.len();
+                for (si, op) in stack.iter().enumerate() {
+                    match op {
+                        GpuOp::Layer(l, mode, oper) => {
+                            if let Some(slot) = st.ensure_tile(l.uid, k, l.pixels.tiles.get(&k)) {
+                                entries.push([slot, *mode, oper.to_bits(), 0, k.0 as u32, k.1 as u32]);
+                            }
+                        }
+                        GpuOp::Brightness { .. } => {
+                            entries.push([u32::MAX, 0, 1.0f32.to_bits(), 0, k.0 as u32, k.1 as u32]);
+                        }
+                        GpuOp::Curves { .. } => {
+                            entries.push([u32::MAX - 1, 0, 1.0f32.to_bits(), 0, k.0 as u32, k.1 as u32]);
+                        }
+                        GpuOp::Cmyk(_) => {
+                            let base = param_base_of(&stack, si);
+                            entries.push([u32::MAX - 2, 0, 1.0f32.to_bits(), base, k.0 as u32, k.1 as u32]);
+                        }
+                        GpuOp::Halftone(_) => {
+                            let base = param_base_of(&stack, si);
+                            entries.push([u32::MAX - 3, 0, 1.0f32.to_bits(), base, k.0 as u32, k.1 as u32]);
+                        }
+                        GpuOp::LineArt(_) => {
+                            let idx = if let Some(&i) = la_map.get(&k) {
+                                i
+                            } else {
+                                let mut slots: Vec<u32> = Vec::with_capacity(9 * below_layer_uids.len());
+                                for &l_uid in &below_layer_uids {
+                                    for dy in -1..=1i32 {
+                                        for dx in -1..=1i32 {
+                                            let nk = (k.0 + dx, k.1 + dy);
+                                            let mut slot = u32::MAX;
+                                            if nk.0 >= 0 && nk.1 >= 0 && (nk.0 as i64) * (TILE as i64) < (doc.width as i64) && (nk.1 as i64) * (TILE as i64) < (doc.height as i64) {
+                                                let tile = stack.iter().find_map(|o| match o {
+                                                    GpuOp::Layer(l, _, _) if l.uid == l_uid => l.pixels.tiles.get(&nk),
+                                                    _ => None,
+                                                });
+                                                slot = st.ensure_tile(l_uid, nk, tile).unwrap_or(u32::MAX);
+                                            }
+                                            slots.push(slot);
+                                        }
+                                    }
+                                }
+                                let i = la_keys.len() as u32;
+                                la_keys.push(k);
+                                la_slots.push(slots);
+                                la_map.insert(k, i);
+                                i
+                            };
+                            entries.push([u32::MAX - 4, 0, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32]);
+                        }
+                        GpuOp::Details(_) => {
+                            let idx = if let Some(&i) = det_map.get(&k) {
+                                i
+                            } else {
+                                let mut slots: Vec<u32> = Vec::with_capacity(9 * below_layer_uids.len());
+                                for &l_uid in &below_layer_uids {
+                                    for dy in -1..=1i32 {
+                                        for dx in -1..=1i32 {
+                                            let nk = (k.0 + dx, k.1 + dy);
+                                            let mut slot = u32::MAX;
+                                            if nk.0 >= 0 && nk.1 >= 0 && (nk.0 as i64) * (TILE as i64) < (doc.width as i64) && (nk.1 as i64) * (TILE as i64) < (doc.height as i64) {
+                                                let tile = stack.iter().find_map(|o| match o {
+                                                    GpuOp::Layer(l, _, _) if l.uid == l_uid => l.pixels.tiles.get(&nk),
+                                                    _ => None,
+                                                });
+                                                slot = st.ensure_tile(l_uid, nk, tile).unwrap_or(u32::MAX);
+                                            }
+                                            slots.push(slot);
+                                        }
+                                    }
+                                }
+                                let i = det_keys.len() as u32;
+                                det_keys.push(k);
+                                det_slots.push(slots);
+                                det_map.insert(k, i);
+                                i
+                            };
+                            let base = param_base_of(&stack, si);
+                            entries.push([u32::MAX - 5, base, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32]);
+                        }
+                    }
+                }
+                if entries.len() == start {
+                    // Пустая плитка: нужна хотя бы координатная запись, иначе шашка/«小p»
+                    // прочитают ключ (0,0) у неинициализированного e0. Запись ничего не рисует.
+                    entries.push([TAG_NOOP, 0, 0, 0, k.0 as u32, k.1 as u32]);
+                }
+                let count = entries.len() - start;
+                let ox = (j as i32 % 4) * 64;
+                let oy = (j as i32 / 4) * 64;
+                instances.push(instance(start, count, ox, oy, 0));
+            }
+            let count = instances.len() - inst_start;
+            if count > 0 {
+                passes.push((target.clone(), inst_start, count));
+                targets.push(target);
+            }
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        st.set_lineart_keys(la_keys, la_slots);
+        st.set_details_keys(det_keys, det_slots);
+        st.set_preview_copies(Vec::new());
+        if !st.submit(entries, instances, passes) {
+            return None;
+        }
+        let mut enc = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_batch") });
+        st.prepare(&mut enc);
+        let _ = st.queue.submit(Some(enc.finish()));
+        let stride = 256usize * 4;
+        let group_bytes = stride * 256;
+        let buf = st.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_live_batch_read"),
+            size: (group_bytes * targets.len()) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc2 = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_batch_copy") });
+        for (g, t) in targets.iter().enumerate() {
+            enc2.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: &t.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer {
+                    buffer: &buf,
+                    layout: wgpu::ImageDataLayout { offset: (g * group_bytes) as u64, bytes_per_row: Some(stride as u32), rows_per_image: Some(256) },
+                },
+                wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+            );
+        }
+        let sub = st.queue.submit(Some(enc2.finish()));
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        st.device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+        if rx.recv().ok()?.ok().is_none() {
+            return None;
+        }
+        let mut out = vec![Vec::new(); keys.len()];
+        {
+            let data = slice.get_mapped_range();
+            for (g, chunk) in keys.chunks(16).enumerate() {
+                for (j, _) in chunk.iter().enumerate() {
+                    let sx = (j % 4) * 64;
+                    let sy = (j / 4) * 64;
+                    let mut px = vec![0u8; 64 * 64 * 4];
+                    for row in 0..64usize {
+                        let src = g * group_bytes + (sy + row) * stride + sx * 4;
+                        let dst = row * 64 * 4;
+                        px[dst..dst + 64 * 4].copy_from_slice(&data[src..src + 64 * 4]);
+                    }
+                    out[g * 16 + j] = px;
+                }
+            }
+        }
+        Some(out)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2653,6 +2890,146 @@ mod tests {
             doc.layers.insert(at2, bl);
             check_display(&d, &q, &doc, &name);
         }
+    }
+
+    #[test]
+    fn batch_render_matches_cpu_tiles() {
+        let Some((d, q)) = device() else { return };
+        paint_core::document::set_line_art_field_gpu(None);
+        let make_paper = |doc: &mut Document| {
+            let gray: Vec<u8> = (0..32 * 32).map(|i| ((i * 37 + i / 32 * 11) % 256) as u8).collect();
+            let tex = Arc::new(paint_core::paper::PaperTexture { width: 32, height: 32, gray, rgb: None });
+            let mut c = paint_core::paper::default_curve();
+            c.master[1].output = 0.22;
+            c.master[2].output = 0.72;
+            doc.canvas_paper = Some(paint_core::paper::Paper {
+                name: "test".into(),
+                enabled: true,
+                strength: 100,
+                scale: 85,
+                flag: 0,
+                texture: Some(tex),
+                rotation: 13.0,
+                tex_color: paint_core::paper::TexColorMode::Mono,
+                color_mode: paint_core::paper::PaperColorMode::XiaoP,
+                curve: c,
+            });
+        };
+        for (name, paper, transparent, base_only, print3) in [
+            ("paper_base_t", true, true, true, false),
+            ("paper_full_t", true, true, false, false),
+            ("details_opaque", false, false, false, false),
+            ("print3_base_o", true, false, true, true),
+        ] {
+            let mut doc = if print3 {
+                build_doc_layers(2, Some(CmykScreen::default()), Some(Halftone::default()), Some(la(9.0, LineArtBlend::Multiply, [0, 0, 0])))
+            } else {
+                build_doc_details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 })
+            };
+            if transparent {
+                doc.background = None;
+                doc.bg_code = 0;
+            }
+            if paper {
+                make_paper(&mut doc);
+            }
+            let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+            let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+            let keys4 = [(0, 0), (1, 0), (0, 1), (1, 1)];
+            // 20 ключей = две группы по 16/4: проверяем и упаковку нескольких целей.
+            let keys: Vec<Key> = (0..5).flat_map(|_| keys4).collect();
+            let got = render_tile_batch_state(&mut st, &doc, &keys, None, base_only).expect("batch render");
+            assert_eq!(got.len(), keys.len());
+            let mut dr = doc.display_render();
+            dr.skip_canvas_paper = base_only;
+            let mut worst = 0i32;
+            let mut bad = 0usize;
+            let mut first = None;
+            for (i, k) in keys.iter().enumerate() {
+                let want = doc.render_tile_with(*k, &dr);
+                assert_eq!(got[i].len(), want.len());
+                for (p, (&g, &w)) in got[i].iter().zip(want.iter()).enumerate() {
+                    let diff = (g as i32 - w as i32).abs();
+                    if diff > worst {
+                        worst = diff;
+                    }
+                    if diff > 8 {
+                        bad += 1;
+                        if first.is_none() {
+                            first = Some((*k, p / 4, (p / 4) % 64, p % 4, g, w));
+                        }
+                    }
+                }
+            }
+            eprintln!("batch {name}: worst={worst} bad(>8)={bad} first={first:?}");
+            assert_eq!(bad, 0, "{name} differs from CPU: worst={worst} first={first:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "замер"]
+    fn batch_render_speed_probe() {
+        let Some((d, q)) = device() else { return };
+        let mut doc = Document::new(512, 512);
+        doc.layers.clear();
+        doc.background = None;
+        doc.bg_code = 0;
+        let mut base = Layer::new("paint");
+        let mut px = vec![[0u16; 4]; 512 * 512];
+        for y in 0..512usize {
+            for x in 0..512usize {
+                let inside = (x / 64 + y / 64) % 2 == 0;
+                let t = x as f32 / 511.0;
+                let s = (y as f32 / 511.0 * 12.0).sin() * 0.5 + 0.5;
+                px[y * 512 + x] = if inside {
+                    from_f32([0.15 + 0.7 * t, 0.2 + 0.6 * s, 0.8 - 0.55 * t, 1.0])
+                } else {
+                    [0, 0, 0, 0]
+                };
+            }
+        }
+        base.pixels.write_rect(0, 0, 512, 512, &px);
+        doc.layers.push(base);
+        let mut l = Layer::new("details");
+        l.adjust = Some(Adjust::Details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 }));
+        doc.layers.push(l);
+        let gray: Vec<u8> = (0..32 * 32).map(|i| ((i * 37 + i / 32 * 11) % 256) as u8).collect();
+        let tex = Arc::new(paint_core::paper::PaperTexture { width: 32, height: 32, gray, rgb: None });
+        doc.canvas_paper = Some(paint_core::paper::Paper {
+            name: "test".into(),
+            enabled: true,
+            strength: 100,
+            scale: 85,
+            flag: 0,
+            texture: Some(tex),
+            rotation: 13.0,
+            tex_color: paint_core::paper::TexColorMode::Mono,
+            color_mode: paint_core::paper::PaperColorMode::XiaoP,
+            curve: paint_core::paper::default_curve(),
+        });
+        let keys: Vec<Key> = (0..8).flat_map(|y| (0..8).map(move |x| (x, y))).collect();
+        let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+        let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+        let _ = render_tile_batch_state(&mut st, &doc, &keys, None, true).expect("warmup gpu");
+        let n = 5;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let _ = render_tile_batch_state(&mut st, &doc, &keys, None, true).expect("gpu batch");
+        }
+        let gpu_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let mut dr = doc.display_render();
+        dr.skip_canvas_paper = true;
+        let t = std::time::Instant::now();
+        let tiles = doc.render_tiles_with(&keys, &dr);
+        let cpu_ms = t.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "batch_probe: {} плиток (Details+XiaoP, прозрачный SSSP) GPU {:.2} ms/пачка, CPU {:.2} ms/пачка, ускорение {:.1}x (rgba tiles={})",
+            keys.len(),
+            gpu_ms,
+            cpu_ms,
+            cpu_ms / gpu_ms.max(1e-9),
+            tiles.len()
+        );
     }
 
     #[test]

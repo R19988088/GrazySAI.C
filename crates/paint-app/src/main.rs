@@ -9267,7 +9267,15 @@ app.open_canvas_dialog(d == "resolution")
         // Во время GPU-мазка (и в его финальном кадре) показ ведёт видеокарта: CPU-очередь
         // не пополняем, только запоминаем устаревшие ключи. После пера CPU-тень не догоняем —
         // она пересчитается лениво, только когда GPU-показ придётся снять (внешняя правка/вид).
-        let gpu_defer = self.gpu_live_active || self.gpu_live_end_frame;
+        let mut gpu_defer = self.gpu_live_active || self.gpu_live_end_frame;
+        let mut todo: Vec<Key> = keys.into_iter().collect();
+        // Правка вне мазка (отмена/повтор, заливка, фильтр, смена свойств слоя…): если
+        // стопка поддерживается GPU-шейдером и плитки видны, показываем результат тем же
+        // GPU-проходом, что и кисть. Иначе прежний путь снимал GPU-показ и отправлял
+        // устаревшие плитки в медленную CPU-очередь — отсюда были «квадраты» и лаги.
+        if !gpu_defer && self.live.is_none() && !todo.is_empty() && self.gpu_live_edit_start(&mut todo) {
+            gpu_defer = true;
+        }
         // Правка вне мазка: атлас слоёв на видеокарте мог устареть целиком; показ из GPU-плиток
         // снимаем, дальше обычный путь CPU сам пересчитает нужное.
         if !gpu_defer && self.live.is_none() {
@@ -9288,7 +9296,6 @@ app.open_canvas_dialog(d == "resolution")
         self.reset_pyramid();
         // стиль слоя (тень, обводка) выходит за изменённые плитки — пересчитать и соседние
         let n = paint_core::document::style_ring(&self.doc.layers, (self.doc.width, self.doc.height));
-        let mut todo: Vec<Key> = keys.into_iter().collect();
         // «линиям» край нужен сразу, а не после штриха: сосед обновляется, если краска подошла
         // к его стороне ближе чем на 10 пикселей — иначе на стыке видна старая линия
         if self.live.is_some() && paint_core::document::has_line_art_visible(&self.doc.layers) {
@@ -9996,6 +10003,9 @@ app.open_canvas_dialog(d == "resolution")
                             }
                         }
                     }
+                    if entries.len() == start {
+                        entries.push([u32::MAX - 6, 0, 0, 0, k.0 as u32, k.1 as u32]);
+                    }
                     let count = entries.len() - start;
                     let (ox, oy) = gpu_live::key_origin(k, dk, level);
                     if ox < 0 || oy < 0 || ox + cs > 256 || oy + cs > 256 {
@@ -10083,17 +10093,26 @@ app.open_canvas_dialog(d == "resolution")
             }
             // пачка плиток — по нескольку на поток; свежие правки стоят в начале очереди
             let mut batch = Vec::new();
-            // «小p» — холстовая текстура поверх всего: GPU-сводка старого образца её не знает
-            // (и отдаёт непрозрачную плитку), поэтому при ней считаем базовые плитки CPU-путём.
-            let use_gpu = self.gpu_race.wanted(self.queue.len()) && !self.doc.canvas_paper_active();
-            let base = if use_gpu {
+            let canvas_on = self.doc.canvas_paper_active();
+            let live_stack = self.doc.gpu_stack_with(self.render_adjusts.as_deref());
+            let live_spatial = live_stack.as_ref().is_some_and(|(_, st, _)| {
+                st.iter().any(|op| matches!(op,
+                    paint_core::document::GpuOp::Cmyk(_) | paint_core::document::GpuOp::Halftone(_)
+                    | paint_core::document::GpuOp::LineArt(_) | paint_core::document::GpuOp::Details(_)))
+            });
+            // Общий GPU-сводчик шейдера живого показа умеет печатные коррекции, «детали»,
+            // «小p»-текстуру и прозрачный холст. При них старый CPU/композит-путь слишком
+            // медленный (и при «小p» вообще отключался) — считаем пачку на видеокарте.
+            let use_live_gpu = gpu_live::ready() && live_stack.is_some() && (canvas_on || live_spatial);
+            let use_gpu = !use_live_gpu && self.gpu_race.wanted(self.queue.len()) && !canvas_on;
+            let base = if use_gpu || use_live_gpu {
                 gpu_composite::BATCH
             } else if self.queue.len() >= gpu_composite::MIN_QUEUE {
                 (threads * 4).max(256)
             } else {
                 threads * 4
             };
-            let want = if use_gpu {
+            let want = if use_gpu || use_live_gpu {
                 base
             } else if let Some(e) = est {
                 let remain = budget.saturating_sub(elapsed).as_secs_f64();
@@ -10135,7 +10154,6 @@ app.open_canvas_dialog(d == "resolution")
             dbg_tiles += batch.len();
             let level = self.disp_level;
             let doc = &self.doc;
-            let canvas_on = doc.canvas_paper_active();
             let mut dr = doc.display_render_with(self.render_adjusts.clone());
             dr.skip_canvas_paper = canvas_on;
             let chunk = batch.len().div_ceil(threads);
@@ -10160,7 +10178,16 @@ app.open_canvas_dialog(d == "resolution")
                 }
             };
             if !need.is_empty() {
-                let from_gpu = if use_gpu { self.gpu_race.render(doc, &need, self.render_adjusts.as_deref(), 0) } else { None };
+                let from_gpu = if use_live_gpu {
+                    // Тот же GPU-шейдер, что и на мазке: возвращает базовые RGBA (при «小p»
+                    // без текстуры/шашки, их наложит decode_screen_tile, как и в CPU-пути).
+                    gpu_live::render_tile_batch(doc, &need, self.render_adjusts.as_deref(), canvas_on)
+                        .map(|tiles| need.iter().copied().zip(tiles).collect::<Vec<_>>())
+                } else if use_gpu {
+                    self.gpu_race.render(doc, &need, self.render_adjusts.as_deref(), 0)
+                } else {
+                    None
+                };
                 if let Some(tiles) = from_gpu {
                     // Видеокарта всегда возвращает полноразмерную непрозрачную плитку:
                     // кладём её в кэш, чтобы другие уровни LOD считались из неё.
@@ -10192,11 +10219,11 @@ app.open_canvas_dialog(d == "resolution")
             let gpu_ready = doc.gpu_stack().is_some_and(|(_, st, _)| {
                 st.len() >= 6 || st.iter().any(|op| matches!(op, paint_core::document::GpuOp::Brightness { .. } | paint_core::document::GpuOp::Curves { .. }))
             });
-            dbg_rp("render", &format!("batch={} need={} cached={} use_gpu={}", batch.len(), need.len(), batch.len() - need.len(), use_gpu));
-            if batch.len() >= 256 && !use_gpu && gpu_ready && gpu_filter::current().is_some() {
+            dbg_rp("render", &format!("batch={} need={} cached={} use_gpu={} live_gpu={}", batch.len(), need.len(), batch.len() - need.len(), use_gpu, use_live_gpu));
+            if batch.len() >= 256 && !use_gpu && !use_live_gpu && gpu_ready && gpu_filter::current().is_some() {
                 self.gpu_race.note_cpu(t_batch.elapsed().as_secs_f64() / batch.len() as f64);
             }
-            if !use_gpu && !batch.is_empty() {
+            if !use_gpu && !use_live_gpu && !batch.is_empty() {
                 let per_tile = t_batch.elapsed().as_secs_f64() / batch.len() as f64;
                 est = Some(match est {
                     Some(e) => e * 0.5 + per_tile * 0.5,
@@ -11658,7 +11685,6 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(mut keys) = self.doc.undo() {
             keys.extend(self.doc.update_puppets());
             self.willow_drop_session();
-            let _ = self.gpu_live_edit_start(&mut keys);
             self.after_structure(keys);
         }
         if size != (self.doc.width, self.doc.height) {
@@ -11677,7 +11703,6 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(mut keys) = self.doc.redo() {
             keys.extend(self.doc.update_puppets());
             self.willow_drop_session();
-            let _ = self.gpu_live_edit_start(&mut keys);
             self.after_structure(keys);
         }
         if size != (self.doc.width, self.doc.height) {
