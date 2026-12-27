@@ -11,6 +11,7 @@ const ICONS: &[(&str, &[u8])] = &[
     ("lasso", include_bytes!("../assets/sai2_icons/lasso.png")),
     ("wand", include_bytes!("../assets/sai2_icons/wand.png")),
     ("bucket", include_bytes!("../assets/sai2_icons/bucket.png")),
+    ("enclosefill", include_bytes!("../assets/sai2_icons/enclosefill.png")),
     ("text", include_bytes!("../assets/sai2_icons/text.png")),
     ("move", include_bytes!("../assets/sai2_icons/move.png")),
     ("zoom", include_bytes!("../assets/sai2_icons/zoom.png")),
