@@ -311,9 +311,7 @@ fn canvas_texture_name_id(name: &str) -> String {
 fn canvas_paper_from_sssp(metadata: &Value) -> Option<Paper> {
     let ct = metadata.get("canvasTexture")?;
     let v1 = ct.get("v1")?;
-    if !boolean(v1, "enabled", false) {
-        return None;
-    }
+    let enabled = boolean(v1, "enabled", false);
     let preset = v1.get("preset")?;
     let settings = preset.get("settings")?;
     if text(preset, "textureId").is_none_or(str::is_empty) {
@@ -355,6 +353,7 @@ fn canvas_paper_from_sssp(metadata: &Value) -> Option<Paper> {
     }
     let scale = number(settings, "scale").unwrap_or(100.0).clamp(10.0, 500.0).round() as u16;
     let mut p = Paper::new(&name, 15, scale, 1);
+    p.enabled = enabled;
     p.color_mode = PaperColorMode::XiaoP;
     p.texture = tex;
     // В шейдере C3 поворот берётся с другим знаком, чем в нашем R(-θ): храним одинаковую
@@ -474,7 +473,7 @@ fn canvas_texture_to_json(existing: Option<&Value>, paper: Option<&Paper>) -> Va
     preset.insert("settings".into(), Value::Object(settings));
 
     let mut v1 = old_v1;
-    v1.insert("enabled".into(), json!(true));
+    v1.insert("enabled".into(), json!(paper.enabled));
     v1.insert("algorithmRevision".into(), json!(1));
     v1.insert("preset".into(), Value::Object(preset));
 
@@ -1950,6 +1949,21 @@ mod canvas_paper_format_tests {
         assert_eq!(got.scale, 140);
         assert!((got.rotation - 30.0).abs() < 1e-5);
         assert_eq!(got.texture.as_ref().unwrap().to_rgba(), p.texture.as_ref().unwrap().to_rgba());
+        assert!(got.enabled);
+
+        // Выключенная тумблером «Холст» текстура сохраняет параметры и состояние.
+        let mut off = p.clone();
+        off.enabled = false;
+        let mut doc_off = Document::new(64, 64);
+        doc_off.canvas_paper = Some(off);
+        let out_off = dir.join(format!("gs-canvas-paper-off-{}.sssp", std::process::id()));
+        save(&doc_off, &out_off).expect("sssp off сохранён");
+        let loaded_off = load(&out_off).expect("sssp off прочитан");
+        let got_off = loaded_off.document.canvas_paper.as_ref().expect("выключенная текстура");
+        assert!(!got_off.enabled);
+        assert_eq!(got_off.scale, 140);
+        assert_eq!(got_off.texture.as_ref().unwrap().to_rgba(), p.texture.as_ref().unwrap().to_rgba());
+        std::fs::remove_file(out_off).ok();
 
         // В контейнере данные текстуры лежат в resource-таблице, как пишет C3.
         let conn = Connection::open(&out).unwrap();

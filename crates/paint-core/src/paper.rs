@@ -34,6 +34,8 @@ pub enum PaperColorMode {
 #[derive(Clone, Debug)]
 pub struct Paper {
     pub name: String,
+    /// Общий выключатель «Холст» в настройках холста: при false текстура не применяется.
+    pub enabled: bool,
     /// Сила, 0–100 % (режим SAI).
     pub strength: u16,
     /// Масштаб, 10–500 %.
@@ -156,6 +158,7 @@ impl Paper {
     pub fn new(name: &str, strength: u16, scale: u16, flag: u16) -> Self {
         Self {
             name: name.to_string(),
+            enabled: true,
             strength: strength.min(100),
             scale: scale.clamp(10, 500),
             flag: u16::from(flag != 0),

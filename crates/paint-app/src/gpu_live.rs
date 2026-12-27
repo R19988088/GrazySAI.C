@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const SHADER: &str = r#"
 struct E { slot: u32, mode: u32, op: f32, pad: u32, kx: u32, ky: u32 };
-struct P { bg: vec4<f32>, one: f32, pages: u32, isolate: u32, positive: u32, la_has: u32, la_param: u32, pad1: u32, coeff: vec4<f32> };
+struct P { bg: vec4<f32>, chk0: vec4<f32>, chk1: vec4<f32>, coeff: vec4<f32>, one: f32, pages: u32, isolate: u32, positive: u32, la_has: u32, la_param: u32, pad1: u32, flags: u32 };
 @group(0) @binding(0) var atlas: texture_2d_array<u32>;
 @group(0) @binding(1) var<storage, read> entries: array<E>;
 @group(0) @binding(2) var<uniform> p: P;
@@ -437,6 +437,13 @@ fn apply_details_fx(c: vec4<f32>, field_idx: u32, pb: u32, gx: i32, gy: i32, lx:
 fn shade(r: vec2<u32>, lx: u32, ly: u32) -> u32 {
     var c = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (p.isolate != 1u) { c = p.bg; }
+    if ((p.flags & 2u) != 0u) {
+        let e0 = entries[r.x];
+        let gx = bitcast<i32>(e0.kx) * 64 + i32(lx);
+        let gy = bitcast<i32>(e0.ky) * 64 + i32(ly);
+        let odd = (((gx >> 4) + (gy >> 4)) & 1) != 0;
+        c = select(p.chk0, p.chk1, odd);
+    }
     for (var i = r.x; i < r.x + r.y; i++) {
         let e = entries[i];
         if (e.slot == 4294967295u) { c = apply_bc(c); continue; }
@@ -465,7 +472,7 @@ fn shade(r: vec2<u32>, lx: u32, ly: u32) -> u32 {
         if (v.a == 0u) { continue; }
         c = composite(e.mode, c, vec4<f32>(v) * p.one, e.op);
     }
-    if (p.isolate != 0u) { c = vec4<f32>(c.rgb + p.bg.rgb * (1.0 - c.a), 1.0); }
+    if (p.isolate != 0u && p.bg.a > 0.0) { c = vec4<f32>(c.rgb + p.bg.rgb * (1.0 - c.a), 1.0); }
     let a = floor(clamp(c.a, 0.0, 1.0) * 32768.0 + 0.5);
     var px = 0u;
     if (a > 0.0) {
@@ -538,16 +545,35 @@ fn paper_apply_rgb(rgb: vec3<f32>, x: f32, y: f32) -> vec3<f32> {
     let m = vec3<f32>(paper_curve(0u, mk.r), paper_curve(1u, mk.g), paper_curve(2u, mk.b));
     return max(rgb + m - vec3<f32>(1.0), vec3<f32>(0.0));
 }
-fn shade_paper(range: vec2<u32>, lx: u32, ly: u32, kx: i32, ky: i32) -> vec3<u32> {
+fn shade_paper(range: vec2<u32>, lx: u32, ly: u32, kx: i32, ky: i32) -> u32 {
     let px = shade(range, lx, ly);
-    var rgb = vec3<f32>(f32(px & 255u), f32((px >> 8u) & 255u), f32((px >> 16u) & 255u)) * (1.0 / 255.0);
-    if (p.pad1 != 0u) {
+    var r = f32(px & 255u);
+    var g = f32((px >> 8u) & 255u);
+    var b = f32((px >> 16u) & 255u);
+    var a = (px >> 24u) & 255u;
+    if (a > 0u && p.pad1 != 0u) {
         let x = f32(kx * 64 + i32(lx)) + 0.5;
         let y = f32(ky * 64 + i32(ly)) + 0.5;
-        rgb = paper_apply_rgb(rgb, x, y);
+        let rgb = paper_apply_rgb(vec3<f32>(r, g, b) * (1.0 / 255.0), x, y);
+        let o = min(vec3<u32>(floor(rgb * 255.0 + vec3<f32>(0.5))), vec3<u32>(255u));
+        r = f32(o.r);
+        g = f32(o.g);
+        b = f32(o.b);
     }
-    let o = min(vec3<u32>(floor(rgb * 255.0 + vec3<f32>(0.5))), vec3<u32>(255u));
-    return o;
+    if ((p.flags & 1u) != 0u) {
+        let gx = kx * 64 + i32(lx);
+        let gy = ky * 64 + i32(ly);
+        let odd = (((gx >> 4) + (gy >> 4)) & 1) != 0;
+        let bg = select(p.chk0, p.chk1, odd);
+        let bg8 = floor(bg.rgb * 255.0 + vec3<f32>(0.5));
+        let af = f32(a) * (1.0 / 255.0);
+        let inv = 1.0 - af;
+        r = floor(r * af + bg8.r * inv + 0.5);
+        g = floor(g * af + bg8.g * inv + 0.5);
+        b = floor(b * af + bg8.b * inv + 0.5);
+        a = 255u;
+    }
+    return u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (a << 24u);
 }
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -583,20 +609,22 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let e0 = entries[in.range.x];
     let tkx = bitcast<i32>(e0.kx);
     let tky = bitcast<i32>(e0.ky);
-    var rgb = vec3<u32>(0u);
+    var rgba = vec4<u32>(0u);
     if (k == 1u) {
-        rgb = shade_paper(in.range, lx, ly, tkx, tky);
+        let px = shade_paper(in.range, lx, ly, tkx, tky);
+        rgba = vec4<u32>(px & 255u, (px >> 8u) & 255u, (px >> 16u) & 255u, (px >> 24u) & 255u);
     } else {
-        var acc = vec3<u32>(0u);
+        var acc = vec4<u32>(0u);
         for (var yy = 0u; yy < k; yy++) {
             for (var xx = 0u; xx < k; xx++) {
-                acc += shade_paper(in.range, lx * k + xx, ly * k + yy, tkx, tky);
+                let px = shade_paper(in.range, lx * k + xx, ly * k + yy, tkx, tky);
+                acc += vec4<u32>(px & 255u, (px >> 8u) & 255u, (px >> 16u) & 255u, (px >> 24u) & 255u);
             }
         }
         let d = k * k;
-        rgb = acc / vec3<u32>(d);
+        rgba = acc / vec4<u32>(d);
     }
-    return vec4<f32>(f32(rgb.r) / 255.0, f32(rgb.g) / 255.0, f32(rgb.b) / 255.0, 1.0);
+    return vec4<f32>(f32(rgba.r) / 255.0, f32(rgba.g) / 255.0, f32(rgba.b) / 255.0, f32(rgba.a) / 255.0);
 }
 
 fn jf(i: u32) -> f32 { return bitcast<f32>(job[i]); }
@@ -899,7 +927,7 @@ pub(crate) struct GpuState {
     lut_key: Option<(i32, i32)>,
     curve_buf: wgpu::Buffer,
     curve_key: Option<Arc<paint_core::curves::CurveLuts>>,
-    params: [u8; 64],
+    params: [u8; 96],
     pending: Option<Pending>,
     entry_buf: Option<wgpu::Buffer>,
     inst_buf: Option<wgpu::Buffer>,
@@ -1249,7 +1277,7 @@ impl GpuState {
             lut_key: None,
             curve_buf,
             curve_key: None,
-            params: [0; 64],
+            params: [0; 96],
             pending: None,
             entry_buf: None,
             inst_buf: None,
@@ -1433,6 +1461,7 @@ impl GpuState {
         isolate: bool,
         canvas: (i32, i32),
         paper: Option<&paint_core::canvas_paper::CanvasPaperFx>,
+        post: (u32, [f32; 4], [f32; 4]),
     ) {
         if let Some(fx) = paper {
             self.paper_active = true;
@@ -1551,8 +1580,17 @@ impl GpuState {
         self.details_pad = paint_core::adjust::details_field_margin(self.details_canvas).clamp(0, TILE as i32);
         let has_print = stack.iter().any(|op| matches!(op, GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_) | GpuOp::Details(_)));
         let iso_code = if has_print { 2u32 } else if isolate { 1u32 } else { 0u32 };
-        let mut params = Vec::with_capacity(64);
+        let mut params = Vec::with_capacity(96);
         for v in bg {
+            params.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in post.1 {
+            params.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in post.2 {
+            params.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [ca, cb, ckk, cc] {
             params.extend_from_slice(&v.to_le_bytes());
         }
         params.extend_from_slice(&(1.0 / paint_core::pixel::ONE as f32).to_le_bytes());
@@ -1562,11 +1600,8 @@ impl GpuState {
         params.extend_from_slice(&(la_active as u32).to_le_bytes());
         params.extend_from_slice(&la_param_base.to_le_bytes());
         params.extend_from_slice(&(self.paper_active as u32).to_le_bytes());
-        params.extend_from_slice(&0u32.to_le_bytes());
-        for v in [ca, cb, ckk, cc] {
-            params.extend_from_slice(&v.to_le_bytes());
-        }
-        if params.len() == 64 {
+        params.extend_from_slice(&post.0.to_le_bytes());
+        if params.len() == 96 {
             self.params.copy_from_slice(&params);
         }
     }
@@ -1738,7 +1773,7 @@ impl GpuState {
         let inst_bytes = cast8(&job.instances);
         let eb = Self::ensure_buf(&self.device, &mut self.entry_buf, entry_bytes.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_entries").clone();
         let ib = Self::ensure_buf(&self.device, &mut self.inst_buf, inst_bytes.len() as u64, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, "gpu_live_inst").clone();
-        let ub = Self::ensure_buf(&self.device, &mut self.uniform_buf, 64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, "gpu_live_params").clone();
+        let ub = Self::ensure_buf(&self.device, &mut self.uniform_buf, 96, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, "gpu_live_params").clone();
         let fx_write = if self.fx_bytes.is_empty() { vec![0u8; 64] } else { self.fx_bytes.clone() };
         let pb = Self::ensure_buf(&self.device, &mut self.param_buf, fx_write.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_fx").clone();
         self.queue.write_buffer(&eb, 0, &entry_bytes);
@@ -2061,8 +2096,8 @@ pub(crate) fn ensure_slot(st: &mut GpuState, uid: u64, key: Key, tile: Option<&p
     st.ensure_tile(uid, key, tile)
 }
 
-pub(crate) fn set_params(st: &mut GpuState, bg: [f32; 4], stack: &GpuStack<'_>, isolate: bool, canvas: (i32, i32), paper: Option<&paint_core::canvas_paper::CanvasPaperFx>) {
-    st.set_params(bg, stack, isolate, canvas, paper);
+pub(crate) fn set_params(st: &mut GpuState, bg: [f32; 4], stack: &GpuStack<'_>, isolate: bool, canvas: (i32, i32), paper: Option<&paint_core::canvas_paper::CanvasPaperFx>, post: (u32, [f32; 4], [f32; 4])) {
+    st.set_params(bg, stack, isolate, canvas, paper, post);
 }
 
 pub(crate) fn make_display_tile(st: &GpuState, pixels: &[egui::Color32], options: egui::TextureOptions) -> Option<GpuTileTex> {
@@ -2363,7 +2398,8 @@ mod tests {
         assert!(st.ensure_atlas(4, layers_n));
         st.step();
         let paper = doc.canvas_paper_fx();
-        st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), paper.as_ref());
+        let post = doc.gpu_live_post(stack.iter().any(|o| !matches!(o, GpuOp::Layer(..))));
+        st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), paper.as_ref(), post);
         let keys = [(0, 0), (1, 0), (0, 1), (1, 1)];
         for (si, op) in stack.iter().enumerate() {
             if let GpuOp::Layer(l, _, _) = op {
@@ -2505,6 +2541,11 @@ mod tests {
     #[test]
     fn print_adjust_stack_matches_cpu_display() {
         let Some((d, q)) = device() else { return };
+        // Прозрачный canvas (как у всех SSSP): шахматка под слоями без корректировок.
+        let mut d0 = build_doc(None, None, None);
+        d0.background = None;
+        d0.bg_code = 0;
+        check_display(&d, &q, &d0, "transparent_plain");
         // Базовый стек: обычный слой + CMYK + «сетка» + «линии» (тот, что в адъюст-баре по умолчанию).
         check_display(&d, &q, &build_doc(Some(CmykScreen::default()), Some(Halftone::default()), Some(la(9.0, LineArtBlend::Multiply, [0, 0, 0]))), "default3");
         // CMYK и цветная «сетка» с неровностью, другой угол и размер точки.
@@ -2566,8 +2607,13 @@ mod tests {
     fn print_details_paper_matches_cpu_display() {
         let Some((d, q)) = device() else { return };
         paint_core::document::set_line_art_field_gpu(None);
-        for (original, name) in [(false, "details_paper_curves_mono"), (true, "details_paper_curves_rgb")] {
+        for (original, transparent) in [(false, false), (true, false), (false, true), (true, true)] {
+            let name = format!("details_paper_{}_t{}", if original { "rgb" } else { "mono" }, transparent as u8);
             let mut doc = build_doc_details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 });
+            if transparent {
+                doc.background = None;
+                doc.bg_code = 0;
+            }
             let gray: Vec<u8> = (0..32 * 32).map(|i| ((i * 37 + i / 32 * 11) % 256) as u8).collect();
             let rgb: Option<Vec<[u8; 3]>> = if original {
                 Some((0..32 * 32).map(|i| {
@@ -2584,6 +2630,7 @@ mod tests {
             pcurve.per_channel[2][2].output = 0.78;
             doc.canvas_paper = Some(paint_core::paper::Paper {
                 name: "test".into(),
+                enabled: true,
                 strength: 100,
                 scale: 85,
                 flag: 0,
@@ -2604,7 +2651,7 @@ mod tests {
             bl.adjust = Some(Adjust::BrightnessContrast(paint_core::filters::BrightnessContrast { brightness: 12, contrast: 18, depth: 0 }));
             let at2 = doc.layers.iter().position(|l| matches!(l.adjust, Some(Adjust::Details(_)))).unwrap_or(doc.layers.len());
             doc.layers.insert(at2, bl);
-            check_display(&d, &q, &doc, name);
+            check_display(&d, &q, &doc, &name);
         }
     }
 
@@ -2643,7 +2690,8 @@ mod tests {
         let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
         assert!(st.ensure_atlas(doc_tile_count(&doc_live), layers_n));
         st.step();
-        st.set_params(bg, &stack, isolate, (doc_live.width as i32, doc_live.height as i32), None);
+        let post = doc_live.gpu_live_post(stack.iter().any(|o| !matches!(o, GpuOp::Layer(..))));
+        st.set_params(bg, &stack, isolate, (doc_live.width as i32, doc_live.height as i32), None, post);
         for op in &stack {
             if let GpuOp::Layer(l, _, _) = op {
                 for k in keys {
@@ -2887,7 +2935,8 @@ mod tests {
             let layers_n = stack.iter().filter(|op| matches!(op, GpuOp::Layer(..))).count();
             assert!(st.ensure_atlas(doc_tile_count(&doc), layers_n));
             st.step();
-            st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), None);
+            let post = doc.gpu_live_post(stack.iter().any(|o| !matches!(o, GpuOp::Layer(..))));
+            st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), None, post);
             for op in &stack {
                 if let GpuOp::Layer(l, _, _) = op {
                     for ky in 0..th {
@@ -2958,7 +3007,8 @@ mod tests {
             }
             dirty.sort_unstable();
             dirty.dedup();
-            st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), None);
+            let post = doc.gpu_live_post(stack.iter().any(|o| !matches!(o, GpuOp::Layer(..))));
+            st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), None, post);
             let mut by_dk: std::collections::BTreeMap<Key, Vec<Key>> = std::collections::BTreeMap::new();
             for &k in &dirty {
                 by_dk.entry((k.0.div_euclid(4), k.1.div_euclid(4))).or_default().push(k);

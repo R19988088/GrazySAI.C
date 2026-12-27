@@ -64,6 +64,15 @@ impl PaintApp {
         let _ = ui.interact(block_rect, egui::Id::new(BLOCK_ID), Sense::click_and_drag());
 
         ui.add_space(2.0);
+        // 顶部开关「画布」：保留当前纹理与参数，只关闭/开启画布纹理本身。
+        let mut canvas_on = has && p.enabled;
+        ui.add_enabled_ui(has, |ui| {
+            if ui.checkbox(&mut canvas_on, tr("Холст")).changed() && has && canvas_on != p.enabled {
+                p.enabled = canvas_on;
+                changed = true;
+            }
+        });
+        ui.add_space(4.0);
         // Сетка миниатюр: 5 столбцов, две строки видны сразу, остальное — прокруткой.
         let avail = (ui.available_width() - 2.0).max(120.0);
         let tile = ((avail - GAP * (COLS as f32 - 1.0)) / COLS as f32).floor().clamp(24.0, 72.0);

@@ -257,6 +257,9 @@ impl CanvasPaperFx {
     /// Приготовить эффект для холста `w × h`; `None`, если текстуры нет или режим не «小p».
     pub fn new(paper: Option<&Paper>, w: u32, h: u32) -> Option<Self> {
         let paper = paper?;
+        if !paper.enabled {
+            return None;
+        }
         if paper.color_mode != PaperColorMode::XiaoP {
             return None;
         }

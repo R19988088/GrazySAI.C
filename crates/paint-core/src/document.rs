@@ -763,7 +763,7 @@ fn below_hash(layers: &[Layer], key: Key, base: &[[f32; 4]], over: Option<&LiveO
             || l.children.is_some()
             || l.styles.is_some()
             || l.effect.is_some()
-            || l.paper.is_some()
+            || l.paper.as_ref().is_some_and(|p| p.enabled)
             || l.vector.is_some()
             || l.scene3d.is_some()
             || l.puppet.is_some()
@@ -2961,7 +2961,7 @@ impl Document {
                 if !l.visible || l.opacity <= 0.0 {
                     continue;
                 }
-                if l.mask.is_some() || l.effect.is_some() || l.paper.is_some() || l.styles.is_some() || l.anim.is_some() {
+                if l.mask.is_some() || l.effect.is_some() || l.paper.as_ref().is_some_and(|p| p.enabled) || l.styles.is_some() || l.anim.is_some() {
                     return None;
                 }
                 if let Some(ch) = &l.children {
@@ -3023,9 +3023,16 @@ impl Document {
             }
             Some(())
         }
-        if self.background.is_none() || self.rcx_display().onion.is_some() {
+        if self.rcx_display().onion.is_some() {
             return None;
         }
+        let bg = if self.background.is_some() {
+            self.background_f32()
+        } else if let Some(p) = self.paper_display() {
+            p
+        } else {
+            [0.0; 4]
+        };
         let mut out = Vec::new();
         let details_ok = crate::adjust::details_field_margin((self.width as i32, self.height as i32)) <= TILE as i32;
         add(&self.layers, &mut out, adjust, details_ok)?;
@@ -3050,7 +3057,22 @@ impl Document {
                 return None;
             }
         }
-        Some((self.background_f32(), out, isolate))
+        Some((bg, out, isolate))
+    }
+
+    /// Флаги и цвета шашки для финального вывода GPU-live: бит 0 — шашка кладётся под
+    /// полупрозрачный результат (после «小p»), бит 1 — шашка является базой до слоёв.
+    pub fn gpu_live_post(&self, has_adjust: bool) -> (u32, [f32; 4], [f32; 4]) {
+        let c0 = self.display_bg(0, 0);
+        let c1 = self.display_bg(16, 0);
+        if self.background.is_some() || self.paper_display().is_some() {
+            return (0, c0, c1);
+        }
+        if self.display_transparent_with_paper() || has_adjust {
+            (1, c0, c1)
+        } else {
+            (2, c0, c1)
+        }
     }
 
     /// Включена ли холстовая текстура «小p» с найденной текстурой.
@@ -3062,7 +3084,7 @@ impl Document {
 
     pub fn canvas_paper_active(&self) -> bool {
         self.canvas_paper.as_ref().is_some_and(|p| {
-            p.color_mode == crate::paper::PaperColorMode::XiaoP && p.texture.is_some()
+            p.enabled && p.color_mode == crate::paper::PaperColorMode::XiaoP && p.texture.is_some()
         })
     }
 
@@ -4193,7 +4215,7 @@ impl Document {
                 for (i, l) in self.layers.iter().enumerate() {
                     eprintln!(
                         "cache_dbg L{i} uid={} vis={} op={} adj={} clip={} child={} style={} fx={} paper={} vec={} mask={}",
-                        l.uid, l.visible, l.opacity, l.adjust.is_some(), l.clipping, l.children.is_some(), l.styles.is_some(), l.effect.is_some(), l.paper.is_some(), l.vector.is_some(), l.mask.is_some()
+                        l.uid, l.visible, l.opacity, l.adjust.is_some(), l.clipping, l.children.is_some(), l.styles.is_some(), l.effect.is_some(), l.paper.as_ref().is_some_and(|p| p.enabled), l.vector.is_some(), l.mask.is_some()
                     );
                 }
             });
@@ -5516,6 +5538,9 @@ fn anim_content(layer: &Layer, children: &[Layer], key: Key, cx: &Rcx, over: Opt
 /// Бумага слоя на его плитку.
 fn apply_paper(layer: &Layer, key: Key, buf: &mut [[f32; 4]], cx: &Rcx) {
     let Some(paper) = &layer.paper else { return };
+    if !paper.enabled {
+        return;
+    }
     let Some(tex) = &paper.texture else { return };
     let (x0, y0) = (key.0 * TILE, key.1 * TILE);
     let (w, h) = (TILE as usize, TILE as usize);
@@ -5786,7 +5811,7 @@ fn render_group_over_base(
                     || l.children.is_some()
                     || l.mask.is_some()
                     || l.effect.is_some()
-                    || l.paper.is_some()
+                    || l.paper.as_ref().is_some_and(|p| p.enabled)
                     || l.styles.is_some()
                     || l.mode != crate::blend::BlendMode::Normal
                     || over.is_some_and(|o| o.uid == l.uid)
@@ -6343,6 +6368,7 @@ mod smoke_tests {
         }).collect();
         crate::paper::Paper {
             name: "t".into(),
+            enabled: true,
             strength: 100,
             scale: 100,
             flag: 0,
