@@ -9589,7 +9589,6 @@ app.open_canvas_dialog(d == "resolution")
     /// и «Пластика», которая иначе пересчитывала бы правки на CPU.
     fn gpu_live_eligible_view(&self) -> bool {
         gpu_live::ready()
-            && !self.doc.canvas_paper_active()
             && std::env::var("PAINT_GPU_LIVE").as_deref() != Ok("off")
             && self.gpu_prewarm_level == self.disp_level
             && self.gpu_prewarm_displen == self.display.len()
@@ -9656,7 +9655,6 @@ app.open_canvas_dialog(d == "resolution")
         if self.gpu_live_active
             || self.gpu_live_hold
             || self.live.is_some()
-            || self.doc.canvas_paper_active()
             || !self.queue.is_empty()
             || !self.queued.is_empty()
             || !gpu_live::ready()
@@ -9800,7 +9798,8 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             let t_force = sync_t0.elapsed();
-            st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32));
+            let paper_fx = doc.canvas_paper_fx();
+            st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), paper_fx.as_ref());
             let mut entries: Vec<[u32; 6]> = Vec::new();
             let mut la_keys: Vec<Key> = Vec::new();
             let mut la_slots: Vec<Vec<u32>> = Vec::new();

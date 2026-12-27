@@ -3042,7 +3042,7 @@ impl Document {
             for op in &out[..pos] {
                 match op {
                     GpuOp::Layer(..) => n_layer += 1,
-                    GpuOp::Cmyk(_) | GpuOp::Halftone(_) => {}
+                    GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::Brightness { .. } | GpuOp::Curves { .. } => {}
                     _ => return None,
                 }
             }

@@ -153,6 +153,106 @@ pub struct CanvasPaperFx {
     lod: f32,
 }
 
+/// Ключ неизменности параметров холстовой текстуры для видеокарты.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanvasPaperGpuKey {
+    pub mips: usize,
+    pub lut: usize,
+    pub inv_scale: u32,
+    pub cos: u32,
+    pub sin: u32,
+    pub cx: u32,
+    pub cy: u32,
+    pub lod: u32,
+    pub original: bool,
+}
+
+/// Данные холстовой текстуры для шейдера GPU-показа: шапка, таблица mip-уровней и
+/// пирамида в виде RGB f32 (моно-текстура разворачивается в три одинаковых канала).
+pub struct CanvasPaperGpuData {
+    pub key: CanvasPaperGpuKey,
+    pub meta: Vec<f32>,
+    pub lut: Vec<f32>,
+}
+
+impl CanvasPaperFx {
+    pub fn gpu_key(&self) -> CanvasPaperGpuKey {
+        CanvasPaperGpuKey {
+            mips: Arc::as_ptr(&self.mips) as usize,
+            lut: Arc::as_ptr(&self.lut) as usize,
+            inv_scale: self.inv_scale.to_bits(),
+            cos: self.cos.to_bits(),
+            sin: self.sin.to_bits(),
+            cx: self.cx.to_bits(),
+            cy: self.cy.to_bits(),
+            lod: self.lod.to_bits(),
+            original: self.original,
+        }
+    }
+
+    pub fn gpu_pack(&self) -> CanvasPaperGpuData {
+        use_rgb_levels(self)
+    }
+}
+
+const GPU_TABLE_LEVELS: usize = 32;
+const GPU_DATA_START: usize = 16 + GPU_TABLE_LEVELS * 4;
+
+fn use_rgb_levels(fx: &CanvasPaperFx) -> CanvasPaperGpuData {
+    let rgb = fx.original && fx.mips.rgb.is_some();
+    let mut meta = vec![0.0f32; GPU_DATA_START];
+    meta[0] = fx.inv_scale;
+    meta[1] = fx.cos;
+    meta[2] = fx.sin;
+    meta[3] = fx.cx;
+    meta[4] = fx.cy;
+    meta[5] = fx.lod;
+    meta[6] = if rgb { 1.0 } else { 0.0 };
+    let max_level = fx.mips.gray.len().saturating_sub(1);
+    let lod = fx.lod.min(max_level as f32);
+    let l0 = (lod.floor() as usize).min(max_level);
+    let l1 = (l0 + 1).min(max_level);
+    let f = lod - l0 as f32;
+    meta[7] = l0 as f32;
+    meta[8] = l1 as f32;
+    meta[9] = f;
+    meta[10] = max_level as f32;
+    let nlev = if rgb { fx.mips.rgb.as_ref().map(|v| v.len()).unwrap_or(0) } else { fx.mips.gray.len() };
+    let nlev = nlev.min(GPU_TABLE_LEVELS);
+    meta[11] = nlev as f32;
+    let mut data: Vec<f32> = Vec::new();
+    if rgb {
+        let levels = fx.mips.rgb.as_ref().unwrap();
+        for (li, level) in levels.iter().take(nlev).enumerate() {
+            let base = 16 + li * 4;
+            meta[base] = (GPU_DATA_START + data.len()) as f32;
+            meta[base + 1] = level.w as f32;
+            meta[base + 2] = level.h as f32;
+            data.reserve(level.data.len() * 3);
+            for c in &level.data {
+                data.extend_from_slice(c);
+            }
+        }
+    } else {
+        for (li, level) in fx.mips.gray.iter().take(nlev).enumerate() {
+            let base = 16 + li * 4;
+            meta[base] = (GPU_DATA_START + data.len()) as f32;
+            meta[base + 1] = level.w as f32;
+            meta[base + 2] = level.h as f32;
+            data.reserve(level.data.len() * 3);
+            for &g in &level.data {
+                data.extend_from_slice(&[g, g, g]);
+            }
+        }
+    }
+    meta.extend_from_slice(&data);
+    let mut lut = Vec::with_capacity(3 * 256);
+    for ch in &fx.lut.channels {
+        lut.extend_from_slice(ch);
+    }
+    CanvasPaperGpuData { key: fx.gpu_key(), meta, lut }
+}
+
 impl CanvasPaperFx {
     /// Приготовить эффект для холста `w × h`; `None`, если текстуры нет или режим не «小p».
     pub fn new(paper: Option<&Paper>, w: u32, h: u32) -> Option<Self> {
