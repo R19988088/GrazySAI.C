@@ -9210,7 +9210,14 @@ app.open_canvas_dialog(d == "resolution")
     /// Плитки по соседству с краской штриха: полю «линий» нужен запас 10 пикселей за краем,
     /// поэтому сторона (и угол), к которой подошла кисть, тянет за собой соседнюю плитку.
     fn line_art_edge_keys(&self, keys: &[Key]) -> Vec<Key> {
-        const PAD: usize = 10;
+        let details_pad = if self.doc.layers.iter().any(|l| {
+            l.visible && matches!(l.adjust, Some(paint_core::adjust::Adjust::Details(d)) if !d.is_identity())
+        }) {
+            paint_core::adjust::details_field_margin((self.doc.width as i32, self.doc.height as i32)).max(0) as usize
+        } else {
+            0
+        };
+        let pad = 10usize.max(details_pad).min(TILE as usize);
         let t = TILE as usize;
         let mut out = Vec::new();
         let Some(live) = self.live.as_ref() else { return out };
@@ -9222,10 +9229,10 @@ app.open_canvas_dialog(d == "resolution")
                     if m.0[py * t + px] == 0 {
                         continue;
                     }
-                    left |= px < PAD;
-                    right |= px + PAD >= t;
-                    top |= py < PAD;
-                    bottom |= py + PAD >= t;
+                    left |= px < pad;
+                    right |= px + pad >= t;
+                    top |= py < pad;
+                    bottom |= py + pad >= t;
                 }
             }
             if left {
@@ -9298,6 +9305,15 @@ app.open_canvas_dialog(d == "resolution")
                         // чтобы следующий мазок снова подхватился видеокартой.
                         self.full_tiles.remove(&k);
                         self.gpu_live_stale.insert(k);
+                        if self.gpu_live_active {
+                            let dk = self.disp_key(k);
+                            if self.display.contains_key(&dk) {
+                                self.gpu_live_dirty.entry(dk).or_default().insert(k);
+                                if let Some(c) = &self.ctx {
+                                    c.request_repaint();
+                                }
+                            }
+                        }
                         continue;
                     }
                     self.clear_shown(k);
@@ -9784,19 +9800,23 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             let t_force = sync_t0.elapsed();
-            st.set_params(bg, &stack, isolate);
+            st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32));
             let mut entries: Vec<[u32; 6]> = Vec::new();
             let mut la_keys: Vec<Key> = Vec::new();
             let mut la_slots: Vec<Vec<u32>> = Vec::new();
             let mut la_map: std::collections::HashMap<Key, u32> = std::collections::HashMap::new();
-            // Слои под «линиями» (в порядке стопки) — их слоты нужны для поля 84×84.
-            let below_layer_uids: Vec<u64> = match stack.iter().position(|o| matches!(o, paint_core::document::GpuOp::LineArt(_))) {
+            // Слои под пространственной коррекцией («линии» или «детали», в порядке стопки) —
+            // их слоты нужны для поля 84×84 / выборки с запасом.
+            let below_layer_uids: Vec<u64> = match stack.iter().position(|o| matches!(o, paint_core::document::GpuOp::LineArt(_) | paint_core::document::GpuOp::Details(_))) {
                 Some(p) => stack[..p].iter().filter_map(|o| match o {
                     paint_core::document::GpuOp::Layer(l, _, _) => Some(l.uid),
                     _ => None,
                 }).collect(),
                 None => Vec::new(),
             };
+            let mut det_keys: Vec<Key> = Vec::new();
+            let mut det_slots: Vec<Vec<u32>> = Vec::new();
+            let mut det_map: std::collections::HashMap<Key, u32> = std::collections::HashMap::new();
             let mut instances: Vec<[u32; 8]> = Vec::new();
             let mut passes: Vec<(std::sync::Arc<gpu_live::GpuTileInner>, usize, usize)> = Vec::new();
             let mut n_new = 0usize;
@@ -9886,6 +9906,40 @@ app.open_canvas_dialog(d == "resolution")
                                 };
                                 entries.push([u32::MAX - 4, 0, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32]);
                             }
+                            paint_core::document::GpuOp::Details(_) => {
+                                let idx = if let Some(&i) = det_map.get(&k) {
+                                    i
+                                } else {
+                                    let mut slots: Vec<u32> = Vec::with_capacity(9 * below_layer_uids.len());
+                                    for &l_uid in &below_layer_uids {
+                                        for dy in -1..=1i32 {
+                                            for dx in -1..=1i32 {
+                                                let nk = (k.0 + dx, k.1 + dy);
+                                                let mut slot = u32::MAX;
+                                                if nk.0 >= 0 && nk.1 >= 0 && (nk.0 as i64) * (TILE as i64) < (doc.width as i64) && (nk.1 as i64) * (TILE as i64) < (doc.height as i64) {
+                                                    slot = if Some(l_uid) == preview_uid && preview_keys.contains(&nk) {
+                                                        st.ensure_preview_tile(l_uid, nk).unwrap_or(u32::MAX)
+                                                    } else {
+                                                        let tile = stack.iter().find_map(|o| match o {
+                                                            paint_core::document::GpuOp::Layer(l, _, _) if l.uid == l_uid => l.pixels.tiles.get(&nk),
+                                                            _ => None,
+                                                        });
+                                                        st.ensure_tile(l_uid, nk, tile).unwrap_or(u32::MAX)
+                                                    };
+                                                }
+                                                slots.push(slot);
+                                            }
+                                        }
+                                    }
+                                    let i = det_keys.len() as u32;
+                                    det_keys.push(k);
+                                    det_slots.push(slots);
+                                    det_map.insert(k, i);
+                                    i
+                                };
+                                let base = gpu_live::param_base_of(&stack, si);
+                                entries.push([u32::MAX - 5, base, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32]);
+                            }
                         }
                     }
                     let count = entries.len() - start;
@@ -9902,6 +9956,7 @@ app.open_canvas_dialog(d == "resolution")
             }
             let (npass, ninst, nent) = (passes.len(), instances.len(), entries.len());
             gpu_live::set_lineart_keys(st, la_keys, la_slots);
+            gpu_live::set_details_keys(st, det_keys, det_slots);
             st.set_preview_copies(copies);
             let has = st.submit(entries, instances, passes);
             let dbg = std::env::var("PAINT_GPU_LIVE_DEBUG").as_deref() == Ok("1");

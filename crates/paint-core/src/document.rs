@@ -2953,7 +2953,7 @@ impl Document {
     /// Поддерживаются только точечные «Яркость/Контраст» без маски в режиме Normal при
     /// непрозрачности 100% и depth = 0 (быстрый путь `adjust_into`); остальное — процессор.
     pub fn gpu_stack_with(&self, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>) -> Option<([f32; 4], GpuStack<'_>, bool)> {
-        fn add<'a>(layers: &'a [Layer], out: &mut Vec<GpuOp<'a>>, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>) -> Option<()> {
+        fn add<'a>(layers: &'a [Layer], out: &mut Vec<GpuOp<'a>>, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>, details_ok: bool) -> Option<()> {
             for l in layers {
                 if l.clipping {
                     return None;
@@ -2968,7 +2968,7 @@ impl Document {
                     if !l.pass_through || l.opacity < 1.0 {
                         return None;
                     }
-                    add(ch, out, adjust)?;
+                    add(ch, out, adjust, details_ok)?;
                     continue;
                 }
                 let a = adjust.and_then(|m| m.get(&l.uid)).or(l.adjust.as_ref());
@@ -3006,6 +3006,14 @@ impl Document {
                         crate::adjust::Adjust::LineArt(la) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal => {
                             out.push(GpuOp::LineArt(*la));
                         }
+                        crate::adjust::Adjust::Details(d) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal && !d.is_identity() => {
+                            // Живой показ «Деталей» на GPU: запас выборки не больше плитки,
+                            // чтобы хватало 3×3 соседних слотов атласа.
+                            if !details_ok {
+                                return None;
+                            }
+                            out.push(GpuOp::Details(*d));
+                        }
                         _ => return None,
                     }
                     continue;
@@ -3019,16 +3027,17 @@ impl Document {
             return None;
         }
         let mut out = Vec::new();
-        add(&self.layers, &mut out, adjust)?;
+        let details_ok = crate::adjust::details_field_margin((self.width as i32, self.height as i32)) <= TILE as i32;
+        add(&self.layers, &mut out, adjust, details_ok)?;
         let isolate = out.iter().any(|op| matches!(op, GpuOp::Brightness { .. } | GpuOp::Curves { .. }));
-        // «线条强化» на GPU: один слой «линий» и произвольное число обычных слоёв и
-        // точечных CMYK/«сетка» под ним (в порядке стопки). Другие коррекции под линиями
-        // (яркость/кривые) — честный запасной путь CPU.
-        let n_la = out.iter().filter(|op| matches!(op, GpuOp::LineArt(_))).count();
-        if n_la > 1 {
+        // Пространственная коррекция на GPU: один слой «линий» или «деталей» и произвольное
+        // число обычных слоёв и точечных CMYK/«сетка» под ним (в порядке стопки). Другие
+        // коррекции под ними и вторая пространственная — честный запасной путь CPU.
+        let n_spatial = out.iter().filter(|op| matches!(op, GpuOp::LineArt(_) | GpuOp::Details(_))).count();
+        if n_spatial > 1 {
             return None;
         }
-        if let Some(pos) = out.iter().position(|op| matches!(op, GpuOp::LineArt(_))) {
+        if let Some(pos) = out.iter().position(|op| matches!(op, GpuOp::LineArt(_) | GpuOp::Details(_))) {
             let mut n_layer = 0usize;
             for op in &out[..pos] {
                 match op {
@@ -5900,6 +5909,7 @@ pub enum GpuOp<'a> {
     Cmyk(crate::adjust_fx::CmykScreen),
     Halftone(crate::adjust_fx::Halftone),
     LineArt(crate::adjust_fx::LineArt),
+    Details(crate::adjust::Details),
 }
 pub type GpuStack<'a> = Vec<GpuOp<'a>>;
 

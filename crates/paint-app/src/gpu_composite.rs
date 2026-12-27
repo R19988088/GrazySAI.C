@@ -595,7 +595,7 @@ impl Race {
             return None;
         }
         let (_, stack_chk, _) = doc.gpu_stack_with(adjust)?;
-        if stack_chk.iter().any(|op| matches!(op, GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_))) {
+        if stack_chk.iter().any(|op| matches!(op, GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_) | GpuOp::Details(_))) {
             return None;
         }
         let forced = std::env::var("PAINT_GPU_COMPOSITE").as_deref() == Ok("force");
@@ -611,7 +611,7 @@ impl Race {
                     GpuOp::Layer(l, _, _) => l.pixels.tiles.len(),
                     GpuOp::Brightness { .. } => 0,
                     GpuOp::Curves { .. } => 0,
-                    GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_) => 0,
+                    GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_) | GpuOp::Details(_) => 0,
                 })
                 .sum();
             let pages = (tiles as u32 * 3 / 2 / PER_PAGE + 1).min(16);
