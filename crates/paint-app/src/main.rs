@@ -9607,6 +9607,9 @@ app.open_canvas_dialog(d == "resolution")
         let Some((_, stack, _)) = self.doc.gpu_stack_with(self.render_adjusts.as_deref()) else {
             return false;
         };
+        if gpu_live::stack_needs_chain(&stack) {
+            return false;
+        }
         let layers: Vec<u64> = stack
             .iter()
             .filter_map(|op| match op {
@@ -9656,7 +9659,10 @@ app.open_canvas_dialog(d == "resolution")
     fn gpu_live_eligible_view(&self) -> bool {
         gpu_live::ready()
             && std::env::var("PAINT_GPU_LIVE").as_deref() != Ok("off")
-            && self.doc.gpu_stack_with(self.render_adjusts.as_deref()).is_some()
+            && self
+                .doc
+                .gpu_stack_with(self.render_adjusts.as_deref())
+                .is_some_and(|(_, st, _)| !gpu_live::stack_needs_chain(&st))
     }
 
     /// Разрешить обычному штриху копить покрытие и показ прямо в видеопамяти (без возврата
@@ -10005,6 +10011,7 @@ app.open_canvas_dialog(d == "resolution")
                                 let base = gpu_live::param_base_of(&stack, si);
                                 entries.push([u32::MAX - 7, *mode, opacity.to_bits(), base, k.0 as u32, k.1 as u32]);
                             }
+                            paint_core::document::GpuOp::Chroma { .. } => {}
                         }
                     }
                     if entries.len() == start {
@@ -10103,6 +10110,7 @@ app.open_canvas_dialog(d == "resolution")
                 st.iter().any(|op| matches!(op,
                     paint_core::document::GpuOp::Cmyk(_) | paint_core::document::GpuOp::Halftone(_)
                     | paint_core::document::GpuOp::LineArt(_) | paint_core::document::GpuOp::Details(_)
+                    | paint_core::document::GpuOp::Chroma { .. }
                     | paint_core::document::GpuOp::Point { .. }))
             });
             // Общий GPU-сводчик шейдера живого показа умеет печатные коррекции, «детали»,

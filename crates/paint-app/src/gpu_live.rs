@@ -34,6 +34,11 @@ struct P { bg: vec4<f32>, chk0: vec4<f32>, chk1: vec4<f32>, coeff: vec4<f32>, on
 @group(0) @binding(11) var<storage, read_write> dluma: array<f32>;
 @group(0) @binding(12) var<storage, read> paper_meta: array<f32>;
 @group(0) @binding(13) var<storage, read> paper_lut: array<f32>;
+@group(0) @binding(15) var<storage, read_write> chain_b: array<vec4<f32>>;
+@group(0) @binding(17) var<storage, read> chain_slots: array<u32>;
+@group(0) @binding(18) var<storage, read_write> chain_out_arr: array<u32>;
+struct ChainStage { op: u32, pad0: u32, pad1: u32, pad2: u32 };
+@group(0) @binding(19) var<uniform> chain_stage: ChainStage;
 
 fn dodge(b: f32, s: f32) -> f32 {
     if (b <= 0.0) { return 0.0; }
@@ -1012,6 +1017,326 @@ fn compute_details_field(@builtin(global_invocation_id) id: vec3<u32>) {
     field_out[(ob + 1u) * 4096u + oi] = clarity;
     field_out[(ob + 2u) * 4096u + oi] = structure;
 }
+
+fn chain_get(b: u32, idx: u32) -> vec4<f32> {
+    if (b == 0u) { return padded[idx]; }
+    return chain_b[idx];
+}
+fn chain_put(b: u32, idx: u32, v: vec4<f32>) {
+    if (b == 0u) { padded[idx] = v; } else { chain_b[idx] = v; }
+}
+fn chain_sample(in_b: u32, base: u32, min_m: i32, kx: i32, ky: i32, ax: i32, ay: i32) -> vec3<f32> {
+    let cw = max(i32(job[4]), 1);
+    let ch = max(i32(job[5]), 1);
+    let x = clamp(ax, 0, cw - 1);
+    let y = clamp(ay, 0, ch - 1);
+    let rx = x - kx * 64 + i32(job[3]);
+    let ry = y - ky * 64 + i32(job[3]);
+    let w = i32(job[11]);
+    if (rx < 0 || ry < 0 || rx >= w || ry >= w) { return p.bg.rgb; }
+    let q = chain_get(in_b, base + u32(ry) * u32(w) + u32(rx));
+    if (q.a <= 1e-6) { return p.bg.rgb; }
+    return q.rgb / q.a;
+}
+fn chain_paper_luma() -> f32 {
+    return 0.2126 * p.bg.r + 0.7152 * p.bg.g + 0.0722 * p.bg.b;
+}
+fn chain_luma_at(in_b: u32, base: u32, min_m: i32, kx: i32, ky: i32, ax: i32, ay: i32) -> f32 {
+    let cw = max(i32(job[4]), 1);
+    let ch = max(i32(job[5]), 1);
+    let x = clamp(ax, 0, cw - 1);
+    let y = clamp(ay, 0, ch - 1);
+    let rx = x - kx * 64 + i32(job[3]);
+    let ry = y - ky * 64 + i32(job[3]);
+    let w = i32(job[11]);
+    if (rx < 0 || ry < 0 || rx >= w || ry >= w) { return chain_paper_luma(); }
+    let q = chain_get(in_b, base + u32(ry) * u32(w) + u32(rx));
+    if (q.a <= 1e-6) { return chain_paper_luma(); }
+    let st = q.rgb / q.a;
+    return 0.2126 * st.r + 0.7152 * st.g + 0.0722 * st.b;
+}
+fn chain_blur(in_b: u32, base: u32, min_m: i32, kx: i32, ky: i32, cx: i32, cy: i32, n: i32, f: i32) -> f32 {
+    var s = chain_luma_at(in_b, base, min_m, kx, ky, cx, cy) * 0.2;
+    s += (chain_luma_at(in_b, base, min_m, kx, ky, cx + n, cy)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx - n, cy)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx, cy + n)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx, cy - n)) * 0.1;
+    s += (chain_luma_at(in_b, base, min_m, kx, ky, cx + n, cy + n)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx + n, cy - n)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx - n, cy + n)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx - n, cy - n)) * 0.065;
+    s += (chain_luma_at(in_b, base, min_m, kx, ky, cx + f, cy)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx - f, cy)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx, cy + f)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx, cy - f)) * 0.055;
+    s += (chain_luma_at(in_b, base, min_m, kx, ky, cx + f, cy + f)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx + f, cy - f)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx - f, cy + f)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx - f, cy - f)) * 0.03;
+    return s * (1.0 / 1.2);
+}
+fn chain_details(c: vec4<f32>, base: u32, in_b: u32, min_m: i32, kx: i32, ky: i32, gx: i32, gy: i32, pb: u32) -> vec4<f32> {
+    let alpha = c.a;
+    if (alpha <= 1e-6) { return c; }
+    let inv = 1.0 / alpha;
+    let st = c.rgb * inv;
+    let base_luma = st.r * 0.2126 + st.g * 0.7152 + st.b * 0.0722;
+    let p0 = fx[pb];
+    let q1 = fx[pb + 1u];
+    let q2 = fx[pb + 2u];
+    let sharpness = p0.x;
+    let clarity = p0.y;
+    let dehaze = p0.z;
+    let structure = p0.w;
+    let center_amount = q1.x;
+    let cr = max(i32(q1.w), 1);
+    let sr = max(i32(q2.x), 1);
+    let fc = max(i32(q2.y), 1);
+    let fs = max(i32(q2.z), 1);
+    let r0 = chain_luma_at(in_b, base, min_m, kx, ky, gx - 1, gy - 1)
+        + 2.0 * chain_luma_at(in_b, base, min_m, kx, ky, gx, gy - 1)
+        + chain_luma_at(in_b, base, min_m, kx, ky, gx + 1, gy - 1);
+    let r1 = chain_luma_at(in_b, base, min_m, kx, ky, gx - 1, gy)
+        + 2.0 * chain_luma_at(in_b, base, min_m, kx, ky, gx, gy)
+        + chain_luma_at(in_b, base, min_m, kx, ky, gx + 1, gy);
+    let r2 = chain_luma_at(in_b, base, min_m, kx, ky, gx - 1, gy + 1)
+        + 2.0 * chain_luma_at(in_b, base, min_m, kx, ky, gx, gy + 1)
+        + chain_luma_at(in_b, base, min_m, kx, ky, gx + 1, gy + 1);
+    let micro = (r0 + 2.0 * r1 + r2) * 0.0625;
+    let clarity_blur = chain_blur(in_b, base, min_m, kx, ky, gx, gy, cr, fc);
+    let structure_blur = chain_blur(in_b, base, min_m, kx, ky, gx, gy, sr, fs);
+    var sharp_delta = 0.0;
+    if (abs(sharpness) > 1e-6) {
+        let d = base_luma - micro;
+        let ad = abs(d);
+        let tau = 0.004;
+        var cor = d * ad / (2.0 * tau);
+        if (ad > tau) {
+            cor = select(-(ad - 0.5 * tau), ad - 0.5 * tau, d >= 0.0);
+        }
+        sharp_delta = clamp(sharpness * 0.55 * cor, -0.15, 0.15);
+    }
+    var clarity_detail = 0.0;
+    if (abs(clarity) > 1e-6 || abs(dehaze) > 1e-6 || abs(center_amount) > 1e-6) {
+        clarity_detail = base_luma - clarity_blur;
+    }
+    var structure_detail = 0.0;
+    if (abs(structure) > 1e-6 || abs(dehaze) > 1e-6) {
+        structure_detail = base_luma - structure_blur;
+    }
+    var center_detail = 0.0;
+    if (abs(center_amount) > 1e-6) {
+        let hc = q1.y * 0.5;
+        let vc = q1.z * 0.5;
+        let inv_max = 1.0 / max(sqrt(hc * hc + vc * vc), 1.0);
+        let dx = f32(gx) + 0.5 - hc;
+        let dy = f32(gy) + 0.5 - vc;
+        let center_dist = sqrt(dx * dx + dy * dy) * inv_max;
+        let t = clamp((center_dist - 0.18) * (1.0 / 0.82), 0.0, 1.0);
+        let center_mask = 1.0 - t * t * (3.0 - 2.0 * t);
+        center_detail = clarity_detail * (center_amount * 0.9) * (2.0 * center_mask - 1.0);
+    }
+    let dehaze_lift = dehaze * 0.22 * (0.6 - base_luma);
+    let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18)
+        + structure_detail * (structure * 0.95 + dehaze * 0.24);
+    let tgt = clamp(base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift, 0.0, 1.0);
+    var rgb = vec3<f32>(0.0);
+    if (base_luma <= 1e-4) {
+        let d = tgt - base_luma;
+        rgb = clamp(st + vec3<f32>(d), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else {
+        let max_c = max(max(st.r, st.g), st.b);
+        var k_max = 1e6;
+        if (max_c > 1e-6) { k_max = 1.0 / max_c; }
+        let k = clamp(tgt / base_luma, 0.0, k_max);
+        rgb = st * k;
+    }
+    return vec4<f32>(rgb * alpha, alpha);
+}
+fn chain_tap_ch(in_b: u32, base: u32, min_m: i32, kx: i32, ky: i32, cx: i32, cy: i32, bdx: i32, bdy: i32, ch: u32) -> f32 {
+    var s = 0.4 * chain_comp(chain_sample(in_b, base, min_m, kx, ky, cx, cy), ch);
+    s += 0.22 * chain_comp(chain_sample(in_b, base, min_m, kx, ky, cx + bdx, cy + bdy), ch);
+    s += 0.22 * chain_comp(chain_sample(in_b, base, min_m, kx, ky, cx - bdx, cy - bdy), ch);
+    s += 0.08 * chain_comp(chain_sample(in_b, base, min_m, kx, ky, cx + bdx * 2, cy + bdy * 2), ch);
+    s += 0.08 * chain_comp(chain_sample(in_b, base, min_m, kx, ky, cx - bdx * 2, cy - bdy * 2), ch);
+    return s;
+}
+fn chain_comp(v: vec3<f32>, ch: u32) -> f32 {
+    if (ch == 0u) { return v.r; }
+    if (ch == 1u) { return v.g; }
+    return v.b;
+}
+fn chain_chroma(c: vec4<f32>, base: u32, in_b: u32, min_m: i32, kx: i32, ky: i32, gx: i32, gy: i32, pb: u32, mode: u32, op: f32) -> vec4<f32> {
+    if (c.a <= 1e-6 || op <= 0.0) { return c; }
+    let p0 = fx[pb];
+    let p1 = fx[pb + 1u];
+    let strength = p0.x;
+    if (strength <= 1e-6) { return c; }
+    let edge_sharpen = p0.y;
+    let cos = p0.z;
+    let sin = p0.w;
+    let corner_boost = p1.x;
+    let dynamic_blur = p1.y;
+    let base_offset = max(strength / 100.0 * 12.0, 0.25);
+    let cw = max(i32(job[4]), 1);
+    let ch = max(i32(job[5]), 1);
+    let base_rgb = chain_sample(in_b, base, min_m, kx, ky, gx, gy);
+    let center_luma = base_rgb.r * 0.299 + base_rgb.g * 0.587 + base_rgb.b * 0.114;
+    var edge_mask = 0.0;
+    if (edge_sharpen > 1e-6) {
+        let l = chain_sample(in_b, base, min_m, kx, ky, gx - 1, gy);
+        let r = chain_sample(in_b, base, min_m, kx, ky, gx + 1, gy);
+        let u = chain_sample(in_b, base, min_m, kx, ky, gx, gy - 1);
+        let d = chain_sample(in_b, base, min_m, kx, ky, gx, gy + 1);
+        let gx_l = abs((r.r * 0.299 + r.g * 0.587 + r.b * 0.114) - (l.r * 0.299 + l.g * 0.587 + l.b * 0.114));
+        let gy_l = abs((d.r * 0.299 + d.g * 0.587 + d.b * 0.114) - (u.r * 0.299 + u.g * 0.587 + u.b * 0.114));
+        edge_mask = clamp((gx_l + gy_l) * 1.75, 0.0, 1.0);
+    }
+    let edge_distance = min(min(gx, gy), min(max(cw - 1 - gx, 0), max(ch - 1 - gy, 0)));
+    let edge_t = 1.0 - clamp(f32(edge_distance) / (f32(min(cw, ch)) * 0.5), 0.0, 1.0);
+    let edge_norm = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+    let offset_scale = 1.0 + edge_mask * edge_sharpen * 1.5 + edge_norm * corner_boost * 5.25;
+    let dxi = i32(round(cos * base_offset * offset_scale));
+    let dyi = i32(round(sin * base_offset * offset_scale));
+    let rx = gx + dxi;
+    let ry = gy + dyi;
+    let bx = gx - dxi;
+    let by = gy - dyi;
+    let highlight0 = clamp((center_luma - 0.55) / 0.45, 0.0, 1.0);
+    let highlight = highlight0 * highlight0 * (3.0 - 2.0 * highlight0);
+    let blur_radius = base_offset * dynamic_blur * (0.35 + highlight * 1.85);
+    var rgb = vec3<f32>(0.0);
+    if (blur_radius <= 0.45) {
+        rgb = vec3<f32>(chain_sample(in_b, base, min_m, kx, ky, rx, ry).r, base_rgb.g, chain_sample(in_b, base, min_m, kx, ky, bx, by).b);
+    } else {
+        let bdx = i32(round(cos * blur_radius));
+        let bdy = i32(round(sin * blur_radius));
+        let r = chain_tap_ch(in_b, base, min_m, kx, ky, rx, ry, bdx, bdy, 0u);
+        let b = chain_tap_ch(in_b, base, min_m, kx, ky, bx, by, bdx, bdy, 2u);
+        let g_blur = chain_tap_ch(in_b, base, min_m, kx, ky, gx, gy, bdx, bdy, 1u);
+        let mixv = clamp(dynamic_blur * (0.15 + highlight * 0.4), 0.0, 1.0);
+        rgb = vec3<f32>(r, base_rgb.g + (g_blur - base_rgb.g) * mixv, b);
+    }
+    let st = c.rgb / c.a;
+    let mixed = composite(mode, vec4<f32>(st, 1.0), vec4<f32>(rgb, 1.0), op);
+    return vec4<f32>(mixed.rgb * c.a, c.a);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn chain_fill(@builtin(global_invocation_id) id: vec3<u32>) {
+    let nk = job[0];
+    let w = i32(job[11]);
+    if (id.z >= nk || i32(id.x) >= w || i32(id.y) >= w) { return; }
+    var c = vec4<f32>(0.0);
+    if (p.isolate != 1u) { c = p.bg; }
+    let tb = job[8] + id.z * 2u;
+    let kx = bitcast<i32>(job[tb]);
+    let ky = bitcast<i32>(job[tb + 1u]);
+    let gx = kx * 64 - i32(job[3]) + i32(id.x);
+    let gy = ky * 64 - i32(job[3]) + i32(id.y);
+    if ((p.flags & 2u) != 0u) {
+        let odd = (((gx >> 4) + (gy >> 4)) & 1) != 0;
+        c = select(p.chk0, p.chk1, odd);
+    }
+    padded[id.z * job[12] + id.y * u32(w) + id.x] = c;
+}
+@compute @workgroup_size(8, 8, 1)
+fn chain_apply(@builtin(global_invocation_id) id: vec3<u32>) {
+    let nk = job[0];
+    let opi = chain_stage.op;
+    let ob = 16u + opi * 16u;
+    let kind = job[ob];
+    let wout = i32(job[ob + 11u]);
+    if (id.z >= nk || i32(id.x) >= wout || i32(id.y) >= wout) { return; }
+    let in_b = job[ob + 8u];
+    let out_b = job[ob + 9u];
+    let min_m = i32(job[ob + 12u]);
+    let mout = i32(job[ob + 13u]);
+    let wmax = i32(job[11]);
+    let tb = job[8] + id.z * 2u;
+    let kx = bitcast<i32>(job[tb]);
+    let ky = bitcast<i32>(job[tb + 1u]);
+    let gx = kx * 64 - mout + i32(id.x);
+    let gy = ky * 64 - mout + i32(id.y);
+    let inset = u32(i32(job[3]) - mout);
+    let base = id.z * job[12];
+    let idx = base + (id.y + inset) * u32(wmax) + (id.x + inset);
+    var c = chain_get(in_b, idx);
+    if (kind == 1u) {
+        let cw = max(i32(job[4]), 1);
+        let ch = max(i32(job[5]), 1);
+        if (gx >= 0 && gy >= 0 && gx < cw && gy < ch) {
+            let tx = gx / 64;
+            let ty = gy / 64;
+            let nx = tx - kx + 1;
+            let ny = ty - ky + 1;
+            if (nx >= 0 && nx < 3 && ny >= 0 && ny < 3) {
+                let lstride = job[10];
+                let slot = chain_slots[id.z * lstride + job[ob + 1u] * 9u + u32(ny * 3 + nx)];
+                if (slot != 4294967295u) {
+                    let at = vec2<u32>((slot % 64u) * 64u + u32(gx - tx * 64), ((slot / 64u) % 64u) * 64u + u32(gy - ty * 64));
+                    let v = textureLoad(atlas, at, slot / 4096u, 0);
+                    if (v.a != 0u) {
+                        c = composite(job[ob + 2u], c, vec4<f32>(v) * p.one, bitcast<f32>(job[ob + 3u]));
+                    }
+                }
+            }
+        }
+    } else if (kind == 2u) {
+        c = apply_cmyk_fx(c, gx, gy, job[ob + 1u]);
+    } else if (kind == 3u) {
+        c = apply_halftone_fx(c, gx, gy, job[ob + 1u]);
+    } else if (kind == 4u) {
+        c = apply_curves(c);
+    } else if (kind == 5u) {
+        c = apply_bc(c);
+    } else if (kind == 6u) {
+        c = apply_point_fx(c, job[ob + 2u], bitcast<f32>(job[ob + 3u]), job[ob + 1u]);
+    } else if (kind == 7u) {
+        c = chain_details(c, base, in_b, min_m, kx, ky, gx, gy, job[ob + 1u]);
+    } else if (kind == 8u) {
+        c = chain_chroma(c, base, in_b, min_m, kx, ky, gx, gy, job[ob + 1u], job[ob + 3u], bitcast<f32>(job[ob + 4u]));
+    }
+    chain_put(out_b, idx, c);
+}
+@compute @workgroup_size(8, 8, 1)
+fn chain_out(@builtin(global_invocation_id) id: vec3<u32>) {
+    let nk = job[0];
+    if (id.z >= nk || id.x >= 64u || id.y >= 64u) { return; }
+    let z = id.z;
+    let tb = job[8] + z * 2u;
+    let kx = bitcast<i32>(job[tb]);
+    let ky = bitcast<i32>(job[tb + 1u]);
+    let gx = kx * 64 + i32(id.x);
+    let gy = ky * 64 + i32(id.y);
+    let wmax = u32(job[11]);
+    let inset = job[3];
+    var c = chain_get(job[15], z * job[12] + (id.y + inset) * wmax + (id.x + inset));
+    if (p.isolate != 0u && p.bg.a > 0.0) { c = vec4<f32>(c.rgb + p.bg.rgb * (1.0 - c.a), 1.0); }
+    let a = floor(clamp(c.a, 0.0, 1.0) * 32768.0 + 0.5);
+    var px = 0u;
+    if (a > 0.0) {
+        let q = min(floor(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 32768.0 + vec3<f32>(0.5)), vec3<f32>(a));
+        let o = vec3<u32>(floor((q * 255.0 + vec3<f32>(floor(a / 2.0))) / a));
+        px = o.r | (o.g << 8u) | (o.b << 16u) | (u32(floor((a * 255.0 + 16384.0) / 32768.0)) << 24u);
+    }
+    if ((p.flags & 1u) != 0u) {
+        let ar = (px >> 24u) & 255u;
+        var r = f32(px & 255u);
+        var g = f32((px >> 8u) & 255u);
+        var b = f32((px >> 16u) & 255u);
+        let odd = (((gx >> 4) + (gy >> 4)) & 1) != 0;
+        let bg = select(p.chk0, p.chk1, odd);
+        let bg8 = floor(bg.rgb * 255.0 + vec3<f32>(0.5));
+        let af = f32(ar) * (1.0 / 255.0);
+        let inv = 1.0 - af;
+        r = floor(r * af + bg8.r * inv + 0.5);
+        g = floor(g * af + bg8.g * inv + 0.5);
+        b = floor(b * af + bg8.b * inv + 0.5);
+        px = u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (255u << 24u);
+    }
+    chain_out_arr[z * 4096u + id.y * 64u + id.x] = px;
+}
 "#;
 
 const PER_PAGE: u32 = 4096;
@@ -1080,6 +1405,16 @@ pub(crate) struct GpuState {
     field_pipeline: wgpu::ComputePipeline,
     details_luma_pipeline: wgpu::ComputePipeline,
     details_field_pipeline: wgpu::ComputePipeline,
+    chain_layout: wgpu::BindGroupLayout,
+    chain_fill_pipeline: wgpu::ComputePipeline,
+    chain_apply_pipeline: wgpu::ComputePipeline,
+    chain_out_pipeline: wgpu::ComputePipeline,
+    chain_a_buf: Option<wgpu::Buffer>,
+    chain_b_buf: Option<wgpu::Buffer>,
+    chain_out_buf: Option<wgpu::Buffer>,
+    chain_job_buf: Option<wgpu::Buffer>,
+    chain_slots_buf: Option<wgpu::Buffer>,
+    chain_stage_buf: Option<wgpu::Buffer>,
     atlas: Option<Arc<Atlas>>,
     pages: u32,
     /// (uid слоя, ключ плитки) → место в атласе.
@@ -1191,6 +1526,13 @@ const TAG_DETAILS: u32 = u32::MAX - 5;
 const TAG_NOOP: u32 = u32::MAX - 6;
 const TAG_POINT: u32 = u32::MAX - 7;
 
+/// Стопка требует цепочечного GPU-прохода (несколько пространственных коррекций
+/// или «色散»), а не однопроходного шейдера живого показа.
+pub(crate) fn stack_needs_chain(stack: &[GpuOp]) -> bool {
+    stack.iter().any(|op| matches!(op, GpuOp::Chroma { .. }))
+        || stack.iter().filter(|op| matches!(op, GpuOp::Details(_) | GpuOp::Chroma { .. } | GpuOp::LineArt(_))).count() > 1
+}
+
 fn sc_deg(deg: f32) -> (f32, f32) {
     (deg * 3.141_592_7f32 / 180.0).sin_cos()
 }
@@ -1269,6 +1611,17 @@ fn push_details_fx(out: &mut Vec<f32>, d: &Details, canvas: (i32, i32)) {
     out.extend_from_slice(&[sharpness, clarity, dehaze, structure]);
     out.extend_from_slice(&[center, canvas.0.max(1) as f32, canvas.1.max(1) as f32, cr as f32]);
     out.extend_from_slice(&[sr as f32, fc as f32, fs as f32, 0.0]);
+}
+
+fn push_chroma_fx(out: &mut Vec<f32>, ca: &paint_core::adjust::ChromaticAberration) {
+    let strength = ca.strength.clamp(0.0, 100.0);
+    let edge = ca.edge_sharpen.clamp(0.0, 100.0) / 100.0;
+    let angle = ca.angle * std::f32::consts::PI / 180.0;
+    let (sin, cos) = angle.sin_cos();
+    let corner = ca.corner_boost.clamp(0.0, 500.0) / 500.0;
+    let blur = ca.dynamic_blur.clamp(0.0, 100.0) / 100.0;
+    out.extend_from_slice(&[strength, edge, cos, sin]);
+    out.extend_from_slice(&[corner, blur, 0.0, 0.0]);
 }
 
 fn point_fx_len(a: &Adjust) -> u32 {
@@ -1464,7 +1817,62 @@ impl GpuState {
             entry_point: "compute_details_field",
             compilation_options: Default::default(),
             cache: None,
-        });        let lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        });
+        let chain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gpu_live_chain"),
+            entries: &[
+                centry(0, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
+                centry(2, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                centry(3, storage(true)),
+                centry(4, storage(true)),
+                centry(5, storage(true)),
+                centry(7, storage(false)),
+                centry(9, storage(true)),
+                centry(15, storage(false)),
+                centry(17, storage(true)),
+                centry(18, storage(false)),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 19,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let chain_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gpu_live_chain"),
+            bind_group_layouts: &[&chain_layout],
+            push_constant_ranges: &[],
+        });
+        let chain_fill_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_live_chain_fill"),
+            layout: Some(&chain_pl),
+            module: &module,
+            entry_point: "chain_fill",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let chain_apply_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_live_chain_apply"),
+            layout: Some(&chain_pl),
+            module: &module,
+            entry_point: "chain_apply",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let chain_out_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_live_chain_out"),
+            layout: Some(&chain_pl),
+            module: &module,
+            entry_point: "chain_out",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu_live_lut"),
             size: 32769 * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -1487,6 +1895,16 @@ impl GpuState {
             field_pipeline,
             details_luma_pipeline,
             details_field_pipeline,
+            chain_layout,
+            chain_fill_pipeline,
+            chain_apply_pipeline,
+            chain_out_pipeline,
+            chain_a_buf: None,
+            chain_b_buf: None,
+            chain_out_buf: None,
+            chain_job_buf: None,
+            chain_slots_buf: None,
+            chain_stage_buf: None,
             atlas: None,
             pages: 0,
             slots: HashMap::new(),
@@ -1733,7 +2151,8 @@ impl GpuState {
         } else {
             (0, 0.0, 0.0, 1.0, 0.0)
         };
-        let la_pos = stack.iter().position(|op| matches!(op, GpuOp::LineArt(_) | GpuOp::Details(_)));
+        let chain_mode = stack_needs_chain(stack);
+        let la_pos = if chain_mode { None } else { stack.iter().position(|op| matches!(op, GpuOp::LineArt(_) | GpuOp::Details(_))) };
         let mut fx: Vec<f32> = Vec::new();
         let mut below_ops: Vec<[u32; 4]> = Vec::new();
         let mut below_layer_ord = 0u32;
@@ -1766,9 +2185,14 @@ impl GpuState {
                     push_lineart_fx(&mut fx, la);
                 }
                 GpuOp::Details(d) => {
-                    details_active = true;
-                    details_param_base = (fx.len() / 4) as u32;
+                    if !chain_mode {
+                        details_active = true;
+                        details_param_base = (fx.len() / 4) as u32;
+                    }
                     push_details_fx(&mut fx, d, canvas);
+                }
+                GpuOp::Chroma { ca, .. } => {
+                    push_chroma_fx(&mut fx, ca);
                 }
                 GpuOp::Point { adjust, opacity, mode } => {
                     let base = (fx.len() / 4) as u32;
@@ -2435,6 +2859,7 @@ pub(crate) fn op_entry(op: &GpuOp<'_>, slot: Option<u32>, key: Key, base: u32) -
         GpuOp::LineArt(_) => Some([TAG_LINEART, 0, 1.0f32.to_bits(), base, kx, ky]),
         GpuOp::Details(_) => Some([TAG_DETAILS, 0, 1.0f32.to_bits(), base, kx, ky]),
         GpuOp::Point { opacity, mode, .. } => Some([TAG_POINT, *mode, opacity.to_bits(), base, kx, ky]),
+        GpuOp::Chroma { .. } => None,
     }
 }
 
@@ -2485,6 +2910,388 @@ pub(crate) fn state_new_display_tile(pixels: &[egui::Color32], options: egui::Te
     with_state(|st| st.new_display_tile(pixels, options)).flatten()
 }
 
+fn flush_atlas_uploads(st: &mut GpuState, encoder: &mut wgpu::CommandEncoder) {
+    let Some(atlas) = st.atlas.clone() else { return };
+    if st.upload_origins.is_empty() {
+        return;
+    }
+    if st.upload_staging.is_empty() {
+        st.upload_origins.clear();
+        return;
+    }
+    let total = st.upload_staging.len() as u64;
+    let ub = GpuState::ensure_buf(
+        &st.device,
+        &mut st.upload_buf,
+        total.max(64),
+        wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        "gpu_live_upload",
+    )
+    .clone();
+    st.queue.write_buffer(&ub, 0, &st.upload_staging);
+    for (i, origin) in st.upload_origins.drain(..).enumerate() {
+        encoder.copy_buffer_to_texture(
+            wgpu::ImageCopyBuffer {
+                buffer: &ub,
+                layout: wgpu::ImageDataLayout { offset: i as u64 * 64 * 64 * 8, bytes_per_row: Some(64 * 8), rows_per_image: Some(64) },
+            },
+            wgpu::ImageCopyTexture { texture: &atlas.texture, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+            wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        );
+    }
+    st.upload_staging.clear();
+}
+
+struct ChainPlanOp {
+    kind: u32,
+    f1: u32,
+    f2: u32,
+    f3: u32,
+    f4: u32,
+    in_buf: u32,
+    out_buf: u32,
+    w_in: u32,
+    w_out: u32,
+    m_in: u32,
+    m_out: u32,
+}
+
+fn render_tile_batch_chain(
+    st: &mut GpuState,
+    doc: &Document,
+    keys: &[Key],
+    stack: &[GpuOp<'_>],
+    base_only: bool,
+) -> Option<Vec<Vec<u8>>> {
+    let _ = base_only;
+    if st.pending.is_some() {
+        return None;
+    }
+    let canvas = (doc.width as i32, doc.height as i32);
+    let details_margin = paint_core::adjust::details_field_margin(canvas);
+    let total_margin: i32 = stack.iter().map(|op| match op {
+        GpuOp::Details(_) => details_margin,
+        GpuOp::Chroma { ca, .. } => ca.reach().max(0),
+        _ => 0,
+    }).sum();
+    if total_margin > TILE as i32 || total_margin < 0 {
+        return None;
+    }
+    let max_w = (TILE as i32 + 2 * total_margin) as u32;
+    let max_stride = max_w * max_w;
+    let mut fx: Vec<f32> = Vec::new();
+    let mut ops: Vec<ChainPlanOp> = Vec::new();
+    let mut layers: Vec<&paint_core::layer::Layer> = Vec::new();
+    let mut cur_m = total_margin;
+    let mut cur_buf = 0u32;
+    let mut final_buf = 0u32;
+    for op in stack {
+        let (kind, mut f1, mut f2, mut f3, mut f4) = match op {
+            GpuOp::Layer(l, mode, oper) => {
+                let idx = layers.len() as u32;
+                layers.push(l);
+                (1u32, idx, *mode, oper.to_bits(), 0u32)
+            }
+            GpuOp::Cmyk(c) => {
+                let base = (fx.len() / 4) as u32;
+                let amt = |v: f32| (v / 100.0).clamp(-1.0, 1.0);
+                push_cmyk_fx(&mut fx, c.dot_size, c.angle, [amt(c.cyan), amt(c.magenta), amt(c.yellow), amt(c.black)]);
+                (2u32, base, 0, 0, 0)
+            }
+            GpuOp::Halftone(h) => {
+                let base = (fx.len() / 4) as u32;
+                push_halftone_fx(&mut fx, h);
+                (3u32, base, 0, 0, 0)
+            }
+            GpuOp::Curves { .. } => (4u32, 0, 0, 0, 0),
+            GpuOp::Brightness { .. } => (5u32, 0, 0, 0, 0),
+            GpuOp::Point { adjust, opacity, mode } => {
+                let base = (fx.len() / 4) as u32;
+                push_point_fx(&mut fx, adjust);
+                (6u32, base, *mode, opacity.to_bits(), 0)
+            }
+            GpuOp::Details(d) => {
+                let base = (fx.len() / 4) as u32;
+                push_details_fx(&mut fx, d, canvas);
+                let reach = details_margin.max(0);
+                let m_out = cur_m - reach;
+                if m_out < 0 {
+                    return None;
+                }
+                let w_in = (TILE as i32 + 2 * cur_m) as u32;
+                let w_out = (TILE as i32 + 2 * m_out) as u32;
+                let in_buf = cur_buf;
+                let out_buf = 1 - cur_buf;
+                ops.push(ChainPlanOp {
+                    kind: 7,
+                    f1: base,
+                    f2: reach as u32,
+                    f3: 0,
+                    f4: 0,
+                    in_buf,
+                    out_buf,
+                    w_in,
+                    w_out,
+                    m_in: cur_m as u32,
+                    m_out: m_out as u32,
+                });
+                cur_m = m_out;
+                cur_buf = out_buf;
+                final_buf = cur_buf;
+                continue;
+            }
+            GpuOp::Chroma { ca, opacity, mode } => {
+                let base = (fx.len() / 4) as u32;
+                push_chroma_fx(&mut fx, ca);
+                let reach = ca.reach().max(0);
+                let m_out = cur_m - reach;
+                if m_out < 0 {
+                    return None;
+                }
+                let w_in = (TILE as i32 + 2 * cur_m) as u32;
+                let w_out = (TILE as i32 + 2 * m_out) as u32;
+                let in_buf = cur_buf;
+                let out_buf = 1 - cur_buf;
+                ops.push(ChainPlanOp {
+                    kind: 8,
+                    f1: base,
+                    f2: reach as u32,
+                    f3: *mode,
+                    f4: opacity.to_bits(),
+                    in_buf,
+                    out_buf,
+                    w_in,
+                    w_out,
+                    m_in: cur_m as u32,
+                    m_out: m_out as u32,
+                });
+                cur_m = m_out;
+                cur_buf = out_buf;
+                final_buf = cur_buf;
+                continue;
+            }
+            _ => return None,
+        };
+        let w = (TILE as i32 + 2 * cur_m) as u32;
+        ops.push(ChainPlanOp {
+            kind,
+            f1,
+            f2,
+            f3,
+            f4,
+            in_buf: cur_buf,
+            out_buf: cur_buf,
+            w_in: w,
+            w_out: w,
+            m_in: cur_m as u32,
+            m_out: cur_m as u32,
+        });
+        let _ = (&mut f1, &mut f2, &mut f3, &mut f4);
+    }
+    if cur_m != 0 {
+        return None;
+    }
+    let n_layers = layers.len();
+    let n_ops = ops.len();
+    let layers_uids: Vec<u64> = layers.iter().map(|l| l.uid).collect();
+    if !st.ensure_atlas(doc_tile_count(doc), n_layers) {
+        return None;
+    }
+    st.step();
+    let lstride = n_layers * 9;
+    let n_keys = keys.len();
+    let mut slots_all = vec![u32::MAX; n_keys * lstride];
+    for (ki, k) in keys.iter().enumerate() {
+        for (li, l) in layers.iter().enumerate() {
+            for dy in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    let nk = (k.0 + dx, k.1 + dy);
+                    let mut slot = u32::MAX;
+                    if nk.0 >= 0
+                        && nk.1 >= 0
+                        && (nk.0 as i64) * (TILE as i64) < (doc.width as i64)
+                        && (nk.1 as i64) * (TILE as i64) < (doc.height as i64)
+                    {
+                        let tile = l.pixels.tiles.get(&nk);
+                        slot = st.ensure_tile(l.uid, nk, tile).unwrap_or(u32::MAX);
+                    }
+                    let si = (dy + 1) * 3 + (dx + 1);
+                    slots_all[ki * lstride + li * 9 + si as usize] = slot;
+                }
+            }
+        }
+    }
+    let _ = layers_uids;
+    let mut enc = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_chain") });
+    flush_atlas_uploads(st, &mut enc);
+    // Параметры (uniform) и таблицы fx, которые уже подготовил set_params.
+    let params_buf = GpuState::ensure_buf(&st.device, &mut st.uniform_buf, 96, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_params").clone();
+    st.queue.write_buffer(&params_buf, 0, &st.params);
+    let fx_bytes: Vec<u8> = fx.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let fx_write = if fx_bytes.is_empty() { vec![0u8; 64] } else { fx_bytes };
+    let fx_buf = GpuState::ensure_buf(&st.device, &mut st.param_buf, fx_write.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_fx").clone();
+    st.queue.write_buffer(&fx_buf, 0, &fx_write);
+
+    const CHUNK: usize = 16;
+    const ALIGN: u64 = 256;
+    let align_up = |v: u64| -> u64 { (v + ALIGN - 1) / ALIGN * ALIGN };
+    let mut job_bytes_vec: Vec<Vec<u8>> = Vec::new();
+    let mut slots_bytes_vec: Vec<Vec<u8>> = Vec::new();
+    let mut job_offs: Vec<u64> = Vec::new();
+    let mut job_sizes: Vec<u64> = Vec::new();
+    let mut slots_offs: Vec<u64> = Vec::new();
+    let mut slots_sizes: Vec<u64> = Vec::new();
+    let mut cur_job_off = 0u64;
+    let mut cur_slots_off = 0u64;
+    for (ci, chunk) in keys.chunks(CHUNK).enumerate() {
+        let n = chunk.len() as u32;
+        let tiles_base = 16u32 + 16u32 * n_ops as u32;
+        let u32_count = tiles_base + 2 * n;
+        let mut j = vec![0u32; u32_count as usize];
+        j[0] = n;
+        j[1] = n_ops as u32;
+        j[2] = n_layers as u32;
+        j[3] = total_margin as u32;
+        j[4] = canvas.0.max(1) as u32;
+        j[5] = canvas.1.max(1) as u32;
+        j[7] = 16;
+        j[8] = tiles_base;
+        j[10] = lstride as u32;
+        j[11] = max_w;
+        j[12] = max_stride;
+        j[15] = final_buf;
+        for (oi, op) in ops.iter().enumerate() {
+            let ob = 16 + oi * 16;
+            j[ob] = op.kind;
+            j[ob + 1] = op.f1;
+            j[ob + 2] = op.f2;
+            j[ob + 3] = op.f3;
+            j[ob + 4] = op.f4;
+            j[ob + 8] = op.in_buf;
+            j[ob + 9] = op.out_buf;
+            j[ob + 10] = op.w_in;
+            j[ob + 11] = op.w_out;
+            j[ob + 12] = op.m_in;
+            j[ob + 13] = op.m_out;
+        }
+        for (i, k) in chunk.iter().enumerate() {
+            j[(tiles_base + 2 * i as u32) as usize] = k.0 as u32;
+            j[(tiles_base + 2 * i as u32 + 1) as usize] = k.1 as u32;
+        }
+        let jb: Vec<u8> = j.iter().flat_map(|v| v.to_le_bytes()).collect();
+        job_offs.push(cur_job_off);
+        job_sizes.push(jb.len() as u64);
+        cur_job_off += align_up(jb.len() as u64);
+        job_bytes_vec.push(jb);
+        let start = ci * CHUNK;
+        let sb: Vec<u8> = slots_all[start * lstride..(start + chunk.len()) * lstride]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        slots_offs.push(cur_slots_off);
+        slots_sizes.push(sb.len() as u64);
+        cur_slots_off += align_up(sb.len() as u64);
+        slots_bytes_vec.push(sb);
+    }
+    let job_buf = GpuState::ensure_buf(&st.device, &mut st.chain_job_buf, cur_job_off.max(64), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_job").clone();
+    let slots_buf = GpuState::ensure_buf(&st.device, &mut st.chain_slots_buf, cur_slots_off.max(64), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_slots").clone();
+    for i in 0..job_bytes_vec.len() {
+        st.queue.write_buffer(&job_buf, job_offs[i], &job_bytes_vec[i]);
+        st.queue.write_buffer(&slots_buf, slots_offs[i], &slots_bytes_vec[i]);
+    }
+    let abytes = (CHUNK as u64) * (max_stride as u64) * 16;
+    let a_buf = GpuState::ensure_buf(&st.device, &mut st.chain_a_buf, abytes.max(64), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_a").clone();
+    let b_buf = GpuState::ensure_buf(&st.device, &mut st.chain_b_buf, abytes.max(64), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_b").clone();
+    let total_out = (n_keys as u64) * 64 * 64 * 4;
+    let out_buf = GpuState::ensure_buf(&st.device, &mut st.chain_out_buf, total_out.max(64), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_out").clone();
+    let dyn_align = st.device.limits().min_uniform_buffer_offset_alignment.max(16) as u64;
+    let stage_size = n_ops.max(1) as u64 * dyn_align;
+    let stage_buf = GpuState::ensure_buf(&st.device, &mut st.chain_stage_buf, stage_size.max(64), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_stage").clone();
+    let mut stage_data = vec![0u8; stage_size.max(64) as usize];
+    for oi in 0..n_ops {
+        let off = (oi as u64 * dyn_align) as usize;
+        if off + 4 <= stage_data.len() {
+            stage_data[off..off + 4].copy_from_slice(&(oi as u32).to_le_bytes());
+        }
+    }
+    st.queue.write_buffer(&stage_buf, 0, &stage_data);
+    let Some(atlas) = st.atlas.clone() else { return None };
+
+    let mut bind_groups = Vec::with_capacity(job_bytes_vec.len());
+    for i in 0..job_bytes_vec.len() {
+        let out_off = (i * CHUNK * 64 * 64 * 4) as u64;
+        let out_size = (keys.chunks(CHUNK).nth(i).map(|c| c.len()).unwrap_or(0) * 64 * 64 * 4) as u64;
+        let bg = st.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_live_chain"),
+            layout: &st.chain_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas.view) },
+                wgpu::BindGroupEntry { binding: 2, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: st.lut_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: st.curve_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: fx_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: a_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &job_buf, offset: job_offs[i], size: wgpu::BufferSize::new(job_sizes[i]) }) },
+                wgpu::BindGroupEntry { binding: 15, resource: b_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &slots_buf, offset: slots_offs[i], size: wgpu::BufferSize::new(slots_sizes[i]) }) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &out_buf, offset: out_off, size: wgpu::BufferSize::new(out_size) }) },
+                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &stage_buf, offset: 0, size: wgpu::BufferSize::new(16) }) },
+            ],
+        });
+        bind_groups.push(bg);
+    }
+    for (ci, chunk) in keys.chunks(CHUNK).enumerate() {
+        let n = chunk.len() as u32;
+        let bg = &bind_groups[ci];
+        {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_chain_fill"), timestamp_writes: None });
+            cp.set_pipeline(&st.chain_fill_pipeline);
+            cp.set_bind_group(0, bg, &[0]);
+            cp.dispatch_workgroups(max_w.div_ceil(8), max_w.div_ceil(8), n);
+        }
+        for oi in 0..n_ops {
+            let wout = ops[oi].w_out;
+            let off = (oi as u64 * dyn_align) as u32;
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_chain_apply"), timestamp_writes: None });
+            cp.set_pipeline(&st.chain_apply_pipeline);
+            cp.set_bind_group(0, bg, &[off]);
+            cp.dispatch_workgroups(wout.div_ceil(8), wout.div_ceil(8), n);
+        }
+        {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_chain_out"), timestamp_writes: None });
+            cp.set_pipeline(&st.chain_out_pipeline);
+            cp.set_bind_group(0, bg, &[0]);
+            cp.dispatch_workgroups(8, 8, n);
+        }
+    }
+    let read_buf = st.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gpu_live_chain_read"),
+        size: total_out.max(64),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    enc.copy_buffer_to_buffer(&out_buf, 0, &read_buf, 0, total_out);
+    let sub = st.queue.submit(Some(enc.finish()));
+    let slice = read_buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    st.device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+    if rx.recv().ok()?.ok().is_none() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    {
+        let data = slice.get_mapped_range();
+        for i in 0..keys.len() {
+            let src = i * 64 * 64 * 4;
+            out.push(data[src..src + 64 * 64 * 4].to_vec());
+        }
+    }
+    Some(out)
+}
+
 /// Пакетное сведение произвольных плиток холста на видеокарте с возвратом готовых RGBA
 /// (64×64). Использует тот же шейдер и поля, что и живой показ кисти: слои, «Яркость»,
 /// «Кривые», CMYK/«сетка»/«линии»/«детали», холстовая текстура «小p» (когда `base_only`
@@ -2510,6 +3317,16 @@ fn render_tile_batch_state(
         return Some(Vec::new());
     }
     let (bg, stack, isolate) = doc.gpu_stack_with(adjust)?;
+    if stack_needs_chain(&stack) {
+        let paper_fx = if base_only { None } else { doc.canvas_paper_fx() };
+        if !base_only && paper_fx.is_some() {
+            return None;
+        }
+        let stack_adjust = stack.iter().any(|op| !matches!(op, GpuOp::Layer(..)));
+        let post = if base_only { (0u32, [0.0f32; 4], [0.0f32; 4]) } else { doc.gpu_live_post(stack_adjust) };
+        st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), paper_fx.as_ref(), post);
+        return render_tile_batch_chain(st, doc, keys, &stack, base_only);
+    }
     let paper_fx = if base_only { None } else { doc.canvas_paper_fx() };
     let stack_adjust = stack.iter().any(|op| !matches!(op, GpuOp::Layer(..)));
     let post = if base_only { (0u32, [0.0f32; 4], [0.0f32; 4]) } else { doc.gpu_live_post(stack_adjust) };
@@ -2644,6 +3461,7 @@ fn render_tile_batch_state(
                             let base = param_base_of(&stack, si);
                             entries.push([TAG_POINT, *mode, opacity.to_bits(), base, k.0 as u32, k.1 as u32]);
                         }
+                        GpuOp::Chroma { .. } => {}
                     }
                 }
                 if entries.len() == start {
@@ -3267,6 +4085,81 @@ mod tests {
             eprintln!("batch {name}: worst={worst} bad(>8)={bad} first={first:?}");
             assert_eq!(bad, 0, "{name} differs from CPU: worst={worst} first={first:?}");
         }
+    }
+
+    #[test]
+    fn chain_adjustments_match_cpu_tiles() {
+        let Some((d, q)) = device() else { return };
+        paint_core::document::set_line_art_field_gpu(None);
+        use paint_core::adjust::ChromaticAberration;
+        use paint_core::blend::BlendMode;
+        use paint_core::filters::Levels;
+        let run = |doc: &Document, base_only: bool, name: &str| {
+            let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+            let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+            let keys: Vec<Key> = vec![(0, 0), (1, 0), (0, 1), (1, 1), (0, 0), (1, 1)];
+            let got = render_tile_batch_state(&mut st, doc, &keys, None, base_only).expect("chain render");
+            assert_eq!(got.len(), keys.len());
+            let mut dr = doc.display_render();
+            dr.skip_canvas_paper = base_only;
+            let mut worst = 0i32;
+            let mut bad = 0usize;
+            let mut first = None;
+            for (i, k) in keys.iter().enumerate() {
+                let want = doc.render_tile_with(*k, &dr);
+                assert_eq!(got[i].len(), want.len());
+                for (p, (&g, &w)) in got[i].iter().zip(want.iter()).enumerate() {
+                    let diff = (g as i32 - w as i32).abs();
+                    if diff > worst { worst = diff; }
+                    if diff > 8 {
+                        bad += 1;
+                        if first.is_none() {
+                            first = Some((*k, p / 4, (p / 4) % 64, p % 4, g, w));
+                        }
+                    }
+                }
+            }
+            eprintln!("chain {name}: worst={worst} bad(>8)={bad} first={first:?}");
+            assert_eq!(bad, 0, "{name} differs from CPU: worst={worst} first={first:?}");
+        };
+        let mk_chroma = |doc: &mut Document, ca: ChromaticAberration, op: f32, mode: BlendMode| {
+            let mut l = Layer::new("chroma");
+            l.adjust = Some(Adjust::ChromaticAberration(ca));
+            l.opacity = op;
+            l.mode = mode;
+            doc.layers.push(l);
+        };
+        let det = Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 };
+        let mut doc = build_doc_details(det);
+        mk_chroma(&mut doc, ChromaticAberration::default(), 1.0, BlendMode::Normal);
+        run(&doc, false, "chroma_only");
+        let mut doc = build_doc_details(det);
+        mk_chroma(&mut doc, ChromaticAberration { strength: 65.0, edge_sharpen: 40.0, angle: 23.0, corner_boost: 90.0, dynamic_blur: 35.0 }, 1.0, BlendMode::Normal);
+        run(&doc, true, "details_chroma_advanced");
+        let mut doc = build_doc_details(det);
+        let mut lev = Layer::new("levels_below");
+        lev.adjust = Some(Adjust::Levels(Levels { in_black: 16, in_white: 240, gamma: 1.3, out_black: 8, out_white: 248 }));
+        doc.layers.insert(1, lev);
+        mk_chroma(&mut doc, ChromaticAberration { strength: 50.0, edge_sharpen: 20.0, angle: -18.0, corner_boost: 60.0, dynamic_blur: 15.0 }, 1.0, BlendMode::Normal);
+        let mut top = Layer::new("huesat_top");
+        top.adjust = Some(Adjust::HueSaturation(paint_core::filters::HueSaturation { hue: 30, saturation: 20, luminance: 5, colorize: false }));
+        top.opacity = 0.7;
+        top.mode = BlendMode::Screen;
+        doc.layers.push(top);
+        run(&doc, false, "levels_details_chroma_top");
+        let mut doc = build_doc_details(det);
+        let mut ccurve = paint_core::paper::default_curve();
+        ccurve.master[1].output = 0.30;
+        ccurve.master[2].output = 0.68;
+        let mut cl = Layer::new("curves");
+        cl.adjust = Some(Adjust::Curves(ccurve));
+        doc.layers.push(cl);
+        run(&doc, false, "details_chroma_curves");
+        let mut doc = build_doc_details(det);
+        doc.background = None;
+        doc.bg_code = 0;
+        mk_chroma(&mut doc, ChromaticAberration { strength: 40.0, edge_sharpen: 15.0, angle: 12.0, corner_boost: 90.0, dynamic_blur: 10.0 }, 0.65, BlendMode::Multiply);
+        run(&doc, true, "transparent_chroma_mode_opacity");
     }
 
     #[test]

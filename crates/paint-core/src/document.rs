@@ -3018,6 +3018,9 @@ impl Document {
                             }
                             out.push(GpuOp::Details(*d));
                         }
+                        Adjust::ChromaticAberration(ca) => {
+                            out.push(GpuOp::Chroma { ca: *ca, opacity: l.opacity.clamp(0.0, 1.0), mode });
+                        }
                         Adjust::GradientMap(stops) if stops.len() <= 64 => {
                             out.push(GpuOp::Point { adjust: a.clone(), opacity: l.opacity.clamp(0.0, 1.0), mode });
                         }
@@ -3054,12 +3057,28 @@ impl Document {
         let details_ok = crate::adjust::details_field_margin((self.width as i32, self.height as i32)) <= TILE as i32;
         add(&self.layers, &mut out, adjust, details_ok)?;
         let isolate = out.iter().any(|op| !matches!(op, GpuOp::Layer { .. }));
-        // Пространственная коррекция на GPU: один слой «линий» или «деталей» и произвольное
-        // число обычных слоёв и точечных CMYK/«сетка» под ним (в порядке стопки). Другие
-        // коррекции под ними и вторая пространственная — честный запасной путь CPU.
-        let n_spatial = out.iter().filter(|op| matches!(op, GpuOp::LineArt(_) | GpuOp::Details(_))).count();
-        if n_spatial > 1 {
-            return None;
+        // Пространственные коррекции: «детали», «色散» и/или их несколько. Такую стопку
+        // сводит цепочечный GPU-проход (gpu_live::render_tile_batch_chain) с запасом
+        // суммарного радиуса выборки не больше плитки (3×3 соседних слота атласа).
+        let has_chroma = out.iter().any(|op| matches!(op, GpuOp::Chroma { .. }));
+        let n_spatial = out.iter().filter(|op| matches!(op, GpuOp::LineArt(_) | GpuOp::Details(_) | GpuOp::Chroma { .. })).count();
+        if has_chroma || n_spatial > 1 {
+            if out.iter().any(|op| matches!(op, GpuOp::LineArt(_))) {
+                return None;
+            }
+            let canvas = (self.width as i32, self.height as i32);
+            let mut margin = 0i32;
+            for op in &out {
+                match op {
+                    GpuOp::Details(d) => margin += d.reach(canvas),
+                    GpuOp::Chroma { ca, .. } => margin += ca.reach(),
+                    _ => {}
+                }
+            }
+            if margin > TILE as i32 {
+                return None;
+            }
+            return Some((bg, out, isolate));
         }
         if let Some(pos) = out.iter().position(|op| matches!(op, GpuOp::LineArt(_) | GpuOp::Details(_))) {
             let mut n_layer = 0usize;
@@ -5952,6 +5971,8 @@ pub enum GpuOp<'a> {
     Halftone(crate::adjust_fx::Halftone),
     LineArt(crate::adjust_fx::LineArt),
     Details(crate::adjust::Details),
+    /// «色散» с режимом наложения/непрозрачностью слоя (цепочечный GPU-проход).
+    Chroma { ca: crate::adjust::ChromaticAberration, opacity: f32, mode: u32 },
     /// Точечная коррекция с произвольным режимом наложения и непрозрачностью (уровни,
     /// тон/насыщенность, градиентная карта, инверсия, постеризация, порог, цветовой
     /// баланс, яркость/контраст с глубиной цвета).
