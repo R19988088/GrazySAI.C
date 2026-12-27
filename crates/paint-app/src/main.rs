@@ -9585,6 +9585,65 @@ app.open_canvas_dialog(d == "resolution")
         self.gpu_live_eligible_view()
     }
 
+    /// Перевести отмену/повтор последнего действия в GPU-показ, пока он ещё удерживается
+    /// после мазка: синхронизируем изменённые плитки слоёв и за один GPU-проход обновляем
+    /// экранные плитки, не отправляя их в медленную CPU-очередь Details.
+    /// Возвращает true, если действие пойдёт через GPU (ключи дополняются соседями
+    /// пространственных коррекций).
+    fn gpu_live_edit_start(&mut self, keys: &mut Vec<Key>) -> bool {
+        if keys.is_empty() || self.live.is_some() {
+            return false;
+        }
+        if !gpu_live::ready() || std::env::var("PAINT_GPU_LIVE").as_deref() == Ok("off") {
+            return false;
+        }
+        let Some((_, stack, _)) = self.doc.gpu_stack_with(self.render_adjusts.as_deref()) else {
+            return false;
+        };
+        let layers: Vec<u64> = stack
+            .iter()
+            .filter_map(|op| match op {
+                paint_core::document::GpuOp::Layer(l, _, _) => Some(l.uid),
+                _ => None,
+            })
+            .collect();
+        if layers.is_empty() || self.display.is_empty() || !self.view_disp_ready() {
+            return false;
+        }
+        // Пространственные коррекции (линии/детали) читают соседние плитки: правка у края
+        // плитки меняет и соседа, иначе после отмены остаются старые прямоугольники.
+        let spatial = stack.iter().any(|op| {
+            matches!(op, paint_core::document::GpuOp::Details(_) | paint_core::document::GpuOp::LineArt(_))
+        });
+        if spatial && keys.len() <= 4096 {
+            let mut set: std::collections::HashSet<Key> = std::collections::HashSet::with_capacity(keys.len() * 4);
+            for &(x, y) in keys.iter() {
+                for dy in -1..=1i32 {
+                    for dx in -1..=1i32 {
+                        let k = (x + dx, y + dy);
+                        if k.0 >= 0 && k.1 >= 0 {
+                            set.insert(k);
+                        }
+                    }
+                }
+            }
+            keys.clear();
+            keys.extend(set);
+        }
+        // Если изменения целиком вне видимого окна, GPU-сведение нечего показывать —
+        // пусть сработает обычный CPU-путь (он отложит плитки до панорамы).
+        if !keys.iter().any(|&k| self.display.contains_key(&self.disp_key(k))) {
+            return false;
+        }
+        self.gpu_live_active = true;
+        self.gpu_live_end_frame = true;
+        for uid in layers {
+            self.gpu_live_layer_keys.entry(uid).or_default().extend(keys.iter().copied());
+        }
+        self.gpu_live_note_dirty(keys);
+        true
+    }
+
     /// Готов ли GPU-показ для текущего вида (без привязки к обычному штриху): им пользуется
     /// и «Пластика», которая иначе пересчитывала бы правки на CPU.
     fn gpu_live_eligible_view(&self) -> bool {
@@ -11599,6 +11658,7 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(mut keys) = self.doc.undo() {
             keys.extend(self.doc.update_puppets());
             self.willow_drop_session();
+            let _ = self.gpu_live_edit_start(&mut keys);
             self.after_structure(keys);
         }
         if size != (self.doc.width, self.doc.height) {
@@ -11617,6 +11677,7 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(mut keys) = self.doc.redo() {
             keys.extend(self.doc.update_puppets());
             self.willow_drop_session();
+            let _ = self.gpu_live_edit_start(&mut keys);
             self.after_structure(keys);
         }
         if size != (self.doc.width, self.doc.height) {
