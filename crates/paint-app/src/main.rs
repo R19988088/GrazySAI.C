@@ -10001,6 +10001,10 @@ app.open_canvas_dialog(d == "resolution")
                                 let base = gpu_live::param_base_of(&stack, si);
                                 entries.push([u32::MAX - 5, base, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32]);
                             }
+                            paint_core::document::GpuOp::Point { opacity, mode, .. } => {
+                                let base = gpu_live::param_base_of(&stack, si);
+                                entries.push([u32::MAX - 7, *mode, opacity.to_bits(), base, k.0 as u32, k.1 as u32]);
+                            }
                         }
                     }
                     if entries.len() == start {
@@ -10098,7 +10102,8 @@ app.open_canvas_dialog(d == "resolution")
             let live_spatial = live_stack.as_ref().is_some_and(|(_, st, _)| {
                 st.iter().any(|op| matches!(op,
                     paint_core::document::GpuOp::Cmyk(_) | paint_core::document::GpuOp::Halftone(_)
-                    | paint_core::document::GpuOp::LineArt(_) | paint_core::document::GpuOp::Details(_)))
+                    | paint_core::document::GpuOp::LineArt(_) | paint_core::document::GpuOp::Details(_)
+                    | paint_core::document::GpuOp::Point { .. }))
             });
             // Общий GPU-сводчик шейдера живого показа умеет печатные коррекции, «детали»,
             // «小p»-текстуру и прозрачный холст. При них старый CPU/композит-путь слишком

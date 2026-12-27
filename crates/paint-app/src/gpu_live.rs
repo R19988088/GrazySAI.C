@@ -10,7 +10,7 @@
 use eframe::egui;
 use eframe::egui_wgpu;
 use eframe::wgpu;
-use paint_core::adjust::{CmykScreen, Details, Halftone, HalftoneShape, LineArt, LineArtBlend};
+use paint_core::adjust::{Adjust, CmykScreen, Details, Halftone, HalftoneShape, LineArt, LineArtBlend};
 use paint_core::document::{GpuOp, GpuStack};
 use paint_core::tile::{Key, TILE};
 use paint_core::Document;
@@ -325,6 +325,162 @@ fn adjust_out(rgb: vec3<f32>, c_in: vec4<f32>) -> vec4<f32> {
     let q = floor(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a + vec3<f32>(0.5));
     return vec4<f32>(q / 32768.0, a / 32768.0);
 }
+fn hue_from_sector(h: f32, chroma: f32, mx: f32) -> vec3<f32> {
+    let sf = floor(h);
+    let s = i32(sf);
+    let f = (h - sf) * chroma;
+    var r = mx;
+    var g = mx;
+    var b = mx;
+    if (s <= 0) { r = mx; g = mx - chroma + f; b = mx - chroma; }
+    else if (s == 1) { r = mx - f; g = mx; b = mx - chroma; }
+    else if (s == 2) { r = mx - chroma; g = mx; b = mx - chroma + f; }
+    else if (s == 3) { r = mx - chroma; g = mx - f; b = mx; }
+    else if (s == 4) { r = mx - chroma + f; g = mx - chroma; b = mx; }
+    else { r = mx; g = mx - chroma; b = mx - f; }
+    return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn point_eval(st: vec3<f32>, base: u32) -> vec3<f32> {
+    let hdr = fx[base];
+    let kind = u32(hdr.x);
+    var c = clamp(st, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (kind == 1u) {
+        let q = fx[base + 1u];
+        let denom = max(hdr.z - hdr.y, 1e-6);
+        let t = clamp((c - vec3<f32>(hdr.y)) / vec3<f32>(denom), vec3<f32>(0.0), vec3<f32>(1.0));
+        let gexp = 1.0 / max(hdr.w, 0.1);
+        let p = pow(t, vec3<f32>(gexp));
+        c = vec3<f32>(q.x, q.x, q.x) + p * vec3<f32>(q.y - q.x, q.y - q.x, q.y - q.x);
+    } else if (kind == 2u) {
+        let colorize = fx[base + 1u].x;
+        let shift = hdr.y;
+        let s = hdr.z;
+        let l = hdr.w;
+        let r = c.r;
+        let g = c.g;
+        let b = c.b;
+        let mx = max(r, max(g, b));
+        let mn = min(r, min(g, b));
+        var chroma = mx - mn;
+        var sum = mx + mn;
+        var hh = 0.0;
+        if (chroma > 0.0) {
+            if (r >= g && r >= b) { hh = (g - b) / chroma; }
+            else if (g >= b) { hh = (b - r) / chroma + 2.0; }
+            else { hh = (r - g) / chroma + 4.0; }
+        }
+        hh += shift;
+        if (hh < 0.0) { hh += 6.0; }
+        if (hh >= 6.0) { hh -= 6.0; }
+        if (colorize > 0.5) {
+            let sat = (s + 1.0) * 0.5;
+            var mid = sum * 0.5;
+            if (l >= 0.0) { mid += (1.0 - mid) * l; } else { mid += mid * l; }
+            var hi = 0.0;
+            var lo = 0.0;
+            if (mid >= 0.5) { hi = (1.0 - sat) * mid + sat; lo = mid * 2.0 - hi; }
+            else { lo = (1.0 - sat) * mid; hi = mid * 2.0 - lo; }
+            let sat2 = hi - lo;
+            let ch = shift - floor(shift / 6.0) * 6.0;
+            return hue_from_sector(ch, sat2, hi);
+        }
+        if (l >= 0.0) { sum += (2.0 - sum) * l; chroma -= chroma * l; }
+        else { sum += sum * l; chroma += chroma * l; }
+        if (s >= 0.0) {
+            var lim = sum;
+            if (sum >= 1.0) { lim = 2.0 - sum; }
+            let w0 = (1.0 - chroma) * (1.0 - chroma);
+            let w = w0 * w0;
+            var t = (w * 1.2 + 1.0) * s * (1.0 - w);
+            if (t > 1.0) { t = 1.0; }
+            let sg = max(s - 0.8, 0.0) * 5.0;
+            let g3 = sg * sg * sg;
+            let kk = min(chroma * 128.0, 1.0);
+            chroma += ((t - s) * (1.0 - g3) + s) * kk * (lim - chroma);
+        } else {
+            chroma += chroma * s;
+        }
+        let mx2 = (chroma + sum) * 0.5;
+        c = hue_from_sector(hh, chroma, mx2);
+    } else if (kind == 3u) {
+        let count = u32(max(hdr.y, 0.0));
+        let luma = clamp(c.r * 0.299 + c.g * 0.587 + c.b * 0.114, 0.0, 1.0);
+        if (count == 0u) {
+            c = vec3<f32>(luma);
+        } else if (count == 1u) {
+            c = fx[base + 1u].yzw;
+        } else {
+            var idx = count;
+            for (var i = 0u; i < count; i++) {
+                if (fx[base + 1u + i].x >= luma) { idx = i; break; }
+            }
+            if (idx == 0u) {
+                c = fx[base + 1u].yzw;
+            } else if (idx >= count) {
+                c = fx[base + count].yzw;
+            } else {
+                let a = fx[base + idx];
+                let b = fx[base + 1u + idx];
+                let u = select(1.0, (luma - a.x) / (b.x - a.x), b.x > a.x);
+                c = mix(a.yzw, b.yzw, clamp(u, 0.0, 1.0));
+            }
+        }
+    } else if (kind == 4u) {
+        c = vec3<f32>(1.0) - c;
+    } else if (kind == 5u) {
+        let n = max(hdr.y, 1.0);
+        c = floor(c * n + vec3<f32>(0.5)) / n;
+    } else if (kind == 6u) {
+        let luma = c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
+        let v = select(0.0, 1.0, luma * 255.0 >= hdr.y);
+        c = vec3<f32>(v);
+    } else if (kind == 7u) {
+        let b = hdr.y;
+        let k = hdr.z;
+        let d = hdr.w;
+        let bb = b * b;
+        if (b >= 0.0) { c = min(c + c * bb + vec3<f32>(bb), vec3<f32>(1.0)); }
+        else { c = max(c - (vec3<f32>(1.0) - c) * bb - vec3<f32>(bb), vec3<f32>(0.0)); }
+        if (d >= 0.0) {
+            let m = max(c.r, max(c.g, c.b));
+            if (m > 0.0) {
+                let w = d * d * 4.0;
+                c += (c * c / vec3<f32>(m) - c) * w;
+            }
+        } else {
+            let luma = c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
+            c += (vec3<f32>(luma) - c) * (-d);
+        }
+        var kk = k + 1.0;
+        if (k >= 0.0) { kk = k * k * 4.0 + 1.0; }
+        c = (c - vec3<f32>(0.5)) * kk + vec3<f32>(0.5);
+    } else if (kind == 8u) {
+        let pres = hdr.y;
+        let luma = c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
+        let s = clamp(1.0 - luma * 2.0, 0.0, 1.0);
+        let h = clamp(luma * 2.0 - 1.0, 0.0, 1.0);
+        let m = max(1.0 - s - h, 0.0);
+        let zs = fx[base + 1u].xyz;
+        let zm = fx[base + 2u].xyz;
+        let zh = fx[base + 3u].xyz;
+        c = clamp(c + (zs * s + zm * m + zh * h) * 0.005, vec3<f32>(0.0), vec3<f32>(1.0));
+        if (pres > 0.5) {
+            let nb = max(c.r * 0.299 + c.g * 0.587 + c.b * 0.114, 1e-6);
+            let k = luma / nb;
+            c = clamp(c * k, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn apply_point_fx(cin: vec4<f32>, mode: u32, op: f32, base: u32) -> vec4<f32> {
+    if (cin.a <= 0.0) { return cin; }
+    let st = adjust_in(cin);
+    let adj = point_eval(st, base);
+    let k = op;
+    if (k <= 0.0) { return cin; }
+    let mixed = composite(mode, vec4<f32>(st, 1.0), vec4<f32>(adj, 1.0), k);
+    return vec4<f32>(mixed.rgb * cin.a, cin.a);
+}
 fn apply_cmyk_fx(c: vec4<f32>, gx: i32, gy: i32, base: u32) -> vec4<f32> {
     if (c.a <= 0.0) { return c; }
     let st = adjust_in(c);
@@ -447,6 +603,7 @@ fn shade(r: vec2<u32>, lx: u32, ly: u32) -> u32 {
     for (var i = r.x; i < r.x + r.y; i++) {
         let e = entries[i];
         if (e.slot == 4294967289u) { continue; }
+        if (e.slot == 4294967288u) { c = apply_point_fx(c, e.mode, e.op, e.pad); continue; }
         if (e.slot == 4294967295u) { c = apply_bc(c); continue; }
         if (e.slot == 4294967294u) { c = apply_curves(c); continue; }
         if (e.slot == 4294967293u) {
@@ -640,7 +797,8 @@ fn build_padded(@builtin(global_invocation_id) id: vec3<u32>) {
     let ky = i32(job[nbase + 1u]);
     let gx = kx * 64 + i32(id.x) - 10;
     let gy = ky * 64 + i32(id.y) - 10;
-    var c = vec4<f32>(jf(12u), jf(13u), jf(14u), jf(15u));
+    var c = vec4<f32>(0.0);
+    if (p.isolate != 1u) { c = vec4<f32>(jf(12u), jf(13u), jf(14u), jf(15u)); }
     var nslot = 0u;
     var nvalid = false;
     if (gx >= 0 && gy >= 0) {
@@ -679,6 +837,8 @@ fn build_padded(@builtin(global_invocation_id) id: vec3<u32>) {
             c = apply_curves(c);
         } else if (kind == 5u) {
             c = apply_bc(c);
+        } else if (kind == 6u) {
+            c = apply_point_fx(c, job[obase + i * 4u + 2u], jf(obase + i * 4u + 3u), a);
         }
     }
     padded[id.z * 7056u + id.y * 84u + id.x] = c;
@@ -781,7 +941,8 @@ fn build_details_luma(@builtin(global_invocation_id) id: vec3<u32>) {
     let paper_luma = jf(6u);
     var gx = clamp(kx * 64 + i32(id.x) - pad, 0, cw - 1);
     var gy = clamp(ky * 64 + i32(id.y) - pad, 0, ch - 1);
-    var c = vec4<f32>(jf(12u), jf(13u), jf(14u), jf(15u));
+    var c = vec4<f32>(0.0);
+    if (p.isolate != 1u) { c = vec4<f32>(jf(12u), jf(13u), jf(14u), jf(15u)); }
     let tx = gx / 64;
     let ty = gy / 64;
     let nx = tx - (kx - 1);
@@ -811,6 +972,8 @@ fn build_details_luma(@builtin(global_invocation_id) id: vec3<u32>) {
             c = apply_curves(c);
         } else if (kind == 5u) {
             c = apply_bc(c);
+        } else if (kind == 6u) {
+            c = apply_point_fx(c, job[obase + i * 4u + 2u], jf(obase + i * 4u + 3u), a);
         }
     }
     var l = paper_luma;
@@ -1026,6 +1189,7 @@ const TAG_HALFTONE: u32 = u32::MAX - 3;
 const TAG_LINEART: u32 = u32::MAX - 4;
 const TAG_DETAILS: u32 = u32::MAX - 5;
 const TAG_NOOP: u32 = u32::MAX - 6;
+const TAG_POINT: u32 = u32::MAX - 7;
 
 fn sc_deg(deg: f32) -> (f32, f32) {
     (deg * 3.141_592_7f32 / 180.0).sin_cos()
@@ -1107,6 +1271,59 @@ fn push_details_fx(out: &mut Vec<f32>, d: &Details, canvas: (i32, i32)) {
     out.extend_from_slice(&[sr as f32, fc as f32, fs as f32, 0.0]);
 }
 
+fn point_fx_len(a: &Adjust) -> u32 {
+    match a {
+        Adjust::Levels(_) | Adjust::HueSaturation(_) => 2,
+        Adjust::GradientMap(stops) => 1 + stops.len().min(64) as u32,
+        Adjust::ColorBalance(_) => 4,
+        _ => 1,
+    }
+}
+
+fn push_point_fx(out: &mut Vec<f32>, a: &Adjust) {
+    match a {
+        Adjust::Levels(l) => {
+            let ib = l.in_black as f32 / 255.0;
+            let iw = l.in_white.max(l.in_black.saturating_add(1)) as f32 / 255.0;
+            let gamma = l.gamma.clamp(0.1, 10.0) as f32;
+            out.extend_from_slice(&[1.0, ib, iw, gamma]);
+            out.extend_from_slice(&[l.out_black as f32 / 255.0, l.out_white as f32 / 255.0, 0.0, 0.0]);
+        }
+        Adjust::HueSaturation(h) => {
+            out.extend_from_slice(&[2.0, h.hue as f32 / 60.0, h.saturation as f32 / 100.0, h.luminance as f32 / 100.0]);
+            out.extend_from_slice(&[if h.colorize { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
+        }
+        Adjust::GradientMap(stops) => {
+            let n = stops.len().min(64);
+            out.extend_from_slice(&[3.0, n as f32, 0.0, 0.0]);
+            for s in stops.iter().take(64) {
+                out.extend_from_slice(&[
+                    s.at.clamp(0.0, 1.0),
+                    s.color[0] as f32 / 255.0,
+                    s.color[1] as f32 / 255.0,
+                    s.color[2] as f32 / 255.0,
+                ]);
+            }
+        }
+        Adjust::Invert => out.extend_from_slice(&[4.0, 0.0, 0.0, 0.0]),
+        Adjust::Posterize(n) => out.extend_from_slice(&[5.0, (*n).clamp(2, 64) as f32 - 1.0, 0.0, 0.0]),
+        Adjust::Threshold(t) => out.extend_from_slice(&[6.0, *t as f32, 0.0, 0.0]),
+        Adjust::BrightnessContrast(bc) => out.extend_from_slice(&[
+            7.0,
+            bc.brightness as f32 / 100.0,
+            bc.contrast as f32 / 100.0,
+            bc.depth as f32 / 100.0,
+        ]),
+        Adjust::ColorBalance(cb) => {
+            out.extend_from_slice(&[8.0, if cb.preserve_luminosity { 1.0 } else { 0.0 }, 0.0, 0.0]);
+            for z in [cb.shadows, cb.midtones, cb.highlights] {
+                out.extend_from_slice(&[z.cyan_red as f32, z.magenta_green as f32, z.yellow_blue as f32, 0.0]);
+            }
+        }
+        _ => out.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]),
+    }
+}
+
 pub(crate) fn param_base_of(stack: &GpuStack<'_>, upto: usize) -> u32 {
     let mut n = 0u32;
     for op in &stack[..upto] {
@@ -1115,6 +1332,7 @@ pub(crate) fn param_base_of(stack: &GpuStack<'_>, upto: usize) -> u32 {
             GpuOp::Halftone(_) => 9,
             GpuOp::LineArt(_) => 3,
             GpuOp::Details(_) => 3,
+            GpuOp::Point { adjust, .. } => point_fx_len(adjust),
             _ => 0,
         };
     }
@@ -1552,6 +1770,13 @@ impl GpuState {
                     details_param_base = (fx.len() / 4) as u32;
                     push_details_fx(&mut fx, d, canvas);
                 }
+                GpuOp::Point { adjust, opacity, mode } => {
+                    let base = (fx.len() / 4) as u32;
+                    push_point_fx(&mut fx, adjust);
+                    if la_pos.is_some_and(|p| i < p) {
+                        below_ops.push([6, base, *mode, opacity.to_bits()]);
+                    }
+                }
                 GpuOp::Layer(_, mode, op) => {
                     if la_pos.is_some_and(|p| i < p) {
                         below_ops.push([3, below_layer_ord, *mode, op.to_bits()]);
@@ -1580,7 +1805,7 @@ impl GpuState {
         self.details_param_base = details_param_base;
         self.details_canvas = (canvas.0.max(1), canvas.1.max(1));
         self.details_pad = paint_core::adjust::details_field_margin(self.details_canvas).clamp(0, TILE as i32);
-        let has_print = stack.iter().any(|op| matches!(op, GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_) | GpuOp::Details(_)));
+        let has_print = stack.iter().any(|op| matches!(op, GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_)));
         let iso_code = if has_print { 2u32 } else if isolate { 1u32 } else { 0u32 };
         let mut params = Vec::with_capacity(96);
         for v in bg {
@@ -2209,6 +2434,7 @@ pub(crate) fn op_entry(op: &GpuOp<'_>, slot: Option<u32>, key: Key, base: u32) -
         GpuOp::Halftone(_) => Some([TAG_HALFTONE, 0, 1.0f32.to_bits(), base, kx, ky]),
         GpuOp::LineArt(_) => Some([TAG_LINEART, 0, 1.0f32.to_bits(), base, kx, ky]),
         GpuOp::Details(_) => Some([TAG_DETAILS, 0, 1.0f32.to_bits(), base, kx, ky]),
+        GpuOp::Point { opacity, mode, .. } => Some([TAG_POINT, *mode, opacity.to_bits(), base, kx, ky]),
     }
 }
 
@@ -2413,6 +2639,10 @@ fn render_tile_batch_state(
                             };
                             let base = param_base_of(&stack, si);
                             entries.push([u32::MAX - 5, base, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32]);
+                        }
+                        GpuOp::Point { opacity, mode, .. } => {
+                            let base = param_base_of(&stack, si);
+                            entries.push([TAG_POINT, *mode, opacity.to_bits(), base, k.0 as u32, k.1 as u32]);
                         }
                     }
                 }
@@ -2893,6 +3123,79 @@ mod tests {
     }
 
     #[test]
+    fn point_adjustments_match_cpu_display() {
+        let Some((d, q)) = device() else { return };
+        paint_core::document::set_line_art_field_gpu(None);
+        use paint_core::adjust::{ColorBalance, ColorBalanceZone, Stop};
+        use paint_core::blend::BlendMode;
+        use paint_core::filters::{BrightnessContrast, HueSaturation, Levels};
+        let add = |doc: &mut Document, adj: Adjust, opacity: f32, mode: BlendMode| {
+            let mut l = Layer::new("adj");
+            l.adjust = Some(adj);
+            l.opacity = opacity;
+            l.mode = mode;
+            doc.layers.push(l);
+        };
+        let cases: Vec<(Adjust, &str)> = vec![
+            (Adjust::Levels(Levels { in_black: 18, in_white: 232, gamma: 1.35, out_black: 10, out_white: 245 }), "levels"),
+            (Adjust::HueSaturation(HueSaturation { hue: 35, saturation: 25, luminance: 10, colorize: false }), "huesat"),
+            (Adjust::HueSaturation(HueSaturation { hue: -70, saturation: -35, luminance: -12, colorize: false }), "huesat_neg"),
+            (Adjust::HueSaturation(HueSaturation { hue: 120, saturation: 40, luminance: -10, colorize: true }), "huesat_colorize"),
+            (
+                Adjust::GradientMap(vec![
+                    Stop { at: 0.0, color: [12, 20, 90] },
+                    Stop { at: 0.4, color: [220, 90, 30] },
+                    Stop { at: 0.75, color: [250, 235, 180] },
+                    Stop { at: 1.0, color: [255, 255, 255] },
+                ]),
+                "gradient_map",
+            ),
+            (Adjust::Invert, "invert"),
+            (Adjust::Posterize(5), "posterize"),
+            (Adjust::Threshold(128), "threshold"),
+            (Adjust::BrightnessContrast(BrightnessContrast { brightness: 22, contrast: -18, depth: 35 }), "bc_depth_pos"),
+            (Adjust::BrightnessContrast(BrightnessContrast { brightness: -25, contrast: 30, depth: -40 }), "bc_depth_neg"),
+            (Adjust::ColorBalance(ColorBalance { shadows: ColorBalanceZone { cyan_red: 25, magenta_green: -15, yellow_blue: 10 }, midtones: ColorBalanceZone { cyan_red: -10, magenta_green: 20, yellow_blue: -15 }, highlights: ColorBalanceZone { cyan_red: 12, magenta_green: -8, yellow_blue: 18 }, preserve_luminosity: true, tolerance: 0 }), "color_balance"),
+            (Adjust::ColorBalance(ColorBalance { shadows: ColorBalanceZone { cyan_red: -25, magenta_green: 15, yellow_blue: -10 }, midtones: ColorBalanceZone { cyan_red: 10, magenta_green: -20, yellow_blue: 15 }, highlights: ColorBalanceZone { cyan_red: -12, magenta_green: 8, yellow_blue: -18 }, preserve_luminosity: false, tolerance: 0 }), "color_balance_nopres"),
+        ];
+        for (adj, name) in &cases {
+            let mut doc = build_doc(None, None, None);
+            add(&mut doc, adj.clone(), 1.0, BlendMode::Normal);
+            check_display(&d, &q, &doc, name);
+        }
+        // Непрозрачность и режим наложения точечной коррекции: общий путь adjust_into.
+        let mut doc = build_doc(None, None, None);
+        add(&mut doc, Adjust::Levels(Levels { in_black: 20, in_white: 220, gamma: 1.4, out_black: 5, out_white: 250 }), 0.6, BlendMode::Multiply);
+        add(&mut doc, Adjust::HueSaturation(HueSaturation { hue: 25, saturation: 30, luminance: 5, colorize: false }), 0.45, BlendMode::Screen);
+        check_display(&d, &q, &doc, "point_opacity_mode");
+        // Точечная коррекция под/над «Деталями» и «Линиями»: поле соседних плиток должно её учитывать.
+        let det = Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 };
+        let mut doc = build_doc_details(det);
+        let mut l = Layer::new("levels_below_details");
+        l.adjust = Some(Adjust::Levels(Levels { in_black: 16, in_white: 240, gamma: 1.3, out_black: 8, out_white: 248 }));
+        doc.layers.insert(1, l);
+        check_display(&d, &q, &doc, "point_below_details");
+        let mut doc = build_doc_details(det);
+        add(&mut doc, Adjust::Invert, 0.8, BlendMode::Normal);
+        check_display(&d, &q, &doc, "point_above_details");
+        let mut doc = build_doc(None, None, Some(la(9.0, LineArtBlend::Multiply, [0, 0, 0])));
+        let mut l = Layer::new("huesat_below_la");
+        l.adjust = Some(Adjust::HueSaturation(HueSaturation { hue: 40, saturation: 20, luminance: 8, colorize: false }));
+        doc.layers.insert(1, l);
+        check_display(&d, &q, &doc, "point_below_la");
+        let mut doc = build_doc(None, None, Some(la(9.0, LineArtBlend::Multiply, [0, 0, 0])));
+        add(&mut doc, Adjust::Posterize(4), 0.7, BlendMode::Overlay);
+        check_display(&d, &q, &doc, "point_above_la");
+        // Прозрачный холст SSSP: точечные коррекции не должны тонировать шашку/пустое место.
+        let mut doc = build_doc(None, None, None);
+        doc.background = None;
+        doc.bg_code = 0;
+        add(&mut doc, Adjust::Levels(Levels { in_black: 30, in_white: 210, gamma: 1.5, out_black: 0, out_white: 255 }), 1.0, BlendMode::Normal);
+        add(&mut doc, Adjust::ColorBalance(ColorBalance { shadows: ColorBalanceZone { cyan_red: 20, magenta_green: 0, yellow_blue: 15 }, midtones: ColorBalanceZone { cyan_red: 5, magenta_green: 10, yellow_blue: -5 }, highlights: ColorBalanceZone { cyan_red: 0, magenta_green: -5, yellow_blue: 10 }, preserve_luminosity: true, tolerance: 0 }), 0.8, BlendMode::Normal);
+        check_display(&d, &q, &doc, "point_transparent");
+    }
+
+    #[test]
     fn batch_render_matches_cpu_tiles() {
         let Some((d, q)) = device() else { return };
         paint_core::document::set_line_art_field_gpu(None);
@@ -2964,6 +3267,65 @@ mod tests {
             eprintln!("batch {name}: worst={worst} bad(>8)={bad} first={first:?}");
             assert_eq!(bad, 0, "{name} differs from CPU: worst={worst} first={first:?}");
         }
+    }
+
+    #[test]
+    #[ignore = "замер"]
+    fn point_adjustments_speed_probe() {
+        let Some((d, q)) = device() else { return };
+        use paint_core::adjust::{ColorBalance, ColorBalanceZone};
+        use paint_core::blend::BlendMode;
+        use paint_core::filters::{HueSaturation, Levels};
+        let mut doc = Document::new(512, 512);
+        doc.layers.clear();
+        doc.background = None;
+        doc.bg_code = 0;
+        let mut big = Layer::new("paint");
+        let mut px = vec![[0u16; 4]; 512 * 512];
+        for y in 0..512usize {
+            for x in 0..512usize {
+                let t = x as f32 / 511.0;
+                let s = (y as f32 / 511.0 * 12.0).sin() * 0.5 + 0.5;
+                px[y * 512 + x] = from_f32([0.15 + 0.7 * t, 0.2 + 0.6 * s, 0.8 - 0.55 * t, 1.0]);
+            }
+        }
+        big.pixels.write_rect(0, 0, 512, 512, &px);
+        doc.layers.push(big);
+        let mut l1 = Layer::new("levels");
+        l1.adjust = Some(Adjust::Levels(Levels { in_black: 18, in_white: 232, gamma: 1.35, out_black: 10, out_white: 245 }));
+        doc.layers.push(l1);
+        let mut l2 = Layer::new("huesat");
+        l2.adjust = Some(Adjust::HueSaturation(HueSaturation { hue: 35, saturation: 25, luminance: 10, colorize: false }));
+        l2.opacity = 0.8;
+        l2.mode = BlendMode::Screen;
+        doc.layers.push(l2);
+        let mut l3 = Layer::new("balance");
+        l3.adjust = Some(Adjust::ColorBalance(ColorBalance {
+            shadows: ColorBalanceZone { cyan_red: 25, magenta_green: -15, yellow_blue: 10 },
+            midtones: ColorBalanceZone { cyan_red: -10, magenta_green: 20, yellow_blue: -15 },
+            highlights: ColorBalanceZone { cyan_red: 12, magenta_green: -8, yellow_blue: 18 },
+            preserve_luminosity: true,
+            tolerance: 0,
+        }));
+        doc.layers.push(l3);
+        let keys: Vec<Key> = (0..8).flat_map(|y| (0..8).map(move |x| (x, y))).collect();
+        let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+        let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+        let _ = render_tile_batch_state(&mut st, &doc, &keys, None, false).expect("warmup gpu");
+        let n = 5;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let _ = render_tile_batch_state(&mut st, &doc, &keys, None, false).expect("gpu batch");
+        }
+        let gpu_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let dr = doc.display_render();
+        let t = std::time::Instant::now();
+        let tiles = doc.render_tiles_with(&keys, &dr);
+        let cpu_ms = t.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "point_probe: {} плиток (Levels+HueSat+ColorBalance) GPU {:.2} ms, CPU {:.2} ms, ускорение {:.1}x (tiles={})",
+            keys.len(), gpu_ms, cpu_ms, cpu_ms / gpu_ms.max(1e-9), tiles.len()
+        );
     }
 
     #[test]

@@ -2973,8 +2973,12 @@ impl Document {
                 }
                 let a = adjust.and_then(|m| m.get(&l.uid)).or(l.adjust.as_ref());
                 if let Some(a) = a {
+                    use crate::adjust::Adjust;
+                    use crate::blend::BlendMode;
+                    let normal_full = l.opacity == 1.0 && l.mode == BlendMode::Normal;
+                    let mode = BlendMode::ALL.iter().position(|m| *m == l.mode)? as u32;
                     match a {
-                        crate::adjust::Adjust::BrightnessContrast(bc) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal && bc.depth == 0 => {
+                        Adjust::BrightnessContrast(bc) if normal_full && bc.depth == 0 => {
                             if let Some((pb, pc)) = out.iter().find_map(|op| match op {
                                 GpuOp::Brightness { brightness, contrast } => Some((*brightness, *contrast)),
                                 _ => None,
@@ -2985,7 +2989,7 @@ impl Document {
                             }
                             out.push(GpuOp::Brightness { brightness: bc.brightness, contrast: bc.contrast });
                         }
-                        crate::adjust::Adjust::Curves(c) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal => {
+                        Adjust::Curves(c) if normal_full => {
                             let luts = crate::curves::curve_luts(c);
                             if let Some(prev) = out.iter().find_map(|op| match op {
                                 GpuOp::Curves { luts } => Some(luts),
@@ -2997,16 +3001,16 @@ impl Document {
                             }
                             out.push(GpuOp::Curves { luts });
                         }
-                        crate::adjust::Adjust::CmykScreenPrint(c) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal => {
+                        Adjust::CmykScreenPrint(c) if normal_full => {
                             out.push(GpuOp::Cmyk(*c));
                         }
-                        crate::adjust::Adjust::Halftone(h) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal => {
+                        Adjust::Halftone(h) if normal_full => {
                             out.push(GpuOp::Halftone(*h));
                         }
-                        crate::adjust::Adjust::LineArt(la) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal => {
+                        Adjust::LineArt(la) if normal_full => {
                             out.push(GpuOp::LineArt(*la));
                         }
-                        crate::adjust::Adjust::Details(d) if l.opacity == 1.0 && l.mode == crate::blend::BlendMode::Normal && !d.is_identity() => {
+                        Adjust::Details(d) if normal_full && !d.is_identity() => {
                             // Живой показ «Деталей» на GPU: запас выборки не больше плитки,
                             // чтобы хватало 3×3 соседних слотов атласа.
                             if !details_ok {
@@ -3014,6 +3018,19 @@ impl Document {
                             }
                             out.push(GpuOp::Details(*d));
                         }
+                        Adjust::GradientMap(stops) if stops.len() <= 64 => {
+                            out.push(GpuOp::Point { adjust: a.clone(), opacity: l.opacity.clamp(0.0, 1.0), mode });
+                        }
+                        Adjust::Levels(_)
+                        | Adjust::HueSaturation(_)
+                        | Adjust::Invert
+                        | Adjust::Posterize(_)
+                        | Adjust::Threshold(_)
+                        | Adjust::ColorBalance(_)
+                        | Adjust::BrightnessContrast(_) => {
+                            out.push(GpuOp::Point { adjust: a.clone(), opacity: l.opacity.clamp(0.0, 1.0), mode });
+                        }
+                        Adjust::Unsupported(_) => {}
                         _ => return None,
                     }
                     continue;
@@ -3036,7 +3053,7 @@ impl Document {
         let mut out = Vec::new();
         let details_ok = crate::adjust::details_field_margin((self.width as i32, self.height as i32)) <= TILE as i32;
         add(&self.layers, &mut out, adjust, details_ok)?;
-        let isolate = out.iter().any(|op| matches!(op, GpuOp::Brightness { .. } | GpuOp::Curves { .. }));
+        let isolate = out.iter().any(|op| !matches!(op, GpuOp::Layer { .. }));
         // Пространственная коррекция на GPU: один слой «линий» или «деталей» и произвольное
         // число обычных слоёв и точечных CMYK/«сетка» под ним (в порядке стопки). Другие
         // коррекции под ними и вторая пространственная — честный запасной путь CPU.
@@ -3049,7 +3066,7 @@ impl Document {
             for op in &out[..pos] {
                 match op {
                     GpuOp::Layer(..) => n_layer += 1,
-                    GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::Brightness { .. } | GpuOp::Curves { .. } => {}
+                    GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::Brightness { .. } | GpuOp::Curves { .. } | GpuOp::Point { .. } => {}
                     _ => return None,
                 }
             }
@@ -5935,6 +5952,10 @@ pub enum GpuOp<'a> {
     Halftone(crate::adjust_fx::Halftone),
     LineArt(crate::adjust_fx::LineArt),
     Details(crate::adjust::Details),
+    /// Точечная коррекция с произвольным режимом наложения и непрозрачностью (уровни,
+    /// тон/насыщенность, градиентная карта, инверсия, постеризация, порог, цветовой
+    /// баланс, яркость/контраст с глубиной цвета).
+    Point { adjust: crate::adjust::Adjust, opacity: f32, mode: u32 },
 }
 pub type GpuStack<'a> = Vec<GpuOp<'a>>;
 
