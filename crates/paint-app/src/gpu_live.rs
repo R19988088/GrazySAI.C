@@ -131,15 +131,18 @@ fn composite(m: u32, dst: vec4<f32>, src: vec4<f32>, op: f32) -> vec4<f32> {
     let mixed = vec3<f32>(channel(m, b.r, s.r), channel(m, b.g, s.g), channel(m, b.b, s.b));
     return vec4<f32>(sa * (1.0 - da) * s + da * (1.0 - sa) * b + sa * da * mixed, oa);
 }
-fn apply_bc(cin: vec4<f32>) -> vec4<f32> {
+const LUT_STRIDE: u32 = 32769u;
+const CURVE_STRIDE: u32 = 98307u;
+fn apply_bc(cin: vec4<f32>, slot: u32, coeff_base: u32) -> vec4<f32> {
     if (cin.a <= 0.0) { return cin; }
+    let lb = slot * LUT_STRIDE;
     if (cin.a == 1.0) {
         let rgb = clamp(cin.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         let q = vec3<u32>(floor(rgb * 32768.0 + vec3<f32>(0.5)));
         return vec4<f32>(
-            f32(lut[min(q.r, 32768u)]) * p.one,
-            f32(lut[min(q.g, 32768u)]) * p.one,
-            f32(lut[min(q.b, 32768u)]) * p.one,
+            f32(lut[lb + min(q.r, 32768u)]) * p.one,
+            f32(lut[lb + min(q.g, 32768u)]) * p.one,
+            f32(lut[lb + min(q.b, 32768u)]) * p.one,
             1.0,
         );
     }
@@ -150,14 +153,17 @@ fn apply_bc(cin: vec4<f32>) -> vec4<f32> {
         min(floor(clamp(cin.g, 0.0, 1.0) * 32768.0 + 0.5), qa),
         min(floor(clamp(cin.b, 0.0, 1.0) * 32768.0 + 0.5), qa),
     );
-    var t = p.coeff.x * q + vec3<f32>(p.coeff.y * qa);
-    if (p.positive != 0u) { t = min(t, vec3<f32>(qa)); } else { t = max(t, vec3<f32>(0.0)); }
-    let u = clamp(t * p.coeff.z + vec3<f32>(qa * p.coeff.w), vec3<f32>(0.0), vec3<f32>(qa));
+    let co = fx[coeff_base];
+    let pos = fx[coeff_base + 1u].x;
+    var t = co.x * q + vec3<f32>(co.y * qa);
+    if (pos > 0.5) { t = min(t, vec3<f32>(qa)); } else { t = max(t, vec3<f32>(0.0)); }
+    let u = clamp(t * co.z + vec3<f32>(qa * co.w), vec3<f32>(0.0), vec3<f32>(qa));
     let v = (floor(u + vec3<f32>(0.5)) * p.one / cin.a) * cin.a;
     return vec4<f32>(v, cin.a);
 }
-fn apply_curves(cin: vec4<f32>) -> vec4<f32> {
+fn apply_curves(cin: vec4<f32>, slot: u32) -> vec4<f32> {
     if (cin.a <= 0.0) { return cin; }
+    let cb = slot * CURVE_STRIDE;
     let qa = u32(floor(clamp(cin.a, 0.0, 1.0) * 32768.0 + 0.5));
     if (qa == 0u) { return cin; }
     let qr = min(u32(floor(clamp(cin.r, 0.0, 1.0) * 32768.0 + 0.5)), qa);
@@ -165,15 +171,15 @@ fn apply_curves(cin: vec4<f32>) -> vec4<f32> {
     let qb = min(u32(floor(clamp(cin.b, 0.0, 1.0) * 32768.0 + 0.5)), qa);
     var o = vec3<u32>(0u);
     if (qa == 32768u) {
-        o = vec3<u32>(curve_lut[qr], curve_lut[32769u + qg], curve_lut[65538u + qb]);
+        o = vec3<u32>(curve_lut[cb + qr], curve_lut[cb + 32769u + qg], curve_lut[cb + 65538u + qb]);
     } else {
         let kr = min((qr * 32768u + qa / 2u) / qa, 32768u);
         let kg = min((qg * 32768u + qa / 2u) / qa, 32768u);
         let kb = min((qb * 32768u + qa / 2u) / qa, 32768u);
         o = vec3<u32>(
-            (curve_lut[kr] * qa + 16384u) >> 15u,
-            (curve_lut[32769u + kg] * qa + 16384u) >> 15u,
-            (curve_lut[65538u + kb] * qa + 16384u) >> 15u,
+            (curve_lut[cb + kr] * qa + 16384u) >> 15u,
+            (curve_lut[cb + 32769u + kg] * qa + 16384u) >> 15u,
+            (curve_lut[cb + 65538u + kb] * qa + 16384u) >> 15u,
         );
     }
     return vec4<f32>(f32(o.r) * p.one, f32(o.g) * p.one, f32(o.b) * p.one, cin.a);
@@ -632,12 +638,12 @@ fn shade(r: vec2<u32>, lx: u32, ly: u32) -> u32 {
         let mk = entry_mask_k(e, lx, ly);
         if (e.slot == 4294967288u) { c = apply_point_fx(c, e.mode, e.op * mk, e.pad); continue; }
         if (e.slot == 4294967295u) {
-            let adj = apply_bc(c);
+            let adj = apply_bc(c, e.pad, e.aux);
             c = finish_adjust(c, adj, e.mode, e.op, mk);
             continue;
         }
         if (e.slot == 4294967294u) {
-            let adj = apply_curves(c);
+            let adj = apply_curves(c, e.pad);
             c = finish_adjust(c, adj, e.mode, e.op, mk);
             continue;
         }
@@ -892,9 +898,10 @@ fn build_padded(@builtin(global_invocation_id) id: vec3<u32>) {
         } else if (kind == 2u) {
             c = finish_adjust(c, apply_halftone_fx(c, gx, gy, a), mode, op, mk);
         } else if (kind == 4u) {
-            c = finish_adjust(c, apply_curves(c), mode, op, mk);
+            c = finish_adjust(c, apply_curves(c, a), mode, op, mk);
         } else if (kind == 5u) {
-            c = finish_adjust(c, apply_bc(c), mode, op, mk);
+            let a2 = job[obase + i * 8u + 5u];
+            c = finish_adjust(c, apply_bc(c, a, a2), mode, op, mk);
         } else if (kind == 6u) {
             c = apply_point_fx(c, mode, op * mk, a);
         }
@@ -1031,9 +1038,10 @@ fn build_details_luma(@builtin(global_invocation_id) id: vec3<u32>) {
         } else if (kind == 2u) {
             c = finish_adjust(c, apply_halftone_fx(c, gx, gy, a), mode, op, mk);
         } else if (kind == 4u) {
-            c = finish_adjust(c, apply_curves(c), mode, op, mk);
+            c = finish_adjust(c, apply_curves(c, a), mode, op, mk);
         } else if (kind == 5u) {
-            c = finish_adjust(c, apply_bc(c), mode, op, mk);
+            let a2 = job[obase + i * 8u + 5u];
+            c = finish_adjust(c, apply_bc(c, a, a2), mode, op, mk);
         } else if (kind == 6u) {
             c = apply_point_fx(c, mode, op * mk, a);
         }
@@ -1442,9 +1450,9 @@ fn chain_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     } else if (kind == 3u) {
         c = finish_adjust(c, apply_halftone_fx(c, gx, gy, job[ob + 1u]), job[ob + 2u], bitcast<f32>(job[ob + 3u]), mk);
     } else if (kind == 4u) {
-        c = finish_adjust(c, apply_curves(c), job[ob + 2u], bitcast<f32>(job[ob + 3u]), mk);
+        c = finish_adjust(c, apply_curves(c, job[ob + 1u]), job[ob + 2u], bitcast<f32>(job[ob + 3u]), mk);
     } else if (kind == 5u) {
-        c = finish_adjust(c, apply_bc(c), job[ob + 2u], bitcast<f32>(job[ob + 3u]), mk);
+        c = finish_adjust(c, apply_bc(c, job[ob + 1u], job[ob + 4u]), job[ob + 2u], bitcast<f32>(job[ob + 3u]), mk);
     } else if (kind == 6u) {
         c = apply_point_fx(c, job[ob + 2u], bitcast<f32>(job[ob + 3u]) * mk, job[ob + 1u]);
     } else if (kind == 7u) {
@@ -1470,27 +1478,37 @@ fn chain_out(@builtin(global_invocation_id) id: vec3<u32>) {
     var c = chain_get(job[15], z * job[12] + (id.y + inset) * wmax + (id.x + inset));
     if (p.isolate != 0u && p.bg.a > 0.0) { c = vec4<f32>(c.rgb + p.bg.rgb * (1.0 - c.a), 1.0); }
     let a = floor(clamp(c.a, 0.0, 1.0) * 32768.0 + 0.5);
-    var px = 0u;
+    var r = 0.0;
+    var g = 0.0;
+    var b = 0.0;
+    var a8 = 0u;
     if (a > 0.0) {
         let q = min(floor(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 32768.0 + vec3<f32>(0.5)), vec3<f32>(a));
-        let o = vec3<u32>(floor((q * 255.0 + vec3<f32>(floor(a / 2.0))) / a));
-        px = o.r | (o.g << 8u) | (o.b << 16u) | (u32(floor((a * 255.0 + 16384.0) / 32768.0)) << 24u);
+        let o = vec3<f32>(floor((q * 255.0 + vec3<f32>(floor(a / 2.0))) / a));
+        r = o.r;
+        g = o.g;
+        b = o.b;
+        a8 = u32(floor((a * 255.0 + 16384.0) / 32768.0));
+    }
+    if (a8 > 0u && p.pad1 != 0u) {
+        let rgb = paper_apply_rgb(vec3<f32>(r, g, b) * (1.0 / 255.0), f32(gx) + 0.5, f32(gy) + 0.5);
+        let o = min(vec3<u32>(floor(rgb * 255.0 + vec3<f32>(0.5))), vec3<u32>(255u));
+        r = f32(o.r);
+        g = f32(o.g);
+        b = f32(o.b);
     }
     if ((p.flags & 1u) != 0u) {
-        let ar = (px >> 24u) & 255u;
-        var r = f32(px & 255u);
-        var g = f32((px >> 8u) & 255u);
-        var b = f32((px >> 16u) & 255u);
         let odd = (((gx >> 4) + (gy >> 4)) & 1) != 0;
         let bg = select(p.chk0, p.chk1, odd);
         let bg8 = floor(bg.rgb * 255.0 + vec3<f32>(0.5));
-        let af = f32(ar) * (1.0 / 255.0);
+        let af = f32(a8) * (1.0 / 255.0);
         let inv = 1.0 - af;
         r = floor(r * af + bg8.r * inv + 0.5);
         g = floor(g * af + bg8.g * inv + 0.5);
         b = floor(b * af + bg8.b * inv + 0.5);
-        px = u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (255u << 24u);
+        a8 = 255u;
     }
+    let px = u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (a8 << 24u);
     chain_out_arr[z * 4096u + id.y * 64u + id.x] = px;
 }
 "#;
@@ -1579,10 +1597,10 @@ pub(crate) struct GpuState {
     free: Vec<u32>,
     used: HashSet<u32>,
     frame: u64,
-    lut_buf: wgpu::Buffer,
-    lut_key: Option<(i32, i32)>,
-    curve_buf: wgpu::Buffer,
-    curve_key: Option<Arc<paint_core::curves::CurveLuts>>,
+    lut_buf: Option<wgpu::Buffer>,
+    lut_keys: Vec<(i32, i32)>,
+    curve_buf: Option<wgpu::Buffer>,
+    curve_keys: Vec<Arc<paint_core::curves::CurveLuts>>,
     params: [u8; 96],
     pending: Option<Pending>,
     entry_buf: Option<wgpu::Buffer>,
@@ -1827,7 +1845,7 @@ fn push_chroma_fx(out: &mut Vec<f32>, ca: &paint_core::adjust::ChromaticAberrati
 fn point_fx_len(a: &Adjust) -> u32 {
     match a {
         Adjust::Levels(_) | Adjust::HueSaturation(_) => 2,
-        Adjust::GradientMap(stops) => 1 + stops.len().min(64) as u32,
+        Adjust::GradientMap(stops) => 1 + stops.len() as u32,
         Adjust::ColorBalance(_) => 4,
         _ => 1,
     }
@@ -1847,9 +1865,9 @@ fn push_point_fx(out: &mut Vec<f32>, a: &Adjust) {
             out.extend_from_slice(&[if h.colorize { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
         }
         Adjust::GradientMap(stops) => {
-            let n = stops.len().min(64);
+            let n = stops.len() as u32;
             out.extend_from_slice(&[3.0, n as f32, 0.0, 0.0]);
-            for s in stops.iter().take(64) {
+            for s in stops.iter() {
                 out.extend_from_slice(&[
                     s.at.clamp(0.0, 1.0),
                     s.color[0] as f32 / 255.0,
@@ -1877,19 +1895,45 @@ fn push_point_fx(out: &mut Vec<f32>, a: &Adjust) {
     }
 }
 
-pub(crate) fn param_base_of(stack: &GpuStack<'_>, upto: usize) -> u32 {
+pub(crate) fn param_base_of(stack: &[GpuOp<'_>], upto: usize) -> u32 {
     let mut n = 0u32;
     for op in &stack[..upto] {
         n += match op {
             GpuOp::Cmyk(..) => 4,
             GpuOp::Halftone(..) => 9,
-            GpuOp::LineArt(..) => 3,
+            GpuOp::LineArt(..) => 4,
             GpuOp::Details(..) => 3,
+            GpuOp::Brightness { .. } => 2,
             GpuOp::Point { adjust, .. } => point_fx_len(adjust),
             _ => 0,
         };
     }
     n
+}
+
+/// Коэффициенты быстрого 15-битного пути Brightness/Contrast для одного слоя:
+/// `[a, b, kk, c]` (vec4) и `[positive, 0, 0, 0]` (vec4).
+fn bc_coeff(brightness: i32, contrast: i32) -> [f32; 8] {
+    let b = brightness as f64 * 0.01;
+    let bb = b * b;
+    let k = contrast as f64 * 0.01;
+    let kk = if k >= 0.0 { k * k * 4.0 + 1.0 } else { k + 1.0 };
+    let a = 1.0 + bb;
+    let bcoef = if b >= 0.0 { bb } else { -2.0 * bb };
+    let ccoef = 0.5 * (1.0 - kk);
+    [a as f32, bcoef as f32, kk as f32, ccoef as f32, if b >= 0.0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
+}
+
+fn push_bc_fx(out: &mut Vec<f32>, brightness: i32, contrast: i32) {
+    out.extend_from_slice(&bc_coeff(brightness, contrast));
+}
+
+/// Номер слота Curves/Brightness в общем буфере (порядок соответствующих операций в стеке).
+pub(crate) fn curves_slot_of(stack: &[GpuOp<'_>], upto: usize) -> u32 {
+    stack[..upto].iter().filter(|op| matches!(op, GpuOp::Curves { .. })).count() as u32
+}
+pub(crate) fn bc_slot_of(stack: &[GpuOp<'_>], upto: usize) -> u32 {
+    stack[..upto].iter().filter(|op| matches!(op, GpuOp::Brightness { .. })).count() as u32
 }
 impl GpuState {
     fn new(
@@ -2029,6 +2073,8 @@ impl GpuState {
                 centry(7, storage(false)),
                 centry(9, storage(true)),
                 centry(10, storage(true)),
+                centry(12, storage(true)),
+                centry(13, storage(true)),
                 centry(15, storage(false)),
                 centry(17, storage(true)),
                 centry(18, storage(false)),
@@ -2113,10 +2159,10 @@ impl GpuState {
             free: Vec::new(),
             used: HashSet::new(),
             frame: 0,
-            lut_buf,
-            lut_key: None,
-            curve_buf,
-            curve_key: None,
+            lut_buf: Some(lut_buf),
+            lut_keys: Vec::new(),
+            curve_buf: Some(curve_buf),
+            curve_keys: Vec::new(),
             params: [0; 96],
             pending: None,
             entry_buf: None,
@@ -2338,41 +2384,54 @@ impl GpuState {
         } else {
             self.paper_active = false;
         }
-        if let Some(luts) = stack.iter().find_map(|op| match op {
+        let curve_list: Vec<Arc<paint_core::curves::CurveLuts>> = stack.iter().filter_map(|op| match op {
             GpuOp::Curves { luts, .. } => Some(luts.clone()),
             _ => None,
-        }) {
-            if !self.curve_key.as_ref().is_some_and(|k| Arc::ptr_eq(k, &luts)) {
-                let mut bytes = Vec::with_capacity(luts.lut.len() * 4);
-                for q in luts.lut.iter() {
-                    bytes.extend_from_slice(&(*q as u32).to_le_bytes());
+        }).collect();
+        let curve_same = self.curve_keys.len() == curve_list.len()
+            && self.curve_keys.iter().zip(curve_list.iter()).all(|(a, b)| Arc::ptr_eq(a, b));
+        if !curve_same {
+            let total: usize = curve_list.iter().map(|l| l.lut.len()).sum();
+            if total > 0 {
+                let mut bytes = Vec::with_capacity(total * 4);
+                for luts in &curve_list {
+                    for q in luts.lut.iter() {
+                        bytes.extend_from_slice(&(*q as u32).to_le_bytes());
+                    }
                 }
-                self.queue.write_buffer(&self.curve_buf, 0, &bytes);
-                self.curve_key = Some(luts);
+                {
+                    let buf = Self::ensure_buf(&self.device, &mut self.curve_buf, bytes.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_curves");
+                    self.queue.write_buffer(buf, 0, &bytes);
+                }
             }
+            self.curve_keys = curve_list;
         }
-        let bc = stack.iter().find_map(|op| match op {
+        let bc_list: Vec<(i32, i32)> = stack.iter().filter_map(|op| match op {
             GpuOp::Brightness { brightness, contrast, .. } => Some((*brightness, *contrast)),
             _ => None,
-        });
-        let (positive, ca, cb, ckk, cc) = if let Some((brightness, contrast)) = bc {
-            if self.lut_key != Some((brightness, contrast)) {
-                let lut = paint_core::document::brightness_lut(brightness, contrast);
-                let mut bytes = Vec::with_capacity(32769 * 4);
-                for q in lut.iter() {
-                    bytes.extend_from_slice(&(*q as u32).to_le_bytes());
+        }).collect();
+        if self.lut_keys != bc_list {
+            if !bc_list.is_empty() {
+                let mut bytes = Vec::with_capacity(bc_list.len() * 32769 * 4);
+                for &(brightness, contrast) in &bc_list {
+                    let lut = paint_core::document::brightness_lut(brightness, contrast);
+                    for q in lut.iter() {
+                        bytes.extend_from_slice(&(*q as u32).to_le_bytes());
+                    }
                 }
-                self.queue.write_buffer(&self.lut_buf, 0, &bytes);
-                self.lut_key = Some((brightness, contrast));
+                {
+                    let buf = Self::ensure_buf(&self.device, &mut self.lut_buf, bytes.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_lut");
+                    self.queue.write_buffer(buf, 0, &bytes);
+                }
             }
-            let b = brightness as f64 * 0.01;
-            let bb = b * b;
-            let k = contrast as f64 * 0.01;
-            let kk = if k >= 0.0 { k * k * 4.0 + 1.0 } else { k + 1.0 };
-            let a = 1.0 + bb;
-            let bcoef = if b >= 0.0 { bb } else { -2.0 * bb };
-            let ccoef = 0.5 * (1.0 - kk);
-            ((b >= 0.0) as u32, a as f32, bcoef as f32, kk as f32, ccoef as f32)
+            self.lut_keys = bc_list;
+        }
+        let first_bc = stack.iter().find_map(|op| match op {
+            GpuOp::Brightness { brightness, contrast, .. } => Some(bc_coeff(*brightness, *contrast)),
+            _ => None,
+        });
+        let (positive, ca, cb, ckk, cc) = if let Some(c) = first_bc {
+            ((c[4] as u32), c[0], c[1], c[2], c[3])
         } else {
             (0, 0.0, 0.0, 1.0, 0.0)
         };
@@ -2388,7 +2447,9 @@ impl GpuState {
         let mut la_param_base = 0u32;
         let mut details_active = false;
         let mut details_param_base = 0u32;
-        let mut push_below = |kind: u32, a: u32, adj: GpuAdj<'_>, mask_next: &mut u32, below_ops: &mut Vec<[u32; 8]>| {
+        let mut curve_slot = 0u32;
+        let mut bc_slot = 0u32;
+        let mut push_below = |kind: u32, a: u32, adj: GpuAdj<'_>, mask_next: &mut u32, below_ops: &mut Vec<[u32; 8]>, extra: u32| {
             let mr = if adj.mask.is_some() {
                 let r = *mask_next;
                 *mask_next += 1;
@@ -2396,7 +2457,7 @@ impl GpuState {
             } else {
                 u32::MAX
             };
-            below_ops.push([kind, a, adj.mode, adj.opacity.to_bits(), mr, 0, 0, 0]);
+            below_ops.push([kind, a, adj.mode, adj.opacity.to_bits(), mr, extra, 0, 0]);
         };
         for (i, op) in stack.iter().enumerate() {
             match op {
@@ -2405,14 +2466,14 @@ impl GpuState {
                     let amt = |v: f32| (v / 100.0).clamp(-1.0, 1.0);
                     push_cmyk_fx(&mut fx, c.dot_size, c.angle, [amt(c.cyan), amt(c.magenta), amt(c.yellow), amt(c.black)]);
                     if la_pos.is_some_and(|p| i < p) {
-                        push_below(1, base, *adj, &mut mask_res_next, &mut below_ops);
+                        push_below(1, base, *adj, &mut mask_res_next, &mut below_ops, 0);
                     }
                 }
                 GpuOp::Halftone(h, adj) => {
                     let base = (fx.len() / 4) as u32;
                     push_halftone_fx(&mut fx, h);
                     if la_pos.is_some_and(|p| i < p) {
-                        push_below(2, base, *adj, &mut mask_res_next, &mut below_ops);
+                        push_below(2, base, *adj, &mut mask_res_next, &mut below_ops, 0);
                     }
                 }
                 GpuOp::LineArt(la, _) => {
@@ -2435,7 +2496,7 @@ impl GpuState {
                     let base = (fx.len() / 4) as u32;
                     push_point_fx(&mut fx, adjust);
                     if la_pos.is_some_and(|p| i < p) {
-                        push_below(6, base, *adj, &mut mask_res_next, &mut below_ops);
+                        push_below(6, base, *adj, &mut mask_res_next, &mut below_ops, 0);
                     }
                 }
                 GpuOp::Layer(l, mode, oper) => {
@@ -2452,13 +2513,19 @@ impl GpuState {
                     }
                 }
                 GpuOp::Curves { adj, .. } => {
+                    let slot = curve_slot;
+                    curve_slot += 1;
                     if la_pos.is_some_and(|p| i < p) {
-                        push_below(4, 0, *adj, &mut mask_res_next, &mut below_ops);
+                        push_below(4, slot, *adj, &mut mask_res_next, &mut below_ops, 0);
                     }
                 }
-                GpuOp::Brightness { adj, .. } => {
+                GpuOp::Brightness { brightness, contrast, adj } => {
+                    let slot = bc_slot;
+                    bc_slot += 1;
+                    let coeff_base = (fx.len() / 4) as u32;
+                    push_bc_fx(&mut fx, *brightness, *contrast);
                     if la_pos.is_some_and(|p| i < p) {
-                        push_below(5, 0, *adj, &mut mask_res_next, &mut below_ops);
+                        push_below(5, slot, *adj, &mut mask_res_next, &mut below_ops, coeff_base);
                     }
                 }
             }
@@ -2753,8 +2820,8 @@ impl GpuState {
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas.view) },
                         wgpu::BindGroupEntry { binding: 2, resource: ub.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: self.lut_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 4, resource: self.curve_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: self.lut_buf.as_ref().unwrap().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: self.curve_buf.as_ref().unwrap().as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 5, resource: pb.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 7, resource: padded.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 8, resource: fb.as_entire_binding() },
@@ -2874,8 +2941,8 @@ impl GpuState {
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas.view) },
                         wgpu::BindGroupEntry { binding: 2, resource: ub.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: self.lut_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 4, resource: self.curve_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: self.lut_buf.as_ref().unwrap().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: self.curve_buf.as_ref().unwrap().as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 5, resource: pb.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 7, resource: dummy.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 8, resource: fb.as_entire_binding() },
@@ -2932,8 +2999,8 @@ impl GpuState {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas.view) },
                 wgpu::BindGroupEntry { binding: 1, resource: eb.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: ub.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.lut_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.curve_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.lut_buf.as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: self.curve_buf.as_ref().unwrap().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: pb.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: fb.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 12, resource: pmb.as_entire_binding() },
@@ -3093,17 +3160,18 @@ pub(crate) fn find_layer_key<'a>(op: &'a GpuOp<'a>, key: Key) -> Option<&'a pain
     }
 }
 
-pub(crate) fn op_entry(st: &mut GpuState, op: &GpuOp<'_>, slot: Option<u32>, key: Key, base: u32) -> Option<[u32; 8]> {
+pub(crate) fn op_entry(st: &mut GpuState, stack: &[GpuOp<'_>], si: usize, op: &GpuOp<'_>, slot: Option<u32>, key: Key) -> Option<[u32; 8]> {
     let kx = key.0 as u32;
     let ky = key.1 as u32;
     let adj = op_adj(op)?;
     let mask = st.ensure_mask(adj.uid, key, adj.mask);
     let mode = adj.mode;
     let opb = adj.opacity.to_bits();
+    let base = param_base_of(stack, si);
     match op {
         GpuOp::Layer(_, ..) => slot.map(|slot| [slot, mode, opb, 0, kx, ky, mask, 0]),
-        GpuOp::Brightness { .. } => Some([u32::MAX, mode, opb, 0, kx, ky, mask, 0]),
-        GpuOp::Curves { .. } => Some([u32::MAX - 1, mode, opb, 0, kx, ky, mask, 0]),
+        GpuOp::Brightness { .. } => Some([u32::MAX, mode, opb, bc_slot_of(stack, si), kx, ky, mask, base]),
+        GpuOp::Curves { .. } => Some([u32::MAX - 1, mode, opb, curves_slot_of(stack, si), kx, ky, mask, 0]),
         GpuOp::Cmyk(..) => Some([TAG_CMYK, mode, opb, base, kx, ky, mask, 0]),
         GpuOp::Halftone(..) => Some([TAG_HALFTONE, mode, opb, base, kx, ky, mask, 0]),
         GpuOp::LineArt(..) => Some([TAG_LINEART, mode, opb, base, kx, ky, mask, 0]),
@@ -3330,6 +3398,8 @@ fn render_tile_batch_chain(
     let mut cur_buf = 0u32;
     let mut final_buf = 0u32;
     let mut mask_next = n_layers;
+    let mut curve_slot = 0u32;
+    let mut bc_slot = 0u32;
     for op in stack {
         let adj = op_adj(op)?;
         let mask_res = if let Some(m) = adj.mask {
@@ -3359,8 +3429,18 @@ fn render_tile_batch_chain(
                 push_halftone_fx(&mut fx, h);
                 (3u32, base, mode, opb, 0u32, 0i32)
             }
-            GpuOp::Curves { .. } => (4u32, 0, mode, opb, 0u32, 0i32),
-            GpuOp::Brightness { .. } => (5u32, 0, mode, opb, 0u32, 0i32),
+            GpuOp::Curves { .. } => {
+                let slot = curve_slot;
+                curve_slot += 1;
+                (4u32, slot, mode, opb, 0u32, 0i32)
+            }
+            GpuOp::Brightness { brightness, contrast, .. } => {
+                let slot = bc_slot;
+                bc_slot += 1;
+                let base = (fx.len() / 4) as u32;
+                push_bc_fx(&mut fx, *brightness, *contrast);
+                (5u32, slot, mode, opb, base, 0i32)
+            }
             GpuOp::Point { adjust, .. } => {
                 let base = (fx.len() / 4) as u32;
                 push_point_fx(&mut fx, adjust);
@@ -3490,8 +3570,20 @@ fn render_tile_batch_chain(
     let taps_write = if taps_bytes.is_empty() { vec![0u8; 64] } else { taps_bytes };
     let chain_taps = GpuState::ensure_buf(&st.device, &mut st.chain_taps_buf, taps_write.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_taps").clone();
     st.queue.write_buffer(&chain_taps, 0, &taps_write);
+    let paper_meta_bytes: Vec<u8> = if st.paper_active && !st.paper_meta.is_empty() { st.paper_meta.clone() } else { vec![0u8; 64] };
+    let paper_buf = GpuState::ensure_buf(&st.device, &mut st.paper_buf, paper_meta_bytes.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_paper_meta").clone();
+    st.queue.write_buffer(&paper_buf, 0, &paper_meta_bytes);
+    let paper_lut_bytes: Vec<u8> = if st.paper_active && !st.paper_lut.is_empty() { st.paper_lut.clone() } else { vec![0u8; 64] };
+    let paper_lut_buf = GpuState::ensure_buf(&st.device, &mut st.paper_lut_buf, paper_lut_bytes.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_paper_lut").clone();
+    st.queue.write_buffer(&paper_lut_buf, 0, &paper_lut_bytes);
 
-    const CHUNK: usize = 16;
+    let per_key_bytes = (max_stride as u64) * 16;
+    let storage_limit = (st.device.limits().max_storage_buffer_binding_size as u64).min(128 * 1024 * 1024);
+    if per_key_bytes > storage_limit {
+        return None;
+    }
+    let budget = (storage_limit * 3 / 4).max(per_key_bytes);
+    let CHUNK: usize = ((budget / per_key_bytes.max(1)) as usize).clamp(1, 16);
     const ALIGN: u64 = 256;
     let align_up = |v: u64| -> u64 { (v + ALIGN - 1) / ALIGN * ALIGN };
     let mut job_bytes_vec: Vec<Vec<u8>> = Vec::new();
@@ -3588,12 +3680,14 @@ fn render_tile_batch_chain(
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas.view) },
                 wgpu::BindGroupEntry { binding: 2, resource: params_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: st.lut_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: st.curve_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: st.lut_buf.as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: st.curve_buf.as_ref().unwrap().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: fx_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: a_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &job_buf, offset: job_offs[i], size: wgpu::BufferSize::new(job_sizes[i]) }) },
                 wgpu::BindGroupEntry { binding: 10, resource: chain_taps.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: paper_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 13, resource: paper_lut_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 15, resource: b_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &slots_buf, offset: slots_offs[i], size: wgpu::BufferSize::new(slots_sizes[i]) }) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &out_buf, offset: out_off, size: wgpu::BufferSize::new(out_size) }) },
@@ -3681,9 +3775,6 @@ fn render_tile_batch_state(
     let (bg, stack, isolate) = doc.gpu_stack_with(adjust)?;
     if stack_needs_chain(&stack, (doc.width as i32, doc.height as i32)) {
         let paper_fx = if base_only { None } else { doc.canvas_paper_fx() };
-        if !base_only && paper_fx.is_some() {
-            return None;
-        }
         let stack_adjust = stack.iter().any(|op| !matches!(op, GpuOp::Layer(..)));
         let post = if base_only { (0u32, [0.0f32; 4], [0.0f32; 4]) } else { doc.gpu_live_post(stack_adjust) };
         let resources = atlas_resources(&stack);
@@ -3750,10 +3841,10 @@ fn render_tile_batch_state(
                             }
                         }
                         GpuOp::Brightness { .. } => {
-                            entries.push([u32::MAX, mode, opb, 0, kx, ky, mask, 0]);
+                            entries.push([u32::MAX, mode, opb, bc_slot_of(&stack, si), kx, ky, mask, param_base_of(&stack, si)]);
                         }
                         GpuOp::Curves { .. } => {
-                            entries.push([u32::MAX - 1, mode, opb, 0, kx, ky, mask, 0]);
+                            entries.push([u32::MAX - 1, mode, opb, curves_slot_of(&stack, si), kx, ky, mask, 0]);
                         }
                         GpuOp::Cmyk(..) => {
                             let base = param_base_of(&stack, si);
@@ -4087,7 +4178,7 @@ mod tests {
                         entries.push([TAG_DETAILS, 0, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32, u32::MAX, param_base_of(&stack, si)]);
                     }
                     _ => {
-                        if let Some(e) = op_entry(&mut st, op, None, k, param_base_of(&stack, si)) {
+                        if let Some(e) = op_entry(&mut st, &stack, si, op, None, k) {
                             entries.push(e);
                         }
                     }
@@ -4639,6 +4730,156 @@ mod tests {
     }
 
     #[test]
+    fn unified_params_gradient_and_big_margin_match_cpu() {
+        let Some((d, q)) = device() else { return };
+        paint_core::document::set_line_art_field_gpu(None);
+        use paint_core::adjust::{ChromaticAberration, Stop};
+        use paint_core::blend::BlendMode;
+        use paint_core::filters::Levels;
+        let run = |doc: &Document, base_only: bool, keys: &[Key], name: &str| {
+            let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+            let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+            let got = render_tile_batch_state(&mut st, doc, keys, None, base_only).expect("gpu render");
+            let dr = doc.display_render();
+            let mut dr = dr;
+            dr.skip_canvas_paper = base_only;
+            let mut worst = 0i32;
+            let mut bad = 0usize;
+            let mut first = None;
+            for (i, k) in keys.iter().enumerate() {
+                let want = doc.render_tile_with(*k, &dr);
+                for (p, (&g, &w)) in got[i].iter().zip(want.iter()).enumerate() {
+                    let diff = (g as i32 - w as i32).abs();
+                    if diff > worst { worst = diff; }
+                    if diff > 8 {
+                        bad += 1;
+                        if first.is_none() { first = Some((*k, p / 4, (p / 4) % 64, p % 4, g, w)); }
+                    }
+                }
+            }
+            eprintln!("unified {name}: worst={worst} bad(>8)={bad} first={first:?}");
+            assert_eq!(bad, 0, "{name} differs from CPU: worst={worst} first={first:?}");
+        };
+        let curve1 = || {
+            let mut c = paint_core::paper::default_curve();
+            c.master[1].output = 0.22;
+            c.master[2].output = 0.68;
+            c
+        };
+        let curve2 = || {
+            let mut c = paint_core::paper::default_curve();
+            c.master[1].output = 0.78;
+            c.master[2].output = 0.35;
+            c.per_channel[0][1].output = 0.15;
+            c.per_channel[2][2].output = 0.92;
+            c
+        };
+        let keys = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        let make_curve_layer = |name: &str, c: paint_core::curves::Curves, mode: BlendMode, op: f32| {
+            let mut l = Layer::new(name);
+            l.adjust = Some(Adjust::Curves(c));
+            l.mode = mode;
+            l.opacity = op;
+            l
+        };
+        let make_bc_layer = |name: &str, brightness: i32, contrast: i32| {
+            let mut l = Layer::new(name);
+            l.adjust = Some(Adjust::from_text(&format!("bright {brightness} {contrast} 0")).unwrap());
+            l
+        };
+
+        // 1) Одиночный проход: две разные Curves + два разных plain BC; полупрозрачная база.
+        let mut doc = build_doc(None, None, None);
+        doc.layers[0].opacity = 0.65;
+        doc.layers.push(make_curve_layer("c1", curve1(), BlendMode::Normal, 1.0));
+        doc.layers.push(make_curve_layer("c2", curve2(), BlendMode::Normal, 1.0));
+        doc.layers.push(make_bc_layer("bc1", 35, 40));
+        doc.layers.push(make_bc_layer("bc2", -25, -60));
+        run(&doc, false, &keys, "two_curves_two_bc_single");
+
+        // 2) Одиночный проход Details: под ним две Curves, два BC и 100-стоповый GradientMap.
+        let det = Details { sharpness: 25.0, clarity: 20.0, dehaze: 8.0, structure: 18.0, center: 12.0 };
+        let mut doc = build_doc_details(det);
+        doc.layers[0].opacity = 0.7;
+        doc.layers.insert(1, make_curve_layer("c1", curve1(), BlendMode::Normal, 1.0));
+        doc.layers.insert(2, make_curve_layer("c2", curve2(), BlendMode::Normal, 1.0));
+        doc.layers.insert(3, make_bc_layer("bc1", 40, 25));
+        doc.layers.insert(4, make_bc_layer("bc2", -30, 55));
+        let mut gm = Vec::new();
+        for i in 0..100 {
+            let t = i as f32 / 99.0;
+            gm.push(Stop { at: t, color: [(t * 255.0) as u8, ((1.0 - t) * 200.0) as u8, ((0.5 + 0.5 * (i as f32 * 0.37).sin()) * 255.0) as u8] });
+        }
+        let mut gl = Layer::new("grad100");
+        gl.adjust = Some(Adjust::GradientMap(gm));
+        // вставить над базой, но под Details
+        let di = doc.layers.iter().position(|l| matches!(l.adjust, Some(Adjust::Details(_)))).unwrap();
+        doc.layers.insert(di, gl);
+        run(&doc, false, &keys, "details_below_two_curves_two_bc_grad100");
+
+        // 3) Цепочка: две Curves + два BC + Halftone + Details + LineArt (все стадии используют свои слоты/коэффициенты).
+        let mut doc = build_doc(Some(CmykScreen::default()), Some(Halftone::default()), None);
+        doc.layers[0].opacity = 0.75;
+        doc.layers.push(make_curve_layer("c1", curve1(), BlendMode::Normal, 1.0));
+        doc.layers.push(make_curve_layer("c2", curve2(), BlendMode::Multiply, 0.8));
+        doc.layers.push(make_bc_layer("bc1", 30, 45));
+        doc.layers.push(make_bc_layer("bc2", -20, -35));
+        let mut dl = Layer::new("details");
+        dl.adjust = Some(Adjust::Details(det));
+        doc.layers.push(dl);
+        let mut ll = Layer::new("lineart");
+        ll.adjust = Some(Adjust::LineArt(la(9.0, LineArtBlend::Multiply, [0, 0, 0])));
+        doc.layers.push(ll);
+        run(&doc, false, &keys, "chain_two_curves_two_bc_cmyk_half_details_lineart");
+
+        // 4) Запас >320 px (бывший предел): три хроматические аберрации + Details + LineArt.
+        let mut doc = build_doc_details(det);
+        for i in 0..3 {
+            let mut ch = Layer::new(&format!("chroma{i}"));
+            ch.adjust = Some(Adjust::ChromaticAberration(ChromaticAberration {
+                strength: 100.0,
+                edge_sharpen: 100.0,
+                angle: 20.0 + i as f32 * 15.0,
+                corner_boost: 200.0,
+                dynamic_blur: 100.0,
+            }));
+            doc.layers.push(ch);
+        }
+        let mut ll = Layer::new("lineart");
+        ll.adjust = Some(Adjust::LineArt(la(8.0, LineArtBlend::Normal, [0, 0, 0])));
+        doc.layers.push(ll);
+        run(&doc, false, &keys, "chain_margin_over_320_dynamic_chunk");
+
+        // 5) Цепочка + «小p» канвасная текстура (paper применимо в chain_out, а не только в одиночном проходе).
+        let make_paper = |doc: &mut Document| {
+            let gray: Vec<u8> = (0..32 * 32).map(|i| ((i * 37 + i / 32 * 11) % 256) as u8).collect();
+            let tex = Arc::new(paint_core::paper::PaperTexture { width: 32, height: 32, gray, rgb: None });
+            let mut c = paint_core::paper::default_curve();
+            c.master[1].output = 0.22;
+            c.master[2].output = 0.72;
+            doc.canvas_paper = Some(paint_core::paper::Paper {
+                name: "test".into(),
+                enabled: true,
+                strength: 100,
+                scale: 85,
+                flag: 0,
+                texture: Some(tex),
+                rotation: 13.0,
+                tex_color: paint_core::paper::TexColorMode::Mono,
+                color_mode: paint_core::paper::PaperColorMode::XiaoP,
+                curve: c,
+            });
+        };
+        let mut doc = build_doc_details(det);
+        make_paper(&mut doc);
+        let mut ll = Layer::new("lineart");
+        ll.adjust = Some(Adjust::LineArt(la(9.0, LineArtBlend::Normal, [0, 0, 0])));
+        doc.layers.push(ll);
+        run(&doc, false, &keys, "chain_details_lineart_paper");
+        run(&doc, true, &keys, "chain_details_lineart_paper_base_only");
+    }
+
+    #[test]
     #[ignore = "замер"]
     fn point_adjustments_speed_probe() {
         let Some((d, q)) = device() else { return };
@@ -4878,7 +5119,7 @@ mod tests {
                         entries.push([TAG_DETAILS, 0, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32, u32::MAX, param_base_of(&stack, si)]);
                     }
                     _ => {
-                        if let Some(e) = op_entry(&mut st, op, None, k, param_base_of(&stack, si)) {
+                        if let Some(e) = op_entry(&mut st, &stack, si, op, None, k) {
                             entries.push(e);
                         }
                     }
@@ -5161,7 +5402,7 @@ mod tests {
                                 entries.push([TAG_LINEART, 0, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32, u32::MAX, 0]);
                             }
                             _ => {
-                                if let Some(e) = op_entry(&mut st, op, None, k, param_base_of(&stack, si)) {
+                                if let Some(e) = op_entry(&mut st, &stack, si, op, None, k) {
                                     entries.push(e);
                                 }
                             }

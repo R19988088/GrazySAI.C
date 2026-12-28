@@ -3486,41 +3486,22 @@ impl Document {
                 let adj = GpuAdj { uid: l.uid, opacity, mode, mask };
                 if let Some(a) = a {
                     use crate::adjust::Adjust;
-                    use crate::blend::BlendMode;
                     let plain_bc = opacity == 1.0 && mode == 0 /* Normal */ && mask.is_none();
                     match a {
                         Adjust::BrightnessContrast(bc) if plain_bc && bc.depth == 0 => {
-                            if let Some((pb, pc)) = out.iter().find_map(|op| match op {
-                                GpuOp::Brightness { brightness, contrast, .. } => Some((*brightness, *contrast)),
-                                _ => None,
-                            }) {
-                                if (pb, pc) != (bc.brightness, bc.contrast) {
-                                    return None;
-                                }
-                            }
                             out.push(GpuOp::Brightness { brightness: bc.brightness, contrast: bc.contrast, adj });
                         }
                         Adjust::Curves(c) => {
                             let luts = crate::curves::curve_luts(c);
-                            if let Some(prev) = out.iter().find_map(|op| match op {
-                                GpuOp::Curves { luts, .. } => Some(luts),
-                                _ => None,
-                            }) {
-                                if !std::sync::Arc::ptr_eq(prev, &luts) {
-                                    return None;
-                                }
-                            }
                             out.push(GpuOp::Curves { luts, adj });
                         }
                         Adjust::CmykScreenPrint(c) => out.push(GpuOp::Cmyk(*c, adj)),
                         Adjust::Halftone(h) => out.push(GpuOp::Halftone(*h, adj)),
                         Adjust::LineArt(la) => out.push(GpuOp::LineArt(*la, adj)),
-                        Adjust::Details(d) if !d.is_identity() => out.push(GpuOp::Details(*d, adj)),
+                        Adjust::Details(d) => out.push(GpuOp::Details(*d, adj)),
                         Adjust::ChromaticAberration(ca) => out.push(GpuOp::Chroma { ca: *ca, adj }),
-                        Adjust::GradientMap(stops) if stops.len() <= 64 => {
-                            out.push(GpuOp::Point { adjust: a.clone(), adj });
-                        }
-                        Adjust::Levels(_)
+                        Adjust::GradientMap(_)
+                        | Adjust::Levels(_)
                         | Adjust::HueSaturation(_)
                         | Adjust::Invert
                         | Adjust::Posterize(_)
@@ -3530,7 +3511,6 @@ impl Document {
                             out.push(GpuOp::Point { adjust: a.clone(), adj });
                         }
                         Adjust::Unsupported(_) => {}
-                        _ => return None,
                     }
                     continue;
                 }
@@ -6506,10 +6486,10 @@ pub type GpuStack<'a> = Vec<GpuOp<'a>>;
 
 /// Радиус выборки «线条强化» (10 px) и предельный суммарный запас цепочечного GPU-прохода.
 pub const GPU_LINEART_MARGIN: i32 = 10;
-/// Предельный суммарный запас цепочечного GPU-прохода: при 320 px ширина буфера 704,
-/// а CHUNK=16 × 704² × 16 байт ≈ 121 МиБ остаётся ниже стандартного лимита storage-binding 128 МиБ.
-/// Максимальный reach хроматической аберрации (274 px) и крупных Details укладывается в этот предел.
-pub const GPU_CHAIN_MAX_MARGIN: i32 = 320;
+/// Предельный суммарный запас цепочечного GPU-прохода. Размер чанка в рендерере
+/// подбирается под лимит storage-binding, поэтому большие запасы (до 1024 px) больше не
+/// сбрасывают стек на CPU; ограничение защищает лишь от нереалистично больших сумм.
+pub const GPU_CHAIN_MAX_MARGIN: i32 = 1024;
 
 /// Пиксель после наложения краски `rgb` с долей `m` (0..=ONE): «поверх»; при сохранении
 /// непрозрачности — только цвет, альфа прежняя.

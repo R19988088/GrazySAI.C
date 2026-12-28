@@ -9940,10 +9940,10 @@ app.open_canvas_dialog(d == "resolution")
                                 }
                             }
                             paint_core::document::GpuOp::Brightness { .. } => {
-                                entries.push([u32::MAX, mode, opb, 0, kx, ky, mask, 0]);
+                                entries.push([u32::MAX, mode, opb, gpu_live::bc_slot_of(&stack, si), kx, ky, mask, gpu_live::param_base_of(&stack, si)]);
                             }
                             paint_core::document::GpuOp::Curves { .. } => {
-                                entries.push([u32::MAX - 1, mode, opb, 0, kx, ky, mask, 0]);
+                                entries.push([u32::MAX - 1, mode, opb, gpu_live::curves_slot_of(&stack, si), kx, ky, mask, 0]);
                             }
                             paint_core::document::GpuOp::Cmyk(..) => {
                                 let base = gpu_live::param_base_of(&stack, si);
