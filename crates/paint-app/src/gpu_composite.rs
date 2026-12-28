@@ -360,8 +360,14 @@ impl Composer {
     pub fn render(&mut self, doc: &Document, keys: &[Key], adjust: Option<&HashMap<u64, paint_core::adjust::Adjust>>, level: u32) -> Option<Vec<(Key, Vec<u8>)>> {
         use wgpu::util::DeviceExt;
         let (bg, stack, isolate) = doc.gpu_stack_with(adjust)?;
-        if stack.iter().any(|op| matches!(op, GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_) | GpuOp::Details(_) | GpuOp::Chroma { .. } | GpuOp::Point { .. })) {
-            // Старый шейдер сводки не умеет печатные коррекции — честный путь процессора.
+        if stack.iter().any(|op| match op {
+            GpuOp::Layer(l, ..) => l.mask.is_some(),
+            GpuOp::Brightness { adj, .. } | GpuOp::Curves { adj, .. } => {
+                adj.opacity != 1.0 || adj.mode != 0 || adj.mask.is_some()
+            }
+            _ => true,
+        }) {
+            // Старый шейдер сводки не умеет печатные коррекции/маски/режимы — честный путь процессора.
             return None;
         }
         let level = level.min(6);
@@ -435,7 +441,7 @@ impl Composer {
             entries.push([0; 4]);
         }
         if let Some(luts) = stack.iter().find_map(|op| match op {
-            GpuOp::Curves { luts } => Some(luts.clone()),
+            GpuOp::Curves { luts, .. } => Some(luts.clone()),
             _ => None,
         }) {
             if !self.curve_key.as_ref().is_some_and(|k| std::sync::Arc::ptr_eq(k, &luts)) {
@@ -449,7 +455,7 @@ impl Composer {
         }
         // Один набор параметров «Яркость/Контраст» на пачку (проверено в `gpu_stack_with`).
         let bc = stack.iter().find_map(|op| match op {
-            GpuOp::Brightness { brightness, contrast } => Some((*brightness, *contrast)),
+            GpuOp::Brightness { brightness, contrast, .. } => Some((*brightness, *contrast)),
             _ => None,
         });
         let (positive, ca, cb, ckk, cc) = if let Some((brightness, contrast)) = bc {
@@ -595,7 +601,13 @@ impl Race {
             return None;
         }
         let (_, stack_chk, _) = doc.gpu_stack_with(adjust)?;
-        if stack_chk.iter().any(|op| matches!(op, GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_) | GpuOp::Details(_) | GpuOp::Chroma { .. } | GpuOp::Point { .. })) {
+        if stack_chk.iter().any(|op| match op {
+            GpuOp::Layer(l, ..) => l.mask.is_some(),
+            GpuOp::Brightness { adj, .. } | GpuOp::Curves { adj, .. } => {
+                adj.opacity != 1.0 || adj.mode != 0 || adj.mask.is_some()
+            }
+            _ => true,
+        }) {
             return None;
         }
         let forced = std::env::var("PAINT_GPU_COMPOSITE").as_deref() == Ok("force");
@@ -611,7 +623,7 @@ impl Race {
                     GpuOp::Layer(l, _, _) => l.pixels.tiles.len(),
                     GpuOp::Brightness { .. } => 0,
                     GpuOp::Curves { .. } => 0,
-                    GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::LineArt(_) | GpuOp::Details(_) | GpuOp::Chroma { .. } | GpuOp::Point { .. } => 0,
+                    GpuOp::Cmyk(..) | GpuOp::Halftone(..) | GpuOp::LineArt(..) | GpuOp::Details(..) | GpuOp::Chroma { .. } | GpuOp::Point { .. } => 0,
                 })
                 .sum();
             let pages = (tiles as u32 * 3 / 2 / PER_PAGE + 1).min(16);

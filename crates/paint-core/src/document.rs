@@ -3458,10 +3458,10 @@ impl Document {
 
     /// То же, но с подменой параметров коррекций на снимок прохода показа (`uid` → коррекция):
     /// протяжка ползунка тогда считает все плитки одной пачки одинаковыми параметрами.
-    /// Поддерживаются только точечные «Яркость/Контраст» без маски в режиме Normal при
-    /// непрозрачности 100% и depth = 0 (быстрый путь `adjust_into`); остальное — процессор.
+    /// Поддерживаются все виды коррекций с режимом наложения, непрозрачностью и маской слоя;
+    /// цепочечный проход умеет несколько пространственных коррекций и большой запас выборки.
     pub fn gpu_stack_with(&self, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>) -> Option<([f32; 4], GpuStack<'_>, bool)> {
-        fn add<'a>(layers: &'a [Layer], out: &mut Vec<GpuOp<'a>>, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>, details_ok: bool) -> Option<()> {
+        fn add<'a>(layers: &'a [Layer], out: &mut Vec<GpuOp<'a>>, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>) -> Option<()> {
             for l in layers {
                 if l.clipping {
                     return None;
@@ -3469,68 +3469,56 @@ impl Document {
                 if !l.visible || l.opacity <= 0.0 {
                     continue;
                 }
-                if l.mask.is_some() || l.effect.is_some() || l.paper.as_ref().is_some_and(|p| p.enabled) || l.styles.is_some() || l.anim.is_some() {
+                if l.effect.is_some() || l.paper.as_ref().is_some_and(|p| p.enabled) || l.styles.is_some() || l.anim.is_some() {
                     return None;
                 }
                 if let Some(ch) = &l.children {
                     if !l.pass_through || l.opacity < 1.0 {
                         return None;
                     }
-                    add(ch, out, adjust, details_ok)?;
+                    add(ch, out, adjust)?;
                     continue;
                 }
                 let a = adjust.and_then(|m| m.get(&l.uid)).or(l.adjust.as_ref());
+                let mode = crate::blend::BlendMode::ALL.iter().position(|m| *m == l.mode)? as u32;
+                let opacity = l.opacity.clamp(0.0, 1.0);
+                let mask = l.mask.as_ref().map(|m| &m.hide);
+                let adj = GpuAdj { uid: l.uid, opacity, mode, mask };
                 if let Some(a) = a {
                     use crate::adjust::Adjust;
                     use crate::blend::BlendMode;
-                    let normal_full = l.opacity == 1.0 && l.mode == BlendMode::Normal;
-                    let mode = BlendMode::ALL.iter().position(|m| *m == l.mode)? as u32;
+                    let plain_bc = opacity == 1.0 && mode == 0 /* Normal */ && mask.is_none();
                     match a {
-                        Adjust::BrightnessContrast(bc) if normal_full && bc.depth == 0 => {
+                        Adjust::BrightnessContrast(bc) if plain_bc && bc.depth == 0 => {
                             if let Some((pb, pc)) = out.iter().find_map(|op| match op {
-                                GpuOp::Brightness { brightness, contrast } => Some((*brightness, *contrast)),
+                                GpuOp::Brightness { brightness, contrast, .. } => Some((*brightness, *contrast)),
                                 _ => None,
                             }) {
                                 if (pb, pc) != (bc.brightness, bc.contrast) {
                                     return None;
                                 }
                             }
-                            out.push(GpuOp::Brightness { brightness: bc.brightness, contrast: bc.contrast });
+                            out.push(GpuOp::Brightness { brightness: bc.brightness, contrast: bc.contrast, adj });
                         }
-                        Adjust::Curves(c) if normal_full => {
+                        Adjust::Curves(c) => {
                             let luts = crate::curves::curve_luts(c);
                             if let Some(prev) = out.iter().find_map(|op| match op {
-                                GpuOp::Curves { luts } => Some(luts),
+                                GpuOp::Curves { luts, .. } => Some(luts),
                                 _ => None,
                             }) {
                                 if !std::sync::Arc::ptr_eq(prev, &luts) {
                                     return None;
                                 }
                             }
-                            out.push(GpuOp::Curves { luts });
+                            out.push(GpuOp::Curves { luts, adj });
                         }
-                        Adjust::CmykScreenPrint(c) if normal_full => {
-                            out.push(GpuOp::Cmyk(*c));
-                        }
-                        Adjust::Halftone(h) if normal_full => {
-                            out.push(GpuOp::Halftone(*h));
-                        }
-                        Adjust::LineArt(la) if normal_full => {
-                            out.push(GpuOp::LineArt(*la));
-                        }
-                        Adjust::Details(d) if normal_full && !d.is_identity() => {
-                            // Живой показ «Деталей» на GPU: запас выборки не больше плитки,
-                            // чтобы хватало 3×3 соседних слотов атласа.
-                            if !details_ok {
-                                return None;
-                            }
-                            out.push(GpuOp::Details(*d));
-                        }
-                        Adjust::ChromaticAberration(ca) => {
-                            out.push(GpuOp::Chroma { ca: *ca, opacity: l.opacity.clamp(0.0, 1.0), mode });
-                        }
+                        Adjust::CmykScreenPrint(c) => out.push(GpuOp::Cmyk(*c, adj)),
+                        Adjust::Halftone(h) => out.push(GpuOp::Halftone(*h, adj)),
+                        Adjust::LineArt(la) => out.push(GpuOp::LineArt(*la, adj)),
+                        Adjust::Details(d) if !d.is_identity() => out.push(GpuOp::Details(*d, adj)),
+                        Adjust::ChromaticAberration(ca) => out.push(GpuOp::Chroma { ca: *ca, adj }),
                         Adjust::GradientMap(stops) if stops.len() <= 64 => {
-                            out.push(GpuOp::Point { adjust: a.clone(), opacity: l.opacity.clamp(0.0, 1.0), mode });
+                            out.push(GpuOp::Point { adjust: a.clone(), adj });
                         }
                         Adjust::Levels(_)
                         | Adjust::HueSaturation(_)
@@ -3539,15 +3527,14 @@ impl Document {
                         | Adjust::Threshold(_)
                         | Adjust::ColorBalance(_)
                         | Adjust::BrightnessContrast(_) => {
-                            out.push(GpuOp::Point { adjust: a.clone(), opacity: l.opacity.clamp(0.0, 1.0), mode });
+                            out.push(GpuOp::Point { adjust: a.clone(), adj });
                         }
                         Adjust::Unsupported(_) => {}
                         _ => return None,
                     }
                     continue;
                 }
-                let mode = crate::blend::BlendMode::ALL.iter().position(|m| *m == l.mode)? as u32;
-                out.push(GpuOp::Layer(l, mode, l.opacity));
+                out.push(GpuOp::Layer(l, mode, opacity));
             }
             Some(())
         }
@@ -3562,38 +3549,42 @@ impl Document {
             [0.0; 4]
         };
         let mut out = Vec::new();
-        let details_ok = crate::adjust::details_field_margin((self.width as i32, self.height as i32)) <= TILE as i32;
-        add(&self.layers, &mut out, adjust, details_ok)?;
+        add(&self.layers, &mut out, adjust)?;
         let isolate = out.iter().any(|op| !matches!(op, GpuOp::Layer { .. }));
-        // Пространственные коррекции: «детали», «色散» и/или их несколько. Такую стопку
-        // сводит цепочечный GPU-проход (gpu_live::render_tile_batch_chain) с запасом
-        // суммарного радиуса выборки не больше плитки (3×3 соседних слота атласа).
-        let has_chroma = out.iter().any(|op| matches!(op, GpuOp::Chroma { .. }));
-        let n_spatial = out.iter().filter(|op| matches!(op, GpuOp::LineArt(_) | GpuOp::Details(_) | GpuOp::Chroma { .. })).count();
-        if has_chroma || n_spatial > 1 {
-            if out.iter().any(|op| matches!(op, GpuOp::LineArt(_))) {
-                return None;
-            }
-            let canvas = (self.width as i32, self.height as i32);
-            let mut margin = 0i32;
-            for op in &out {
-                match op {
-                    GpuOp::Details(d) => margin += d.reach(canvas),
-                    GpuOp::Chroma { ca, .. } => margin += ca.reach(),
-                    _ => {}
+        let canvas = (self.width as i32, self.height as i32);
+        let mut margin = 0i32;
+        let mut n_spatial = 0usize;
+        let mut has_chroma = false;
+        for op in &out {
+            match op {
+                GpuOp::Details(d, _) => {
+                    n_spatial += 1;
+                    margin += d.reach(canvas).max(0);
                 }
+                GpuOp::LineArt(..) => {
+                    n_spatial += 1;
+                    margin += GPU_LINEART_MARGIN;
+                }
+                GpuOp::Chroma { ca, .. } => {
+                    n_spatial += 1;
+                    has_chroma = true;
+                    margin += ca.reach().max(0);
+                }
+                _ => {}
             }
-            if margin > TILE as i32 {
-                return None;
-            }
+        }
+        if n_spatial > 0 && margin > GPU_CHAIN_MAX_MARGIN {
+            return None;
+        }
+        if has_chroma || n_spatial > 1 || margin > TILE as i32 {
             return Some((bg, out, isolate));
         }
-        if let Some(pos) = out.iter().position(|op| matches!(op, GpuOp::LineArt(_) | GpuOp::Details(_))) {
+        if let Some(pos) = out.iter().position(|op| matches!(op, GpuOp::LineArt(..) | GpuOp::Details(..))) {
             let mut n_layer = 0usize;
             for op in &out[..pos] {
                 match op {
                     GpuOp::Layer(..) => n_layer += 1,
-                    GpuOp::Cmyk(_) | GpuOp::Halftone(_) | GpuOp::Brightness { .. } | GpuOp::Curves { .. } | GpuOp::Point { .. } => {}
+                    GpuOp::Cmyk(..) | GpuOp::Halftone(..) | GpuOp::Brightness { .. } | GpuOp::Curves { .. } | GpuOp::Point { .. } => {}
                     _ => return None,
                 }
             }
@@ -6484,24 +6475,41 @@ fn render_group(layers: &[Layer], key: Key, backdrop: &mut [[f32; 4]], cx: &Rcx)
     render_group_over(layers, key, backdrop, cx, None)
 }
 
+/// Общие параметры коррекции для GPU-сведения: непрозрачность, режим наложения и маска слоя.
+/// `uid` нужен только как ключ плиток маски в атласе (он не совпадает с ключом пикселей слоя).
+#[derive(Clone, Copy)]
+pub struct GpuAdj<'a> {
+    pub uid: u64,
+    pub opacity: f32,
+    pub mode: u32,
+    pub mask: Option<&'a crate::tile::MaskMap>,
+}
+
 /// Слои для сведения на видеокарте: обычный слой (слой, номер режима, непрозрачность)
-/// или поддерживаемая shader'ом точечная коррекция.
+/// или поддерживаемая shader'ом коррекция с общими параметрами слоя.
 pub enum GpuOp<'a> {
     Layer(&'a Layer, u32, f32),
-    Brightness { brightness: i32, contrast: i32 },
-    Curves { luts: std::sync::Arc<crate::curves::CurveLuts> },
-    Cmyk(crate::adjust_fx::CmykScreen),
-    Halftone(crate::adjust_fx::Halftone),
-    LineArt(crate::adjust_fx::LineArt),
-    Details(crate::adjust::Details),
+    Brightness { brightness: i32, contrast: i32, adj: GpuAdj<'a> },
+    Curves { luts: std::sync::Arc<crate::curves::CurveLuts>, adj: GpuAdj<'a> },
+    Cmyk(crate::adjust_fx::CmykScreen, GpuAdj<'a>),
+    Halftone(crate::adjust_fx::Halftone, GpuAdj<'a>),
+    LineArt(crate::adjust_fx::LineArt, GpuAdj<'a>),
+    Details(crate::adjust::Details, GpuAdj<'a>),
     /// «色散» с режимом наложения/непрозрачностью слоя (цепочечный GPU-проход).
-    Chroma { ca: crate::adjust::ChromaticAberration, opacity: f32, mode: u32 },
+    Chroma { ca: crate::adjust::ChromaticAberration, adj: GpuAdj<'a> },
     /// Точечная коррекция с произвольным режимом наложения и непрозрачностью (уровни,
     /// тон/насыщенность, градиентная карта, инверсия, постеризация, порог, цветовой
     /// баланс, яркость/контраст с глубиной цвета).
-    Point { adjust: crate::adjust::Adjust, opacity: f32, mode: u32 },
+    Point { adjust: crate::adjust::Adjust, adj: GpuAdj<'a> },
 }
 pub type GpuStack<'a> = Vec<GpuOp<'a>>;
+
+/// Радиус выборки «线条强化» (10 px) и предельный суммарный запас цепочечного GPU-прохода.
+pub const GPU_LINEART_MARGIN: i32 = 10;
+/// Предельный суммарный запас цепочечного GPU-прохода: при 320 px ширина буфера 704,
+/// а CHUNK=16 × 704² × 16 байт ≈ 121 МиБ остаётся ниже стандартного лимита storage-binding 128 МиБ.
+/// Максимальный reach хроматической аберрации (274 px) и крупных Details укладывается в этот предел.
+pub const GPU_CHAIN_MAX_MARGIN: i32 = 320;
 
 /// Пиксель после наложения краски `rgb` с долей `m` (0..=ONE): «поверх»; при сохранении
 /// непрозрачности — только цвет, альфа прежняя.
