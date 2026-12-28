@@ -1407,6 +1407,136 @@ fn apply_overlay(top: vec4<f32>, packed: u32) -> vec4<f32> {
     let col = vec3<f32>(f32(packed & 0xFFu), f32((packed >> 8u) & 0xFFu), f32((packed >> 16u) & 0xFFu)) / 255.0;
     return vec4<f32>(top.rgb + (col * top.a - top.rgb) * k, top.a);
 }
+fn fringe_sq14(v: i32) -> i32 {
+    return ((2 * v) * (2 * v)) >> 16;
+}
+fn fringe_dense_q14(p: vec4<i32>, gray: bool) -> vec4<i32> {
+    let one = 0x4000;
+    let mn = min(min(p.x, p.y), p.z);
+    let mx = max(max(p.x, p.y), p.z);
+    let d = select(0, (mx - mn) >> 3, gray);
+    let cp0 = max(p.x - d, 0);
+    let cp1 = max(p.y - d, 0);
+    let cp2 = max(p.z - d, 0);
+    let a = p.w;
+    let col0 = 2 * cp0 - min(a >> 1, min(2 * (mx - cp0), 0x7fff));
+    let col1 = 2 * cp1 - min(a >> 1, min(2 * (mx - cp1), 0x7fff));
+    let col2 = 2 * cp2 - min(a >> 1, min(2 * (mx - cp2), 0x7fff));
+    let alpha = a + ((min(a, mx) + a) >> 1);
+    let e = max(alpha - one, 0);
+    return vec4<i32>(col0 - e, col1 - e, col2 - e, alpha - e);
+}
+fn fringe_mult_q14(p: vec4<i32>) -> vec4<i32> {
+    let t = 0x4000 - p.w;
+    let q = fringe_sq14(t);
+    return vec4<i32>(
+        max(fringe_sq14(p.x + t) - q, 0),
+        max(fringe_sq14(p.y + t) - q, 0),
+        max(fringe_sq14(p.z + t) - q, 0),
+        max(fringe_sq14(p.w + t) - q, 0),
+    );
+}
+fn fringe_ver1_q14(p: vec4<i32>) -> vec4<i32> {
+    let a = p.w;
+    let short = max(2 * a - 3 * p.x, 0) + max(2 * a - 3 * p.y, 0) + max(2 * a - 3 * p.z, 0);
+    let col0 = max(max(3 * p.x - 2 * a, 0) - (short >> 2), 0);
+    let col1 = max(max(3 * p.y - 2 * a, 0) - (short >> 2), 0);
+    let col2 = max(max(3 * p.z - 2 * a, 0) - (short >> 2), 0);
+    return vec4<i32>(col0, col1, col2, 2 * a);
+}
+fn fringe_toward_q14(p: vec4<i32>, dst: vec4<i32>, w: i32) -> vec4<i32> {
+    let one = 0x4000;
+    return vec4<i32>(
+        p.x + (((clamp(dst.x, 0, one) - p.x) * w) >> 14),
+        p.y + (((clamp(dst.y, 0, one) - p.y) * w) >> 14),
+        p.z + (((clamp(dst.z, 0, one) - p.z) * w) >> 14),
+        p.w + (((clamp(dst.w, 0, one) - p.w) * w) >> 14),
+    );
+}
+fn fringe_px(p: vec4<i32>, e: i32, w: i32, s: i32, code: i32) -> vec4<i32> {
+    let one = 0x4000;
+    let xx = 2 * (one - (w >> 1));
+    let soft = one - ((xx * xx) >> 16);
+    if (code == 2) {
+        let kk = min(2 * soft, 0x7fff);
+        let mx = max(max(p.x, p.y), p.z);
+        let m3 = min(kk, p.w);
+        let alpha = p.w + m3;
+        let ex = max(alpha - one, 0);
+        let col0 = clamp(p.x - (((mx - p.x) * kk) >> 14) + (m3 - (m3 >> 1)) - ex, 0, one);
+        let col1 = clamp(p.y - (((mx - p.y) * kk) >> 14) + (m3 - (m3 >> 1)) - ex, 0, one);
+        let col2 = clamp(p.z - (((mx - p.z) * kk) >> 14) + (m3 - (m3 >> 1)) - ex, 0, one);
+        return vec4<i32>(col0, col1, col2, clamp(alpha, 0, one));
+    } else if (code == 3) {
+        let k = min(4 * soft, 0x7fff);
+        let t = fringe_mult_q14(p);
+        return vec4<i32>(
+            clamp(p.x + (((clamp(t.x, 0, one) - p.x) * k) >> 14), 0, one),
+            clamp(p.y + (((clamp(t.y, 0, one) - p.y) * k) >> 14), 0, one),
+            clamp(p.z + (((clamp(t.z, 0, one) - p.z) * k) >> 14), 0, one),
+            clamp(p.w + (((clamp(t.w, 0, one) - p.w) * k) >> 14), 0, one),
+        );
+    } else if (code == 4) {
+        let w1 = (e * s) >> 16;
+        let t = fringe_ver1_q14(p);
+        return vec4<i32>(
+            max(p.x + ((((clamp(t.x, 0, one) - p.x) * w1) >> 16) << 2), 0),
+            max(p.y + ((((clamp(t.y, 0, one) - p.y) * w1) >> 16) << 2), 0),
+            max(p.z + ((((clamp(t.z, 0, one) - p.z) * w1) >> 16) << 2), 0),
+            max(p.w + ((((clamp(t.w, 0, one) - p.w) * w1) >> 16) << 2), 0),
+        );
+    }
+    return fringe_toward_q14(p, fringe_dense_q14(p, code == 0), w);
+}
+fn fringe_alpha_at(zi: u32, raw_res: u32, kx: i32, ky: i32, half: i32, side: i32, side2: u32, jstride: u32, gx: i32, gy: i32, cw: i32, ch: i32) -> i32 {
+    let cx = clamp(gx, 0, cw - 1);
+    let cy = clamp(gy, 0, ch - 1);
+    let tx = cx / 64;
+    let ty = cy / 64;
+    let nx = tx - kx + half;
+    let ny = ty - ky + half;
+    if (nx < 0 || ny < 0 || nx >= side || ny >= side) { return 0; }
+    let slot = chain_slots[zi * jstride + raw_res * side2 + u32(ny * side + nx)];
+    if (slot == 4294967295u) { return 0; }
+    let at = vec2<u32>((slot % 64u) * 64u + u32(cx - tx * 64), ((slot / 64u) % 64u) * 64u + u32(cy - ty * 64));
+    let v = textureLoad(atlas, at, slot / 4096u, 0);
+    return (i32(v.a) + 1) >> 1;
+}
+fn apply_fringe_layer(top: vec4<f32>, meta_idx: u32, raw_res: u32, zi: u32, kx: i32, ky: i32, half: i32, side: i32, side2: u32, jstride: u32, gx: i32, gy: i32, cw: i32, ch: i32) -> vec4<f32> {
+    if (top.a <= 0.0) { return top; }
+    let m = fx[meta_idx];
+    let r = i32(m.x);
+    let s2 = i32(m.y);
+    let code = i32(m.z);
+    let n = 2 * r + 1;
+    let k = 1.0 / f32(n);
+    var vsum = 0;
+    var dx = -r;
+    loop {
+        if (dx > r) { break; }
+        let ax = clamp(gx + dx, 0, cw - 1);
+        var colsum = 0;
+        var dy = -r;
+        loop {
+            if (dy > r) { break; }
+            let ay = clamp(gy + dy, 0, ch - 1);
+            let av = fringe_alpha_at(zi, raw_res, kx, ky, half, side, side2, jstride, ax, ay, cw, ch);
+            colsum = colsum + select(0, av + 0x800, av > 0);
+            dy = dy + 1;
+        }
+        vsum = vsum + i32(f32(colsum) * k);
+        dx = dx + 1;
+    }
+    let blur = i32(f32(vsum) * k);
+    let cv = fringe_alpha_at(zi, raw_res, kx, ky, half, side, side2, jstride, gx, gy, cw, ch);
+    let center = select(0, cv + 0x800, cv > 0);
+    let e = clamp(8 * (center - blur - 32), 0, 0x7fff);
+    if (e == 0) { return top; }
+    let w = (e * s2) >> 16;
+    let p = vec4<i32>(i32(round(top.x * 16384.0)), i32(round(top.y * 16384.0)), i32(round(top.z * 16384.0)), i32(round(top.w * 16384.0)));
+    let o = fringe_px(p, e, w, s2 / 2, code);
+    return vec4<f32>(f32(o.x) / 16384.0, f32(o.y) / 16384.0, f32(o.z) / 16384.0, f32(o.w) / 16384.0);
+}
 @compute @workgroup_size(8, 8, 1)
 fn chain_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     let nk = job[0];
@@ -1454,6 +1584,9 @@ fn chain_apply(@builtin(global_invocation_id) id: vec3<u32>) {
                     let v = textureLoad(atlas, at, slot / 4096u, 0);
                     if (v.a != 0u) {
                         var top = vec4<f32>(v) * p.one * mk;
+                        if (job[ob + 4u] != 0u) {
+                            top = apply_fringe_layer(top, job[ob + 4u] - 1u, job[ob + 7u], id.z, kx, ky, half, side, side2, jstride, gx, gy, cw, ch);
+                        }
                         top = apply_binary(top, job[ob + 5u]);
                         top = apply_overlay(top, job[ob + 6u]);
                         c = composite(job[ob + 2u], c, top, bitcast<f32>(job[ob + 3u]));
@@ -1495,16 +1628,24 @@ fn chain_apply(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
         }
-        src = apply_overlay(apply_binary(src, job[ob + 7u]), job[ob + 6u]);
+        if (job[ob + 15u] != 0u) {
+            src = apply_fringe_layer(src, job[ob + 15u] - 1u, job[ob + 7u], id.z, kx, ky, half, side, side2, jstride, gx, gy, cw, ch);
+        } else {
+            src = apply_binary(src, job[ob + 7u]);
+        }
+        src = apply_overlay(src, job[ob + 6u]);
         let moff = job[ob + 4u];
         let cnt = job[ob + 5u];
         for (var ci = 0u; ci < cnt; ci++) {
             if (src.a <= 0.0) { break; }
-            let rec = fx[moff + ci];
+            let rec = fx[moff + ci * 2u];
+            let rec2 = fx[moff + ci * 2u + 1u];
             let res = bitcast<u32>(rec.x);
             let mraw = bitcast<u32>(rec.y);
             let cmode = mraw & 0x3Fu;
             let braw = select(0u, 0x10000u | ((mraw >> 8u) & 0xFFu), (mraw & 0x80u) != 0u);
+            let craw = bitcast<u32>(rec2.x);
+            let cfm = bitcast<u32>(rec2.y);
             let cop = bitcast<f32>(rec.z);
             let cmask = bitcast<u32>(rec.w);
             let cmk = chain_mask_k(id.z, tb, kx, ky, cmask, gx, gy);
@@ -1513,7 +1654,12 @@ fn chain_apply(@builtin(global_invocation_id) id: vec3<u32>) {
             if (cslot == 4294967295u) { continue; }
             let cat = vec2<u32>((cslot % 64u) * 64u + u32(gx - tx * 64), ((cslot / 64u) % 64u) * 64u + u32(gy - ty * 64));
             let cv = textureLoad(atlas, cat, cslot / 4096u, 0);
-            let top = apply_binary(vec4<f32>(cv) * p.one * cmk, braw);
+            var top = vec4<f32>(cv) * p.one * cmk;
+            if (cfm != 0u) {
+                top = apply_fringe_layer(top, cfm - 1u, craw, id.z, kx, ky, half, side, side2, jstride, gx, gy, cw, ch);
+            } else {
+                top = apply_binary(top, braw);
+            }
             if (top.a <= 0.0) { continue; }
             let st = src.rgb / src.a;
             let mixed = composite(cmode, vec4<f32>(st, 1.0), top, cop);
@@ -1813,10 +1959,10 @@ pub(crate) fn op_adj<'a>(op: &GpuOp<'a>) -> Option<GpuAdj<'a>> {
 /// на каждую маску (слоя или коррекции).
 pub(crate) fn atlas_resources(stack: &[GpuOp<'_>]) -> usize {
     stack.iter().map(|op| match op {
-        GpuOp::Layer(l, ..) => 1 + usize::from(l.mask.is_some()),
+        GpuOp::Layer(l, ..) => 1 + usize::from(l.mask.is_some()) + usize::from(paint_core::effects::fringe_reach(l) > 0),
         GpuOp::ClipGroup { base, clips, .. } => {
-            1 + usize::from(base.mask.is_some())
-                + clips.iter().map(|c| 1 + usize::from(c.layer.mask.is_some())).sum::<usize>()
+            1 + usize::from(base.mask.is_some()) + usize::from(paint_core::effects::fringe_reach(base) > 0)
+                + clips.iter().map(|c| 1 + usize::from(c.layer.mask.is_some()) + usize::from(paint_core::effects::fringe_reach(c.layer) > 0)).sum::<usize>()
         }
         _ => usize::from(op_adj(op).is_some_and(|a| a.mask.is_some())),
     }).sum::<usize>().max(1)
@@ -1827,6 +1973,9 @@ fn spatial_margin(stack: &[GpuOp<'_>], canvas: (i32, i32)) -> i32 {
         GpuOp::Details(d, _) => d.reach(canvas).max(0),
         GpuOp::LineArt(..) => paint_core::document::GPU_LINEART_MARGIN,
         GpuOp::Chroma { ca, .. } => ca.reach().max(0),
+        GpuOp::Layer(l, ..) => paint_core::effects::fringe_reach(l),
+        GpuOp::ClipGroup { base, clips, .. } => paint_core::effects::fringe_reach(base)
+            .max(clips.iter().map(|c| paint_core::effects::fringe_reach(c.layer)).max().unwrap_or(0)),
         _ => 0,
     }).sum()
 }
@@ -1836,6 +1985,7 @@ fn spatial_margin(stack: &[GpuOp<'_>], canvas: (i32, i32)) -> i32 {
 pub(crate) fn stack_needs_chain(stack: &[GpuOp<'_>], canvas: (i32, i32)) -> bool {
     let layer_fx = |l: &paint_core::layer::Layer| {
         matches!(l.effect.as_ref(), Some(paint_core::effects::Effect::Binary { .. }))
+            || paint_core::effects::fringe_reach(l) > 0
             || l.styles.as_deref().and_then(|s| s.overlay).is_some_and(|o| o.opacity > 0)
     };
     stack.iter().any(|op| match op {
@@ -2470,9 +2620,23 @@ impl GpuState {
                 self.upload_origins.push(origin);
                 self.slots.insert((uid, key), Slot { slot, last: self.frame });
                 self.used.insert(slot);
+                let rkey = (raw_layer_uid(uid), key);
+                if let Some(rs) = self.slots.get(&rkey) {
+                    let rslot = rs.slot;
+                    self.write_slot(rslot, &t.0);
+                    if let Some(rsm) = self.slots.get_mut(&rkey) {
+                        rsm.last = self.frame;
+                    }
+                    self.used.insert(rslot);
+                }
             }
             None => {
                 if let Some(s) = self.slots.remove(&(uid, key)) {
+                    self.free.push(s.slot);
+                    self.used.remove(&s.slot);
+                }
+                let rkey = (raw_layer_uid(uid), key);
+                if let Some(s) = self.slots.remove(&rkey) {
                     self.free.push(s.slot);
                     self.used.remove(&s.slot);
                 }
@@ -3488,6 +3652,25 @@ fn layer_binary_bits(layer: &paint_core::layer::Layer) -> u32 {
         _ => 0,
     }
 }
+fn raw_layer_uid(uid: u64) -> u64 {
+    uid ^ (1u64 << 62)
+}
+
+/// Записать параметры «Каймы» в fx и вернуть индекс vec4-записи (0 — не активно).
+fn push_fringe_fx(layer: &paint_core::layer::Layer, fx: &mut Vec<f32>, code: u8) -> Option<u32> {
+    match layer.effect.as_ref() {
+        Some(paint_core::effects::Effect::Fringe { width, strength, .. }) if *strength > 0 => {
+            let w = (*width).clamp(1, 15) as i32;
+            let st = (*strength).min(100) as i32;
+            let s2 = 2 * (st * 0x4000 / 100);
+            let idx = (fx.len() / 4) as u32;
+            fx.extend_from_slice(&[w as f32, s2 as f32, code as f32, 0.0]);
+            Some(idx)
+        }
+        _ => None,
+    }
+}
+
 fn layer_overlay_bits(layer: &paint_core::layer::Layer) -> u32 {
     match layer.styles.as_deref().and_then(|s| s.overlay) {
         Some(p) => {
@@ -3512,6 +3695,7 @@ struct ChainPlanOp {
     e6: u32,
     e7: u32,
     mask_res: u32,
+    extra: u32,
     in_buf: u32,
     out_buf: u32,
     w_in: u32,
@@ -3533,6 +3717,7 @@ struct ChainPlan<'a> {
     ops: Vec<ChainPlanOp>,
     layers: Vec<&'a paint_core::layer::Layer>,
     masks: Vec<(u64, &'a paint_core::tile::MaskMap)>,
+    raw_layers: Vec<&'a paint_core::layer::Layer>,
     all_taps: Vec<[f32; 4]>,
     final_buf: u32,
 }
@@ -3545,6 +3730,9 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
             GpuOp::Details(d, _) => d.reach(canvas).max(0),
             GpuOp::Chroma { ca, .. } => ca.reach().max(0),
             GpuOp::LineArt(..) => paint_core::document::GPU_LINEART_MARGIN,
+            GpuOp::Layer(l, ..) => paint_core::effects::fringe_reach(l),
+            GpuOp::ClipGroup { base, clips, .. } => paint_core::effects::fringe_reach(base)
+                .max(clips.iter().map(|c| paint_core::effects::fringe_reach(c.layer)).max().unwrap_or(0)),
             _ => 0,
         })
         .sum();
@@ -3555,6 +3743,7 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
     let max_stride = max_w * max_w;
     let mut n_layers = 0usize;
     let mut n_masks = 0usize;
+    let mut n_raw = 0usize;
     for op in stack {
         match op {
             GpuOp::Layer(l, ..) => {
@@ -3562,15 +3751,24 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
                 if l.mask.is_some() {
                     n_masks += 1;
                 }
+                if paint_core::effects::fringe_reach(l) > 0 {
+                    n_raw += 1;
+                }
             }
             GpuOp::ClipGroup { base, clips, .. } => {
                 n_layers += 1 + clips.len();
                 if base.mask.is_some() {
                     n_masks += 1;
                 }
+                if paint_core::effects::fringe_reach(base) > 0 {
+                    n_raw += 1;
+                }
                 for c in clips {
                     if c.layer.mask.is_some() {
                         n_masks += 1;
+                    }
+                    if paint_core::effects::fringe_reach(c.layer) > 0 {
+                        n_raw += 1;
                     }
                 }
             }
@@ -3581,7 +3779,7 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
             }
         }
     }
-    let n_res = n_layers + n_masks;
+    let n_res = n_layers + n_masks + n_raw;
     if n_res == 0 {
         return None;
     }
@@ -3589,15 +3787,18 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
     let mut ops: Vec<ChainPlanOp> = Vec::new();
     let mut layers: Vec<&paint_core::layer::Layer> = Vec::new();
     let mut masks: Vec<(u64, &paint_core::tile::MaskMap)> = Vec::new();
+    let mut raw_layers: Vec<&paint_core::layer::Layer> = Vec::new();
     let mut all_taps: Vec<[f32; 4]> = Vec::new();
     let mut cur_m = total_margin;
     let mut cur_buf = 0u32;
     let mut final_buf = 0u32;
     let mut mask_next = n_layers;
+    let mut raw_next = n_layers + n_masks;
+    let cmap_fx = doc.fx();
     let mut curve_slot = 0u32;
     let mut bc_slot = 0u32;
     for op in stack {
-        let (kind, f1, f2, f3, f4, spatial_reach, mask_res, aux, e6, e7) = if let GpuOp::ClipGroup { base, mode, opacity, clips } = op {
+        let (kind, f1, f2, f3, f4, spatial_reach, mask_res, aux, e6, e7, extra) = if let GpuOp::ClipGroup { base, mode, opacity, clips } = op {
             let base_idx = layers.len() as u32;
             layers.push(base);
             let base_mask = if let Some(m) = &base.mask {
@@ -3609,6 +3810,7 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
                 u32::MAX
             };
             let meta_off = (fx.len() / 4) as u32;
+            let mut clip_records: Vec<usize> = Vec::with_capacity(clips.len());
             for c in clips {
                 let ci = layers.len() as u32;
                 layers.push(c.layer);
@@ -3624,24 +3826,56 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
                 if let Some(paint_core::effects::Effect::Binary { threshold, .. }) = c.layer.effect.as_ref() {
                     cmode_raw |= 0x80u32 | (((*threshold).min(100) as u32) << 8);
                 }
+                let craw = if paint_core::effects::fringe_reach(c.layer) > 0 {
+                    let rr = raw_next as u32;
+                    raw_next += 1;
+                    raw_layers.push(c.layer);
+                    rr
+                } else {
+                    0u32
+                };
+                let rec_start = fx.len();
+                clip_records.push(rec_start);
                 fx.extend_from_slice(&[
                     f32::from_bits(ci),
                     f32::from_bits(cmode_raw),
                     f32::from_bits(c.opacity.to_bits()),
                     f32::from_bits(cmask),
+                    f32::from_bits(craw),
+                    f32::from_bits(0u32),
+                    f32::from_bits(0u32),
+                    f32::from_bits(0u32),
                 ]);
             }
+            let base_reach = paint_core::effects::fringe_reach(base);
+            let (base_raw, base_meta) = if base_reach > 0 {
+                let rr = raw_next as u32;
+                raw_next += 1;
+                raw_layers.push(base);
+                let mi = push_fringe_fx(base, &mut fx, cmap_fx)?;
+                (rr, mi + 1)
+            } else {
+                (layer_binary_bits(base), 0u32)
+            };
+            for (ci, c) in clips.iter().enumerate() {
+                if paint_core::effects::fringe_reach(c.layer) > 0 {
+                    let mi = push_fringe_fx(c.layer, &mut fx, cmap_fx)?;
+                    fx[clip_records[ci] + 5] = f32::from_bits(mi + 1);
+                }
+            }
+            let clip_reach = clips.iter().map(|c| paint_core::effects::fringe_reach(c.layer)).max().unwrap_or(0);
             (
                 10u32,
                 base_idx,
                 *mode,
                 opacity.to_bits(),
                 meta_off,
-                0i32,
+                base_reach.max(clip_reach),
                 base_mask,
                 clips.len() as u32,
                 layer_overlay_bits(base),
-                layer_binary_bits(base),
+                base_raw,
+                base_meta,
             )
         } else {
             let adj = op_adj(op)?;
@@ -3655,50 +3889,60 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
             };
             let mode = adj.mode;
             let opb = adj.opacity.to_bits();
-            let (kind, f1, f2, f3, f4, spatial_reach, aux) = match op {
+            let (kind, f1, f2, f3, f4, spatial_reach, aux, e7) = match op {
                 GpuOp::Layer(l, lmode, loper) => {
                     let idx = layers.len() as u32;
                     layers.push(l);
-                    (1u32, idx, *lmode, loper.to_bits(), 0u32, 0i32, layer_binary_bits(l))
+                    let fr = paint_core::effects::fringe_reach(l);
+                    let (fmeta, raw_res) = if fr > 0 {
+                        let rr = raw_next as u32;
+                        raw_next += 1;
+                        raw_layers.push(l);
+                        let mi = push_fringe_fx(l, &mut fx, cmap_fx)?;
+                        (mi + 1, rr)
+                    } else {
+                        (0u32, 0u32)
+                    };
+                    (1u32, idx, *lmode, loper.to_bits(), fmeta, fr, layer_binary_bits(l), raw_res)
                 }
                 GpuOp::Cmyk(c, _) => {
                     let base = (fx.len() / 4) as u32;
                     let amt = |v: f32| (v / 100.0).clamp(-1.0, 1.0);
                     push_cmyk_fx(&mut fx, c.dot_size, c.angle, [amt(c.cyan), amt(c.magenta), amt(c.yellow), amt(c.black)]);
-                    (2u32, base, mode, opb, 0u32, 0i32, 0u32)
+                    (2u32, base, mode, opb, 0u32, 0i32, 0u32, 0u32)
                 }
                 GpuOp::Halftone(h, _) => {
                     let base = (fx.len() / 4) as u32;
                     push_halftone_fx(&mut fx, h);
-                    (3u32, base, mode, opb, 0u32, 0i32, 0u32)
+                    (3u32, base, mode, opb, 0u32, 0i32, 0u32, 0u32)
                 }
                 GpuOp::Curves { .. } => {
                     let slot = curve_slot;
                     curve_slot += 1;
-                    (4u32, slot, mode, opb, 0u32, 0i32, 0u32)
+                    (4u32, slot, mode, opb, 0u32, 0i32, 0u32, 0u32)
                 }
                 GpuOp::Brightness { brightness, contrast, .. } => {
                     let slot = bc_slot;
                     bc_slot += 1;
                     let base = (fx.len() / 4) as u32;
                     push_bc_fx(&mut fx, *brightness, *contrast);
-                    (5u32, slot, mode, opb, base, 0i32, 0u32)
+                    (5u32, slot, mode, opb, base, 0i32, 0u32, 0u32)
                 }
                 GpuOp::Point { adjust, .. } => {
                     let base = (fx.len() / 4) as u32;
                     push_point_fx(&mut fx, adjust);
-                    (6u32, base, mode, opb, 0u32, 0i32, 0u32)
+                    (6u32, base, mode, opb, 0u32, 0i32, 0u32, 0u32)
                 }
                 GpuOp::Details(d, _) => {
                     let base = (fx.len() / 4) as u32;
                     push_details_fx(&mut fx, d, canvas);
-                    (7u32, base, d.reach(canvas).max(0) as u32, mode, opb, d.reach(canvas).max(0), 0u32)
+                    (7u32, base, d.reach(canvas).max(0) as u32, mode, opb, d.reach(canvas).max(0), 0u32, 0u32)
                 }
                 GpuOp::Chroma { ca, .. } => {
                     let base = (fx.len() / 4) as u32;
                     push_chroma_fx(&mut fx, ca);
                     let reach = ca.reach().max(0);
-                    (8u32, base, reach as u32, mode, opb, reach, 0u32)
+                    (8u32, base, reach as u32, mode, opb, reach, 0u32, 0u32)
                 }
                 GpuOp::LineArt(la, _) => {
                     let base = (fx.len() / 4) as u32;
@@ -3714,12 +3958,12 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
                     fx[base as usize * 4 + 14] = weight;
                     fx[base as usize * 4 + 15] = 0.0;
                     let reach = paint_core::document::GPU_LINEART_MARGIN;
-                    (9u32, base, reach as u32, mode, opb, reach, 0u32)
+                    (9u32, base, reach as u32, mode, opb, reach, 0u32, 0u32)
                 }
                 GpuOp::ClipGroup { .. } => return None,
             };
             let e6 = if let GpuOp::Layer(l, ..) = op { layer_overlay_bits(l) } else { 0 };
-            (kind, f1, f2, f3, f4, spatial_reach, mask_res, aux, e6, 0u32)
+            (kind, f1, f2, f3, f4, spatial_reach, mask_res, aux, e6, e7, 0u32)
         };
         let w_out_margin = cur_m - spatial_reach;
         if w_out_margin < 0 {
@@ -3739,6 +3983,7 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
             e6,
             e7,
             mask_res,
+            extra,
             in_buf: cur_buf,
             out_buf,
             w_in,
@@ -3752,7 +3997,7 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
             final_buf = cur_buf;
         }
     }
-    if cur_m != 0 || mask_next != n_res {
+    if cur_m != 0 || mask_next != n_layers + n_masks || raw_next != n_res {
         return None;
     }
     let ceil_tiles = (total_margin + TILE as i32 - 1) / TILE as i32;
@@ -3772,6 +4017,7 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
         ops,
         layers,
         masks,
+        raw_layers,
         all_taps,
         final_buf,
     })
@@ -3831,6 +4077,27 @@ fn fill_chain_slots(
                     }
                     let si = ((oy + half) as usize) * plan.side + (ox + half) as usize;
                     row[ri * plan.side * plan.side + si] = slot;
+                }
+            }
+        }
+        let raw_base = plan.layers.len() + plan.masks.len();
+        for (ri, l) in plan.raw_layers.iter().enumerate() {
+            let res = raw_base + ri;
+            let ruid = raw_layer_uid(l.uid);
+            for oy in -half..=half {
+                for ox in -half..=half {
+                    let nk = (k.0 + ox, k.1 + oy);
+                    if nk.0 < 0
+                        || nk.1 < 0
+                        || (nk.0 as i64) * (TILE as i64) >= doc.width as i64
+                        || (nk.1 as i64) * (TILE as i64) >= doc.height as i64
+                    {
+                        continue;
+                    }
+                    let slot = st.ensure_tile(ruid, nk, l.pixels.tiles.get(&nk));
+                    let Some(slot) = slot else { continue };
+                    let si = ((oy + half) as usize) * plan.side + (ox + half) as usize;
+                    row[res * plan.side * plan.side + si] = slot;
                 }
             }
         }
@@ -3926,6 +4193,7 @@ fn encode_chain_compute(
             j[ob + 12] = op.m_in;
             j[ob + 13] = op.m_out;
             j[ob + 14] = op.mask_res;
+            j[ob + 15] = op.extra;
         }
         for (i, k) in chunk.iter().enumerate() {
             j[(tiles_base + 2 * i as u32) as usize] = k.0 as u32;
@@ -5365,16 +5633,17 @@ mod tests {
         }
         run(&doc, "normal_folder_flatten");
 
-        // 3b) Папка с дочерним слоем не-Normal не сплющивается — консервативный CPU-путь.
+        // 3b) Папка с двумя дочерними слоями не-Normal не сплющивается — консервативный CPU-путь.
         let mut doc = build_doc(None, None, None);
         let mut bad_child = mk_layer("fold_bad", 2);
         bad_child.mode = BlendMode::Multiply;
+        let other_child = mk_layer("fold_other", 1);
         let mut folder = Layer::new("non_normal_folder");
-        folder.children = Some(vec![bad_child]);
+        folder.children = Some(vec![bad_child, other_child]);
         folder.mode = BlendMode::Normal;
         folder.opacity = 1.0;
         doc.layers.push(folder);
-        assert!(doc.gpu_stack_with(None).is_none(), "folder with non-Normal child must fall back");
+        assert!(doc.gpu_stack_with(None).is_none(), "folder with several non-Normal/mixed children must fall back");
 
         // 4) Прозрачный фон с Binary + overlay.
         let mut doc = build_doc(None, None, None);
@@ -5390,6 +5659,218 @@ mod tests {
         c.effect = Some(Effect::Binary { threshold: 35, rest: 0 });
         doc.layers.push(c);
         run(&doc, "transparent_binary_overlay");
+    }
+
+    #[test]
+    fn fringe_effect_matches_cpu_tiles() {
+        let Some((d, q)) = device() else { return };
+        paint_core::document::set_line_art_field_gpu(None);
+        use paint_core::blend::BlendMode;
+        use paint_core::effects::Effect;
+        use paint_core::layer::LayerMask;
+        use paint_core::style::{Paint as SPaint, Styles};
+        use paint_core::tile::MaskMap;
+        let keys: Vec<Key> = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
+        let run = |doc: &Document, name: &str| {
+            let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+            let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+            let got = render_tile_batch_state(&mut st, doc, &keys, None, false).expect("gpu render");
+            let dr = doc.display_render();
+            let mut worst = 0i32;
+            let mut bad = 0usize;
+            let mut first = None;
+            for (i, k) in keys.iter().enumerate() {
+                let want = doc.render_tile_with(*k, &dr);
+                for (p, (&g, &w)) in got[i].iter().zip(want.iter()).enumerate() {
+                    let diff = (g as i32 - w as i32).abs();
+                    if diff > worst { worst = diff; }
+                    if diff > 8 {
+                        bad += 1;
+                        if first.is_none() { first = Some((*k, p / 4, (p / 4) % 64, p % 4, g, w)); }
+                    }
+                }
+            }
+            eprintln!("fringe {name}: worst={worst} bad(>8)={bad} first={first:?}");
+            assert_eq!(bad, 0, "{name} differs from CPU: worst={worst} first={first:?}");
+        };
+        let mk_mask = |seed: i32| -> LayerMask {
+            let mut m = MaskMap::new();
+            for y in 0..128 {
+                for x in 0..128 {
+                    let v: u16 = match ((x / 13 + y / 17 + seed).rem_euclid(7)) {
+                        0 => 0, 1 => 3000, 2 => 7000, 3 => 10000, 4 => 13000, 5 => 15000, _ => 16384,
+                    };
+                    m.set(x, y, v);
+                }
+            }
+            LayerMask { hide: m, flags: [1, 1, 1, 0] }
+        };
+        let mk_layer = |name: &str, seed: u32| -> Layer {
+            let mut l = Layer::new(name);
+            let mut px = vec![[0u16; 4]; 128 * 128];
+            for y in 0..128i32 {
+                for x in 0..128i32 {
+                    let inside = ((x / 17 + y / 15 + seed as i32) % 4) != 0;
+                    if inside {
+                        let fx = x as f32 / 127.0;
+                        let fy = y as f32 / 127.0;
+                        let c = match seed % 3 {
+                            0 => [0.2 + 0.6 * fx, 0.3 + 0.4 * fy, 0.15 + 0.5 * fx, 0.6],
+                            1 => [0.8, 0.2 + 0.6 * fy, 0.1 + 0.3 * fx, 0.55],
+                            _ => [0.15 + 0.4 * fx, 0.75, 0.2 + 0.4 * fy, 0.8],
+                        };
+                        px[(y * 128 + x) as usize] = from_f32(c);
+                    }
+                }
+            }
+            l.pixels.write_rect(0, 0, 128, 128, &px);
+            l
+        };
+        let overlay = |r: u8, g: u8, b: u8, op: u8| Styles {
+            overlay: Some(SPaint { color: [r, g, b], opacity: op }),
+            ..Default::default()
+        };
+
+        // 1) Обычный слой: «Кайма» + маска + режим + наложение цвета.
+        for (code, tag) in [0u8, 1, 2, 3, 4].into_iter().enumerate() {
+            let tag = [b"norm", b"vivd", b"deep", b"mult", b"ver1"][code];
+            let mut doc = build_doc(None, None, None);
+            doc.effect_color = *tag;
+            let mut l = mk_layer("fringe", code as u32);
+            l.effect = Some(Effect::Fringe { kind: *b"watr", width: 7, strength: 55 });
+            l.mask = Some(mk_mask(1));
+            l.mode = BlendMode::Screen;
+            l.opacity = 0.85;
+            l.styles = Some(Box::new(overlay(220, 100, 40, 35)));
+            doc.layers.push(l);
+            {
+                let (_, st, _) = doc.gpu_stack_with(None).expect("stack");
+                assert!(stack_needs_chain(&st, (128, 128)), "Fringe must force chain");
+                assert!(st.iter().any(|op| matches!(op, GpuOp::Layer(..))));
+            }
+            run(&doc, &format!("layer_fx{code}_{}", tag[0] as char));
+        }
+
+        // 2) ClipGroup: «Кайма» у базы и у слоя обтравки (в т.ч. с маской) + Binary.
+        let mut doc = build_doc(None, None, None);
+        doc.effect_color = *b"deep";
+        let mut b = mk_layer("clip_base_fringe", 1);
+        b.effect = Some(Effect::Fringe { kind: *b"watr", width: 9, strength: 50 });
+        b.styles = Some(Box::new(overlay(60, 180, 250, 55)));
+        b.mode = BlendMode::Screen;
+        b.opacity = 0.85;
+        b.mask = Some(mk_mask(2));
+        doc.layers.push(b);
+        let mut c1 = mk_layer("clip_fringe", 2);
+        c1.clipping = true;
+        c1.effect = Some(Effect::Fringe { kind: *b"watr", width: 5, strength: 65 });
+        c1.mode = BlendMode::Multiply;
+        c1.opacity = 0.8;
+        c1.mask = Some(mk_mask(3));
+        doc.layers.push(c1);
+        let mut c2 = mk_layer("clip_bin", 0);
+        c2.clipping = true;
+        c2.effect = Some(Effect::Binary { threshold: 40, rest: 0 });
+        c2.mode = BlendMode::Overlay;
+        c2.opacity = 0.7;
+        doc.layers.push(c2);
+        {
+            let (_, st, _) = doc.gpu_stack_with(None).expect("clip stack");
+            assert!(st.iter().any(|op| matches!(op, GpuOp::ClipGroup { .. })));
+        }
+        run(&doc, "clipgroup_fringe_binary");
+
+        // 3) Изолированная Normal 100% папка с «Каймой» у дочернего слоя.
+        let mut doc = build_doc(None, None, None);
+        let mut child = mk_layer("fold_fringe", 2);
+        child.effect = Some(Effect::Fringe { kind: *b"watr", width: 6, strength: 45 });
+        let mut folder = Layer::new("folder_fringe");
+        folder.children = Some(vec![child]);
+        folder.mode = BlendMode::Normal;
+        folder.opacity = 1.0;
+        doc.layers.push(folder);
+        run(&doc, "normal_folder_fringe");
+
+        // 3b) Изолированная папка с одним дочерним слоем: режим/прозрачность папки переносятся
+        // на слой, маска/эффект ребёнка сохраняются (ребёнок не-Normal над прозрачной базой).
+        let mut doc = build_doc(None, None, None);
+        let mut child = mk_layer("single_child", 1);
+        child.mode = BlendMode::Multiply;
+        child.opacity = 0.7;
+        child.mask = Some(mk_mask(4));
+        child.effect = Some(Effect::Fringe { kind: *b"watr", width: 5, strength: 40 });
+        let mut folder = Layer::new("single_folder");
+        folder.children = Some(vec![child]);
+        folder.mode = BlendMode::Screen;
+        folder.opacity = 0.65;
+        doc.layers.push(folder);
+        run(&doc, "single_child_folder_mode_opacity");
+
+        // 4) Обновление плитки после коммита штриха: зеркало сырых альф в атласе должно обновиться.
+        let mut doc = build_doc(None, None, None);
+        let mut l = mk_layer("fringe_commit", 1);
+        l.effect = Some(Effect::Fringe { kind: *b"watr", width: 8, strength: 60 });
+        l.mode = BlendMode::Screen;
+        l.opacity = 0.9;
+        let uid = l.uid;
+        doc.layers.push(l);
+        let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+        let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+        let _ = render_tile_batch_state(&mut st, &doc, &keys, None, false).expect("first render");
+        // Меняем содержимое всех четырёх плиток и коммитим их через force_tile.
+        let mut px = vec![[0u16; 4]; 128 * 128];
+        for y in 0..128i32 {
+            for x in 0..128i32 {
+                if ((x / 9 + y / 7) % 3) != 0 {
+                    px[(y * 128 + x) as usize] = from_f32([0.1, 0.7 + 0.2 * y as f32 / 127.0, 0.85, 0.75]);
+                }
+            }
+        }
+        {
+            let last = doc.layers.last_mut().unwrap();
+            last.pixels.write_rect(0, 0, 128, 128, &px);
+        }
+        for &k in &keys {
+            let tile = doc.layers[doc.layers.len() - 1].pixels.tiles.get(&k).cloned();
+            st.force_tile(uid, k, tile.as_ref());
+        }
+        let got = render_tile_batch_state(&mut st, &doc, &keys, None, false).expect("second render");
+        let dr = doc.display_render();
+        let mut bad = 0usize;
+        for (i, k) in keys.iter().enumerate() {
+            let want = doc.render_tile_with(*k, &dr);
+            for (&g, &w) in got[i].iter().zip(want.iter()) {
+                if (g as i32 - w as i32).abs() > 8 {
+                    bad += 1;
+                }
+            }
+        }
+        eprintln!("fringe committed_update: bad(>8)={bad}");
+        assert_eq!(bad, 0, "committed tile update must refresh fringe raw atoms");
+
+        // 5) Замер: максимальная ширина/сила на 4 плитках, прогретый стейт.
+        let mut doc = build_doc(None, None, None);
+        let mut l = mk_layer("fringe_max", 0);
+        l.effect = Some(Effect::Fringe { kind: *b"watr", width: 15, strength: 100 });
+        let uid = l.uid;
+        doc.layers.push(l);
+        let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+        let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+        let _ = render_tile_batch_state(&mut st, &doc, &keys, None, false).expect("warm");
+        let t0 = std::time::Instant::now();
+        let n = 20;
+        for _ in 0..n {
+            let _ = render_tile_batch_state(&mut st, &doc, &keys, None, false).expect("timed");
+        }
+        let per_tile = t0.elapsed().as_secs_f64() * 1000.0 / (n as f64 * keys.len() as f64);
+        let ct0 = std::time::Instant::now();
+        let dr = doc.display_render();
+        for &k in &keys {
+            let _ = doc.render_tile_with(k, &dr);
+        }
+        let cpu_per_tile = ct0.elapsed().as_secs_f64() * 1000.0 / keys.len() as f64;
+        eprintln!("fringe max width15: gpu={per_tile:.3} ms/tile cpu={cpu_per_tile:.3} ms/tile uid={uid}");
+        assert!(per_tile < 16.7, "fringe GPU live too slow: {per_tile} ms/tile");
     }
 
     #[test]

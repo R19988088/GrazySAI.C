@@ -3466,10 +3466,6 @@ impl Document {
     /// Поддерживаются все виды коррекций с режимом наложения, непрозрачностью и маской слоя;
     /// цепочечный проход умеет несколько пространственных коррекций и большой запас выборки.
     pub fn gpu_stack_with(&self, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>) -> Option<([f32; 4], GpuStack<'_>, bool)> {
-        fn effect_active(l: &Layer) -> bool {
-            // «Двухцветный» (Binary) точечный и считается GPU; пространственная «Кайма» — CPU.
-            matches!(l.effect.as_ref(), Some(crate::effects::Effect::Fringe { strength, .. }) if *strength > 0)
-        }
         fn paper_active(l: &Layer) -> bool {
             l.paper.as_ref().is_some_and(|p| {
                 p.enabled
@@ -3486,7 +3482,6 @@ impl Document {
                 && l.children.is_none()
                 && l.adjust.is_none()
                 && l.mode == crate::blend::BlendMode::Normal
-                && !effect_active(l)
                 && !paper_active(l)
                 && !styles_outer_active(l)
         }
@@ -3572,9 +3567,32 @@ impl Document {
                             continue;
                         }
                     }
+                    // Изолированная папка с единственным обычным дочерним слоем: группа на
+                    // прозрачной подложке даёт ровно содержимое этого слоя, поэтому маску
+                    // дочернего слоя/эффект сохраняем, а режим и непрозрачность папки
+                    // переносим на сам слой. Маска/бумага/анимация самой папки — только CPU.
+                    if !l.pass_through
+                        && l.mask.is_none()
+                        && l.anim.is_none()
+                        && !paper_active(l)
+                        && attached.is_empty()
+                        && ch.iter().filter(|c| c.visible && c.opacity > 0.0).count() == 1
+                    {
+                        let c = ch.iter().find(|c| c.visible && c.opacity > 0.0).unwrap();
+                        if !c.clipping
+                            && c.children.is_none()
+                            && c.adjust.is_none()
+                            && !paper_active(c)
+                            && !styles_outer_active(c)
+                        {
+                            let mode = crate::blend::BlendMode::ALL.iter().position(|m| *m == l.mode)? as u32;
+                            out.push(GpuOp::Layer(c, mode, (c.opacity * l.opacity).clamp(0.0, 1.0)));
+                            continue;
+                        }
+                    }
                     return None;
                 }
-                if l.adjust.is_none() && (effect_active(l) || paper_active(l) || styles_outer_active(l)) {
+                if l.adjust.is_none() && (paper_active(l) || styles_outer_active(l)) {
                     return None;
                 }
                 let mode = crate::blend::BlendMode::ALL.iter().position(|m| *m == l.mode)? as u32;
@@ -3591,7 +3609,7 @@ impl Document {
                     }
                     let mut clips = Vec::with_capacity(effective_clips.len());
                     for c in effective_clips {
-                        if c.children.is_some() || c.adjust.is_some() || effect_active(c) || paper_active(c) {
+                        if c.children.is_some() || c.adjust.is_some() || paper_active(c) {
                             return None;
                         }
                         let cmode = crate::blend::BlendMode::ALL.iter().position(|m| *m == c.mode)? as u32;
@@ -3668,6 +3686,21 @@ impl Document {
                     has_chroma = true;
                     margin += ca.reach().max(0);
                 }
+                GpuOp::Layer(l, ..) => {
+                    let r = crate::effects::fringe_reach(l);
+                    if r > 0 {
+                        n_spatial += 1;
+                        margin += r;
+                    }
+                }
+                GpuOp::ClipGroup { base, clips, .. } => {
+                    let r = crate::effects::fringe_reach(base)
+                        .max(clips.iter().map(|c| crate::effects::fringe_reach(c.layer)).max().unwrap_or(0));
+                    if r > 0 {
+                        n_spatial += 1;
+                        margin += r;
+                    }
+                }
                 _ => {}
             }
         }
@@ -3677,11 +3710,13 @@ impl Document {
         let has_layer_fx = out.iter().any(|op| match op {
             GpuOp::Layer(l, ..) => {
                 matches!(l.effect.as_ref(), Some(crate::effects::Effect::Binary { .. }))
+                    || crate::effects::fringe_reach(l) > 0
                     || l.styles.as_deref().and_then(|s| s.overlay).is_some_and(|o| o.opacity > 0)
             }
             GpuOp::ClipGroup { base, clips, .. } => {
                 let f = |l: &Layer| {
                     matches!(l.effect.as_ref(), Some(crate::effects::Effect::Binary { .. }))
+                        || crate::effects::fringe_reach(l) > 0
                         || l.styles.as_deref().and_then(|s| s.overlay).is_some_and(|o| o.opacity > 0)
                 };
                 f(base) || clips.iter().any(|c| f(c.layer))

@@ -364,6 +364,7 @@ impl Composer {
             GpuOp::Layer(l, ..) => {
                 l.mask.is_some()
                     || matches!(l.effect.as_ref(), Some(paint_core::effects::Effect::Binary { .. }))
+                    || paint_core::effects::fringe_reach(l) > 0
                     || l.styles.as_deref().and_then(|s| s.overlay).is_some_and(|o| o.opacity > 0)
             }
             GpuOp::Brightness { adj, .. } | GpuOp::Curves { adj, .. } => {
@@ -609,6 +610,7 @@ impl Race {
             GpuOp::Layer(l, ..) => {
                 l.mask.is_some()
                     || matches!(l.effect.as_ref(), Some(paint_core::effects::Effect::Binary { .. }))
+                    || paint_core::effects::fringe_reach(l) > 0
                     || l.styles.as_deref().and_then(|s| s.overlay).is_some_and(|o| o.opacity > 0)
             }
             GpuOp::Brightness { adj, .. } | GpuOp::Curves { adj, .. } => {
