@@ -1538,6 +1538,7 @@ pub fn line_art_field(padded: &[[f32; 4]], pw: usize, ph: usize, ox: usize, oy: 
 
 /// Наложить чернила «线条强化» на premultiplied-буфер `buf` (центральная плитка).
 pub fn line_art_apply(buf: &mut [[f32; 4]], field: &[f32], p: &LineArt) {
+    #[cfg(target_arch = "x86_64")]
     if crate::adjust_simd::line_art_apply_avx2(buf, field, p) {
         return;
     }
@@ -1968,6 +1969,7 @@ mod tests {
     /// Пачка обычных слоёв одним проходом (`blend_normal_stack_avx2`) должна совпадать
     /// бит в бит с последовательным наложением тех же слоёв.
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn blend_normal_stack_avx2_bit_exact() {
         if !std::is_x86_feature_detected!("avx2") {
             return;

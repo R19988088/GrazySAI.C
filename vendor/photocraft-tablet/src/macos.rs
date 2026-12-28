@@ -9,7 +9,7 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
 use block2::RcBlock;
@@ -36,12 +36,20 @@ impl Monitor {
             return Err(Error::NotMainThread);
         }
         let state = RefCell::new(State::default());
+        // While a stroke is in progress AppKit must deliver every mouse-dragged sample. With
+        // coalescing on (the default), fast strokes — especially their first and last frames —
+        // arrive as one event at the newest point, so the app only sees the chord between two
+        // frames. C3's `CanvasMacInputView` disables coalescing from mouseDown to mouseUp for
+        // the same reason: "the OS drops samples under load and fast strokes turn into coarse
+        // chords". `None` means coalescing has not been touched by this monitor.
+        let coalescing_before = Cell::new(None::<bool>);
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit calls a local monitor's handler with the event it is about to
             // dispatch, a valid `NSEvent` that it keeps alive for the duration of the call; we
             // only borrow it within the call.
             let e: &NSEvent = unsafe { event.as_ref() };
             let raw = read(e);
+            update_mouse_coalescing(&raw, &coalescing_before);
             // The handler can't re-enter itself (AppKit runs it synchronously on the main
             // thread), but `try_borrow_mut` keeps a re-entrant call from panicking anyway.
             if let Ok(mut st) = state.try_borrow_mut()
@@ -67,6 +75,29 @@ impl Drop for Monitor {
         // SAFETY: `token` is exactly the object `addLocalMonitorForEventsMatchingMask:handler:`
         // returned, removed once (here). `Monitor` is not `Send`, so this runs on the main thread.
         unsafe { NSEvent::removeMonitor(&self.token) };
+    }
+}
+
+/// Turn off AppKit's mouse coalescing for the duration of a left-button stroke: AppKit otherwise
+/// merges several mouse-dragged events into one at the newest location, which turns fast stroke
+/// starts and ends into straight chords. Restores the previous setting when the button comes up
+/// or the pen leaves proximity.
+fn update_mouse_coalescing(raw: &RawEvent, saved: &Cell<Option<bool>>) {
+    use crate::appkit::{event_type, subtype};
+    if raw.kind == event_type::LEFT_MOUSE_DOWN {
+        if saved.get().is_none() {
+            let previous = NSEvent::isMouseCoalescingEnabled();
+            NSEvent::setMouseCoalescingEnabled(false);
+            saved.set(Some(previous));
+        }
+        return;
+    }
+    let up = matches!(raw.kind, event_type::LEFT_MOUSE_UP | event_type::RIGHT_MOUSE_UP | event_type::OTHER_MOUSE_UP);
+    let proximity = raw.kind == event_type::TABLET_PROXIMITY || raw.subtype == subtype::TABLET_PROXIMITY;
+    if up || (proximity && !raw.entering) {
+        if let Some(previous) = saved.take() {
+            NSEvent::setMouseCoalescingEnabled(previous);
+        }
     }
 }
 

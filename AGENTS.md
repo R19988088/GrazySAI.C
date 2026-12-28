@@ -60,7 +60,7 @@ GrazySAI 是绘图软件，画面必须永远是“当前状态”的精确结�
 
 ## 7. macOS 构建与打包（特殊规则）
 
-- **同一套代码**：macOS 版必须从 Windows 主线同一分支（`windows-wet-edge-v1`）编译，不得使用 `/Users/ddd/Documents/GrazySAI-mac` 的 `main` 另做独立实现。该 `main` 与本主线无共同祖先，属于历史遗留的第二套实现。
+- **同一套代码**：macOS 版必须从 Windows 主线同一分支（`windows-wet-edge-v1`）编译，不得另起炉灶做独立实现。旧的无共同祖先的历史遗留实现（`main` 分支）已废弃并从本机移除，不要再引入。
 - 编译：`cd <主线 checkout>; RUST_MIN_STACK=67108864 cargo build --release -p paint-app`。产物为 `target/release/GrazySAI`（Mach-O arm64）。
 - 出包前必须通过：`./target/release/GrazySAI --self-test <报告路径>` 全部 OK。
 - app 包结构：可执行文件放在 `GrazySAI.app/Contents/MacOS/GrazySAI`；`blotmap`、`bristle`、`brushtex`、`papertex`、`scatter` 五个素材目录也必须放在 `Contents/MacOS/` 下（程序只按可执行文件所在目录查找素材）。放在 `.app` 同级目录或 `Contents/Resources` 均不会被当前代码读取。

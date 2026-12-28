@@ -8042,6 +8042,7 @@ mod stamp_density_tests {
     /// покрытие плитки и флаги (изменилось / полна) совпадают для всех комбинаций
     /// flip / flip_alpha / sharpen, краёв, хвостов строк и предзаполненных значений.
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn blot_fast_matches_scalar_bit_exact() {
         use std::sync::atomic::Ordering as O;
         if !std::arch::is_x86_feature_detected!("avx2") {

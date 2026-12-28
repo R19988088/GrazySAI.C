@@ -16,6 +16,7 @@
 use crate::i18n::tr;
 #[cfg(xdg)]
 use crate::i18n::trf;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -38,6 +39,9 @@ pub struct PenState {
     pub device: String,
     /// Что удалось найти при запуске — для строки состояния.
     pub info: String,
+    /// macOS: сэмплы пера с временем прихода, ещё не разобранные кадром. Нужны, чтобы каждый
+    /// указатель кадра получал давление своего момента, а не последнее значение кадра.
+    pub samples: VecDeque<(f32, Instant)>,
 }
 
 pub type PenFeed = Arc<Mutex<PenState>>;
@@ -54,6 +58,7 @@ pub fn new_feed() -> PenFeed {
         at: None,
         device: String::new(),
         info: String::from(tr("перо: источник не подключён")),
+        samples: VecDeque::new(),
     }))
 }
 
@@ -95,13 +100,18 @@ pub fn spawn(feed: PenFeed, ctx: eframe::egui::Context) {
             match sample {
                 Some(p) => {
                     let (tilt, heading) = tilt_of(p.tilt_x, p.tilt_y);
+                    let now = Instant::now();
                     s.pressure = p.pressure;
                     s.eraser = p.eraser;
                     s.tilt = tilt;
                     s.tilt_heading = heading;
                     s.rotation = if p.rotation.is_finite() { (p.rotation.rem_euclid(360.0) / 360.0).clamp(0.0, 1.0) } else { 0.0 };
                     s.api = "AppKit";
-                    s.at = Some(Instant::now());
+                    s.at = Some(now);
+                    if s.samples.len() >= 1024 {
+                        s.samples.pop_front();
+                    }
+                    s.samples.push_back((p.pressure, now));
                     if s.device.is_empty() {
                         s.device = String::from("Tablet");
                     }

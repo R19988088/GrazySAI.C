@@ -776,17 +776,28 @@ pub static NvOptimusEnablement: u32 = 1;
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 /// Точки пера за кадр: если их меньше `want`, путь от прошлой точки `last` через `moves`
-/// делится на `want` равных по длине шагов (нажим — плавно от прошлого к `pressure`).
-fn resample_moves(last: (Pos2, f32), moves: &[Pos2], pressure: f32, want: usize) -> Vec<(Pos2, f32)> {
+/// делится на `want` равных по длине шагов. У каждой точки `moves` свой нажим `pressures`;
+/// между узлами нажим интерполируется вместе с положением (а не одним значением на кадр).
+fn resample_moves(last: (Pos2, f32), moves: &[Pos2], pressures: &[f32], want: usize) -> Vec<(Pos2, f32)> {
     if moves.len() >= want {
-        return moves.iter().map(|&p| (p, pressure)).collect();
+        return moves
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (p, pressures.get(i).copied().unwrap_or(last.1)))
+            .collect();
     }
     let mut path = vec![last.0];
     path.extend_from_slice(moves);
+    let mut pp = vec![last.1];
+    pp.extend(moves.iter().enumerate().map(|(i, _)| pressures.get(i).copied().unwrap_or(last.1)));
     let lens: Vec<f32> = path.windows(2).map(|w| w[0].distance(w[1])).collect();
     let total: f32 = lens.iter().sum();
     if total <= 0.0 {
-        return moves.iter().map(|&p| (p, pressure)).collect();
+        return moves
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (p, pressures.get(i).copied().unwrap_or(last.1)))
+            .collect();
     }
     let mut out = Vec::with_capacity(want);
     let (mut seg, mut before) = (0, 0.0);
@@ -798,7 +809,9 @@ fn resample_moves(last: (Pos2, f32), moves: &[Pos2], pressure: f32, want: usize)
             seg += 1;
         }
         let f = if lens[seg] > 0.0 { ((at - before) / lens[seg]).clamp(0.0, 1.0) } else { 1.0 };
-        out.push((path[seg] + (path[seg + 1] - path[seg]) * f, last.1 + (pressure - last.1) * t));
+        let p0 = pp.get(seg).copied().unwrap_or(last.1);
+        let p1 = pp.get(seg + 1).copied().unwrap_or(p0);
+        out.push((path[seg] + (path[seg + 1] - path[seg]) * f, p0 + (p1 - p0) * f));
     }
     out
 }
@@ -2727,6 +2740,15 @@ struct PaintApp {
     pending_points: VecDeque<InputPoint>,
     /// Прошлая точка пера на экране и её нажим (для `resample_moves`).
     raw_last: Option<(Pos2, f32)>,
+    /// Последний образец пера предыдущего кадра (давление после кривой, время прихода).
+    pen_prev_last: Option<(f32, Instant)>,
+    /// Последний обработанный образец пера — становится `pen_prev_last` в следующем кадре.
+    pen_last_known: Option<(f32, Instant)>,
+    /// Образцы пера текущего кадра (после кривой и минимального порога), старые первыми.
+    pen_frame_samples: Vec<(f32, Instant)>,
+    /// Время начала разбора текущего кадра и его длительность — для привязки точек к времени.
+    pen_frame_now: Instant,
+    pen_frame_dt: f32,
     /// Область списка слоёв — от неё считаются id «папка открыта» (для клавиши Alt+\).
     layers_ui: Option<egui::Id>,
     /// Пикселей экрана на точку интерфейса (масштаб Windows, «Масштаб интерфейса»): «100 %» вида
@@ -3142,6 +3164,11 @@ impl PaintApp {
             filter_last: None,
             pending_points: VecDeque::new(),
             raw_last: None,
+            pen_prev_last: None,
+            pen_last_known: None,
+            pen_frame_samples: Vec::new(),
+            pen_frame_now: Instant::now(),
+            pen_frame_dt: 0.0,
             layers_ui: None,
             ppp: 1.0,
             cp_sel: None,
@@ -10714,6 +10741,133 @@ app.open_canvas_dialog(d == "resolution")
         (pressure, eraser)
     }
 
+    /// Забрать накопленные с прошлого кадра образцы пера (macOS AppKit): давление каждого
+    /// образца через кривую и минимальный порог, с временем прихода. Без этого кадр красит
+    /// все свои точки одним последним давлением — отсюда «ступеньки» нажима.
+    fn begin_pen_frame(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let wall = now.saturating_duration_since(self.pen_frame_now).as_secs_f32();
+        let ui_dt = ctx.input(|i| i.unstable_dt);
+        let dt = if wall.is_finite() && wall > 0.0 && wall < 0.25 {
+            wall
+        } else if ui_dt.is_finite() && ui_dt > 0.0 {
+            ui_dt.clamp(0.001, 0.25)
+        } else {
+            1.0 / 60.0
+        };
+        self.pen_frame_now = now;
+        self.pen_frame_dt = dt;
+        self.pen_prev_last = self.pen_last_known;
+        // Последнее событие — мышь (в AppKit `None` сбрасывает `at`): не тащим за ней нажим
+        // пера и выбрасываем необработанные образцы.
+        let (raw, mouse): (Vec<(f32, Instant)>, bool) = self
+            .pen
+            .lock()
+            .map(|mut s| {
+                let mouse = s.at.is_none();
+                if mouse {
+                    s.samples.clear();
+                }
+                (s.samples.drain(..).collect(), mouse)
+            })
+            .unwrap_or_default();
+        if mouse {
+            self.reset_pen_pressure_track();
+            return;
+        }
+        let m = self.opts.min_pressure;
+        let denom = (1.0 - m).max(1e-3);
+        let curve = self.opts.pressure_curve;
+        // OTD уже отдаёт сглаженный и отфильтрованный нажим; приложение только применяет
+        // свою кривую/минимум и раскладывает образцы по времени кадра. Нулевые образцы
+        // (подъём/парение) остаются в последовательности и разрывают интерполяцию между штрихами.
+        let mut processed: Vec<(f32, Instant)> = raw
+            .into_iter()
+            .map(|(p, at)| {
+                if p.is_finite() && p > 0.0 {
+                    let curved = curve.apply(p.clamp(0.0, 1.0));
+                    (((curved - m) / denom).max(0.0).clamp(0.0, 1.0), at)
+                } else {
+                    (0.0, at)
+                }
+            })
+            .collect();
+        if processed.windows(2).any(|w| w[1].1 < w[0].1) {
+            processed.sort_by_key(|x| x.1);
+        }
+        if let Some(last) = processed.last() {
+            self.pen_last_known = Some(*last);
+        }
+        let recent = self
+            .pen_frame_samples
+            .last()
+            .or(self.pen_prev_last.as_ref())
+            .is_some_and(|(_, at)| self.pen_frame_now.saturating_duration_since(*at) <= Duration::from_millis(250));
+        if !recent && processed.is_empty() {
+            self.pen_prev_last = None;
+            self.pen_last_known = None;
+        }
+        self.pen_frame_samples = processed;
+    }
+
+    /// Сбросить накопленную историю нажима пера: между штрихами окно и интерполяция
+    /// начинаются заново, чтобы новый штрих не унаследовал давление предыдущего.
+    fn reset_pen_pressure_track(&mut self) {
+        self.pen_prev_last = None;
+        self.pen_last_known = None;
+        self.pen_frame_samples.clear();
+    }
+
+    /// Давление пера в момент `t` кадра: линейно между соседними образцами, на краях — крайний.
+    fn pen_pressure_at(&self, t: Instant) -> Option<f32> {
+        let mut track: Vec<(f32, Instant)> = Vec::with_capacity(self.pen_frame_samples.len() + 1);
+        if let Some(prev) = self.pen_prev_last {
+            if self.pen_frame_samples.first().map_or(true, |first| prev.1 <= first.1) {
+                track.push(prev);
+            }
+        }
+        track.extend_from_slice(&self.pen_frame_samples);
+        let &(first_p, first_t) = track.first()?;
+        if t <= first_t {
+            return Some(first_p);
+        }
+        let (mut a_p, mut a_t) = (first_p, first_t);
+        for &(b_p, b_t) in track.iter().skip(1) {
+            if b_t <= a_t {
+                a_p = b_p;
+                a_t = b_t;
+                continue;
+            }
+            if t <= b_t {
+                let span = (b_t - a_t).as_secs_f32();
+                let f = if span > 0.0 { ((t - a_t).as_secs_f32() / span).clamp(0.0, 1.0) } else { 1.0 };
+                return Some(a_p + (b_p - a_p) * f);
+            }
+            a_p = b_p;
+            a_t = b_t;
+        }
+        Some(a_p)
+    }
+
+    /// Давление для `n` точек-указателей кадра: каждой точке — своё время внутри кадра,
+    /// давление берётся из образцов пера на это время. Без образцов (мышь/Windows) — fallback.
+    fn move_pressures(&self, n: usize, fallback: f32) -> Vec<f32> {
+        if n == 0 {
+            return Vec::new();
+        }
+        if self.pen_frame_samples.is_empty() && self.pen_prev_last.is_none() {
+            return vec![fallback; n];
+        }
+        let dt = self.pen_frame_dt.max(0.001);
+        let start = self.pen_frame_now.checked_sub(Duration::from_secs_f32(dt)).unwrap_or(self.pen_frame_now);
+        (0..n)
+            .map(|k| {
+                let t = start + Duration::from_secs_f32(dt * ((k + 1) as f32 / n as f32));
+                self.pen_pressure_at(t).unwrap_or(fallback)
+            })
+            .collect()
+    }
+
     /// Точка штриха на линейке, если линейка показана и не отключена.
     /// `first` — начало штриха (перспектива выбирает направление по первому движению).
     fn snap_to_ruler(&mut self, p: InputPoint, first: bool) -> InputPoint {
@@ -11305,6 +11459,7 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn end_stroke(&mut self) {
+        self.reset_pen_pressure_track();
         self.pending_start = None;
         self.shift_lock = None;
         if self.live.is_some() {
@@ -16851,9 +17006,10 @@ app.open_canvas_dialog(d == "resolution")
                 // секунду вдоль пройденного пути: сила сглаживания одна на любом инструменте.
                 let stabilized = self.live.is_some() || self.sel_stroke.is_some() || self.mask_stroke.is_some() || self.line_stroke.is_some();
                 let dt = ui.input(|i| i.unstable_dt).clamp(0.0, 0.25);
+                let ds = self.move_pressures(moves.len(), pressure);
                 let pts = match self.raw_last {
-                    Some(last) if stabilized && !moves.is_empty() => resample_moves(last, &moves, pressure, (dt * 240.0).ceil() as usize),
-                    _ => moves.iter().map(|&p| (p, pressure)).collect(),
+                    Some(last) if stabilized && !moves.is_empty() => resample_moves(last, &moves, &ds, (dt * 240.0).ceil() as usize),
+                    _ => moves.iter().enumerate().map(|(i, &p)| (p, ds.get(i).copied().unwrap_or(pressure))).collect(),
                 };
                 if let Some(&(p, pr)) = pts.last() {
                     self.raw_last = Some((p, pr));
@@ -18145,10 +18301,11 @@ impl PaintApp {
                 if pts.is_empty() {
                     pts.extend(resp.interact_pointer_pos());
                 }
+                let ds = self.move_pressures(pts.len(), pressure);
                 if let Some(live) = self.scratch.live.as_mut() {
-                    for p in pts {
+                    for (p, pr) in pts.into_iter().zip(ds) {
                         let q = local(p);
-                        live.stroke.add_point(InputPoint { x: q.x, y: q.y, pressure });
+                        live.stroke.add_point(InputPoint { x: q.x, y: q.y, pressure: pr });
                     }
                     self.scratch.doc.live_update(live);
                     if live.stroke.is_mixing() {
@@ -19435,6 +19592,7 @@ impl eframe::App for PaintApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.begin_pen_frame(ctx);
         // Ctrl+Plus/Minus/0 в egui по умолчанию масштабируют весь интерфейс. В редакторе
         // эти же клавиши — команды масштаба холста, поэтому глобальный зум выключаем:
         // иначе окно прыгает целиком, а холст меняется только на один кадр.
@@ -20908,7 +21066,8 @@ mod input_tests {
             let mut out = vec![st.push(InputPoint { x: last.0.x, y: last.0.y, pressure: 1.0 })];
             for (moves, dt) in frames.iter().zip(dts) {
                 let want = if resample { (dt * 240.0).ceil() as usize } else { 0 };
-                let pts = resample_moves(last, moves, 1.0, want);
+                let ps = vec![1.0; moves.len()];
+                let pts = resample_moves(last, moves, &ps, want);
                 last = *pts.last().unwrap();
                 out.extend(pts.iter().map(|(p, pr)| st.push(InputPoint { x: p.x, y: p.y, pressure: *pr })));
             }
