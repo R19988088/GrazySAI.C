@@ -9590,6 +9590,7 @@ app.open_canvas_dialog(d == "resolution")
         self.gpu_prewarm_pos = 0;
         self.gpu_prewarm_level = u32::MAX;
         self.gpu_prewarm_displen = usize::MAX;
+        gpu_live::chroma_cache_clear();
     }
 
     /// Вернуть плитки обычного видеопамятного штриха на процессор, если GPU-показ сняли
@@ -9966,7 +9967,9 @@ app.open_canvas_dialog(d == "resolution")
             st.step();
             let mut n_force = 0usize;
             let mut preview_keys: std::collections::HashSet<Key> = std::collections::HashSet::new();
+            let mut preview_changed: std::collections::HashSet<Key> = std::collections::HashSet::new();
             let mut copies: Vec<(Key, u32)> = Vec::new();
+            let mut other_edited = false;
             for (uid, keys) in &layer_keys {
                 let layer = stack.iter().find_map(|op| match op {
                     paint_core::document::GpuOp::Layer(l, _, _) if l.uid == *uid => Some(*l),
@@ -9983,13 +9986,18 @@ app.open_canvas_dialog(d == "resolution")
                     if Some(*uid) == preview_uid && preview_all.contains(k) {
                         if let Some(slot) = st.ensure_preview_tile(*uid, *k) {
                             preview_keys.insert(*k);
+                            preview_changed.insert(*k);
                             copies.push((*k, slot));
                         }
                     } else if let Some(l) = layer {
                         st.force_tile(l.uid, *k, l.pixels.tiles.get(k));
                         n_force += 1;
+                        other_edited = true;
                     }
                 }
+            }
+            if other_edited {
+                gpu_live::chroma_cache_clear();
             }
             let t_force = sync_t0.elapsed();
             let paper_fx = doc.canvas_paper_fx();
@@ -10015,6 +10023,18 @@ app.open_canvas_dialog(d == "resolution")
                     targets.push((inner, dk, keys.into_iter().collect()));
                 }
                 st.set_preview_copies(copies);
+                if let Some(ok) = gpu_live::render_live_chroma_fast(
+                    st,
+                    doc,
+                    &stack,
+                    level,
+                    &targets,
+                    preview_uid,
+                    &preview_all,
+                    &preview_changed,
+                ) {
+                    return ok;
+                }
                 return gpu_live::render_live_chain(
                     st,
                     doc,
@@ -11047,6 +11067,7 @@ app.open_canvas_dialog(d == "resolution")
             self.straight_to(p);
             return;
         }
+        gpu_live::chroma_cache_clear();
         let mut live = LiveStroke::new(self.selected.clone(), stroke, rgb);
         self.live_preview_set(&live);
         let q = self.smoother.push(p);
@@ -11095,6 +11116,7 @@ app.open_canvas_dialog(d == "resolution")
         self.attach_dynamics(&mut stroke, tool_index);
         let rgb = self.stroke_color(&mut stroke);
         stroke.set_bounds(self.doc.width as i32, self.doc.height as i32);
+        gpu_live::chroma_cache_clear();
         let mut live = LiveStroke::new(self.selected.clone(), stroke, rgb);
         self.live_preview_set(&live);
         live.stroke.add_point(a);

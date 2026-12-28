@@ -1717,6 +1717,160 @@ fn chain_out(@builtin(global_invocation_id) id: vec3<u32>) {
     let px = u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (a8 << 24u);
     chain_out_arr[z * 4096u + id.y * 64u + id.x] = px;
 }
+// ---- Выделенный быстрый путь «色散» (хроматической аберрации) ----
+// Нижняя часть стопки считается один раз на плитку в f32-кэш (binding 7), сама «色散»
+// читает готовые соседние плитки кэша по таблице слотов из job (binding 9) и пишет
+// упакованные пиксели в chain_out_arr (binding 18). Формулы совпадают с chain_chroma
+// и chain_out один в один.
+fn chroma_fast_mask(slot: u32, lx: u32, ly: u32) -> f32 {
+    if (slot == 4294967295u) { return 1.0; }
+    let at = vec2<u32>((slot % 64u) * 64u + lx, ((slot / 64u) % 64u) * 64u + ly);
+    let m = textureLoad(atlas, at, slot / 4096u, 0).r;
+    return 1.0 - min(f32(m), 16384.0) / 16384.0;
+}
+fn chroma_fast_val(slot: u32, lx: i32, ly: i32) -> vec3<f32> {
+    if (slot == 4294967295u) { return p.bg.rgb; }
+    let q = padded[slot * 4096u + u32(ly) * 64u + u32(lx)];
+    if (q.a <= 1e-6) { return p.bg.rgb; }
+    return q.rgb / q.a;
+}
+fn chroma_fast_sample(kx: i32, ky: i32, side: i32, half: i32, table: u32, ax: i32, ay: i32) -> vec3<f32> {
+    let cw = max(i32(job[3]), 1);
+    let ch = max(i32(job[4]), 1);
+    let x = clamp(ax, 0, cw - 1);
+    let y = clamp(ay, 0, ch - 1);
+    let tx = x / 64;
+    let ty = y / 64;
+    let nx = tx - kx + half;
+    let ny = ty - ky + half;
+    if (nx < 0 || ny < 0 || nx >= side || ny >= side) { return p.bg.rgb; }
+    let slot = job[table + u32(ny * side + nx)];
+    return chroma_fast_val(slot, x - tx * 64, y - ty * 64);
+}
+fn chroma_fast_comp(v: vec3<f32>, ch: u32) -> f32 {
+    if (ch == 0u) { return v.r; }
+    if (ch == 1u) { return v.g; }
+    return v.b;
+}
+fn chroma_fast_tap(kx: i32, ky: i32, side: i32, half: i32, table: u32, cx: i32, cy: i32, bdx: i32, bdy: i32, ch: u32) -> f32 {
+    var s = 0.4 * chroma_fast_comp(chroma_fast_sample(kx, ky, side, half, table, cx, cy), ch);
+    s += 0.22 * chroma_fast_comp(chroma_fast_sample(kx, ky, side, half, table, cx + bdx, cy + bdy), ch);
+    s += 0.22 * chroma_fast_comp(chroma_fast_sample(kx, ky, side, half, table, cx - bdx, cy - bdy), ch);
+    s += 0.08 * chroma_fast_comp(chroma_fast_sample(kx, ky, side, half, table, cx + bdx * 2, cy + bdy * 2), ch);
+    s += 0.08 * chroma_fast_comp(chroma_fast_sample(kx, ky, side, half, table, cx - bdx * 2, cy - bdy * 2), ch);
+    return s;
+}
+@compute @workgroup_size(8, 8, 1)
+fn chroma_fast_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let nt = job[0];
+    if (id.z >= nt || id.x >= 64u || id.y >= 64u) { return; }
+    let z = id.z;
+    let mb = 16u + z * 8u;
+    let kx = bitcast<i32>(job[mb]);
+    let ky = bitcast<i32>(job[mb + 1u]);
+    let mode = job[mb + 2u];
+    let op = bitcast<f32>(job[mb + 3u]);
+    let mask_slot = job[mb + 4u];
+    let table = job[mb + 5u];
+    let tslot = job[mb + 6u];
+    let side = i32(job[1]);
+    let half = i32(job[2]);
+    let gx = kx * 64 + i32(id.x);
+    let gy = ky * 64 + i32(id.y);
+    let c0 = padded[tslot * 4096u + id.y * 64u + id.x];
+    let mk = chroma_fast_mask(mask_slot, id.x, id.y);
+    var c = c0;
+    let strength = bitcast<f32>(job[5]);
+    if (c0.a > 1e-6 && op > 0.0 && mk > 0.0 && strength > 1e-6) {
+        let edge_sharpen = bitcast<f32>(job[6]);
+        let cos = bitcast<f32>(job[7]);
+        let sin = bitcast<f32>(job[8]);
+        let corner_boost = bitcast<f32>(job[9]);
+        let dynamic_blur = bitcast<f32>(job[10]);
+        let base_offset = max(strength / 100.0 * 12.0, 0.25);
+        let cw = max(i32(job[3]), 1);
+        let ch = max(i32(job[4]), 1);
+        let base_rgb = chroma_fast_sample(kx, ky, side, half, table, gx, gy);
+        let center_luma = base_rgb.r * 0.299 + base_rgb.g * 0.587 + base_rgb.b * 0.114;
+        var edge_mask = 0.0;
+        if (edge_sharpen > 1e-6) {
+            let l = chroma_fast_sample(kx, ky, side, half, table, gx - 1, gy);
+            let r = chroma_fast_sample(kx, ky, side, half, table, gx + 1, gy);
+            let u = chroma_fast_sample(kx, ky, side, half, table, gx, gy - 1);
+            let d = chroma_fast_sample(kx, ky, side, half, table, gx, gy + 1);
+            let gx_l = abs((r.r * 0.299 + r.g * 0.587 + r.b * 0.114) - (l.r * 0.299 + l.g * 0.587 + l.b * 0.114));
+            let gy_l = abs((d.r * 0.299 + d.g * 0.587 + d.b * 0.114) - (u.r * 0.299 + u.g * 0.587 + u.b * 0.114));
+            edge_mask = clamp((gx_l + gy_l) * 1.75, 0.0, 1.0);
+        }
+        let edge_distance = min(min(gx, gy), min(max(cw - 1 - gx, 0), max(ch - 1 - gy, 0)));
+        let edge_t = 1.0 - clamp(f32(edge_distance) / (f32(min(cw, ch)) * 0.5), 0.0, 1.0);
+        let edge_norm = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+        let offset_scale = 1.0 + edge_mask * edge_sharpen * 1.5 + edge_norm * corner_boost * 5.25;
+        let dxi = i32(round(cos * base_offset * offset_scale));
+        let dyi = i32(round(sin * base_offset * offset_scale));
+        let rx = gx + dxi;
+        let ry = gy + dyi;
+        let bx = gx - dxi;
+        let by = gy - dyi;
+        let highlight0 = clamp((center_luma - 0.55) / 0.45, 0.0, 1.0);
+        let highlight = highlight0 * highlight0 * (3.0 - 2.0 * highlight0);
+        let blur_radius = base_offset * dynamic_blur * (0.35 + highlight * 1.85);
+        var rgb = vec3<f32>(0.0);
+        if (blur_radius <= 0.45) {
+            rgb = vec3<f32>(
+                chroma_fast_sample(kx, ky, side, half, table, rx, ry).r,
+                base_rgb.g,
+                chroma_fast_sample(kx, ky, side, half, table, bx, by).b,
+            );
+        } else {
+            let bdx = i32(round(cos * blur_radius));
+            let bdy = i32(round(sin * blur_radius));
+            let r = chroma_fast_tap(kx, ky, side, half, table, rx, ry, bdx, bdy, 0u);
+            let b = chroma_fast_tap(kx, ky, side, half, table, bx, by, bdx, bdy, 2u);
+            let g_blur = chroma_fast_tap(kx, ky, side, half, table, gx, gy, bdx, bdy, 1u);
+            let mixv = clamp(dynamic_blur * (0.15 + highlight * 0.4), 0.0, 1.0);
+            rgb = vec3<f32>(r, base_rgb.g + (g_blur - base_rgb.g) * mixv, b);
+        }
+        let adj = vec4<f32>(rgb * c0.a, c0.a);
+        c = finish_adjust(c0, adj, mode, op, mk);
+    }
+    if (p.isolate != 0u && p.bg.a > 0.0) {
+        c = vec4<f32>(c.rgb + p.bg.rgb * (1.0 - c.a), 1.0);
+    }
+    let a = floor(clamp(c.a, 0.0, 1.0) * 32768.0 + 0.5);
+    var r = 0.0;
+    var g = 0.0;
+    var b = 0.0;
+    var a8 = 0u;
+    if (a > 0.0) {
+        let q = min(floor(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 32768.0 + vec3<f32>(0.5)), vec3<f32>(a));
+        let o = vec3<f32>(floor((q * 255.0 + vec3<f32>(floor(a / 2.0))) / a));
+        r = o.r;
+        g = o.g;
+        b = o.b;
+        a8 = u32(floor((a * 255.0 + 16384.0) / 32768.0));
+    }
+    if (a8 > 0u && p.pad1 != 0u) {
+        let rgb = paper_apply_rgb(vec3<f32>(r, g, b) * (1.0 / 255.0), f32(gx) + 0.5, f32(gy) + 0.5);
+        let o = min(vec3<u32>(floor(rgb * 255.0 + vec3<f32>(0.5))), vec3<u32>(255u));
+        r = f32(o.r);
+        g = f32(o.g);
+        b = f32(o.b);
+    }
+    if ((p.flags & 1u) != 0u) {
+        let odd = (((gx >> 4) + (gy >> 4)) & 1) != 0;
+        let bg = select(p.chk0, p.chk1, odd);
+        let bg8 = floor(bg.rgb * 255.0 + vec3<f32>(0.5));
+        let af = f32(a8) * (1.0 / 255.0);
+        let inv = 1.0 - af;
+        r = floor(r * af + bg8.r * inv + 0.5);
+        g = floor(g * af + bg8.g * inv + 0.5);
+        b = floor(b * af + bg8.b * inv + 0.5);
+        a8 = 255u;
+    }
+    let px = u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (a8 << 24u);
+    chain_out_arr[z * 4096u + id.y * 64u + id.x] = px;
+}
 @fragment
 fn fs_chain_blit(in: VOut) -> @location(0) vec4<f32> {
     let cs = 64u >> in.level;
@@ -1739,6 +1893,19 @@ fn fs_chain_blit(in: VOut) -> @location(0) vec4<f32> {
         acc = acc / vec4<u32>(d);
     }
     return vec4<f32>(f32(acc.r) / 255.0, f32(acc.g) / 255.0, f32(acc.b) / 255.0, f32(acc.a) / 255.0);
+}
+"#;
+
+const CHROMA_COPY_SHADER: &str = r#"
+@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> jobs: array<u32>;
+@compute @workgroup_size(8, 8, 1)
+fn chroma_cache_copy(@builtin(global_invocation_id) id: vec3<u32>) {
+    let n = jobs[0];
+    if (id.z >= n || id.x >= 64u || id.y >= 64u) { return; }
+    let slot = jobs[1u + id.z];
+    dst[slot * 4096u + id.y * 64u + id.x] = src[id.z * 4096u + id.y * 64u + id.x];
 }
 "#;
 
@@ -1814,6 +1981,18 @@ pub(crate) struct GpuState {
     chain_out_pipeline: wgpu::ComputePipeline,
     chain_blit_layout: wgpu::BindGroupLayout,
     chain_blit_pipeline: wgpu::RenderPipeline,
+    chroma_fast_pipeline: wgpu::ComputePipeline,
+    chroma_copy_pipeline: wgpu::ComputePipeline,
+    chroma_cache_buf: Option<wgpu::Buffer>,
+    chroma_cache_cap: u32,
+    chroma_cache: HashMap<Key, Slot>,
+    chroma_cache_free: Vec<u32>,
+    chroma_cache_used: HashSet<u32>,
+    chroma_cache_frame: u64,
+    chroma_cache_sig: u64,
+    chroma_job_buf: Option<wgpu::Buffer>,
+    chroma_copy_job_buf: Option<wgpu::Buffer>,
+    chroma_dummy_slots_buf: Option<wgpu::Buffer>,
     chain_a_buf: Option<wgpu::Buffer>,
     chain_b_buf: Option<wgpu::Buffer>,
     chain_out_buf: Option<wgpu::Buffer>,
@@ -1924,6 +2103,28 @@ pub(crate) fn invalidate_tiles() {
         st.free = (0..st.pages * PER_PAGE).rev().collect();
         st.used.clear();
         st.preview_copies.clear();
+        st.chroma_cache_reset();
+    }
+}
+
+impl GpuState {
+    fn chroma_cache_reset(&mut self) {
+        self.chroma_cache.clear();
+        self.chroma_cache_used.clear();
+        self.chroma_cache_free = if self.chroma_cache_buf.is_some() && self.chroma_cache_cap > 0 {
+            (0..self.chroma_cache_cap).rev().collect()
+        } else {
+            Vec::new()
+        };
+        self.chroma_cache_sig = 0;
+    }
+}
+
+/// Сбросить f32-кэш нижней части стопки выделенного пути «色散».
+pub(crate) fn chroma_cache_clear() {
+    let mut g = state_cell().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = g.as_mut() {
+        st.chroma_cache_reset();
     }
 }
 
@@ -2407,6 +2608,39 @@ impl GpuState {
             multiview: None,
             cache: None,
         });
+        let chroma_fast_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_live_chroma_fast"),
+            layout: Some(&chain_pl),
+            module: &module,
+            entry_point: "chroma_fast_main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let chroma_copy_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpu_live_chroma_cache_copy"),
+            source: wgpu::ShaderSource::Wgsl(CHROMA_COPY_SHADER.into()),
+        });
+        let chroma_copy_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gpu_live_chroma_cache_copy"),
+            entries: &[
+                centry(0, storage(true)),
+                centry(1, storage(false)),
+                centry(2, storage(true)),
+            ],
+        });
+        let chroma_copy_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gpu_live_chroma_cache_copy"),
+            bind_group_layouts: &[&chroma_copy_layout],
+            push_constant_ranges: &[],
+        });
+        let chroma_copy_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_live_chroma_cache_copy"),
+            layout: Some(&chroma_copy_pl),
+            module: &chroma_copy_module,
+            entry_point: "chroma_cache_copy",
+            compilation_options: Default::default(),
+            cache: None,
+        });
         let lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu_live_lut"),
             size: 32769 * 4,
@@ -2436,6 +2670,18 @@ impl GpuState {
             chain_out_pipeline,
             chain_blit_layout,
             chain_blit_pipeline,
+            chroma_fast_pipeline,
+            chroma_copy_pipeline,
+            chroma_cache_buf: None,
+            chroma_cache_cap: 0,
+            chroma_cache: HashMap::new(),
+            chroma_cache_free: Vec::new(),
+            chroma_cache_used: HashSet::new(),
+            chroma_cache_frame: 0,
+            chroma_cache_sig: 0,
+            chroma_job_buf: None,
+            chroma_copy_job_buf: None,
+            chroma_dummy_slots_buf: None,
             chain_a_buf: None,
             chain_b_buf: None,
             chain_out_buf: None,
@@ -4124,6 +4370,7 @@ fn encode_chain_compute(
     keys: &[Key],
     slots_all: &[u32],
     enc: &mut wgpu::CommandEncoder,
+    pack_out: bool,
 ) -> Option<()> {
     let n_keys = keys.len();
     if n_keys == 0 {
@@ -4294,7 +4541,7 @@ fn encode_chain_compute(
             cp.set_bind_group(0, bg, &[off]);
             cp.dispatch_workgroups(wout.div_ceil(8), wout.div_ceil(8), n);
         }
-        {
+        if pack_out {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_chain_out"), timestamp_writes: None });
             cp.set_pipeline(&st.chain_out_pipeline);
             cp.set_bind_group(0, bg, &[0]);
@@ -4302,6 +4549,409 @@ fn encode_chain_compute(
         }
     }
     Some(())
+}
+
+fn chroma_fast_sig(st: &GpuState, stack: &[GpuOp<'_>], doc: &Document) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    st.params.hash(&mut h);
+    doc.width.hash(&mut h);
+    doc.height.hash(&mut h);
+    st.paper_active.hash(&mut h);
+    (stack.len() as u32).hash(&mut h);
+    for op in stack {
+        match op {
+            GpuOp::ClipGroup { base, mode, opacity, clips } => {
+                10u32.hash(&mut h);
+                base.uid.hash(&mut h);
+                mode.hash(&mut h);
+                opacity.to_bits().hash(&mut h);
+                (clips.len() as u32).hash(&mut h);
+                for c in clips.iter() {
+                    c.layer.uid.hash(&mut h);
+                    c.mode.hash(&mut h);
+                    c.opacity.to_bits().hash(&mut h);
+                }
+            }
+            _ => {
+                if let Some(a) = op_adj(op) {
+                    a.uid.hash(&mut h);
+                    a.mode.hash(&mut h);
+                    a.opacity.to_bits().hash(&mut h);
+                    a.mask.is_some().hash(&mut h);
+                }
+                match op {
+                    GpuOp::Layer(..) => 1u32,
+                    GpuOp::Brightness { .. } => 5,
+                    GpuOp::Curves { .. } => 4,
+                    GpuOp::Cmyk(_, _) => 2,
+                    GpuOp::Halftone(_, _) => 3,
+                    GpuOp::LineArt(_, _) => 6,
+                    GpuOp::Details(_, _) => 7,
+                    GpuOp::Chroma { .. } => 8,
+                    GpuOp::Point { .. } => 9,
+                    GpuOp::ClipGroup { .. } => 10,
+                }
+                .hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+/// Выделенный путь живого показа стопки с верхней коррекцией «色散»: нижняя часть стопки
+/// (только точечные операции) считается в f32-кэш по плиткам, а «色散» одним проходом
+/// читает соседние плитки кэша. Возвращает `None`, если стопка не подходит (тогда
+/// вызывающий использует общую цепочечную ветку), `Some(false)` — ошибка/нехватка кэша
+/// (откат на CPU), `Some(true)` — кадр отрисован.
+pub(crate) fn render_live_chroma_fast(
+    st: &mut GpuState,
+    doc: &Document,
+    stack: &[GpuOp<'_>],
+    level: u32,
+    targets: &[(Arc<GpuTileInner>, (i32, i32), Vec<Key>)],
+    preview_uid: Option<u64>,
+    preview_keys: &HashSet<Key>,
+    preview_changed: &HashSet<Key>,
+) -> Option<bool> {
+    let Some(GpuOp::Chroma { ca, .. }) = stack.last() else { return None };
+    let base_stack = &stack[..stack.len() - 1];
+    if base_stack.iter().any(|op| matches!(op, GpuOp::Chroma { .. })) {
+        return None;
+    }
+    let Some(base_plan) = make_chain_plan(doc, base_stack) else { return None };
+    if base_plan.total_margin != 0 || !base_plan.raw_layers.is_empty() || base_plan.final_buf != 0 {
+        return None;
+    }
+    if targets.is_empty() {
+        return Some(true);
+    }
+    // Только реально лежащие в видеопамяти плитки считаем предпросмотром; остальные читаем
+    // из зафиксированных плиток слоя (иначе копирование молча пропустит ключ и в атласе
+    // останется пустой/старый слот — тот самый белый квадрат).
+    let filtered_preview = if preview_uid.is_some() { crate::gpu_tip::vram_views_present(preview_keys) } else { None };
+    let preview_keys: &HashSet<Key> = filtered_preview.as_ref().unwrap_or(preview_keys);
+    let sig = chroma_fast_sig(st, stack, doc);
+    if st.chroma_cache_sig != sig {
+        st.chroma_cache_reset();
+        st.chroma_cache_sig = sig;
+    }
+    if st.chroma_cache_buf.is_none() {
+        let limit = (st.device.limits().max_storage_buffer_binding_size as u64).min(128 * 1024 * 1024);
+        let cap = ((limit / (4096u64 * 16)).max(32) as u32).min(1024);
+        let buf = st.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_live_chroma_cache"),
+            size: cap as u64 * 4096 * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        st.chroma_cache_buf = Some(buf);
+        st.chroma_cache_cap = cap;
+        st.chroma_cache_reset();
+        st.chroma_cache_sig = sig;
+    }
+    let cs = TILE as i32 >> level;
+    let mut key_index: HashMap<Key, u32> = HashMap::new();
+    let mut all_keys: Vec<Key> = Vec::new();
+    let mut per_target: Vec<Vec<(u32, i32, i32)>> = Vec::with_capacity(targets.len());
+    for (_, dk, keys) in targets {
+        let mut v = Vec::new();
+        for &k in keys {
+            let (ox, oy) = key_origin(k, *dk, level);
+            if ox < 0 || oy < 0 || ox + cs > 256 || oy + cs > 256 {
+                continue;
+            }
+            let idx = if let Some(&i) = key_index.get(&k) {
+                i
+            } else {
+                let i = all_keys.len() as u32;
+                all_keys.push(k);
+                key_index.insert(k, i);
+                i
+            };
+            v.push((idx, ox, oy));
+        }
+        per_target.push(v);
+    }
+    if all_keys.is_empty() {
+        return Some(true);
+    }
+    let canvas = (doc.width.max(1) as i32, doc.height.max(1) as i32);
+    let tw = (canvas.0 + 63) / 64;
+    let th = (canvas.1 + 63) / 64;
+    let reach = ca.reach().max(0);
+    let half = (reach + TILE as i32 - 1) / TILE as i32;
+    let side = 2 * half + 1;
+
+    // Все исходные плитки, которые понадобятся «色散» для целей этого кадра.
+    let mut required_set: HashSet<Key> = HashSet::new();
+    for &k in &all_keys {
+        for oy in -half..=half {
+            for ox in -half..=half {
+                let nk = (k.0 + ox, k.1 + oy);
+                if nk.0 >= 0 && nk.1 >= 0 && nk.0 < tw && nk.1 < th {
+                    required_set.insert(nk);
+                }
+            }
+        }
+    }
+    let mut required: Vec<Key> = required_set.into_iter().collect();
+    required.sort_unstable();
+    st.chroma_cache_frame += 1;
+    let cf = st.chroma_cache_frame;
+    st.chroma_cache_used.clear();
+    for &k in &required {
+        if let Some(sl) = st.chroma_cache.get_mut(&k) {
+            sl.last = cf;
+            st.chroma_cache_used.insert(sl.slot);
+        }
+    }
+    let mut need_refresh: Vec<Key> = Vec::new();
+    for &k in &required {
+        if !st.chroma_cache.contains_key(&k) {
+            let slot = if let Some(s) = st.chroma_cache_free.pop() {
+                s
+            } else {
+                let victim = st
+                    .chroma_cache
+                    .iter()
+                    .find(|(_, v)| v.last != cf && !st.chroma_cache_used.contains(&v.slot))
+                    .map(|(kk, _)| *kk);
+                let Some(victim) = victim else {
+                    // В кадре больше исходных плиток, чем слотов кэша: не пересчитываем через
+                    // CPU, а отдаём кадр общему цепному GPU-пути (он без ограничения слотов).
+                    st.chroma_cache_reset();
+                    return None;
+                };
+                st.chroma_cache.remove(&victim).map(|v| v.slot).unwrap_or(u32::MAX)
+            };
+            if slot == u32::MAX {
+                st.chroma_cache_reset();
+                return None;
+            }
+            st.chroma_cache.insert(k, Slot { slot, last: cf });
+            st.chroma_cache_used.insert(slot);
+            need_refresh.push(k);
+        } else if preview_uid.is_some() && preview_keys.contains(&k) && preview_changed.contains(&k) {
+            need_refresh.push(k);
+        }
+    }
+    let mut fail = false;
+    if !need_refresh.is_empty() {
+        let mut caller_copies = std::mem::take(&mut st.preview_copies);
+        if !caller_copies.is_empty() {
+            let had = caller_copies.len();
+            caller_copies.retain(|(k, _)| crate::gpu_tip::vram_views_ready(&[*k]));
+            let _ = had;
+        }
+        for chunk in need_refresh.chunks(16) {
+            let mut fill_copies: Vec<(Key, u32)> = Vec::new();
+            let slots_all = fill_chain_slots(st, doc, &base_plan, chunk, preview_uid, preview_keys, Some(&mut fill_copies));
+            let mut enc = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_chroma_base") });
+            flush_atlas_uploads(st, &mut enc);
+            if let Some(atlas) = st.atlas.clone() {
+                let mut copies = caller_copies.clone();
+                copies.extend(fill_copies);
+                if !copies.is_empty() {
+                    copies.sort_unstable();
+                    copies.dedup();
+                    let ck: Vec<Key> = copies.iter().map(|c| c.0).collect();
+                    if !crate::gpu_tip::vram_views_ready(&ck)
+                        || !crate::gpu_tip::copy_vram_views_to_atlas(&copies, &atlas.texture, &mut enc)
+                    {
+                        fail = true;
+                        break;
+                    }
+                }
+            }
+            if encode_chain_compute(st, &base_plan, chunk, &slots_all, &mut enc, false).is_none() {
+                fail = true;
+                break;
+            }
+            let mut cj = Vec::with_capacity(1 + chunk.len());
+            cj.push(chunk.len() as u32);
+            for k in chunk {
+                cj.push(st.chroma_cache.get(k).map(|v| v.slot).unwrap_or(0));
+            }
+            let cj_bytes: Vec<u8> = cj.iter().flat_map(|v| v.to_le_bytes()).collect();
+            if st.chain_a_buf.is_none() || st.chroma_cache_buf.is_none() {
+                fail = true;
+                break;
+            }
+            let cj_ref = GpuState::ensure_buf(&st.device, &mut st.chroma_copy_job_buf, cj_bytes.len().max(16) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chroma_copy_job");
+            st.queue.write_buffer(cj_ref, 0, &cj_bytes);
+            let copy_bg = {
+                let src_buf = st.chain_a_buf.as_ref().unwrap();
+                let cache_buf = st.chroma_cache_buf.as_ref().unwrap();
+                st.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gpu_live_chroma_cache_copy"),
+                    layout: &st.chroma_copy_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: src_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: cache_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: cj_ref.as_entire_binding() },
+                    ],
+                })
+            };
+            {
+                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_chroma_cache_copy"), timestamp_writes: None });
+                cp.set_pipeline(&st.chroma_copy_pipeline);
+                cp.set_bind_group(0, &copy_bg, &[]);
+                cp.dispatch_workgroups(8, 8, chunk.len() as u32);
+            }
+            st.queue.submit(Some(enc.finish()));
+        }
+        if fail {
+            st.chroma_cache_reset();
+            return Some(false);
+        }
+    }
+    let Some(atlas) = st.atlas.clone() else {
+        st.chroma_cache_reset();
+        return Some(false);
+    };
+    let nt = all_keys.len() as u32;
+    let table_base = 16u32 + nt * 8u32;
+    let table_len = nt * (side as u32) * (side as u32);
+    let mut job_data = vec![0u32; (table_base + table_len) as usize];
+    job_data[0] = nt;
+    job_data[1] = side as u32;
+    job_data[2] = half as u32;
+    job_data[3] = canvas.0.max(1) as u32;
+    job_data[4] = canvas.1.max(1) as u32;
+    let mut fx = Vec::with_capacity(8);
+    push_chroma_fx(&mut fx, ca);
+    for i in 0..6 {
+        job_data[5 + i] = fx.get(i).copied().unwrap_or(0.0).to_bits();
+    }
+    let Some(chroma_adj) = op_adj(&stack[stack.len() - 1]) else {
+        st.chroma_cache_reset();
+        return Some(false);
+    };
+    for (i, &k) in all_keys.iter().enumerate() {
+        let tbase = table_base + i as u32 * (side as u32) * (side as u32);
+        for oy in -half..=half {
+            for ox in -half..=half {
+                let nk = (k.0 + ox, k.1 + oy);
+                let s = if nk.0 >= 0 && nk.1 >= 0 && nk.0 < tw && nk.1 < th {
+                    st.chroma_cache.get(&nk).map(|v| v.slot).unwrap_or(u32::MAX)
+                } else {
+                    u32::MAX
+                };
+                let idx = tbase + ((oy + half) as u32) * (side as u32) + (ox + half) as u32;
+                job_data[idx as usize] = s;
+            }
+        }
+        let mask_slot = st.ensure_mask(chroma_adj.uid, k, chroma_adj.mask);
+        let mb = (16 + i as u32 * 8) as usize;
+        job_data[mb] = k.0 as u32;
+        job_data[mb + 1] = k.1 as u32;
+        job_data[mb + 2] = chroma_adj.mode;
+        job_data[mb + 3] = chroma_adj.opacity.to_bits();
+        job_data[mb + 4] = mask_slot;
+        job_data[mb + 5] = tbase;
+        job_data[mb + 6] = st.chroma_cache.get(&k).map(|v| v.slot).unwrap_or(u32::MAX);
+        job_data[mb + 7] = 0;
+    }
+    let job_bytes: Vec<u8> = job_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let job_buf = GpuState::ensure_buf(&st.device, &mut st.chroma_job_buf, job_bytes.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chroma_job").clone();
+    st.queue.write_buffer(&job_buf, 0, &job_bytes);
+    let params_buf = GpuState::ensure_buf(&st.device, &mut st.uniform_buf, 96, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_params").clone();
+    st.queue.write_buffer(&params_buf, 0, &st.params);
+    let fx_buf = GpuState::ensure_buf(&st.device, &mut st.param_buf, 64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chroma_fx").clone();
+    st.queue.write_buffer(&fx_buf, 0, &[0u8; 64]);
+    let taps_buf = GpuState::ensure_buf(&st.device, &mut st.chain_taps_buf, 64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chroma_taps").clone();
+    st.queue.write_buffer(&taps_buf, 0, &[0u8; 64]);
+    let paper_meta_bytes: Vec<u8> = if st.paper_active && !st.paper_meta.is_empty() { st.paper_meta.clone() } else { vec![0u8; 64] };
+    let paper_buf = GpuState::ensure_buf(&st.device, &mut st.paper_buf, paper_meta_bytes.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_paper_meta").clone();
+    st.queue.write_buffer(&paper_buf, 0, &paper_meta_bytes);
+    let paper_lut_bytes: Vec<u8> = if st.paper_active && !st.paper_lut.is_empty() { st.paper_lut.clone() } else { vec![0u8; 64] };
+    let paper_lut_buf = GpuState::ensure_buf(&st.device, &mut st.paper_lut_buf, paper_lut_bytes.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_paper_lut").clone();
+    st.queue.write_buffer(&paper_lut_buf, 0, &paper_lut_bytes);
+    let b_buf = GpuState::ensure_buf(&st.device, &mut st.chain_b_buf, 64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chroma_b").clone();
+    let dslots_buf = GpuState::ensure_buf(&st.device, &mut st.chroma_dummy_slots_buf, 64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chroma_slots").clone();
+    let out_size = (all_keys.len() as u64) * 4096 * 4;
+    let out_buf = GpuState::ensure_buf(&st.device, &mut st.chain_out_buf, out_size.max(64), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_out").clone();
+    let stage_buf = GpuState::ensure_buf(&st.device, &mut st.chain_stage_buf, 64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_stage").clone();
+    let bg = st.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gpu_live_chroma_fast"),
+        layout: &st.chain_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas.view) },
+            wgpu::BindGroupEntry { binding: 2, resource: params_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: st.lut_buf.as_ref().unwrap().as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: st.curve_buf.as_ref().unwrap().as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: fx_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 7, resource: st.chroma_cache_buf.as_ref().unwrap().as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 9, resource: job_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 10, resource: taps_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 12, resource: paper_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 13, resource: paper_lut_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 15, resource: b_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 17, resource: dslots_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 18, resource: out_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &stage_buf, offset: 0, size: wgpu::BufferSize::new(16) }) },
+        ],
+    });
+    let mut enc = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_chroma_fast") });
+    {
+        let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_chroma_fast"), timestamp_writes: None });
+        cp.set_pipeline(&st.chroma_fast_pipeline);
+        cp.set_bind_group(0, &bg, &[0]);
+        cp.dispatch_workgroups(8, 8, nt);
+    }
+    let blit_bg = st.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gpu_live_chain_blit"),
+        layout: &st.chain_blit_layout,
+        entries: &[wgpu::BindGroupEntry { binding: 20, resource: out_buf.as_entire_binding() }],
+    });
+    let mut all_inst: Vec<[u32; 8]> = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+    for v in &per_target {
+        let start = all_inst.len();
+        for &(idx, ox, oy) in v {
+            all_inst.push(instance(idx as usize, 0, ox, oy, level));
+        }
+        ranges.push((start, all_inst.len() - start));
+    }
+    let inst_buf = if all_inst.is_empty() {
+        None
+    } else {
+        let bytes: Vec<u8> = all_inst.iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
+        use wgpu::util::DeviceExt;
+        Some(st.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gpu_live_chain_blit_inst"),
+            contents: &bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        }))
+    };
+    if let Some(inst_buf) = inst_buf {
+        for (ti, (target, _, _)) in targets.iter().enumerate() {
+            let (start, count) = ranges[ti];
+            if count == 0 {
+                continue;
+            }
+            let begin = (start * 32) as u64;
+            let end = ((start + count) * 32) as u64;
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gpu_live_chain_blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.render_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&st.chain_blit_pipeline);
+            rp.set_bind_group(0, &blit_bg, &[]);
+            rp.set_vertex_buffer(0, inst_buf.slice(begin..end));
+            rp.draw(0..6, 0..count as u32);
+        }
+    }
+    st.queue.submit(Some(enc.finish()));
+    Some(true)
 }
 
 pub(crate) fn render_live_chain(
@@ -4357,7 +5007,7 @@ pub(crate) fn render_live_chain(
             let _ = crate::gpu_tip::copy_vram_views_to_atlas(&copies, &atlas.texture, &mut enc);
         }
     }
-    if encode_chain_compute(st, &plan, &all_keys, &slots_all, &mut enc).is_none() {
+    if encode_chain_compute(st, &plan, &all_keys, &slots_all, &mut enc, true).is_none() {
         return false;
     }
     let Some(out_buf) = st.chain_out_buf.as_ref() else { return false };
@@ -4435,7 +5085,7 @@ fn render_tile_batch_chain(
     let slots_all = fill_chain_slots(st, doc, &plan, keys, None, &empty_preview, None);
     let mut enc = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_chain") });
     flush_atlas_uploads(st, &mut enc);
-    encode_chain_compute(st, &plan, keys, &slots_all, &mut enc)?;
+    encode_chain_compute(st, &plan, keys, &slots_all, &mut enc, true)?;
     let Some(out_buf) = st.chain_out_buf.as_ref() else { return None };
     let total_out = (keys.len() as u64) * 64 * 64 * 4;
     let read_buf = st.device.create_buffer(&wgpu::BufferDescriptor {
@@ -6167,6 +6817,244 @@ mod tests {
             }
             eprintln!("live_chain level={level}: worst={worst} bad(>8)={bad} first={first:?}");
             assert_eq!(bad, 0, "level {level} differs: worst={worst} first={first:?}");
+        }
+    }
+
+    #[test]
+    fn chroma_fast_live_matches_cpu_and_refreshes_cache() {
+        let Some((d, q)) = device() else { return };
+        use paint_core::adjust::ChromaticAberration;
+        use paint_core::layer::Layer;
+        use paint_core::pixel::from_f32;
+        let mut doc = Document::new(512, 512);
+        doc.layers.clear();
+        let mut base = Layer::new("paint");
+        let mut px = vec![[0u16; 4]; 512 * 512];
+        for y in 0..512 {
+            for x in 0..512 {
+                let inside = x >= 40 && x < 470 && y >= 50 && y < 450;
+                let c = if inside {
+                    let t = x as f32 / 511.0;
+                    let s = (y as f32 / 511.0 * 9.0).sin() * 0.5 + 0.5;
+                    [0.12 + 0.7 * t, 0.18 + 0.6 * s, 0.82 - 0.55 * t, 1.0]
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                };
+                px[y * 512 + x] = if inside { from_f32(c) } else { [0, 0, 0, 0] };
+            }
+        }
+        base.pixels.write_rect(0, 0, 512, 512, &px);
+        doc.layers.push(base);
+        let mut ca = Layer::new("chroma");
+        ca.adjust = Some(Adjust::ChromaticAberration(ChromaticAberration { strength: 55.0, edge_sharpen: 25.0, angle: 15.0, corner_boost: 40.0, dynamic_blur: 12.0 }));
+        doc.layers.push(ca);
+        let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("gpu stack");
+        let paper = doc.canvas_paper_fx();
+        let post = doc.gpu_live_post(true);
+        let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+        let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+        let resources = atlas_resources(&stack);
+        assert!(st.ensure_atlas(doc_tile_count(&doc), resources));
+        st.step();
+        st.set_params(bg, &stack, isolate, (512, 512), paper.as_ref(), post);
+        let blank = vec![egui::Color32::TRANSPARENT; 256 * 256];
+        let tex = st.new_display_tile(&blank, egui::TextureOptions::NEAREST).expect("display tile");
+        let inner = tex.inner();
+        let dk = (0i32, 0i32);
+        let keys: Vec<Key> = (0..4).flat_map(|j| (0..4).map(move |i| (i, j))).collect();
+        let targets = vec![(inner.clone(), dk, keys.clone())];
+        let empty = HashSet::new();
+        assert_eq!(render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, None, &empty, &empty), Some(true));
+        let read_display = |st: &GpuState, inner: &GpuTileInner| -> Vec<u8> {
+            let buf = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("chroma_fast_read"),
+                size: 256 * 256 * 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            enc.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: &inner.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(256 * 4), rows_per_image: Some(256) } },
+                wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+            );
+            let sub = st.queue.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            st.device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+            assert!(rx.recv().ok().and_then(|r| r.ok()).is_some(), "map read");
+            let out = {
+                let data = slice.get_mapped_range();
+                data.to_vec()
+            };
+            drop(slice);
+            out
+        };
+        let check = |doc: &Document, data: &[u8], tag: &str| {
+            let dr = doc.display_render();
+            let mut worst = 0i32;
+            let mut bad = 0usize;
+            let mut first = None;
+            for y in 0..256usize {
+                for x in 0..256usize {
+                    let k = ((x / 64) as i32, (y / 64) as i32);
+                    let full = doc.render_tile_with(k, &dr);
+                    let pi = ((y % 64) * 64 + (x % 64)) * 4;
+                    let w = [full[pi], full[pi + 1], full[pi + 2]];
+                    let i = (y * 256 + x) * 4;
+                    let g = [data[i], data[i + 1], data[i + 2]];
+                    for ch in 0..3 {
+                        let diff = (g[ch] as i32 - w[ch] as i32).abs();
+                        if diff > worst { worst = diff; }
+                        if diff > 8 {
+                            bad += 1;
+                            if first.is_none() { first = Some((x, y, ch, g[ch], w[ch])); }
+                        }
+                    }
+                }
+            }
+            eprintln!("chroma_fast {tag}: worst={worst} bad(>8)={bad} first={first:?}");
+            assert_eq!(bad, 0, "{tag} differs: worst={worst} first={first:?}");
+        };
+        let data = read_display(&st, &inner);
+        check(&doc, &data, "first");
+        // Второй кадр без изменений: кэш переиспользуется, результат тот же.
+        assert_eq!(render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, None, &empty, &empty), Some(true));
+        let data2 = read_display(&st, &inner);
+        assert_eq!(data, data2, "warm cache frame differs");
+        // Меняем содержимое нижнего слоя и сбрасываем кэш — кадр обязан обновиться.
+        let mut px2 = vec![[0u16; 4]; 64 * 64];
+        for y in 0..64 {
+            for x in 0..64 {
+                px2[y * 64 + x] = from_f32([0.95, 0.2, 0.15, 1.0]);
+            }
+        }
+        let base_uid = doc.layers[0].uid;
+        drop(stack);
+        doc.layers[0].pixels.write_rect(70, 80, 64, 64, &px2);
+        for ky in 1..=2 {
+            for kx in 1..=2 {
+                let k = (kx, ky);
+                if let Some(t) = doc.layers[0].pixels.tiles.get(&k) {
+                    st.force_tile(base_uid, k, Some(t));
+                }
+            }
+        }
+        let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("gpu stack");
+        st.set_params(bg, &stack, isolate, (512, 512), paper.as_ref(), post);
+        st.chroma_cache_reset();
+        assert_eq!(render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, None, &empty, &empty), Some(true));
+        let data3 = read_display(&st, &inner);
+        check(&doc, &data3, "refreshed");
+        assert_ne!(data, data3, "cache did not refresh after base edit");
+        // Слот атласа с «предпросмотром» (как после копирования из видеопамяти кисти):
+        // подменяем плитку (1,0) прямо в атласе и в документе — кэш обязан её подхватить.
+        {
+            let mut px3 = vec![[0u16; 4]; 64 * 64];
+            for y in 0..64 {
+                for x in 0..64 {
+                    px3[y * 64 + x] = from_f32([0.1, 0.85 - x as f32 / 128.0, 0.4 + y as f32 / 160.0, 1.0]);
+                }
+            }
+            let slot = st.ensure_preview_tile(base_uid, (1, 0)).expect("preview slot");
+            st.write_slot(slot, &px3);
+            drop(stack);
+            doc.layers[0].pixels.write_rect(64, 0, 64, 64, &px3);
+            let (_, stack, _) = doc.gpu_stack_with(None).expect("gpu stack");
+            st.chroma_cache_reset();
+            assert_eq!(render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, Some(base_uid), &empty, &empty), Some(true));
+            let data4 = read_display(&st, &inner);
+            check(&doc, &data4, "preview_slot");
+            assert_ne!(data3, data4, "preview slot was not used");
+        }
+    }
+
+    #[test]
+    #[ignore = "замер"]
+    fn chroma_fast_speed_probe() {
+        let Some((d, q)) = device() else { return };
+        use paint_core::adjust::ChromaticAberration;
+        use paint_core::layer::Layer;
+        use paint_core::pixel::from_f32;
+        let make_doc = |ca: ChromaticAberration| {
+            let mut doc = Document::new(1024, 1024);
+            doc.layers.clear();
+            let mut base = Layer::new("paint");
+            let mut px = vec![[0u16; 4]; 512 * 512];
+            for y in 0..512 {
+                for x in 0..512 {
+                    let inside = x >= 40 && x < 470 && y >= 50 && y < 450;
+                    let t = x as f32 / 511.0;
+                    let s = (y as f32 / 511.0 * 9.0).sin() * 0.5 + 0.5;
+                    let c = if inside { [0.12 + 0.7 * t, 0.18 + 0.6 * s, 0.82 - 0.55 * t, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+                    px[y * 512 + x] = if inside { from_f32(c) } else { [0, 0, 0, 0] };
+                }
+            }
+            base.pixels.write_rect(0, 0, 512, 512, &px);
+            doc.layers.push(base);
+            let mut ch = Layer::new("chroma");
+            ch.adjust = Some(Adjust::ChromaticAberration(ca));
+            doc.layers.push(ch);
+            doc
+        };
+        let cases = [
+            ("default", ChromaticAberration::default()),
+            ("mid", ChromaticAberration { strength: 60.0, edge_sharpen: 40.0, angle: 21.0, corner_boost: 60.0, dynamic_blur: 30.0 }),
+            ("high", ChromaticAberration { strength: 100.0, edge_sharpen: 100.0, angle: 27.0, corner_boost: 500.0, dynamic_blur: 100.0 }),
+        ];
+        let keys: Vec<Key> = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
+        let empty = HashSet::new();
+        for (name, ca) in cases {
+            let doc = make_doc(ca);
+            let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("stack");
+            let paper = doc.canvas_paper_fx();
+            let post = doc.gpu_live_post(true);
+            let mk = || {
+                let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+                let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("state");
+                let resources = atlas_resources(&stack);
+                assert!(st.ensure_atlas(doc_tile_count(&doc), resources));
+                st.step();
+                st.set_params(bg, &stack, isolate, (1024, 1024), paper.as_ref(), post);
+                let blank = vec![egui::Color32::TRANSPARENT; 256 * 256];
+                let tex = st.new_display_tile(&blank, egui::TextureOptions::NEAREST).expect("display tile");
+                let inner = tex.inner();
+                (st, vec![(inner.clone(), (0i32, 0i32), keys.clone())])
+            };
+            // Старый общий многоходовой путь.
+            let (mut old_st, targets_old) = mk();
+            for _ in 0..3 {
+                assert!(render_live_chain(&mut old_st, &doc, &stack, 0, &targets_old, None, &empty));
+                d.poll(wgpu::Maintain::Wait);
+            }
+            let n = 20;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                assert!(render_live_chain(&mut old_st, &doc, &stack, 0, &targets_old, None, &empty));
+                d.poll(wgpu::Maintain::Wait);
+            }
+            let old_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            // Новый выделенный путь: тёплый кэш и полный сброс кэша (как после правки слоя).
+            let (mut st, targets) = mk();
+            for _ in 0..3 {
+                assert_eq!(render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, None, &empty, &empty), Some(true));
+                d.poll(wgpu::Maintain::Wait);
+            }
+            let t1 = std::time::Instant::now();
+            for _ in 0..n {
+                assert_eq!(render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, None, &empty, &empty), Some(true));
+                d.poll(wgpu::Maintain::Wait);
+            }
+            let warm_ms = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let t2 = std::time::Instant::now();
+            for _ in 0..10 {
+                st.chroma_cache_reset();
+                assert_eq!(render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, None, &empty, &empty), Some(true));
+                d.poll(wgpu::Maintain::Wait);
+            }
+            let cold_ms = t2.elapsed().as_secs_f64() * 1000.0 / 10.0;
+            eprintln!("chroma_fast_probe {name}: old={old_ms:.3} ms/frame(4 tiles) new_warm={warm_ms:.3} new_cold={cold_ms:.3}");
         }
     }
 

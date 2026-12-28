@@ -6413,6 +6413,25 @@ pub fn copy_vram_views_to_atlas(copies: &[(Key, u32)], atlas: &wgpu::Texture, en
     g.copy_vram_views_to_atlas(copies, atlas, enc)
 }
 
+/// Какие из перечисленных плиток реально лежат в текущем видеопамятном предпросмотре.
+/// `None` — глобального видеопамятного контекста нет (например, в юнит-тесте без окна).
+/// Копирование «отсутствующих» плиток молча пропускается, поэтому такие ключи нельзя
+/// считать предпросмотром: иначе слот атласа окажется пустым (белый квадрат).
+pub fn vram_views_present(keys: &std::collections::HashSet<Key>) -> Option<std::collections::HashSet<Key>> {
+    let g = current()?;
+    let guard = g.vram.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(v) = guard.as_ref() else { return Some(std::collections::HashSet::new()) };
+    Some(keys.iter().copied().filter(|k| v.slots.contains_key(k)).collect())
+}
+
+/// Все ли перечисленные плитки реально лежат в текущем видеопамятном предпросмотре.
+pub fn vram_views_ready(keys: &[Key]) -> bool {
+    let Some(g) = current() else { return keys.is_empty() };
+    let guard = g.vram.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(v) = guard.as_ref() else { return keys.is_empty() };
+    keys.iter().all(|k| v.slots.contains_key(k))
+}
+
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
