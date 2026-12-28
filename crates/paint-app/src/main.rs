@@ -9627,9 +9627,6 @@ app.open_canvas_dialog(d == "resolution")
         let Some((_, stack, _)) = self.doc.gpu_stack_with(self.render_adjusts.as_deref()) else {
             return false;
         };
-        if gpu_live::stack_needs_chain(&stack, (self.doc.width as i32, self.doc.height as i32)) {
-            return false;
-        }
         let layers: Vec<u64> = stack
             .iter()
             .filter_map(|op| match op {
@@ -9682,7 +9679,7 @@ app.open_canvas_dialog(d == "resolution")
             && self
                 .doc
                 .gpu_stack_with(self.render_adjusts.as_deref())
-                .is_some_and(|(_, st, _)| !gpu_live::stack_needs_chain(&st, (self.doc.width as i32, self.doc.height as i32)))
+                .is_some()
     }
 
     /// Разрешить обычному штриху копить покрытие и показ прямо в видеопамяти (без возврата
@@ -9885,6 +9882,35 @@ app.open_canvas_dialog(d == "resolution")
             let stack_adjust = stack.iter().any(|op| !matches!(op, paint_core::document::GpuOp::Layer(..)));
             let post = doc.gpu_live_post(stack_adjust);
             st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), paper_fx.as_ref(), post);
+            if gpu_live::stack_needs_chain(&stack, (doc.width as i32, doc.height as i32)) {
+                let (w, h) = (doc.width as i32, doc.height as i32);
+                let mut targets: Vec<(std::sync::Arc<gpu_live::GpuTileInner>, (i32, i32), Vec<Key>)> = Vec::new();
+                for (dk, keys) in dirty {
+                    let Some(tile) = display.get_mut(&dk) else { continue };
+                    if tile.gpu.as_ref().is_some_and(|g| g.options != options) {
+                        return false;
+                    }
+                    if tile.gpu.is_none() {
+                        if tile.texture.is_none() && !Self::tile_ready(tile, dk, level, w, h) {
+                            continue;
+                        }
+                        let Some(gt) = st.new_display_tile(&tile.pixels, options) else { return false };
+                        tile.gpu = Some(gt);
+                    }
+                    let inner = tile.gpu.as_ref().unwrap().inner();
+                    targets.push((inner, dk, keys.into_iter().collect()));
+                }
+                st.set_preview_copies(copies);
+                return gpu_live::render_live_chain(
+                    st,
+                    doc,
+                    &stack,
+                    level,
+                    &targets,
+                    preview_uid,
+                    &preview_keys,
+                );
+            }
             let mut entries: Vec<[u32; 8]> = Vec::new();
             let mut la_keys: Vec<Key> = Vec::new();
             let mut la_slots: Vec<Vec<u32>> = Vec::new();

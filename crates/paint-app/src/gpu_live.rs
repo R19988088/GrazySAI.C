@@ -37,6 +37,7 @@ struct P { bg: vec4<f32>, chk0: vec4<f32>, chk1: vec4<f32>, coeff: vec4<f32>, on
 @group(0) @binding(15) var<storage, read_write> chain_b: array<vec4<f32>>;
 @group(0) @binding(17) var<storage, read> chain_slots: array<u32>;
 @group(0) @binding(18) var<storage, read_write> chain_out_arr: array<u32>;
+@group(0) @binding(20) var<storage, read> chain_src: array<u32>;
 struct ChainStage { op: u32, pad0: u32, pad1: u32, pad2: u32 };
 @group(0) @binding(19) var<uniform> chain_stage: ChainStage;
 
@@ -1511,6 +1512,29 @@ fn chain_out(@builtin(global_invocation_id) id: vec3<u32>) {
     let px = u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (a8 << 24u);
     chain_out_arr[z * 4096u + id.y * 64u + id.x] = px;
 }
+@fragment
+fn fs_chain_blit(in: VOut) -> @location(0) vec4<f32> {
+    let cs = 64u >> in.level;
+    let lx = min(u32(floor(in.local.x)), cs - 1u);
+    let ly = min(u32(floor(in.local.y)), cs - 1u);
+    let k = 1u << in.level;
+    let base = in.range.x * 4096u;
+    var acc = vec4<u32>(0u);
+    if (k == 1u) {
+        let px = chain_src[base + ly * 64u + lx];
+        acc = vec4<u32>(px & 255u, (px >> 8u) & 255u, (px >> 16u) & 255u, (px >> 24u) & 255u);
+    } else {
+        for (var yy = 0u; yy < k; yy++) {
+            for (var xx = 0u; xx < k; xx++) {
+                let px = chain_src[base + (ly * k + yy) * 64u + (lx * k + xx)];
+                acc += vec4<u32>(px & 255u, (px >> 8u) & 255u, (px >> 16u) & 255u, (px >> 24u) & 255u);
+            }
+        }
+        let d = k * k;
+        acc = acc / vec4<u32>(d);
+    }
+    return vec4<f32>(f32(acc.r) / 255.0, f32(acc.g) / 255.0, f32(acc.b) / 255.0, f32(acc.a) / 255.0);
+}
 "#;
 
 const PER_PAGE: u32 = 4096;
@@ -1583,6 +1607,8 @@ pub(crate) struct GpuState {
     chain_fill_pipeline: wgpu::ComputePipeline,
     chain_apply_pipeline: wgpu::ComputePipeline,
     chain_out_pipeline: wgpu::ComputePipeline,
+    chain_blit_layout: wgpu::BindGroupLayout,
+    chain_blit_pipeline: wgpu::RenderPipeline,
     chain_a_buf: Option<wgpu::Buffer>,
     chain_b_buf: Option<wgpu::Buffer>,
     chain_out_buf: Option<wgpu::Buffer>,
@@ -2119,6 +2145,45 @@ impl GpuState {
             compilation_options: Default::default(),
             cache: None,
         });
+        let chain_blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gpu_live_chain_blit"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 20,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: storage(true),
+                count: None,
+            }],
+        });
+        let chain_blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gpu_live_chain_blit"),
+            bind_group_layouts: &[&chain_blit_layout],
+            push_constant_ranges: &[],
+        });
+        let chain_blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gpu_live_chain_blit"),
+            layout: Some(&chain_blit_pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: "vs",
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 32,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Uint32x4, 1 => Uint32x4],
+                }],
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs_chain_blit",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview: None,
+            cache: None,
+        });
         let lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu_live_lut"),
             size: 32769 * 4,
@@ -2146,6 +2211,8 @@ impl GpuState {
             chain_fill_pipeline,
             chain_apply_pipeline,
             chain_out_pipeline,
+            chain_blit_layout,
+            chain_blit_pipeline,
             chain_a_buf: None,
             chain_b_buf: None,
             chain_out_buf: None,
@@ -3353,19 +3420,25 @@ struct ChainPlanOp {
     m_out: u32,
 }
 
-fn render_tile_batch_chain(
-    st: &mut GpuState,
-    doc: &Document,
-    keys: &[Key],
-    stack: &[GpuOp<'_>],
-    base_only: bool,
-) -> Option<Vec<Vec<u8>>> {
-    let _ = base_only;
-    if st.pending.is_some() {
-        return None;
-    }
+struct ChainPlan<'a> {
+    canvas: (i32, i32),
+    total_margin: i32,
+    max_w: u32,
+    max_stride: u32,
+    n_res: usize,
+    n_ops: usize,
+    side: usize,
+    lstride: usize,
+    fx: Vec<f32>,
+    ops: Vec<ChainPlanOp>,
+    layers: Vec<&'a paint_core::layer::Layer>,
+    masks: Vec<(u64, &'a paint_core::tile::MaskMap)>,
+    all_taps: Vec<[f32; 4]>,
+    final_buf: u32,
+}
+
+fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<'a>> {
     let canvas = (doc.width as i32, doc.height as i32);
-    let details_margin = paint_core::adjust::details_field_margin(canvas);
     let total_margin: i32 = stack
         .iter()
         .map(|op| match op {
@@ -3505,21 +3578,42 @@ fn render_tile_batch_chain(
     if cur_m != 0 || mask_next != n_res {
         return None;
     }
-    let n_ops = ops.len();
     let ceil_tiles = (total_margin + TILE as i32 - 1) / TILE as i32;
     let side = (2 * ceil_tiles + 1) as usize;
-    let side2 = side * side;
-    let lstride = side2 * n_res;
-    if !st.ensure_atlas(doc_tile_count(doc), n_res) {
-        return None;
-    }
-    st.step();
+    let lstride = side * side * n_res;
+    let n_ops = ops.len();
+    Some(ChainPlan {
+        canvas,
+        total_margin,
+        max_w,
+        max_stride,
+        n_res,
+        n_ops,
+        side,
+        lstride,
+        fx,
+        ops,
+        layers,
+        masks,
+        all_taps,
+        final_buf,
+    })
+}
+
+fn fill_chain_slots(
+    st: &mut GpuState,
+    doc: &Document,
+    plan: &ChainPlan,
+    keys: &[Key],
+    preview_uid: Option<u64>,
+    preview_keys: &HashSet<Key>,
+) -> Vec<u32> {
     let n_keys = keys.len();
-    let mut slots_all = vec![u32::MAX; n_keys * lstride];
-    let half = ceil_tiles;
+    let mut slots_all = vec![u32::MAX; n_keys * plan.lstride];
+    let half = ((plan.side - 1) / 2) as i32;
     for (ki, &k) in keys.iter().enumerate() {
-        let row = &mut slots_all[ki * lstride..(ki + 1) * lstride];
-        for (li, l) in layers.iter().enumerate() {
+        let row = &mut slots_all[ki * plan.lstride..(ki + 1) * plan.lstride];
+        for (li, l) in plan.layers.iter().enumerate() {
             for oy in -half..=half {
                 for ox in -half..=half {
                     let nk = (k.0 + ox, k.1 + oy);
@@ -3530,13 +3624,19 @@ fn render_tile_batch_chain(
                     {
                         continue;
                     }
-                    let Some(slot) = st.ensure_tile(l.uid, nk, l.pixels.tiles.get(&nk)) else { continue };
-                    let si = ((oy + half) as usize) * side + (ox + half) as usize;
-                    row[li * side2 + si] = slot;
+                    let slot = if Some(l.uid) == preview_uid && preview_keys.contains(&nk) {
+                        st.ensure_preview_tile(l.uid, nk)
+                    } else {
+                        st.ensure_tile(l.uid, nk, l.pixels.tiles.get(&nk))
+                    };
+                    let Some(slot) = slot else { continue };
+                    let si = ((oy + half) as usize) * plan.side + (ox + half) as usize;
+                    row[li * plan.side * plan.side + si] = slot;
                 }
             }
         }
-        for (mi, &(uid, mask)) in masks.iter().enumerate() {
+        let n_layers = plan.layers.len();
+        for (mi, &(uid, mask)) in plan.masks.iter().enumerate() {
             let ri = n_layers + mi;
             for oy in -half..=half {
                 for ox in -half..=half {
@@ -3552,21 +3652,41 @@ fn render_tile_batch_chain(
                     if slot == u32::MAX {
                         continue;
                     }
-                    let si = ((oy + half) as usize) * side + (ox + half) as usize;
-                    row[ri * side2 + si] = slot;
+                    let si = ((oy + half) as usize) * plan.side + (ox + half) as usize;
+                    row[ri * plan.side * plan.side + si] = slot;
                 }
             }
         }
     }
-    let mut enc = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_chain") });
-    flush_atlas_uploads(st, &mut enc);
+    slots_all
+}
+
+fn encode_chain_compute(
+    st: &mut GpuState,
+    plan: &ChainPlan,
+    keys: &[Key],
+    slots_all: &[u32],
+    enc: &mut wgpu::CommandEncoder,
+) -> Option<()> {
+    let n_keys = keys.len();
+    if n_keys == 0 {
+        return None;
+    }
+    let n_ops = plan.n_ops;
+    let max_w = plan.max_w;
+    let max_stride = plan.max_stride;
+    let total_margin = plan.total_margin;
+    let side = plan.side;
+    let lstride = plan.lstride;
+    let n_res = plan.n_res;
+    let canvas = plan.canvas;
     let params_buf = GpuState::ensure_buf(&st.device, &mut st.uniform_buf, 96, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_params").clone();
     st.queue.write_buffer(&params_buf, 0, &st.params);
-    let fx_bytes: Vec<u8> = fx.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let fx_bytes: Vec<u8> = plan.fx.iter().flat_map(|v| v.to_le_bytes()).collect();
     let fx_write = if fx_bytes.is_empty() { vec![0u8; 64] } else { fx_bytes };
     let fx_buf = GpuState::ensure_buf(&st.device, &mut st.param_buf, fx_write.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_fx").clone();
     st.queue.write_buffer(&fx_buf, 0, &fx_write);
-    let taps_bytes: Vec<u8> = all_taps.iter().flat_map(|t| t.iter().flat_map(|v| v.to_le_bytes())).collect();
+    let taps_bytes: Vec<u8> = plan.all_taps.iter().flat_map(|t| t.iter().flat_map(|v| v.to_le_bytes())).collect();
     let taps_write = if taps_bytes.is_empty() { vec![0u8; 64] } else { taps_bytes };
     let chain_taps = GpuState::ensure_buf(&st.device, &mut st.chain_taps_buf, taps_write.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_chain_taps").clone();
     st.queue.write_buffer(&chain_taps, 0, &taps_write);
@@ -3611,8 +3731,8 @@ fn render_tile_batch_chain(
         j[10] = lstride as u32;
         j[11] = max_w;
         j[12] = max_stride;
-        j[15] = final_buf;
-        for (oi, op) in ops.iter().enumerate() {
+        j[15] = plan.final_buf;
+        for (oi, op) in plan.ops.iter().enumerate() {
             let ob = 16 + oi * 16;
             j[ob] = op.kind;
             j[ob + 1] = op.f1;
@@ -3668,7 +3788,7 @@ fn render_tile_batch_chain(
         }
     }
     st.queue.write_buffer(&stage_buf, 0, &stage_data);
-    let Some(atlas) = st.atlas.clone() else { return None };
+    let atlas = st.atlas.clone()?;
 
     let mut bind_groups = Vec::with_capacity(job_bytes_vec.len());
     for i in 0..job_bytes_vec.len() {
@@ -3706,7 +3826,7 @@ fn render_tile_batch_chain(
             cp.dispatch_workgroups(max_w.div_ceil(8), max_w.div_ceil(8), n);
         }
         for oi in 0..n_ops {
-            let wout = ops[oi].w_out;
+            let wout = plan.ops[oi].w_out;
             let off = (oi as u64 * dyn_align) as u32;
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gpu_live_chain_apply"), timestamp_writes: None });
             cp.set_pipeline(&st.chain_apply_pipeline);
@@ -3720,13 +3840,145 @@ fn render_tile_batch_chain(
             cp.dispatch_workgroups(8, 8, n);
         }
     }
+    Some(())
+}
+
+pub(crate) fn render_live_chain(
+    st: &mut GpuState,
+    doc: &Document,
+    stack: &[GpuOp<'_>],
+    level: u32,
+    targets: &[(Arc<GpuTileInner>, (i32, i32), Vec<Key>)],
+    preview_uid: Option<u64>,
+    preview_keys: &HashSet<Key>,
+) -> bool {
+    let Some(plan) = make_chain_plan(doc, stack) else { return false };
+    if targets.is_empty() {
+        return true;
+    }
+    let cs = TILE as i32 >> level;
+    let mut key_index: HashMap<Key, u32> = HashMap::new();
+    let mut all_keys: Vec<Key> = Vec::new();
+    let mut per_target: Vec<Vec<(u32, i32, i32)>> = Vec::with_capacity(targets.len());
+    for (_, dk, keys) in targets {
+        let mut v = Vec::new();
+        for &k in keys {
+            let (ox, oy) = key_origin(k, *dk, level);
+            if ox < 0 || oy < 0 || ox + cs > 256 || oy + cs > 256 {
+                continue;
+            }
+            let idx = if let Some(&i) = key_index.get(&k) {
+                i
+            } else {
+                let i = all_keys.len() as u32;
+                all_keys.push(k);
+                key_index.insert(k, i);
+                i
+            };
+            v.push((idx, ox, oy));
+        }
+        per_target.push(v);
+    }
+    if all_keys.is_empty() {
+        return true;
+    }
+    let slots_all = fill_chain_slots(st, doc, &plan, &all_keys, preview_uid, preview_keys);
+    let mut enc = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_chain_live") });
+    flush_atlas_uploads(st, &mut enc);
+    if let Some(atlas) = st.atlas.clone() {
+        if !st.preview_copies.is_empty() {
+            let copies = std::mem::take(&mut st.preview_copies);
+            let _ = crate::gpu_tip::copy_vram_views_to_atlas(&copies, &atlas.texture, &mut enc);
+        }
+    }
+    if encode_chain_compute(st, &plan, &all_keys, &slots_all, &mut enc).is_none() {
+        return false;
+    }
+    let Some(out_buf) = st.chain_out_buf.as_ref() else { return false };
+    let blit_bg = st.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gpu_live_chain_blit"),
+        layout: &st.chain_blit_layout,
+        entries: &[wgpu::BindGroupEntry { binding: 20, resource: out_buf.as_entire_binding() }],
+    });
+    let mut all_inst: Vec<[u32; 8]> = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+    for v in &per_target {
+        let start = all_inst.len();
+        for &(idx, ox, oy) in v {
+            all_inst.push(instance(idx as usize, 0, ox, oy, level));
+        }
+        ranges.push((start, all_inst.len() - start));
+    }
+    let inst_buf = if all_inst.is_empty() {
+        None
+    } else {
+        let bytes: Vec<u8> = all_inst.iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
+        use wgpu::util::DeviceExt;
+        Some(st.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gpu_live_chain_blit_inst"),
+            contents: &bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        }))
+    };
+    if let Some(inst_buf) = inst_buf {
+        for (ti, (target, _, _)) in targets.iter().enumerate() {
+            let (start, count) = ranges[ti];
+            if count == 0 {
+                continue;
+            }
+            let begin = (start * 32) as u64;
+            let end = ((start + count) * 32) as u64;
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gpu_live_chain_blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.render_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&st.chain_blit_pipeline);
+            rp.set_bind_group(0, &blit_bg, &[]);
+            rp.set_vertex_buffer(0, inst_buf.slice(begin..end));
+            rp.draw(0..6, 0..count as u32);
+        }
+    }
+    st.queue.submit(Some(enc.finish()));
+    true
+}
+
+fn render_tile_batch_chain(
+    st: &mut GpuState,
+    doc: &Document,
+    keys: &[Key],
+    stack: &[GpuOp<'_>],
+    base_only: bool,
+) -> Option<Vec<Vec<u8>>> {
+    let _ = base_only;
+    if st.pending.is_some() {
+        return None;
+    }
+    let plan = make_chain_plan(doc, stack)?;
+    if !st.ensure_atlas(doc_tile_count(doc), plan.n_res) {
+        return None;
+    }
+    st.step();
+    let empty_preview = HashSet::new();
+    let slots_all = fill_chain_slots(st, doc, &plan, keys, None, &empty_preview);
+    let mut enc = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_chain") });
+    flush_atlas_uploads(st, &mut enc);
+    encode_chain_compute(st, &plan, keys, &slots_all, &mut enc)?;
+    let Some(out_buf) = st.chain_out_buf.as_ref() else { return None };
+    let total_out = (keys.len() as u64) * 64 * 64 * 4;
     let read_buf = st.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("gpu_live_chain_read"),
         size: total_out.max(64),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    enc.copy_buffer_to_buffer(&out_buf, 0, &read_buf, 0, total_out);
+    enc.copy_buffer_to_buffer(out_buf, 0, &read_buf, 0, total_out);
     let sub = st.queue.submit(Some(enc.finish()));
     let slice = read_buf.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -3747,7 +3999,6 @@ fn render_tile_batch_chain(
     }
     Some(out)
 }
-
 /// Пакетное сведение произвольных плиток холста на видеокарте с возвратом готовых RGBA
 /// (64×64). Использует тот же шейдер и поля, что и живой показ кисти: слои, «Яркость»,
 /// «Кривые», CMYK/«сетка»/«линии»/«детали», холстовая текстура «小p» (когда `base_only`
@@ -4727,6 +4978,116 @@ mod tests {
         ll.opacity = 0.8;
         doc.layers.push(ll);
         run(&doc, &keys, "chain_big_margin_chroma_details_lineart");
+    }
+
+    #[test]
+    fn live_chain_lod_matches_cpu_display() {
+        let Some((d, q)) = device() else { return };
+        use paint_core::adjust::{ChromaticAberration, Details, LineArt, LineArtBlend};
+        use paint_core::layer::Layer;
+        use paint_core::pixel::from_f32;
+        let mut doc = Document::new(512, 512);
+        doc.layers.clear();
+        let mut base = Layer::new("paint");
+        let mut px = vec![[0u16; 4]; 512 * 512];
+        for y in 0..512 {
+            for x in 0..512 {
+                let inside = x >= 40 && x < 470 && y >= 50 && y < 450;
+                let c = if inside {
+                    let t = x as f32 / 511.0;
+                    let s = (y as f32 / 511.0 * 9.0).sin() * 0.5 + 0.5;
+                    [0.12 + 0.7 * t, 0.18 + 0.6 * s, 0.82 - 0.55 * t, 1.0]
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                };
+                px[y * 512 + x] = if inside { from_f32(c) } else { [0, 0, 0, 0] };
+            }
+        }
+        base.pixels.write_rect(0, 0, 512, 512, &px);
+        doc.layers.push(base);
+        let mut det = Layer::new("details");
+        det.adjust = Some(Adjust::Details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 }));
+        doc.layers.push(det);
+        let mut line_layer = Layer::new("lineart");
+        line_layer.adjust = Some(Adjust::LineArt(super::tests::la(9.0, LineArtBlend::Normal, [0, 0, 0])));
+        doc.layers.push(line_layer);
+        let mut ca = Layer::new("chroma");
+        ca.adjust = Some(Adjust::ChromaticAberration(ChromaticAberration { strength: 45.0, edge_sharpen: 20.0, angle: 15.0, corner_boost: 40.0, dynamic_blur: 10.0 }));
+        doc.layers.push(ca);
+        let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("gpu stack");
+        assert!(stack_needs_chain(&stack, (512, 512)));
+        let paper = doc.canvas_paper_fx();
+        let post = doc.gpu_live_post(true);
+        let dr = doc.display_render();
+        for level in [0u32, 1u32] {
+            let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+            let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+            let resources = atlas_resources(&stack);
+            assert!(st.ensure_atlas(doc_tile_count(&doc), resources));
+            st.step();
+            st.set_params(bg, &stack, isolate, (512, 512), paper.as_ref(), post);
+            let blank = vec![egui::Color32::TRANSPARENT; 256 * 256];
+            let tex = st.new_display_tile(&blank, egui::TextureOptions::NEAREST).expect("display tile");
+            let inner = tex.inner();
+            let per = (4usize << level) as i32;
+            let dk = (0i32, 0i32);
+            let keys: Vec<Key> = (0..per).flat_map(|j| (0..per).map(move |i| (dk.0 * per + i, dk.1 * per + j))).collect();
+            let targets = vec![(inner.clone(), dk, keys.clone())];
+            assert!(render_live_chain(&mut st, &doc, &stack, level, &targets, None, &HashSet::new()));
+            let buf = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("live_chain_read"),
+                size: 256 * 256 * 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            enc.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: &inner.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(256 * 4), rows_per_image: Some(256) } },
+                wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+            );
+            let sub = q.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            d.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+            assert!(rx.recv().ok().and_then(|r| r.ok()).is_some(), "map read");
+            let mut want = vec![[255u8; 3]; 256 * 256];
+            let cs = (64usize >> level) as i32;
+            for &k in &keys {
+                let full = doc.render_tile_with(k, &dr);
+                let block = crate::decode_tile_level(&full, level);
+                let ox = (k.0 - dk.0 * per) * cs;
+                let oy = (k.1 - dk.1 * per) * cs;
+                for y in 0..cs as usize {
+                    for x in 0..cs as usize {
+                        let c = block[y * cs as usize + x];
+                        want[((oy as usize + y) * 256 + ox as usize + x)] = [c.r(), c.g(), c.b()];
+                    }
+                }
+            }
+            let data = slice.get_mapped_range();
+            let mut worst = 0i32;
+            let mut bad = 0usize;
+            let mut first = None;
+            for y in 0..256usize {
+                for x in 0..256usize {
+                    let i = (y * 256 + x) * 4;
+                    let g = [data[i], data[i + 1], data[i + 2]];
+                    let w = want[y * 256 + x];
+                    for c in 0..3 {
+                        let diff = (g[c] as i32 - w[c] as i32).abs();
+                        if diff > worst { worst = diff; }
+                        if diff > 8 {
+                            bad += 1;
+                            if first.is_none() { first = Some((level, x, y, c, g[c], w[c])); }
+                        }
+                    }
+                }
+            }
+            eprintln!("live_chain level={level}: worst={worst} bad(>8)={bad} first={first:?}");
+            assert_eq!(bad, 0, "level {level} differs: worst={worst} first={first:?}");
+        }
     }
 
     #[test]
