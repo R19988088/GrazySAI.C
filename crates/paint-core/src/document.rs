@@ -3328,6 +3328,11 @@ impl Document {
         walk(&self.layers)
     }
 
+    /// Есть ли в стопке видимый слой коррекции (для GPU-показа: изоляция от фона/шашки).
+    pub fn has_adjust_layer(&self) -> bool {
+        self.has_adjust()
+    }
+
     /// Печатная коррекция (CMYK, «网点» или «线条强化») кладёт краску на бумагу, а не на шашку
     /// прозрачности. На прозрачном холсте бумага белая; на цветном — цвет холста.
     fn paper_backdrop(&self) -> Option<[f32; 4]> {
@@ -3461,27 +3466,77 @@ impl Document {
     /// Поддерживаются все виды коррекций с режимом наложения, непрозрачностью и маской слоя;
     /// цепочечный проход умеет несколько пространственных коррекций и большой запас выборки.
     pub fn gpu_stack_with(&self, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>) -> Option<([f32; 4], GpuStack<'_>, bool)> {
+        fn effect_active(l: &Layer) -> bool {
+            match l.effect.as_ref() {
+                None => false,
+                Some(crate::effects::Effect::Fringe { strength, .. }) => *strength > 0,
+                Some(crate::effects::Effect::Binary { .. }) => true,
+            }
+        }
+        fn paper_active(l: &Layer) -> bool {
+            l.paper.as_ref().is_some_and(|p| {
+                p.enabled
+                    && p.color_mode == crate::paper::PaperColorMode::Sai
+                    && p.strength != 0
+                    && p.texture.is_some()
+            })
+        }
+        fn styles_active(l: &Layer) -> bool {
+            l.styles.as_deref().is_some_and(|s| !s.is_empty())
+        }
         fn add<'a>(layers: &'a [Layer], out: &mut Vec<GpuOp<'a>>, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>) -> Option<()> {
-            for l in layers {
-                if l.clipping {
-                    return None;
+            let mut i = 0usize;
+            while i < layers.len() {
+                let l = &layers[i];
+                let mut end = i + 1;
+                if !l.clipping {
+                    while end < layers.len() && layers[end].clipping {
+                        end += 1;
+                    }
                 }
+                let attached = &layers[i + 1..end];
+                i = end;
                 if !l.visible || l.opacity <= 0.0 {
                     continue;
                 }
-                if l.effect.is_some() || l.paper.as_ref().is_some_and(|p| p.enabled) || l.styles.is_some() || l.anim.is_some() {
-                    return None;
-                }
                 if let Some(ch) = &l.children {
-                    if !l.pass_through || l.opacity < 1.0 {
+                    // Полупроходная папка без прикреплённых слоёв и без ослабления: CPU берёт
+                    // быструю ветку `render_group_over_base` и не применяет ни анимацию, ни
+                    // эффекты/бумагу/стили самой папки, ни её режим/маску. Любое отличие —
+                    // только CPU-ветка (консервативный отказ).
+                    if !l.pass_through || l.opacity < 1.0 || !attached.is_empty() {
                         return None;
                     }
                     add(ch, out, adjust)?;
                     continue;
                 }
-                let a = adjust.and_then(|m| m.get(&l.uid)).or(l.adjust.as_ref());
+                if l.adjust.is_none() && (effect_active(l) || paper_active(l) || styles_active(l)) {
+                    return None;
+                }
                 let mode = crate::blend::BlendMode::ALL.iter().position(|m| *m == l.mode)? as u32;
                 let opacity = l.opacity.clamp(0.0, 1.0);
+                let effective_clips: Vec<&Layer> = attached
+                    .iter()
+                    .filter(|c| c.visible && c.opacity > 0.0)
+                    .collect();
+                if !effective_clips.is_empty() {
+                    // Группа обтравки: база и прикреплённые слои должны быть обычными
+                    // пиксельными слоями без эффектов/бумаги/стилей/коррекций.
+                    if l.adjust.is_some() {
+                        return None;
+                    }
+                    let mut clips = Vec::with_capacity(effective_clips.len());
+                    for c in effective_clips {
+                        if c.children.is_some() || c.adjust.is_some() || effect_active(c) || paper_active(c) {
+                            return None;
+                        }
+                        let cmode = crate::blend::BlendMode::ALL.iter().position(|m| *m == c.mode)? as u32;
+                        clips.push(GpuClip { layer: c, mode: cmode, opacity: c.opacity.clamp(0.0, 1.0) });
+                    }
+                    out.push(GpuOp::ClipGroup { base: l, mode, opacity, clips });
+                    continue;
+                }
+                let a = adjust.and_then(|m| m.get(&l.uid)).or(l.adjust.as_ref());
                 let mask = l.mask.as_ref().map(|m| &m.hide);
                 let adj = GpuAdj { uid: l.uid, opacity, mode, mask };
                 if let Some(a) = a {
@@ -3518,9 +3573,6 @@ impl Document {
             }
             Some(())
         }
-        if self.rcx_display().onion.is_some() {
-            return None;
-        }
         let bg = if self.background.is_some() {
             self.background_f32()
         } else if let Some(p) = self.paper_display() {
@@ -3530,13 +3582,15 @@ impl Document {
         };
         let mut out = Vec::new();
         add(&self.layers, &mut out, adjust)?;
-        let isolate = out.iter().any(|op| !matches!(op, GpuOp::Layer { .. }));
+        let isolate = out.iter().any(|op| !matches!(op, GpuOp::Layer { .. } | GpuOp::ClipGroup { .. }));
         let canvas = (self.width as i32, self.height as i32);
         let mut margin = 0i32;
         let mut n_spatial = 0usize;
         let mut has_chroma = false;
+        let mut has_clip_group = false;
         for op in &out {
             match op {
+                GpuOp::ClipGroup { .. } => has_clip_group = true,
                 GpuOp::Details(d, _) => {
                     n_spatial += 1;
                     margin += d.reach(canvas).max(0);
@@ -3556,7 +3610,7 @@ impl Document {
         if n_spatial > 0 && margin > GPU_CHAIN_MAX_MARGIN {
             return None;
         }
-        if has_chroma || n_spatial > 1 || margin > TILE as i32 {
+        if has_clip_group || has_chroma || n_spatial > 1 || margin > TILE as i32 {
             return Some((bg, out, isolate));
         }
         if let Some(pos) = out.iter().position(|op| matches!(op, GpuOp::LineArt(..) | GpuOp::Details(..))) {
@@ -6467,8 +6521,16 @@ pub struct GpuAdj<'a> {
 
 /// Слои для сведения на видеокарте: обычный слой (слой, номер режима, непрозрачность)
 /// или поддерживаемая shader'ом коррекция с общими параметрами слоя.
+pub struct GpuClip<'a> {
+    pub layer: &'a Layer,
+    pub mode: u32,
+    pub opacity: f32,
+}
+
 pub enum GpuOp<'a> {
     Layer(&'a Layer, u32, f32),
+    /// Группа «обтравки»: база (обычный слой) и прикреплённые к ней слои.
+    ClipGroup { base: &'a Layer, mode: u32, opacity: f32, clips: Vec<GpuClip<'a>> },
     Brightness { brightness: i32, contrast: i32, adj: GpuAdj<'a> },
     Curves { luts: std::sync::Arc<crate::curves::CurveLuts>, adj: GpuAdj<'a> },
     Cmyk(crate::adjust_fx::CmykScreen, GpuAdj<'a>),

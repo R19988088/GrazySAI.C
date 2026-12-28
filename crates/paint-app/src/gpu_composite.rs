@@ -621,6 +621,9 @@ impl Race {
                 .iter()
                 .map(|op| match op {
                     GpuOp::Layer(l, _, _) => l.pixels.tiles.len(),
+                    GpuOp::ClipGroup { base, clips, .. } => {
+                        base.pixels.tiles.len() + clips.iter().map(|c| c.layer.pixels.tiles.len()).sum::<usize>()
+                    }
                     GpuOp::Brightness { .. } => 0,
                     GpuOp::Curves { .. } => 0,
                     GpuOp::Cmyk(..) | GpuOp::Halftone(..) | GpuOp::LineArt(..) | GpuOp::Details(..) | GpuOp::Chroma { .. } | GpuOp::Point { .. } => 0,

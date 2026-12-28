@@ -9629,24 +9629,37 @@ app.open_canvas_dialog(d == "resolution")
         };
         let layers: Vec<u64> = stack
             .iter()
-            .filter_map(|op| match op {
-                paint_core::document::GpuOp::Layer(l, _, _) => Some(l.uid),
-                _ => None,
+            .flat_map(|op| match op {
+                paint_core::document::GpuOp::Layer(l, _, _) => vec![l.uid],
+                paint_core::document::GpuOp::ClipGroup { base, clips, .. } => {
+                    let mut v = vec![base.uid];
+                    v.extend(clips.iter().map(|c| c.layer.uid));
+                    v
+                }
+                _ => Vec::new(),
             })
             .collect();
         if layers.is_empty() || self.display.is_empty() || !self.view_disp_ready() {
             return false;
         }
-        // Пространственные коррекции (линии/детали) читают соседние плитки: правка у края
-        // плитки меняет и соседа, иначе после отмены остаются старые прямоугольники.
-        let spatial = stack.iter().any(|op| {
-            matches!(op, paint_core::document::GpuOp::Details(..) | paint_core::document::GpuOp::LineArt(..))
-        });
-        if spatial && keys.len() <= 4096 {
+        // Пространственные коррекции (линии/детали/цветоразделение) читают соседние плитки:
+        // правка у края плитки меняет и соседа, иначе после отмены остаются старые прямоугольники.
+        let canvas = (self.doc.width as i32, self.doc.height as i32);
+        let reach = stack
+            .iter()
+            .map(|op| match op {
+                paint_core::document::GpuOp::Details(d, _) => d.reach(canvas).max(0),
+                paint_core::document::GpuOp::LineArt(..) => paint_core::document::GPU_LINEART_MARGIN,
+                paint_core::document::GpuOp::Chroma { ca, .. } => ca.reach().max(0),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        if reach > 0 && keys.len() <= 4096 {
             let mut set: std::collections::HashSet<Key> = std::collections::HashSet::with_capacity(keys.len() * 4);
             for &(x, y) in keys.iter() {
-                for dy in -1..=1i32 {
-                    for dx in -1..=1i32 {
+                for dy in -reach..=reach {
+                    for dx in -reach..=reach {
                         let k = (x + dx, y + dy);
                         if k.0 >= 0 && k.1 >= 0 {
                             set.insert(k);
@@ -9787,9 +9800,14 @@ app.open_canvas_dialog(d == "resolution")
             st.step();
             let layers: Vec<(u64, &paint_core::layer::Layer)> = stack
                 .iter()
-                .filter_map(|op| match op {
-                    paint_core::document::GpuOp::Layer(l, _, _) => Some((l.uid, *l)),
-                    _ => None,
+                .flat_map(|op| match op {
+                    paint_core::document::GpuOp::Layer(l, _, _) => vec![(l.uid, *l)],
+                    paint_core::document::GpuOp::ClipGroup { base, clips, .. } => {
+                        let mut v = vec![(base.uid, *base)];
+                        v.extend(clips.iter().map(|c| (c.layer.uid, c.layer)));
+                        v
+                    }
+                    _ => Vec::new(),
                 })
                 .collect();
             while pos < keys.len() && t0.elapsed() < Duration::from_millis(10) {
@@ -9868,7 +9886,14 @@ app.open_canvas_dialog(d == "resolution")
                     continue;
                 }
                 let layer = stack.iter().find_map(|op| match op {
-                    paint_core::document::GpuOp::Layer(l, _, _) if l.uid == *uid => Some(l),
+                    paint_core::document::GpuOp::Layer(l, _, _) if l.uid == *uid => Some(*l),
+                    paint_core::document::GpuOp::ClipGroup { base, clips, .. } => {
+                        if base.uid == *uid {
+                            Some(*base)
+                        } else {
+                            clips.iter().find(|c| c.layer.uid == *uid).map(|c| c.layer)
+                        }
+                    }
                     _ => None,
                 });
                 let Some(l) = layer else { continue };
@@ -9879,7 +9904,7 @@ app.open_canvas_dialog(d == "resolution")
             }
             let t_force = sync_t0.elapsed();
             let paper_fx = doc.canvas_paper_fx();
-            let stack_adjust = stack.iter().any(|op| !matches!(op, paint_core::document::GpuOp::Layer(..)));
+            let stack_adjust = doc.has_adjust_layer();
             let post = doc.gpu_live_post(stack_adjust);
             st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), paper_fx.as_ref(), post);
             if gpu_live::stack_needs_chain(&stack, (doc.width as i32, doc.height as i32)) {
@@ -10015,6 +10040,7 @@ app.open_canvas_dialog(d == "resolution")
                                 entries.push([u32::MAX - 7, mode, opb, base, kx, ky, mask, 0]);
                             }
                             paint_core::document::GpuOp::Chroma { .. } => {}
+                            paint_core::document::GpuOp::ClipGroup { .. } => {}
                         }
                     }
                     if entries.len() == start {
