@@ -2355,6 +2355,9 @@ pub struct Stroke {
     plain_disabled: bool,
     /// Влажный штрих сейчас показывает `view` из видеопамяти без возврата плиток на CPU.
     wet_preview: bool,
+    /// Фактические границы отпечатков (в координатах плитки 0..63) в видеопамятном
+    /// предпросмотре: по ним во время штриха расширяются только реально задетые соседи.
+    live_bbox: HashMap<Key, [i32; 4]>,
 }
 
 /// Состояние обычного штриха в видеопамяти.
@@ -2486,6 +2489,7 @@ impl Stroke {
             plain: None,
             plain_disabled: false,
             wet_preview: false,
+            live_bbox: HashMap::new(),
             mask: MaskMap::new(),
             last: None,
             bin_prev: None,
@@ -4103,6 +4107,41 @@ impl Stroke {
         self.plain.is_some() || self.wet_preview
     }
 
+    /// Фактические границы отпечатков в плитке (0..63 по x/y) для видеопамятного
+    /// предпросмотра: расширять соседей пространственных коррекций нужно только от них.
+    pub fn live_tile_bbox(&self, key: Key) -> Option<[i32; 4]> {
+        self.live_bbox.get(&key).copied()
+    }
+
+    /// Уже показанные из видеопамяти плитки текущего штриха (для досинхронизации GPU-показа,
+    /// если он включился посреди штриха).
+    pub fn live_preview_keys(&self) -> Vec<Key> {
+        let mut set: HashSet<Key> = HashSet::new();
+        if let Some(pl) = self.plain.as_ref() {
+            set.extend(pl.viewed.iter().copied());
+        }
+        if self.wet_preview {
+            if let Some(v) = self.vram.as_ref() {
+                set.extend(v.viewed.iter().copied());
+            }
+        }
+        let mut out: Vec<Key> = set.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Штрих отменён (например, пересоздан предпросмотр прямой линии): освободить
+    /// видеопамять предпросмотра, не возвращая её содержимое в слой.
+    pub(crate) fn cancel_vram(&mut self) {
+        if self.plain.take().is_some() || self.vram.take().is_some() {
+            if let Some(g) = crate::tip_gpu::get() {
+                g.vram_drop_pending();
+                g.vram_end();
+            }
+        }
+        self.wet_preview = false;
+    }
+
     /// Выгрузить уже посчитанные `view`-плитки обычного/влажного штриха на процессор (откат
     /// показа на CPU посреди мазка); видеопамять остаётся жива, штрих можно продолжать.
     pub(crate) fn flush_plain_preview(&mut self, pixels: &mut ColorMap, _preserve: bool) -> Vec<Key> {
@@ -4202,6 +4241,7 @@ impl Stroke {
                 }
             }
             let mut per_tile: HashMap<Key, Vec<usize>> = HashMap::new();
+            let mut bb: HashMap<Key, [i32; 4]> = HashMap::new();
             for (idx, p) in self.gpu_mask_pending[start..].iter().enumerate() {
                 for ty in p.y0.div_euclid(TILE)..=p.y1.div_euclid(TILE) {
                     for tx in p.x0.div_euclid(TILE)..=p.x1.div_euclid(TILE) {
@@ -4210,8 +4250,28 @@ impl Stroke {
                             continue;
                         }
                         per_tile.entry(k).or_default().push(idx);
+                        let ox = tx * TILE;
+                        let oy = ty * TILE;
+                        let x0 = (p.x0 - ox).clamp(0, TILE - 1);
+                        let x1 = (p.x1 - ox).clamp(0, TILE - 1);
+                        let y0 = (p.y0 - oy).clamp(0, TILE - 1);
+                        let y1 = (p.y1 - oy).clamp(0, TILE - 1);
+                        if x0 <= x1 && y0 <= y1 {
+                            let e = bb.entry(k).or_insert([TILE - 1, 0, TILE - 1, 0]);
+                            e[0] = e[0].min(x0);
+                            e[1] = e[1].max(x1);
+                            e[2] = e[2].min(y0);
+                            e[3] = e[3].max(y1);
+                        }
                     }
                 }
+            }
+            for (k, b) in bb {
+                let e = self.live_bbox.entry(k).or_insert([TILE - 1, 0, TILE - 1, 0]);
+                e[0] = e[0].min(b[0]);
+                e[1] = e[1].max(b[1]);
+                e[2] = e[2].min(b[2]);
+                e[3] = e[3].max(b[3]);
             }
             keys = per_tile.keys().copied().collect();
             keys.sort_unstable();
@@ -4385,6 +4445,7 @@ impl Stroke {
                     return fail(self, &*gpu, dirty_raw);
                 }
                 let mut per_tile: HashMap<Key, Vec<usize>> = HashMap::new();
+                let mut bb: HashMap<Key, [i32; 4]> = HashMap::new();
                 for (idx, p) in self.gpu_mask_pending[start..].iter().enumerate() {
                     for ty in p.y0.div_euclid(TILE)..=p.y1.div_euclid(TILE) {
                         for tx in p.x0.div_euclid(TILE)..=p.x1.div_euclid(TILE) {
@@ -4393,8 +4454,28 @@ impl Stroke {
                                 continue;
                             }
                             per_tile.entry(k).or_default().push(idx);
+                            let ox = tx * TILE;
+                            let oy = ty * TILE;
+                            let x0 = (p.x0 - ox).clamp(0, TILE - 1);
+                            let x1 = (p.x1 - ox).clamp(0, TILE - 1);
+                            let y0 = (p.y0 - oy).clamp(0, TILE - 1);
+                            let y1 = (p.y1 - oy).clamp(0, TILE - 1);
+                            if x0 <= x1 && y0 <= y1 {
+                                let e = bb.entry(k).or_insert([TILE - 1, 0, TILE - 1, 0]);
+                                e[0] = e[0].min(x0);
+                                e[1] = e[1].max(x1);
+                                e[2] = e[2].min(y0);
+                                e[3] = e[3].max(y1);
+                            }
                         }
                     }
+                }
+                for (k, b) in bb {
+                    let e = self.live_bbox.entry(k).or_insert([TILE - 1, 0, TILE - 1, 0]);
+                    e[0] = e[0].min(b[0]);
+                    e[1] = e[1].max(b[1]);
+                    e[2] = e[2].min(b[2]);
+                    e[3] = e[3].max(b[3]);
                 }
                 let mut keys: Vec<Key> = per_tile.keys().copied().collect();
                 keys.sort_unstable();

@@ -1295,8 +1295,9 @@ impl Document {
     }
 
     /// Убрать штрих, который ещё рисуется: плитки слоя — как до него, в историю ничего.
-    pub fn live_cancel(&mut self, live: LiveStroke) -> Vec<Key> {
+    pub fn live_cancel(&mut self, mut live: LiveStroke) -> Vec<Key> {
         self.live_over = None;
+        live.stroke.cancel_vram();
         let Some(layer) = self.layer_mut(&live.path) else { return Vec::new() };
         let keys: Vec<Key> = live.originals.keys().copied().collect();
         for (key, original) in live.originals {

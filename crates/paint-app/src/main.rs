@@ -2459,6 +2459,9 @@ struct PaintApp {
     gpu_live_hold: bool,
     /// Ключи холста, чьи CPU-пиксели экранных плиток устарели, пока показ ведёт GPU.
     gpu_live_stale: HashSet<Key>,
+    /// Все плитки текущего видеопамятного предпросмотра (включая уже показанные в прошлых
+    /// кадрах): в цепочке коррекций соседние плитки тоже должны читать свежий предпросмотр.
+    gpu_live_preview_keys: HashSet<Key>,
     /// Изменённые плитки активного слоя за кадр: uid слоя → ключи.
     gpu_live_layer_keys: HashMap<u64, HashSet<Key>>,
     /// Экранные плитки, которые нужно обновить на видеокарте: dk → плитки холста.
@@ -2982,6 +2985,7 @@ impl PaintApp {
             gpu_live_end_frame: false,
             gpu_live_hold: false,
             gpu_live_stale: HashSet::new(),
+            gpu_live_preview_keys: HashSet::new(),
             gpu_live_layer_keys: HashMap::new(),
             gpu_live_dirty: HashMap::new(),
             gpu_prewarm_keys: Vec::new(),
@@ -9259,7 +9263,26 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
             if !any {
-                // Ключа нет в маске (служебная/внешняя правка) — считаем изменённой всю плитку.
+                // Для видеопамятного предпросмотра маски на CPU ещё нет — берём фактические
+                // границы отпечатков, накопленные штрихом (а не всю плитку).
+                if let Some(b) = live.stroke.live_tile_bbox((x, y)) {
+                    minx = b[0].clamp(0, t - 1);
+                    maxx = b[1].clamp(0, t - 1);
+                    miny = b[2].clamp(0, t - 1);
+                    maxy = b[3].clamp(0, t - 1);
+                    if minx <= maxx && miny <= maxy {
+                        any = true;
+                    }
+                }
+            }
+            if !any && live.stroke.plain_vram_active() && live.stroke.live_tile_bbox((x, y)).is_none() {
+                // Вспомогательный сосед видеопамятного предпросмотра (например, край влажной
+                // кисти): сам он не окрашен, поэтому расширять от него кольцо не нужно.
+                set.insert((x, y));
+                continue;
+            }
+            if !any {
+                // Ключа нет ни в маске, ни в отпечатках — считаем изменённой всю плитку.
                 minx = 0;
                 maxx = t - 1;
                 miny = 0;
@@ -9287,13 +9310,19 @@ app.open_canvas_dialog(d == "resolution")
         // не пополняем, только запоминаем устаревшие ключи. После пера CPU-тень не догоняем —
         // она пересчитается лениво, только когда GPU-показ придётся снять (внешняя правка/вид).
         let mut gpu_defer = self.gpu_live_active || self.gpu_live_end_frame;
+        let mut expanded = false;
         let mut todo: Vec<Key> = keys.into_iter().collect();
         // Правка вне мазка (отмена/повтор, заливка, фильтр, смена свойств слоя…): если
         // стопка поддерживается GPU-шейдером и плитки видны, показываем результат тем же
         // GPU-проходом, что и кисть. Иначе прежний путь снимал GPU-показ и отправлял
         // устаревшие плитки в медленную CPU-очередь — отсюда были «квадраты» и лаги.
-        if !gpu_defer && self.live.is_none() && !todo.is_empty() && self.gpu_live_edit_start(&mut todo) {
+        if self.live.is_none() && !todo.is_empty() && self.gpu_live_edit_start(&mut todo) {
             gpu_defer = true;
+            expanded = true;
+        } else if self.live.is_some() && self.gpu_live_active && !todo.is_empty() {
+            // Не-штриховая правка (отмена/повтор) при активном мазке: её плитки слоёв тоже
+            // нужно принудительно обновить в атласе, иначе экран останется со старым кадром.
+            self.gpu_live_note_edit_layers(&todo);
         }
         // Правка вне мазка: атлас слоёв на видеокарте мог устареть целиком; показ из GPU-плиток
         // снимаем, дальше обычный путь CPU сам пересчитает нужное.
@@ -9317,7 +9346,10 @@ app.open_canvas_dialog(d == "resolution")
         // выходят за границы изменённых плиток. Во время штриха расширяем по фактическому
         // покрытию мазка (середина плитки не трогает соседей), вне штриха — кольцом плиток.
         let reach = paint_core::document::spatial_reach_px(&self.doc.layers, (self.doc.width, self.doc.height));
-        let n = if self.live.is_some() {
+        let n = if expanded {
+            // gpu_live_edit_start уже расширил todo на кольцо reach — не расширяем второй раз.
+            0
+        } else if self.live.is_some() {
             if reach > 0 {
                 todo = self.live_spatial_keys(&todo, reach);
             }
@@ -9551,6 +9583,7 @@ app.open_canvas_dialog(d == "resolution")
         self.gpu_live_end_frame = false;
         self.gpu_live_hold = false;
         self.gpu_live_stale.clear();
+        self.gpu_live_preview_keys.clear();
         self.gpu_live_layer_keys.clear();
         self.gpu_live_dirty.clear();
         self.gpu_prewarm_keys.clear();
@@ -9581,6 +9614,7 @@ app.open_canvas_dialog(d == "resolution")
         self.gpu_live_active = false;
         self.gpu_live_end_frame = false;
         self.gpu_live_hold = false;
+        self.gpu_live_preview_keys.clear();
         self.gpu_live_layer_keys.clear();
         self.gpu_live_dirty.clear();
         let mut fresh = Vec::new();
@@ -9701,8 +9735,40 @@ app.open_canvas_dialog(d == "resolution")
     /// Разрешить обычному штриху копить покрытие и показ прямо в видеопамяти (без возврата
     /// плиток на процессор каждый кадр) — только если кадр действительно рисует GPU-показ.
     fn live_preview_set(&mut self, live: &LiveStroke) {
-        let on = self.gpu_live_active || self.gpu_live_eligible(live);
+        // Условие должно совпадать с gpu_live_note: иначе штрих копит предпросмотр в
+        // видеопамяти, когда GPU-показ ещё не включён, и плитки экрана расходятся.
+        let on = self.gpu_live_active
+            || (self.gpu_live_eligible(live)
+                && !self.display.is_empty()
+                && self.view_disp_ready()
+                && std::env::var("PAINT_GPU_LIVE").as_deref() != Ok("off"));
+        if !on {
+            self.gpu_live_preview_keys.clear();
+        }
         paint_core::tip_gpu::set_live_preview(on);
+    }
+
+    /// Зарегистрировать изменённые плитки слоёв для не-штриховой правки (отмена/повтор/фильтр),
+    /// даже если GPU-показ уже активен другим кадром: иначе sync обновит экран без новых плиток.
+    fn gpu_live_note_edit_layers(&mut self, original: &[Key]) {
+        if original.is_empty() || !self.gpu_live_active {
+            return;
+        }
+        let Some((_, stack, _)) = self.doc.gpu_stack_with(self.render_adjusts.as_deref()) else { return };
+        let mut layers: Vec<u64> = Vec::new();
+        for op in stack.iter() {
+            match op {
+                paint_core::document::GpuOp::Layer(l, _, _) => layers.push(l.uid),
+                paint_core::document::GpuOp::ClipGroup { base, clips, .. } => {
+                    layers.push(base.uid);
+                    layers.extend(clips.iter().map(|c| c.layer.uid));
+                }
+                _ => {}
+            }
+        }
+        for uid in layers {
+            self.gpu_live_layer_keys.entry(uid).or_default().extend(original.iter().copied());
+        }
     }
 
     fn gpu_live_note_layer(&mut self, uid: u64, keys: &[Key]) {
@@ -9737,7 +9803,11 @@ app.open_canvas_dialog(d == "resolution")
 
     fn gpu_live_note(&mut self, live: &LiveStroke, keys: &[Key]) {
         if !self.gpu_live_active {
-            if !self.gpu_live_eligible(live) || !self.view_disp_ready() {
+            if !self.gpu_live_eligible(live)
+                || self.display.is_empty()
+                || !self.view_disp_ready()
+                || std::env::var("PAINT_GPU_LIVE").as_deref() == Ok("off")
+            {
                 return;
             }
             if std::env::var("PAINT_GPU_LIVE_DEBUG").as_deref() == Ok("1") {
@@ -9745,8 +9815,22 @@ app.open_canvas_dialog(d == "resolution")
             }
             self.gpu_live_active = true;
             paint_core::tip_gpu::set_live_preview(true);
+            // Если предпросмотр уже успел накопиться в видеопамяти до включения показа,
+            // досинхронизируем все его плитки, иначе ранняя часть штриха останется старой.
+            if live.stroke.plain_vram_active() && paint_core::tip_gpu::live_preview() {
+                let old_keys = live.stroke.live_preview_keys();
+                if !old_keys.is_empty() {
+                    self.gpu_live_preview_keys.extend(old_keys.iter().copied());
+                    if let Some(uid) = self.doc.layer(&live.path).map(|l| l.uid) {
+                        self.gpu_live_note_layer(uid, &old_keys);
+                    }
+                }
+            }
         }
         let Some(uid) = self.doc.layer(&live.path).map(|l| l.uid) else { return };
+        if live.stroke.plain_vram_active() && paint_core::tip_gpu::live_preview() {
+            self.gpu_live_preview_keys.extend(keys.iter().copied());
+        }
         self.gpu_live_note_layer(uid, keys);
     }
 
@@ -9866,6 +9950,11 @@ app.open_canvas_dialog(d == "resolution")
                 None
             }
         });
+        let preview_all: std::collections::HashSet<Key> = if preview_uid.is_some() {
+            self.gpu_live_preview_keys.clone()
+        } else {
+            std::collections::HashSet::new()
+        };
         let doc = &self.doc;
         let display = &mut self.display;
         let has_pending = gpu_live::with_state(|st| {
@@ -9879,15 +9968,6 @@ app.open_canvas_dialog(d == "resolution")
             let mut preview_keys: std::collections::HashSet<Key> = std::collections::HashSet::new();
             let mut copies: Vec<(Key, u32)> = Vec::new();
             for (uid, keys) in &layer_keys {
-                if Some(*uid) == preview_uid {
-                    for k in keys {
-                        if let Some(slot) = st.ensure_preview_tile(*uid, *k) {
-                            preview_keys.insert(*k);
-                            copies.push((*k, slot));
-                        }
-                    }
-                    continue;
-                }
                 let layer = stack.iter().find_map(|op| match op {
                     paint_core::document::GpuOp::Layer(l, _, _) if l.uid == *uid => Some(*l),
                     paint_core::document::GpuOp::ClipGroup { base, clips, .. } => {
@@ -9899,10 +9979,16 @@ app.open_canvas_dialog(d == "resolution")
                     }
                     _ => None,
                 });
-                let Some(l) = layer else { continue };
                 for k in keys {
-                    st.force_tile(l.uid, *k, l.pixels.tiles.get(k));
-                    n_force += 1;
+                    if Some(*uid) == preview_uid && preview_all.contains(k) {
+                        if let Some(slot) = st.ensure_preview_tile(*uid, *k) {
+                            preview_keys.insert(*k);
+                            copies.push((*k, slot));
+                        }
+                    } else if let Some(l) = layer {
+                        st.force_tile(l.uid, *k, l.pixels.tiles.get(k));
+                        n_force += 1;
+                    }
                 }
             }
             let t_force = sync_t0.elapsed();
@@ -9936,7 +10022,7 @@ app.open_canvas_dialog(d == "resolution")
                     level,
                     &targets,
                     preview_uid,
-                    &preview_keys,
+                    &preview_all,
                 );
             }
             let mut entries: Vec<[u32; 8]> = Vec::new();
@@ -10986,10 +11072,15 @@ app.open_canvas_dialog(d == "resolution")
     fn straight_to(&mut self, p: InputPoint) {
         let (Some((a, eraser)), Some(old)) = (self.line_from, self.live.take()) else { return };
         let old_uid = self.doc.layer(&old.path).map(|l| l.uid);
+        let mut preview_keys: Vec<Key> = self.gpu_live_preview_keys.drain().collect();
+        preview_keys.sort_unstable();
         let keys = self.doc.live_cancel(old);
         if self.gpu_live_active {
             if let Some(uid) = old_uid {
                 self.gpu_live_note_layer(uid, &keys);
+                if !preview_keys.is_empty() {
+                    self.gpu_live_note_layer(uid, &preview_keys);
+                }
             }
         }
         self.invalidate(keys);
@@ -11180,8 +11271,8 @@ app.open_canvas_dialog(d == "resolution")
             let extra = self.doc.flush_live_vram(&mut live);
             keys.extend(extra);
         }
-        self.invalidate(keys);
         self.live = Some(live);
+        self.invalidate(keys);
         if !self.pending_points.is_empty() {
             if let Some(ctx) = &self.ctx {
                 ctx.request_repaint();
@@ -11404,9 +11495,17 @@ app.open_canvas_dialog(d == "resolution")
         self.last_end = self.last_point;
         let live_uid = self.doc.layer(&live.path).map(|l| l.uid);
         let keys = self.doc.live_finish(live);
+        // Некоторые плитки могли показываться из видеопамяти только как соседи (влажный
+        // край/цвет): после фиксации их слот в атласе тоже нужно перезалить финальными
+        // пикселями слоя, иначе они останутся с предпросмотром (в т.ч. после отмены).
+        let mut preview_keys: Vec<Key> = self.gpu_live_preview_keys.drain().collect();
+        preview_keys.sort_unstable();
         if self.gpu_live_active {
             if let Some(uid) = live_uid {
                 self.gpu_live_note_layer(uid, &keys);
+                if !preview_keys.is_empty() {
+                    self.gpu_live_note_layer(uid, &preview_keys);
+                }
             }
             self.gpu_live_end_frame = true;
         }

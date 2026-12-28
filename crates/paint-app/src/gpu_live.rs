@@ -4030,6 +4030,7 @@ fn fill_chain_slots(
     keys: &[Key],
     preview_uid: Option<u64>,
     preview_keys: &HashSet<Key>,
+    mut preview_copies: Option<&mut Vec<(Key, u32)>>,
 ) -> Vec<u32> {
     let n_keys = keys.len();
     let mut slots_all = vec![u32::MAX; n_keys * plan.lstride];
@@ -4048,7 +4049,11 @@ fn fill_chain_slots(
                         continue;
                     }
                     let slot = if Some(l.uid) == preview_uid && preview_keys.contains(&nk) {
-                        st.ensure_preview_tile(l.uid, nk)
+                        let s = st.ensure_preview_tile(l.uid, nk);
+                        if let (Some(slot), Some(pc)) = (s, preview_copies.as_deref_mut()) {
+                            pc.push((nk, slot));
+                        }
+                        s
                     } else {
                         st.ensure_tile(l.uid, nk, l.pixels.tiles.get(&nk))
                     };
@@ -4094,7 +4099,15 @@ fn fill_chain_slots(
                     {
                         continue;
                     }
-                    let slot = st.ensure_tile(ruid, nk, l.pixels.tiles.get(&nk));
+                    let slot = if Some(l.uid) == preview_uid && preview_keys.contains(&nk) {
+                        let s = st.ensure_preview_tile(ruid, nk);
+                        if let (Some(slot), Some(pc)) = (s, preview_copies.as_deref_mut()) {
+                            pc.push((nk, slot));
+                        }
+                        s
+                    } else {
+                        st.ensure_tile(ruid, nk, l.pixels.tiles.get(&nk))
+                    };
                     let Some(slot) = slot else { continue };
                     let si = ((oy + half) as usize) * plan.side + (ox + half) as usize;
                     row[res * plan.side * plan.side + si] = slot;
@@ -4330,12 +4343,17 @@ pub(crate) fn render_live_chain(
     if all_keys.is_empty() {
         return true;
     }
-    let slots_all = fill_chain_slots(st, doc, &plan, &all_keys, preview_uid, preview_keys);
+    let mut fill_copies: Vec<(Key, u32)> = Vec::new();
+    let slots_all = fill_chain_slots(st, doc, &plan, &all_keys, preview_uid, preview_keys, Some(&mut fill_copies));
     let mut enc = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_chain_live") });
     flush_atlas_uploads(st, &mut enc);
     if let Some(atlas) = st.atlas.clone() {
-        if !st.preview_copies.is_empty() {
-            let copies = std::mem::take(&mut st.preview_copies);
+        let mut copies = std::mem::take(&mut st.preview_copies);
+        copies.extend(fill_copies);
+        if !copies.is_empty() {
+            // Плитка-сосед мог быть загружена в нескольких целях одной пачки — копируем один раз.
+            copies.sort_unstable();
+            copies.dedup();
             let _ = crate::gpu_tip::copy_vram_views_to_atlas(&copies, &atlas.texture, &mut enc);
         }
     }
@@ -4414,7 +4432,7 @@ fn render_tile_batch_chain(
     }
     st.step();
     let empty_preview = HashSet::new();
-    let slots_all = fill_chain_slots(st, doc, &plan, keys, None, &empty_preview);
+    let slots_all = fill_chain_slots(st, doc, &plan, keys, None, &empty_preview, None);
     let mut enc = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_chain") });
     flush_atlas_uploads(st, &mut enc);
     encode_chain_compute(st, &plan, keys, &slots_all, &mut enc)?;
