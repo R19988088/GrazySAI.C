@@ -1395,6 +1395,18 @@ fn chain_apply_lineart(id: vec3<u32>, ob: u32, nk: u32) {
     let mk = chain_mask_k(id.z, tb, kx, ky, job[ob + 14u], gx, gy);
     chain_put(out_b, idx, finish_adjust(c, adj, job[ob + 3u], bitcast<f32>(job[ob + 4u]), mk));
 }
+fn apply_binary(top: vec4<f32>, raw: u32) -> vec4<f32> {
+    if ((raw & 0x10000u) == 0u) { return top; }
+    let t = f32(((raw & 0xFFu) * 16384u) / 100u);
+    let q = floor(clamp(top, vec4<f32>(0.0), vec4<f32>(1.0)) * 16384.0 + vec4<f32>(0.5));
+    return select(vec4<f32>(0.0), vec4<f32>(1.0), q > vec4<f32>(t));
+}
+fn apply_overlay(top: vec4<f32>, packed: u32) -> vec4<f32> {
+    if (packed == 0u) { return top; }
+    let k = f32((packed >> 24u) & 0xFFu) / 100.0;
+    let col = vec3<f32>(f32(packed & 0xFFu), f32((packed >> 8u) & 0xFFu), f32((packed >> 16u) & 0xFFu)) / 255.0;
+    return vec4<f32>(top.rgb + (col * top.a - top.rgb) * k, top.a);
+}
 @compute @workgroup_size(8, 8, 1)
 fn chain_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     let nk = job[0];
@@ -1441,7 +1453,10 @@ fn chain_apply(@builtin(global_invocation_id) id: vec3<u32>) {
                     let at = vec2<u32>((slot % 64u) * 64u + u32(gx - tx * 64), ((slot / 64u) % 64u) * 64u + u32(gy - ty * 64));
                     let v = textureLoad(atlas, at, slot / 4096u, 0);
                     if (v.a != 0u) {
-                        c = composite(job[ob + 2u], c, vec4<f32>(v) * p.one * mk, bitcast<f32>(job[ob + 3u]));
+                        var top = vec4<f32>(v) * p.one * mk;
+                        top = apply_binary(top, job[ob + 5u]);
+                        top = apply_overlay(top, job[ob + 6u]);
+                        c = composite(job[ob + 2u], c, top, bitcast<f32>(job[ob + 3u]));
                     }
                 }
             }
@@ -1480,13 +1495,16 @@ fn chain_apply(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
         }
+        src = apply_overlay(apply_binary(src, job[ob + 7u]), job[ob + 6u]);
         let moff = job[ob + 4u];
         let cnt = job[ob + 5u];
         for (var ci = 0u; ci < cnt; ci++) {
             if (src.a <= 0.0) { break; }
             let rec = fx[moff + ci];
             let res = bitcast<u32>(rec.x);
-            let cmode = bitcast<u32>(rec.y);
+            let mraw = bitcast<u32>(rec.y);
+            let cmode = mraw & 0x3Fu;
+            let braw = select(0u, 0x10000u | ((mraw >> 8u) & 0xFFu), (mraw & 0x80u) != 0u);
             let cop = bitcast<f32>(rec.z);
             let cmask = bitcast<u32>(rec.w);
             let cmk = chain_mask_k(id.z, tb, kx, ky, cmask, gx, gy);
@@ -1495,7 +1513,7 @@ fn chain_apply(@builtin(global_invocation_id) id: vec3<u32>) {
             if (cslot == 4294967295u) { continue; }
             let cat = vec2<u32>((cslot % 64u) * 64u + u32(gx - tx * 64), ((cslot / 64u) % 64u) * 64u + u32(gy - ty * 64));
             let cv = textureLoad(atlas, cat, cslot / 4096u, 0);
-            let top = vec4<f32>(cv) * p.one * cmk;
+            let top = apply_binary(vec4<f32>(cv) * p.one * cmk, braw);
             if (top.a <= 0.0) { continue; }
             let st = src.rgb / src.a;
             let mixed = composite(cmode, vec4<f32>(st, 1.0), top, cop);
@@ -1816,7 +1834,16 @@ fn spatial_margin(stack: &[GpuOp<'_>], canvas: (i32, i32)) -> i32 {
 /// Стопка требует цепочечного GPU-прохода (несколько пространственных коррекций,
 /// «色散» или большой запас выборки), а не однопроходного шейдера живого показа.
 pub(crate) fn stack_needs_chain(stack: &[GpuOp<'_>], canvas: (i32, i32)) -> bool {
-    stack.iter().any(|op| matches!(op, GpuOp::Chroma { .. } | GpuOp::ClipGroup { .. }))
+    let layer_fx = |l: &paint_core::layer::Layer| {
+        matches!(l.effect.as_ref(), Some(paint_core::effects::Effect::Binary { .. }))
+            || l.styles.as_deref().and_then(|s| s.overlay).is_some_and(|o| o.opacity > 0)
+    };
+    stack.iter().any(|op| match op {
+        GpuOp::Chroma { .. } => true,
+        GpuOp::ClipGroup { .. } => true,
+        GpuOp::Layer(l, ..) => layer_fx(l),
+        _ => false,
+    })
         || stack.iter().filter(|op| matches!(op, GpuOp::Details(..) | GpuOp::Chroma { .. } | GpuOp::LineArt(..))).count() > 1
         || spatial_margin(stack, canvas) > TILE as i32
 }
@@ -3453,6 +3480,28 @@ fn flush_atlas_uploads(st: &mut GpuState, encoder: &mut wgpu::CommandEncoder) {
     st.upload_staging.clear();
 }
 
+fn layer_binary_bits(layer: &paint_core::layer::Layer) -> u32 {
+    match layer.effect.as_ref() {
+        Some(paint_core::effects::Effect::Binary { threshold, .. }) => {
+            0x10000u32 | (*threshold).min(100) as u32
+        }
+        _ => 0,
+    }
+}
+fn layer_overlay_bits(layer: &paint_core::layer::Layer) -> u32 {
+    match layer.styles.as_deref().and_then(|s| s.overlay) {
+        Some(p) => {
+            let op = p.opacity.min(100) as u32;
+            if op == 0 {
+                0
+            } else {
+                (op << 24) | ((p.color[2] as u32) << 16) | ((p.color[1] as u32) << 8) | p.color[0] as u32
+            }
+        }
+        None => 0,
+    }
+}
+
 struct ChainPlanOp {
     kind: u32,
     f1: u32,
@@ -3460,6 +3509,8 @@ struct ChainPlanOp {
     f3: u32,
     f4: u32,
     aux: u32,
+    e6: u32,
+    e7: u32,
     mask_res: u32,
     in_buf: u32,
     out_buf: u32,
@@ -3546,7 +3597,7 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
     let mut curve_slot = 0u32;
     let mut bc_slot = 0u32;
     for op in stack {
-        let (kind, f1, f2, f3, f4, spatial_reach, mask_res, aux) = if let GpuOp::ClipGroup { base, mode, opacity, clips } = op {
+        let (kind, f1, f2, f3, f4, spatial_reach, mask_res, aux, e6, e7) = if let GpuOp::ClipGroup { base, mode, opacity, clips } = op {
             let base_idx = layers.len() as u32;
             layers.push(base);
             let base_mask = if let Some(m) = &base.mask {
@@ -3569,14 +3620,29 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
                 } else {
                     u32::MAX
                 };
+                let mut cmode_raw = c.mode;
+                if let Some(paint_core::effects::Effect::Binary { threshold, .. }) = c.layer.effect.as_ref() {
+                    cmode_raw |= 0x80u32 | (((*threshold).min(100) as u32) << 8);
+                }
                 fx.extend_from_slice(&[
                     f32::from_bits(ci),
-                    f32::from_bits(c.mode),
+                    f32::from_bits(cmode_raw),
                     f32::from_bits(c.opacity.to_bits()),
                     f32::from_bits(cmask),
                 ]);
             }
-            (10u32, base_idx, *mode, opacity.to_bits(), meta_off, 0i32, base_mask, clips.len() as u32)
+            (
+                10u32,
+                base_idx,
+                *mode,
+                opacity.to_bits(),
+                meta_off,
+                0i32,
+                base_mask,
+                clips.len() as u32,
+                layer_overlay_bits(base),
+                layer_binary_bits(base),
+            )
         } else {
             let adj = op_adj(op)?;
             let mask_res = if let Some(m) = adj.mask {
@@ -3589,50 +3655,50 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
             };
             let mode = adj.mode;
             let opb = adj.opacity.to_bits();
-            let (kind, f1, f2, f3, f4, spatial_reach) = match op {
+            let (kind, f1, f2, f3, f4, spatial_reach, aux) = match op {
                 GpuOp::Layer(l, lmode, loper) => {
                     let idx = layers.len() as u32;
                     layers.push(l);
-                    (1u32, idx, *lmode, loper.to_bits(), 0u32, 0i32)
+                    (1u32, idx, *lmode, loper.to_bits(), 0u32, 0i32, layer_binary_bits(l))
                 }
                 GpuOp::Cmyk(c, _) => {
                     let base = (fx.len() / 4) as u32;
                     let amt = |v: f32| (v / 100.0).clamp(-1.0, 1.0);
                     push_cmyk_fx(&mut fx, c.dot_size, c.angle, [amt(c.cyan), amt(c.magenta), amt(c.yellow), amt(c.black)]);
-                    (2u32, base, mode, opb, 0u32, 0i32)
+                    (2u32, base, mode, opb, 0u32, 0i32, 0u32)
                 }
                 GpuOp::Halftone(h, _) => {
                     let base = (fx.len() / 4) as u32;
                     push_halftone_fx(&mut fx, h);
-                    (3u32, base, mode, opb, 0u32, 0i32)
+                    (3u32, base, mode, opb, 0u32, 0i32, 0u32)
                 }
                 GpuOp::Curves { .. } => {
                     let slot = curve_slot;
                     curve_slot += 1;
-                    (4u32, slot, mode, opb, 0u32, 0i32)
+                    (4u32, slot, mode, opb, 0u32, 0i32, 0u32)
                 }
                 GpuOp::Brightness { brightness, contrast, .. } => {
                     let slot = bc_slot;
                     bc_slot += 1;
                     let base = (fx.len() / 4) as u32;
                     push_bc_fx(&mut fx, *brightness, *contrast);
-                    (5u32, slot, mode, opb, base, 0i32)
+                    (5u32, slot, mode, opb, base, 0i32, 0u32)
                 }
                 GpuOp::Point { adjust, .. } => {
                     let base = (fx.len() / 4) as u32;
                     push_point_fx(&mut fx, adjust);
-                    (6u32, base, mode, opb, 0u32, 0i32)
+                    (6u32, base, mode, opb, 0u32, 0i32, 0u32)
                 }
                 GpuOp::Details(d, _) => {
                     let base = (fx.len() / 4) as u32;
                     push_details_fx(&mut fx, d, canvas);
-                    (7u32, base, d.reach(canvas).max(0) as u32, mode, opb, d.reach(canvas).max(0))
+                    (7u32, base, d.reach(canvas).max(0) as u32, mode, opb, d.reach(canvas).max(0), 0u32)
                 }
                 GpuOp::Chroma { ca, .. } => {
                     let base = (fx.len() / 4) as u32;
                     push_chroma_fx(&mut fx, ca);
                     let reach = ca.reach().max(0);
-                    (8u32, base, reach as u32, mode, opb, reach)
+                    (8u32, base, reach as u32, mode, opb, reach, 0u32)
                 }
                 GpuOp::LineArt(la, _) => {
                     let base = (fx.len() / 4) as u32;
@@ -3648,11 +3714,12 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
                     fx[base as usize * 4 + 14] = weight;
                     fx[base as usize * 4 + 15] = 0.0;
                     let reach = paint_core::document::GPU_LINEART_MARGIN;
-                    (9u32, base, reach as u32, mode, opb, reach)
+                    (9u32, base, reach as u32, mode, opb, reach, 0u32)
                 }
                 GpuOp::ClipGroup { .. } => return None,
             };
-            (kind, f1, f2, f3, f4, spatial_reach, mask_res, 0u32)
+            let e6 = if let GpuOp::Layer(l, ..) = op { layer_overlay_bits(l) } else { 0 };
+            (kind, f1, f2, f3, f4, spatial_reach, mask_res, aux, e6, 0u32)
         };
         let w_out_margin = cur_m - spatial_reach;
         if w_out_margin < 0 {
@@ -3669,6 +3736,8 @@ fn make_chain_plan<'a>(doc: &Document, stack: &[GpuOp<'a>]) -> Option<ChainPlan<
             f3,
             f4,
             aux,
+            e6,
+            e7,
             mask_res,
             in_buf: cur_buf,
             out_buf,
@@ -3848,6 +3917,8 @@ fn encode_chain_compute(
             j[ob + 3] = op.f3;
             j[ob + 4] = op.f4;
             j[ob + 5] = op.aux;
+            j[ob + 6] = op.e6;
+            j[ob + 7] = op.e7;
             j[ob + 8] = op.in_buf;
             j[ob + 9] = op.out_buf;
             j[ob + 10] = op.w_in;
@@ -5148,6 +5219,177 @@ mod tests {
         ch.opacity = 0.9;
         doc.layers.push(ch);
         run(&doc, "clip_under_details_chroma");
+    }
+
+    #[test]
+    fn layer_binary_overlay_and_normal_folder_match_cpu() {
+        let Some((d, q)) = device() else { return };
+        paint_core::document::set_line_art_field_gpu(None);
+        use paint_core::blend::BlendMode;
+        use paint_core::effects::Effect;
+        use paint_core::layer::LayerMask;
+        use paint_core::style::{Paint as SPaint, Styles};
+        use paint_core::tile::MaskMap;
+        let keys: Vec<Key> = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
+        let run = |doc: &Document, name: &str| {
+            let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+            let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+            let got = render_tile_batch_state(&mut st, doc, &keys, None, false).expect("gpu render");
+            let dr = doc.display_render();
+            let mut worst = 0i32;
+            let mut bad = 0usize;
+            let mut first = None;
+            for (i, k) in keys.iter().enumerate() {
+                let want = doc.render_tile_with(*k, &dr);
+                for (p, (&g, &w)) in got[i].iter().zip(want.iter()).enumerate() {
+                    let diff = (g as i32 - w as i32).abs();
+                    if diff > worst { worst = diff; }
+                    if diff > 8 {
+                        bad += 1;
+                        if first.is_none() { first = Some((*k, p / 4, (p / 4) % 64, p % 4, g, w)); }
+                    }
+                }
+            }
+            eprintln!("fx {name}: worst={worst} bad(>8)={bad} first={first:?}");
+            assert_eq!(bad, 0, "{name} differs from CPU: worst={worst} first={first:?}");
+        };
+        let mk_mask = |seed: i32| -> LayerMask {
+            let mut m = MaskMap::new();
+            for y in 0..128 {
+                for x in 0..128 {
+                    let v: u16 = match ((x / 11 + y / 13 + seed).rem_euclid(8)) {
+                        0 => 0, 1 => 2500, 2 => 6000, 3 => 9000, 4 => 11000, 5 => 13000, 6 => 15000, _ => 16384,
+                    };
+                    m.set(x, y, v);
+                }
+            }
+            LayerMask { hide: m, flags: [1, 1, 1, 0] }
+        };
+        let mk_layer = |name: &str, seed: u32| -> Layer {
+            let mut l = Layer::new(name);
+            let mut px = vec![[0u16; 4]; 128 * 128];
+            for y in 0..128i32 {
+                for x in 0..128i32 {
+                    let inside = ((x / 23 + y / 19 + seed as i32) % 5) != 0;
+                    if inside {
+                        let fx = x as f32 / 127.0;
+                        let fy = y as f32 / 127.0;
+                        let c = match seed % 3 {
+                            0 => [0.2 + 0.6 * fx, 0.3 + 0.4 * fy, 0.15 + 0.5 * fx, 0.65],
+                            1 => [0.85, 0.2 + 0.6 * fy, 0.1 + 0.3 * fx, 0.55],
+                            _ => [0.15 + 0.4 * fx, 0.8, 0.25 + 0.4 * fy, 0.8],
+                        };
+                        px[(y * 128 + x) as usize] = from_f32(c);
+                    }
+                }
+            }
+            l.pixels.write_rect(0, 0, 128, 128, &px);
+            l
+        };
+        let overlay = |r: u8, g: u8, b: u8, op: u8| Styles {
+            overlay: Some(SPaint { color: [r, g, b], opacity: op }),
+            ..Default::default()
+        };
+
+        // 1) Обычные слои: Binary + наложение цвета + маска + режим.
+        let mut doc = build_doc(None, None, None);
+        let mut l1 = mk_layer("binary", 0);
+        l1.effect = Some(Effect::Binary { threshold: 42, rest: 0 });
+        l1.opacity = 0.85;
+        l1.mode = BlendMode::Screen;
+        l1.mask = Some(mk_mask(1));
+        doc.layers.push(l1);
+        let mut l2 = mk_layer("overlay", 1);
+        l2.styles = Some(Box::new(overlay(240, 60, 30, 65)));
+        l2.opacity = 0.9;
+        doc.layers.push(l2);
+        let mut l3 = mk_layer("both", 2);
+        l3.effect = Some(Effect::Binary { threshold: 55, rest: 0 });
+        l3.styles = Some(Box::new(overlay(20, 200, 255, 50)));
+        l3.mask = Some(mk_mask(2));
+        doc.layers.push(l3);
+        {
+            let (_, st, _) = doc.gpu_stack_with(None).expect("stack");
+            assert!(stack_needs_chain(&st, (128, 128)), "Binary/overlay must force chain");
+            assert!(st.len() >= 4);
+        }
+        run(&doc, "layer_binary_overlay");
+
+        // 2) ClipGroup: Binary и наложение цвета у базы и Binary у слоя обтравки.
+        let mut doc = build_doc(None, None, None);
+        let mut b = mk_layer("clip_base_fx", 0);
+        b.effect = Some(Effect::Binary { threshold: 38, rest: 0 });
+        b.styles = Some(Box::new(overlay(30, 120, 240, 70)));
+        b.mode = BlendMode::Screen;
+        b.opacity = 0.85;
+        doc.layers.push(b);
+        let mut c1 = mk_layer("clip_fx", 1);
+        c1.clipping = true;
+        c1.effect = Some(Effect::Binary { threshold: 48, rest: 0 });
+        c1.mode = BlendMode::Multiply;
+        c1.opacity = 0.8;
+        c1.mask = Some(mk_mask(3));
+        doc.layers.push(c1);
+        let mut c2 = mk_layer("clip_plain", 2);
+        c2.clipping = true;
+        c2.mode = BlendMode::Overlay;
+        c2.opacity = 0.7;
+        doc.layers.push(c2);
+        {
+            let (_, st, _) = doc.gpu_stack_with(None).expect("stack");
+            assert!(st.iter().any(|op| matches!(op, GpuOp::ClipGroup { clips, .. } if clips.len() == 2)));
+        }
+        run(&doc, "clipgroup_binary_overlay");
+
+        // 3) Изолированная обычная папка 100% Normal: сплющивание эквивалентно CPU.
+        let mut doc = build_doc(None, None, None);
+        let mut child1 = mk_layer("fold_c1", 0);
+        child1.effect = Some(Effect::Binary { threshold: 45, rest: 0 });
+        child1.styles = Some(Box::new(overlay(220, 140, 40, 60)));
+        child1.opacity = 0.8;
+        child1.mask = Some(mk_mask(4));
+        let mut child2 = mk_layer("fold_c2", 1);
+        child2.opacity = 0.65;
+        let mut nested = Layer::new("nested_folder");
+        nested.children = Some(vec![child2]);
+        nested.mode = BlendMode::Normal;
+        nested.opacity = 1.0;
+        let mut folder = Layer::new("normal_folder");
+        folder.children = Some(vec![child1, nested]);
+        folder.mode = BlendMode::Normal;
+        folder.opacity = 1.0;
+        doc.layers.push(folder);
+        {
+            let (_, st, _) = doc.gpu_stack_with(None).expect("flattened stack");
+            assert!(st.iter().filter(|op| matches!(op, GpuOp::Layer(..))).count() >= 2);
+        }
+        run(&doc, "normal_folder_flatten");
+
+        // 3b) Папка с дочерним слоем не-Normal не сплющивается — консервативный CPU-путь.
+        let mut doc = build_doc(None, None, None);
+        let mut bad_child = mk_layer("fold_bad", 2);
+        bad_child.mode = BlendMode::Multiply;
+        let mut folder = Layer::new("non_normal_folder");
+        folder.children = Some(vec![bad_child]);
+        folder.mode = BlendMode::Normal;
+        folder.opacity = 1.0;
+        doc.layers.push(folder);
+        assert!(doc.gpu_stack_with(None).is_none(), "folder with non-Normal child must fall back");
+
+        // 4) Прозрачный фон с Binary + overlay.
+        let mut doc = build_doc(None, None, None);
+        doc.layers.clear();
+        doc.background = None;
+        doc.bg_code = 0;
+        let mut b = mk_layer("transp_base", 0);
+        b.effect = Some(Effect::Binary { threshold: 50, rest: 0 });
+        b.styles = Some(Box::new(overlay(255, 255, 255, 80)));
+        doc.layers.push(b);
+        let mut c = mk_layer("transp_clip", 1);
+        c.clipping = true;
+        c.effect = Some(Effect::Binary { threshold: 35, rest: 0 });
+        doc.layers.push(c);
+        run(&doc, "transparent_binary_overlay");
     }
 
     #[test]

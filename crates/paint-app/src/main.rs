@@ -10137,6 +10137,7 @@ app.open_canvas_dialog(d == "resolution")
             let live_stack = self.doc.gpu_stack_with(self.render_adjusts.as_deref());
             let live_spatial = live_stack.as_ref().is_some_and(|(_, st, _)| {
                 st.iter().any(|op| !matches!(op, paint_core::document::GpuOp::Layer(..)))
+                    || gpu_live::stack_needs_chain(st, (self.doc.width as i32, self.doc.height as i32))
             });
             // Общий GPU-сводчик шейдера живого показа умеет печатные коррекции, «детали»,
             // «小p»-текстуру и прозрачный холст. При них старый CPU/композит-путь слишком

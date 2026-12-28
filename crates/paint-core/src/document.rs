@@ -3467,11 +3467,8 @@ impl Document {
     /// цепочечный проход умеет несколько пространственных коррекций и большой запас выборки.
     pub fn gpu_stack_with(&self, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>) -> Option<([f32; 4], GpuStack<'_>, bool)> {
         fn effect_active(l: &Layer) -> bool {
-            match l.effect.as_ref() {
-                None => false,
-                Some(crate::effects::Effect::Fringe { strength, .. }) => *strength > 0,
-                Some(crate::effects::Effect::Binary { .. }) => true,
-            }
+            // «Двухцветный» (Binary) точечный и считается GPU; пространственная «Кайма» — CPU.
+            matches!(l.effect.as_ref(), Some(crate::effects::Effect::Fringe { strength, .. }) if *strength > 0)
         }
         fn paper_active(l: &Layer) -> bool {
             l.paper.as_ref().is_some_and(|p| {
@@ -3481,8 +3478,54 @@ impl Document {
                     && p.texture.is_some()
             })
         }
-        fn styles_active(l: &Layer) -> bool {
-            l.styles.as_deref().is_some_and(|s| !s.is_empty())
+        fn styles_outer_active(l: &Layer) -> bool {
+            l.styles.as_deref().is_some_and(|s| s.stroke.is_some() || s.shadow.is_some() || s.glow.is_some())
+        }
+        fn plain_normal_ok(l: &Layer) -> bool {
+            !l.clipping
+                && l.children.is_none()
+                && l.adjust.is_none()
+                && l.mode == crate::blend::BlendMode::Normal
+                && !effect_active(l)
+                && !paper_active(l)
+                && !styles_outer_active(l)
+        }
+        fn collect_plain_normal<'a>(layers: &'a [Layer], out: &mut Vec<&'a Layer>) -> bool {
+            let mut i = 0usize;
+            while i < layers.len() {
+                let l = &layers[i];
+                if l.clipping {
+                    return false;
+                }
+                let mut end = i + 1;
+                while end < layers.len() && layers[end].clipping {
+                    end += 1;
+                }
+                let has_clips = end > i + 1;
+                i = end;
+                if !l.visible || l.opacity <= 0.0 {
+                    continue;
+                }
+                if let Some(ch) = &l.children {
+                    let pass_ok = l.pass_through && l.opacity >= 1.0 && !has_clips;
+                    let iso_ok = !l.pass_through
+                        && l.mode == crate::blend::BlendMode::Normal
+                        && l.opacity >= 1.0
+                        && l.mask.is_none()
+                        && l.anim.is_none()
+                        && !paper_active(l)
+                        && !has_clips;
+                    if !(pass_ok || iso_ok) || !collect_plain_normal(ch, out) {
+                        return false;
+                    }
+                } else {
+                    if has_clips || !plain_normal_ok(l) {
+                        return false;
+                    }
+                    out.push(l);
+                }
+            }
+            true
         }
         fn add<'a>(layers: &'a [Layer], out: &mut Vec<GpuOp<'a>>, adjust: Option<&HashMap<u64, crate::adjust::Adjust>>) -> Option<()> {
             let mut i = 0usize;
@@ -3504,13 +3547,34 @@ impl Document {
                     // быструю ветку `render_group_over_base` и не применяет ни анимацию, ни
                     // эффекты/бумагу/стили самой папки, ни её режим/маску. Любое отличие —
                     // только CPU-ветка (консервативный отказ).
-                    if !l.pass_through || l.opacity < 1.0 || !attached.is_empty() {
-                        return None;
+                    if l.pass_through && l.opacity >= 1.0 && attached.is_empty() {
+                        add(ch, out, adjust)?;
+                        continue;
                     }
-                    add(ch, out, adjust)?;
-                    continue;
+                    // Изолированная папка «Обычный» 100 % без маски/бумаги/анимации/клипов:
+                    // её содержимое можно сплющить, если внутри только обычные слои «Обычный»
+                    // без эффектов/бумаги/внешних стилей/коррекций/вложенных не-обычных групп.
+                    // Композиция Normal ассоциативна, результат совпадает с группой над фоном.
+                    let iso_ok = !l.pass_through
+                        && l.mode == crate::blend::BlendMode::Normal
+                        && l.opacity >= 1.0
+                        && l.mask.is_none()
+                        && l.anim.is_none()
+                        && !paper_active(l)
+                        && attached.is_empty();
+                    if iso_ok {
+                        let mut flat = Vec::new();
+                        if collect_plain_normal(ch, &mut flat) {
+                            for fl in flat {
+                                let mode = crate::blend::BlendMode::ALL.iter().position(|m| *m == fl.mode)? as u32;
+                                out.push(GpuOp::Layer(fl, mode, fl.opacity.clamp(0.0, 1.0)));
+                            }
+                            continue;
+                        }
+                    }
+                    return None;
                 }
-                if l.adjust.is_none() && (effect_active(l) || paper_active(l) || styles_active(l)) {
+                if l.adjust.is_none() && (effect_active(l) || paper_active(l) || styles_outer_active(l)) {
                     return None;
                 }
                 let mode = crate::blend::BlendMode::ALL.iter().position(|m| *m == l.mode)? as u32;
@@ -3610,7 +3674,21 @@ impl Document {
         if n_spatial > 0 && margin > GPU_CHAIN_MAX_MARGIN {
             return None;
         }
-        if has_clip_group || has_chroma || n_spatial > 1 || margin > TILE as i32 {
+        let has_layer_fx = out.iter().any(|op| match op {
+            GpuOp::Layer(l, ..) => {
+                matches!(l.effect.as_ref(), Some(crate::effects::Effect::Binary { .. }))
+                    || l.styles.as_deref().and_then(|s| s.overlay).is_some_and(|o| o.opacity > 0)
+            }
+            GpuOp::ClipGroup { base, clips, .. } => {
+                let f = |l: &Layer| {
+                    matches!(l.effect.as_ref(), Some(crate::effects::Effect::Binary { .. }))
+                        || l.styles.as_deref().and_then(|s| s.overlay).is_some_and(|o| o.opacity > 0)
+                };
+                f(base) || clips.iter().any(|c| f(c.layer))
+            }
+            _ => false,
+        });
+        if has_clip_group || has_layer_fx || has_chroma || n_spatial > 1 || margin > TILE as i32 {
             return Some((bg, out, isolate));
         }
         if let Some(pos) = out.iter().position(|op| matches!(op, GpuOp::LineArt(..) | GpuOp::Details(..))) {
