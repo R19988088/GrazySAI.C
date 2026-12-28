@@ -1968,7 +1968,7 @@ pub(crate) fn atlas_resources(stack: &[GpuOp<'_>]) -> usize {
     }).sum::<usize>().max(1)
 }
 
-fn spatial_margin(stack: &[GpuOp<'_>], canvas: (i32, i32)) -> i32 {
+pub(crate) fn spatial_margin(stack: &[GpuOp<'_>], canvas: (i32, i32)) -> i32 {
     stack.iter().map(|op| match op {
         GpuOp::Details(d, _) => d.reach(canvas).max(0),
         GpuOp::LineArt(..) => paint_core::document::GPU_LINEART_MARGIN,
@@ -6300,6 +6300,113 @@ mod tests {
         doc.layers.push(ll);
         run(&doc, false, &keys, "chain_details_lineart_paper");
         run(&doc, true, &keys, "chain_details_lineart_paper_base_only");
+    }
+
+    #[test]
+    #[ignore = "замер"]
+    fn chain_chroma_speed_probe() {
+        let Some((d, q)) = device() else { return };
+        use paint_core::adjust::{ChromaticAberration, Details, LineArt, LineArtBlend};
+        use paint_core::blend::BlendMode;
+        use paint_core::layer::Layer;
+        use paint_core::pixel::{from_f32, ONE};
+        let det = Details { sharpness: 25.0, clarity: 20.0, dehaze: 8.0, structure: 18.0, center: 12.0 };
+        let keys: Vec<Key> = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
+        let make_base = |layers: usize| {
+            let mut doc = Document::new(2048, 2048);
+            doc.layers.clear();
+            for i in 0..layers {
+                let mut l = Layer::new(["paint0", "paint1", "paint2", "paint3", "paint4", "paint5"][i.min(5)]);
+                let mut px = vec![[0u16; 4]; 128 * 128];
+                for y in 0..128usize {
+                    for x in 0..128usize {
+                        let inside = x >= 18 && x < 112 && y >= 22 && y < 106;
+                        let t = x as f32 / 127.0;
+                        let s = (y as f32 / 127.0 * 12.0).sin() * 0.5 + 0.5;
+                        let k = i as f32 * 0.11;
+                        let c = if inside {
+                            [0.15 + 0.7 * t * (1.0 - k), 0.2 + 0.6 * s * (1.0 - 0.5 * k), 0.8 - 0.55 * t + k * 0.2, 1.0]
+                        } else {
+                            [1.0, 1.0, 1.0, 1.0]
+                        };
+                        px[y * 128 + x] = if inside { from_f32(c) } else { [0, 0, 0, 0] };
+                    }
+                }
+                l.pixels.write_rect(0, 0, 128, 128, &px);
+                if i > 0 {
+                    l.opacity = 0.65;
+                    l.mode = BlendMode::Screen;
+                }
+                doc.layers.push(l);
+            }
+            doc
+        };
+        let mk_chroma = |doc: &mut Document, ca: ChromaticAberration| {
+            let mut ch = Layer::new("chroma");
+            ch.adjust = Some(Adjust::ChromaticAberration(ca));
+            doc.layers.push(ch);
+        };
+        let mk_details = |doc: &mut Document| {
+            let mut dl = Layer::new("details");
+            dl.adjust = Some(Adjust::Details(det));
+            doc.layers.push(dl);
+        };
+        let mk_line = |doc: &mut Document| {
+            let mut ll = Layer::new("lineart");
+            ll.adjust = Some(Adjust::LineArt(LineArt {
+                intensity: 100.0,
+                thickness: 9.0,
+                sharpness: 50.0,
+                shadows: 50.0,
+                midtones: 50.0,
+                highlights: 50.0,
+                color: [0, 0, 0],
+                blend: LineArtBlend::Multiply,
+                ..Default::default()
+            }));
+            doc.layers.push(ll);
+        };
+        let def = ChromaticAberration::default();
+        let mid = ChromaticAberration { strength: 60.0, edge_sharpen: 40.0, angle: 21.0, corner_boost: 60.0, dynamic_blur: 30.0 };
+        let high = ChromaticAberration { strength: 100.0, edge_sharpen: 100.0, angle: 27.0, corner_boost: 500.0, dynamic_blur: 100.0 };
+        let scenarios: Vec<(&str, Document)> = vec![
+            ("4layers", make_base(4)),
+            ("1layer+chroma_default", { let mut x = make_base(1); mk_chroma(&mut x, def); x }),
+            ("4layers+chroma_default", { let mut x = make_base(4); mk_chroma(&mut x, def); x }),
+            ("4layers+chroma_mid", { let mut x = make_base(4); mk_chroma(&mut x, mid); x }),
+            ("4layers+chroma_high", { let mut x = make_base(4); mk_chroma(&mut x, high); x }),
+            ("4layers+details+chroma_high", { let mut x = make_base(4); mk_details(&mut x); mk_chroma(&mut x, high); x }),
+            ("4layers+details+lineart+chroma_high", { let mut x = make_base(4); mk_details(&mut x); mk_chroma(&mut x, high); mk_line(&mut x); x }),
+        ];
+        for (name, doc) in scenarios {
+            let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("stack");
+            let margin = spatial_margin(&stack, (doc.width as i32, doc.height as i32));
+            let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+            let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("state");
+            let resources = atlas_resources(&stack);
+            assert!(st.ensure_atlas(doc_tile_count(&doc), resources));
+            st.step();
+            let paper = doc.canvas_paper_fx();
+            let post = doc.gpu_live_post(doc.has_adjust_layer());
+            st.set_params(bg, &stack, isolate, (doc.width as i32, doc.height as i32), paper.as_ref(), post);
+            let blank = vec![egui::Color32::TRANSPARENT; 256 * 256];
+            let tex = st.new_display_tile(&blank, egui::TextureOptions::NEAREST).expect("display tile");
+            let inner = tex.inner();
+            let targets = vec![(inner.clone(), (0i32, 0i32), keys.clone())];
+            for _ in 0..3 {
+                assert!(render_live_chain(&mut st, &doc, &stack, 0, &targets, None, &HashSet::new()));
+                d.poll(wgpu::Maintain::Wait);
+            }
+            let n = 20;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                assert!(render_live_chain(&mut st, &doc, &stack, 0, &targets, None, &HashSet::new()));
+                d.poll(wgpu::Maintain::Wait);
+            }
+            let per_tile = t0.elapsed().as_secs_f64() * 1000.0 / (n as f64 * keys.len() as f64);
+            eprintln!("chroma_probe {name}: margin={margin} w={} gpu={per_tile:.3} ms/tile", 64 + 2 * margin);
+        }
+        let _ = ONE;
     }
 
     #[test]

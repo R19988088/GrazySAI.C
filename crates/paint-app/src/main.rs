@@ -9227,60 +9227,59 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
-    /// Плитки по соседству с краской штриха: полю «линий» нужен запас 10 пикселей за краем,
-    /// поэтому сторона (и угол), к которой подошла кисть, тянет за собой соседнюю плитку.
-    fn line_art_edge_keys(&self, keys: &[Key]) -> Vec<Key> {
-        let details_pad = if self.doc.layers.iter().any(|l| {
-            l.visible && matches!(l.adjust, Some(paint_core::adjust::Adjust::Details(d)) if !d.is_identity())
-        }) {
-            paint_core::adjust::details_field_margin((self.doc.width as i32, self.doc.height as i32)).max(0) as usize
-        } else {
-            0
-        };
-        let pad = 10usize.max(details_pad).min(TILE as usize);
-        let t = TILE as usize;
-        let mut out = Vec::new();
-        let Some(live) = self.live.as_ref() else { return out };
+    /// Плитки, чей результат пространственных коррекций/эффектов зависит от новых точек
+    /// штриха: берём фактические границы покрытия в каждой затронутой плитке и расширяем
+    /// на пиксельный `reach`, а не помечаем весь квадрат соседних плиток. Штрих в середине
+    /// плитки не трогает соседей; у края добавляются только реально задетые плитки (включая
+    /// несколько колец при большом запасе «Хроматической аберрации»).
+    fn live_spatial_keys(&self, keys: &[Key], reach: i32) -> Vec<Key> {
+        if reach <= 0 {
+            return keys.to_vec();
+        }
+        let t = TILE as i32;
+        let Some(live) = self.live.as_ref() else { return keys.to_vec() };
+        let tw = ((self.doc.width as i32 + t - 1) / t).max(1);
+        let th = ((self.doc.height as i32 + t - 1) / t).max(1);
+        let mut set: std::collections::HashSet<Key> = std::collections::HashSet::with_capacity(keys.len() * 2);
         for &(x, y) in keys {
-            let Some(m) = live.stroke.mask.tiles.get(&(x, y)) else { continue };
-            let (mut left, mut right, mut top, mut bottom) = (false, false, false, false);
-            for py in 0..t {
-                for px in 0..t {
-                    if m.0[py * t + px] == 0 {
-                        continue;
+            let (mut minx, mut maxx, mut miny, mut maxy) = (t - 1, 0, t - 1, 0);
+            let mut any = false;
+            if let Some(m) = live.stroke.mask.tiles.get(&(x, y)) {
+                for py in 0..t {
+                    for px in 0..t {
+                        if m.0[(py * t + px) as usize] == 0 {
+                            continue;
+                        }
+                        any = true;
+                        minx = minx.min(px);
+                        maxx = maxx.max(px);
+                        miny = miny.min(py);
+                        maxy = maxy.max(py);
                     }
-                    left |= px < pad;
-                    right |= px + pad >= t;
-                    top |= py < pad;
-                    bottom |= py + pad >= t;
                 }
             }
-            if left {
-                out.push((x - 1, y));
+            if !any {
+                // Ключа нет в маске (служебная/внешняя правка) — считаем изменённой всю плитку.
+                minx = 0;
+                maxx = t - 1;
+                miny = 0;
+                maxy = t - 1;
             }
-            if right {
-                out.push((x + 1, y));
-            }
-            if top {
-                out.push((x, y - 1));
-            }
-            if bottom {
-                out.push((x, y + 1));
-            }
-            if left && top {
-                out.push((x - 1, y - 1));
-            }
-            if right && top {
-                out.push((x + 1, y - 1));
-            }
-            if left && bottom {
-                out.push((x - 1, y + 1));
-            }
-            if right && bottom {
-                out.push((x + 1, y + 1));
+            let gx0 = x * t + minx - reach;
+            let gx1 = x * t + maxx + reach;
+            let gy0 = y * t + miny - reach;
+            let gy1 = y * t + maxy + reach;
+            let tx0 = gx0.div_euclid(t).max(0);
+            let tx1 = gx1.div_euclid(t).min(tw - 1);
+            let ty0 = gy0.div_euclid(t).max(0);
+            let ty1 = gy1.div_euclid(t).min(th - 1);
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    set.insert((tx, ty));
+                }
             }
         }
-        out
+        set.into_iter().collect()
     }
 
     fn invalidate(&mut self, keys: impl IntoIterator<Item = Key>) {
@@ -9314,14 +9313,20 @@ app.open_canvas_dialog(d == "resolution")
         // Содержимое изменилось: готовые карты других уровней LOD устаревают целиком
         // (они перестроятся фоном из обновлённого кэша).
         self.reset_pyramid();
-        // стиль слоя (тень, обводка) выходит за изменённые плитки — пересчитать и соседние
-        let n = paint_core::document::style_ring(&self.doc.layers, (self.doc.width, self.doc.height));
-        // «линиям» край нужен сразу, а не после штриха: сосед обновляется, если краска подошла
-        // к его стороне ближе чем на 10 пикселей — иначе на стыке видна старая линия
-        if self.live.is_some() && paint_core::document::has_line_art_visible(&self.doc.layers) {
-            let edges = self.line_art_edge_keys(&todo);
-            todo.extend(edges);
-        }
+        // Пространственные коррекции/эффекты (тени/обводка/кайма/«линии»/«детали»/«色散»)
+        // выходят за границы изменённых плиток. Во время штриха расширяем по фактическому
+        // покрытию мазка (середина плитки не трогает соседей), вне штриха — кольцом плиток.
+        let reach = paint_core::document::spatial_reach_px(&self.doc.layers, (self.doc.width, self.doc.height));
+        let n = if self.live.is_some() {
+            if reach > 0 {
+                todo = self.live_spatial_keys(&todo, reach);
+            }
+            0
+        } else if reach > 0 {
+            (reach + TILE as i32 - 1) / TILE as i32
+        } else {
+            0
+        };
         let mut fresh = Vec::new();
         for key in todo {
             for dy in -n..=n {
@@ -9642,26 +9647,24 @@ app.open_canvas_dialog(d == "resolution")
         if layers.is_empty() || self.display.is_empty() || !self.view_disp_ready() {
             return false;
         }
-        // Пространственные коррекции (линии/детали/цветоразделение) читают соседние плитки:
-        // правка у края плитки меняет и соседа, иначе после отмены остаются старые прямоугольники.
-        let canvas = (self.doc.width as i32, self.doc.height as i32);
-        let reach = stack
-            .iter()
-            .map(|op| match op {
-                paint_core::document::GpuOp::Details(d, _) => d.reach(canvas).max(0),
-                paint_core::document::GpuOp::LineArt(..) => paint_core::document::GPU_LINEART_MARGIN,
-                paint_core::document::GpuOp::Chroma { ca, .. } => ca.reach().max(0),
-                _ => 0,
-            })
-            .max()
-            .unwrap_or(0);
+        // Пространственные коррекции/эффекты читают соседние плитки в пределах пиксельного
+        // запаса. Расширяем ключи на кольцо плиток (а не на `reach` плиток!), и только
+        // реальные изменённые ключи отдаём на загрузку в атлас слоёв.
+        let original: Vec<Key> = keys.clone();
+        let canvas = (self.doc.width, self.doc.height);
+        let reach = gpu_live::spatial_margin(&stack, (canvas.0 as i32, canvas.1 as i32))
+            .max(paint_core::document::spatial_reach_px(&self.doc.layers, canvas));
         if reach > 0 && keys.len() <= 4096 {
+            let ring = (reach + TILE as i32 - 1) / TILE as i32;
+            let t = TILE as i32;
+            let tw = ((self.doc.width as i32 + t - 1) / t).max(1);
+            let th = ((self.doc.height as i32 + t - 1) / t).max(1);
             let mut set: std::collections::HashSet<Key> = std::collections::HashSet::with_capacity(keys.len() * 4);
-            for &(x, y) in keys.iter() {
-                for dy in -reach..=reach {
-                    for dx in -reach..=reach {
+            for &(x, y) in &original {
+                for dy in -ring..=ring {
+                    for dx in -ring..=ring {
                         let k = (x + dx, y + dy);
-                        if k.0 >= 0 && k.1 >= 0 {
+                        if k.0 >= 0 && k.1 >= 0 && k.0 < tw && k.1 < th {
                             set.insert(k);
                         }
                     }
@@ -9678,7 +9681,7 @@ app.open_canvas_dialog(d == "resolution")
         self.gpu_live_active = true;
         self.gpu_live_end_frame = true;
         for uid in layers {
-            self.gpu_live_layer_keys.entry(uid).or_default().extend(keys.iter().copied());
+            self.gpu_live_layer_keys.entry(uid).or_default().extend(original.iter().copied());
         }
         self.gpu_live_note_dirty(keys);
         true
@@ -10974,8 +10977,8 @@ app.open_canvas_dialog(d == "resolution")
             keys.extend(self.doc.flush_live_vram(&mut live));
         }
         self.gpu_live_note(&live, &keys);
-        self.invalidate(keys);
         self.live = Some(live);
+        self.invalidate(keys);
     }
 
     /// Прямой штрих: убрать прежний вид и провести заново от начала до `p` (нажим — плавно от
@@ -11012,8 +11015,8 @@ app.open_canvas_dialog(d == "resolution")
             keys.extend(self.doc.flush_live_vram(&mut live));
         }
         self.gpu_live_note(&live, &keys);
-        self.invalidate(keys);
         self.live = Some(live);
+        self.invalidate(keys);
     }
 
     fn continue_stroke(&mut self, p: InputPoint) {

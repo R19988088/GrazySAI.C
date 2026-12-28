@@ -110,11 +110,19 @@ impl ChromaticAberration {
     }
 
     /// Наибольший сдвиг выборки от точки: запас соседних плиток.
+    /// Формула повторяет шейдер/CPU: `corner_boost` уже нормализован в 0..1 и даёт
+    /// максимум ×5.25 (не ×15.75), а сдвиг/размытие ограничены фактическими клампами.
     pub fn reach(&self) -> i32 {
-        let corner = (self.corner_boost / 500.0).clamp(0.0, 1.0) * 3.0;
-        let scale = 1.0 + self.edge_sharpen.max(0.0) / 100.0 * 1.5 + corner * 5.25;
-        let blur = self.blur_radius();
-        (self.base_offset() * scale + blur * 2.0 + 2.0).ceil() as i32
+        let strength = self.strength.clamp(0.0, 100.0);
+        if strength <= 1e-6 {
+            return 0;
+        }
+        let base_offset = (strength / 100.0 * 12.0).max(0.25);
+        let edge = self.edge_sharpen.clamp(0.0, 100.0) / 100.0;
+        let corner = self.corner_boost.clamp(0.0, 500.0) / 500.0;
+        let scale = 1.0 + edge * 1.5 + corner * 5.25;
+        let blur = base_offset * self.dynamic_blur.clamp(0.0, 100.0) / 100.0 * 2.2;
+        (base_offset * scale + blur * 2.0 + 2.0).ceil() as i32
     }
 }
 
@@ -513,6 +521,39 @@ pub fn apply_buf(a: &Adjust, buf: &mut [[f32; 4]]) {
 mod tests {
     use super::*;
     use crate::pixel::ONE;
+
+    #[test]
+    fn chromatic_reach_matches_shader_max_sample() {
+        let mut worst = 0i32;
+        for strength in [0.0, 0.25, 1.0, 30.0, 60.0, 100.0] {
+            for edge in [0.0, 40.0, 100.0] {
+                for corner in [0.0, 60.0, 200.0, 500.0] {
+                    for blur in [0.0, 30.0, 100.0] {
+                        let ca = ChromaticAberration {
+                            strength,
+                            edge_sharpen: edge,
+                            angle: 27.0,
+                            corner_boost: corner,
+                            dynamic_blur: blur,
+                        };
+                        let r = ca.reach();
+                        if strength <= 1e-6 {
+                            assert_eq!(r, 0);
+                            continue;
+                        }
+                        let base = ca.base_offset();
+                        let scale = 1.0 + (edge / 100.0) * 1.5 + (corner / 500.0) * 5.25;
+                        let blur_r = base * (blur / 100.0) * 2.2;
+                        let need = (base * scale).round() as i32 + 2 * (blur_r.round() as i32);
+                        assert!(r >= need, "reach {r} < {need} for {ca:?}");
+                        worst = worst.max(r);
+                    }
+                }
+            }
+        }
+        // Прежняя формула давала 274 для максимума; фактический максимум шейдера ~147.
+        assert!(worst <= 148, "unexpected max reach {worst}");
+    }
 
     #[test]
     fn gradient_map_and_text_round_trip() {

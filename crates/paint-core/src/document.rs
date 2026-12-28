@@ -5455,26 +5455,41 @@ fn styled_near(layer: &Layer, key: Key) -> bool {
     n > 0 && (-n..=n).any(|dy| (-n..=n).any(|dx| layer.pixels.tiles.contains_key(&(key.0 + dx, key.1 + dy))))
 }
 
-/// Насколько плиток вокруг выходят стили слоёв и пространственные коррекции документа
-/// (0 — ни стилей, ни «Хроматической аберрации»).
-pub fn style_ring(layers: &[Layer], canvas: (u32, u32)) -> i32 {
-    let canvas = (canvas.0.max(1) as i32, canvas.1.max(1) as i32);
+/// Наибольший пиксельный запас выборки, который видимые слои/эффекты/коррекции
+/// документа распространяют за границу изменённой плитки (0 — пространственных
+/// зависимостей нет).
+pub fn spatial_reach_px(layers: &[Layer], canvas: (u32, u32)) -> i32 {
+    let canvas_i = (canvas.0.max(1) as i32, canvas.1.max(1) as i32);
     layers
         .iter()
-        .map(|l| match &l.children {
-            Some(c) => style_ring(c, (canvas.0 as u32, canvas.1 as u32)),
-            None => {
-                let styles = l.styles.as_deref().map_or(0, |s| (s.reach() + TILE - 1) / TILE);
-                let spatial = match &l.adjust {
-                    Some(crate::adjust::Adjust::ChromaticAberration(ca)) => (ca.reach() + TILE - 1) / TILE,
-                    Some(crate::adjust::Adjust::Details(d)) => (d.reach(canvas) + TILE - 1) / TILE,
-                    _ => 0,
-                };
-                styles.max(spatial)
+        .map(|l| {
+            if !l.visible {
+                return 0;
             }
+            let styles = l.styles.as_deref().map_or(0, |s| s.reach());
+            let spatial = match &l.adjust {
+                Some(crate::adjust::Adjust::ChromaticAberration(ca)) => ca.reach(),
+                Some(crate::adjust::Adjust::Details(d)) => d.reach(canvas_i),
+                Some(crate::adjust::Adjust::LineArt(_)) => GPU_LINEART_MARGIN,
+                _ => 0,
+            };
+            let own = styles.max(spatial).max(crate::effects::fringe_reach(l));
+            let children = l.children.as_deref().map_or(0, |c| spatial_reach_px(c, canvas));
+            own.max(children).max(0)
         })
         .max()
         .unwrap_or(0)
+}
+
+/// Насколько плиток вокруг выходят стили слоёв и пространственные коррекции документа
+/// (0 — ни стилей, ни «Хроматической аберрации»).
+pub fn style_ring(layers: &[Layer], canvas: (u32, u32)) -> i32 {
+    let reach = spatial_reach_px(layers, canvas);
+    if reach <= 0 {
+        0
+    } else {
+        (reach + TILE - 1) / TILE
+    }
 }
 
 /// Таблица «яркость + контраст» (depth = 0) на 15-битные значения непрозрачного пикселя.
@@ -6699,6 +6714,39 @@ mod smoke_tests {
         fn field_many(&self, qs: &[FieldQuery<'_>]) -> Vec<Option<Vec<f32>>> {
             qs.iter().map(|q| self.field(q.padded, q.pw, q.ph, q.ox, q.oy, q.w, q.h, q.thickness)).collect()
         }
+    }
+
+    #[test]
+    fn spatial_reach_tracks_visible_spatial_layers() {
+        let canvas = (2048u32, 2048u32);
+        let base = Layer::new("base");
+        assert_eq!(spatial_reach_px(&[base], canvas), 0);
+
+        let mut chroma = Layer::new("chroma");
+        chroma.adjust = Some(crate::adjust::Adjust::ChromaticAberration(crate::adjust::ChromaticAberration {
+            strength: 100.0,
+            edge_sharpen: 100.0,
+            angle: 27.0,
+            corner_boost: 500.0,
+            dynamic_blur: 100.0,
+        }));
+        let r_max = spatial_reach_px(&[chroma.clone()], canvas);
+        assert_eq!(r_max, 148, "actual shader maximum after corner normalization fix");
+        assert_eq!(style_ring(&[chroma.clone()], canvas), 3);
+        chroma.visible = false;
+        assert_eq!(spatial_reach_px(&[chroma], canvas), 0, "hidden adjustment must not invalidate neighbours");
+
+        let mut line = Layer::new("line");
+        line.adjust = Some(crate::adjust::Adjust::LineArt(crate::adjust::LineArt::default()));
+        assert_eq!(spatial_reach_px(&[line], canvas), GPU_LINEART_MARGIN);
+
+        let mut details = Layer::new("details");
+        details.adjust = Some(crate::adjust::Adjust::Details(crate::adjust::Details::default()));
+        assert_eq!(spatial_reach_px(&[details], canvas), crate::adjust::details_field_margin((2048, 2048)));
+
+        let mut fringe = Layer::new("fringe");
+        fringe.effect = Some(crate::effects::Effect::Fringe { kind: *b"watr", width: 15, strength: 100 });
+        assert_eq!(spatial_reach_px(&[fringe], canvas), 15);
     }
 
     /// Двухфазный показ пачки (`render_tiles_with`: одна пачка полей + наложение) обязан
