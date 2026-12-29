@@ -132,6 +132,21 @@ pub fn apply_style(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Light, style);
 }
 
+/// Полоса прокрутки в отдельной колонке у правого края окна: не всплывает поверх содержимого
+/// и всегда занимает собственную ширину (в цвета темы). Для окон «Параметры кисти» и
+/// «Настройки холста».
+pub fn solid_scroll_for(ui: &mut egui::Ui) {
+    let mut s = egui::style::ScrollStyle::solid();
+    s.bar_width = 8.0;
+    s.bar_inner_margin = 2.0;
+    s.bar_outer_margin = 2.0;
+    s.handle_min_length = 24.0;
+    ui.spacing_mut().scroll = s;
+}
+
+/// Ширина колонки, которую у содержимого забирает `solid_scroll_for` (2 + 8 + 2).
+pub const SOLID_SCROLL_W: f32 = 12.0;
+
 /// Ответ степпера «− / полоса / +»: значение менялось или просили сброс двойным щелчком.
 pub struct StepperResponse {
     pub changed: bool,

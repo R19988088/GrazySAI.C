@@ -6718,7 +6718,9 @@ app.open_canvas_dialog(d == "resolution")
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 5.0);
         ui.set_min_width(content_w);
         ui.set_max_width(content_w);
-        let panel_w = content_w;
+        // полоса прокрутки — в отдельной колонке у правого края, содержимое уже на её ширину
+        sai_ui::solid_scroll_for(ui);
+        let panel_w = (content_w - sai_ui::SOLID_SCROLL_W).max(120.0);
         let right_w = (panel_w * 0.50).max(80.0);
         let lw = (panel_w - right_w - 8.0).max(64.0);
         let w = right_w;
@@ -6748,6 +6750,7 @@ app.open_canvas_dialog(d == "resolution")
         };
         let out = egui::ScrollArea::vertical()
             .id_salt(("brush_params_scroll", tab))
+            .drag_to_scroll(false)
             .auto_shrink([false, false])
             .max_height(h)
             .show(ui, |ui| {

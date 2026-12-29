@@ -410,8 +410,10 @@ impl PaintApp {
                     );
                     list_ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
                     list_ui.spacing_mut().item_spacing = Vec2::new(0.0, 3.0);
+                    crate::sai_ui::solid_scroll_for(&mut list_ui);
                     egui::ScrollArea::vertical()
                         .id_salt("canvas_presets_scroll")
+                        .drag_to_scroll(false)
                         .auto_shrink([false, false])
                         .show(&mut list_ui, |ui| {
                             let w = ui.available_width().max(40.0);
@@ -541,14 +543,17 @@ impl PaintApp {
                     ui.set_min_width(content_w);
                     ui.set_max_width(content_w);
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    crate::sai_ui::solid_scroll_for(ui);
                     egui::ScrollArea::vertical()
                         .id_salt("canvas_settings_right_scroll")
+                        .drag_to_scroll(false)
                         .max_height(h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                         // Ширина строк считается от постоянной ширины колонки (с запасом под
-                        // полосу прокрутки и поля), поэтому содержимое никогда не распирает окно.
-                        let avail = (content_w - 18.0).max(100.0);
+                        // отдельную колонку прокрутки и поля), поэтому содержимое никогда не
+                        // распирает окно и не заходит под полосу.
+                        let avail = (content_w - 20.0).max(100.0);
                         // Сетка миниатюр: 5 столбцов; если не влезает — правая колонка прокручивается.
                         let grid_w = (avail - 8.0).max(80.0);
                         let tile = ((grid_w - GAP * (COLS as f32 - 1.0)) / COLS as f32).floor().clamp(24.0, 72.0);
