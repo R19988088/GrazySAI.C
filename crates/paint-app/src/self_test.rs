@@ -186,6 +186,45 @@ pub fn run(report: Option<PathBuf>) -> bool {
             }
             Ok(format!("{} байт", std::fs::metadata(&file)?.len()))
         })),
+        ("пресеты холста: текстура и параметры одним файлом", Box::new(|d| {
+            let dir = d.join("canvas-presets");
+            let mut store = crate::canvas_presets::Store::at(dir.clone());
+            let mut p = paint_core::paper::Paper::new("проба", 42, 150, 0);
+            p.texture = Some(std::sync::Arc::new(paint_core::paper::PaperTexture {
+                width: 2,
+                height: 2,
+                gray: vec![0, 85, 170, 255],
+                rgb: None,
+            }));
+            p.rotation = -25.0;
+            p.tex_color = paint_core::paper::TexColorMode::Original;
+            p.color_mode = paint_core::paper::PaperColorMode::XiaoP;
+            let id = store.create("холст-проба", &p)?;
+            let file = dir.join(format!("{id}.{}", crate::canvas_presets::EXT));
+            let files = paint_formats::pack::read(&file)?;
+            if !files.iter().any(|(n, _)| n == "preset.json")
+                || !files.iter().any(|(n, _)| n.starts_with("texture."))
+            {
+                return Err("в архиве нет preset.json или картинки текстуры".into());
+            }
+            let again = crate::canvas_presets::Store::at(dir.clone());
+            let it = again.get(&id).ok_or("пресет не перечитан")?;
+            if it.paper.scale != 150 || it.paper.curve.master.len() != 4 {
+                return Err("параметры пресета не сохранились".into());
+            }
+            let tex = it.paper.texture.as_ref().ok_or("текстура не сохранилась")?;
+            if tex.gray != vec![0, 85, 170, 255] {
+                return Err("пиксели текстуры изменились".into());
+            }
+            let out = d.join("share.gscanvas");
+            store.export(it, &out)?;
+            let mut other = crate::canvas_presets::Store::at(dir.join("import"));
+            let ids = other.import_any(&out)?;
+            if ids.len() != 1 || other.get(&ids[0]).map(|x| x.name.as_str()) != Some("холст-проба") {
+                return Err("импорт пресета холста не удался".into());
+            }
+            Ok(format!("{} байт", std::fs::metadata(&file)?.len()))
+        })),
         ("плагин Luau в песочнице", Box::new(|_| {
             let p = paint_plugin::parse("id=selftest\ncommand.0.menu=x\ncommand.0.function=f\n", "function f(p) canvas.map(function(r, g, b) return 255 - r, g, b end) assert(io == nil and os == nil and require == nil) end")?;
             let mut c = paint_plugin::MemoryCanvas::new(8, 8, [10, 20, 30, 255]);

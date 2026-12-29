@@ -49,6 +49,12 @@ pub enum Ask {
     SavePreset,
     /// Пресет инструмента: взять чужой файл.
     ImportPreset,
+    /// Пресет холста: выгрузить выбранный пресет (id) отдельным файлом `.gscanvas`.
+    SaveCanvasPreset(String),
+    /// Пресеты холста: выгрузить все своим архивом ZIP.
+    SaveCanvasPresets,
+    /// Пресет холста: взять чужой файл `.gscanvas` или ZIP-архив.
+    ImportCanvasPreset,
 }
 
 pub struct Pending {
@@ -111,6 +117,9 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
         Ask::SavePlugin => (tr("Сохранить плагин"), vec![(tr("Плагины GrazySAI").to_string(), vec!["gsplugin"])]),
         Ask::SavePreset => (tr("Экспорт всех пресетов в ZIP…"), vec![(tr("Архив ZIP").to_string(), vec!["zip"])]),
         Ask::ImportPreset => (tr("Импорт пресета…"), vec![(tr("Пресеты GrazySAI").to_string(), vec![crate::presets::EXT, "zip"])]),
+        Ask::SaveCanvasPreset(_) => (tr("Экспорт пресета холста…"), vec![(tr("Пресеты холста GrazySAI").to_string(), vec![crate::canvas_presets::EXT])]),
+        Ask::SaveCanvasPresets => (tr("Экспорт всех пресетов холста в ZIP…"), vec![(tr("Архив ZIP").to_string(), vec!["zip"])]),
+        Ask::ImportCanvasPreset => (tr("Импорт пресета холста…"), vec![(tr("Пресеты холста GrazySAI").to_string(), vec![crate::canvas_presets::EXT, "zip"])]),
         Ask::OpenWasm => (tr("Модуль WebAssembly"), vec![("WebAssembly (.wasm)".to_string(), vec!["wasm"])]),
         Ask::Watermark => (tr("Водяной знак"), vec![(tr("Картинки").to_string(), vec!["png", "webp", "bmp", "tga", "tif", "tiff", "qoi", "jpg", "jpeg"])]),
         Ask::Model3d(_) => (tr("Модель 3D"), vec![(tr("Модели 3D (glTF, VRM, OBJ, FBX, PMX, DAE)").to_string(), vec!["glb", "gltf", "vrm", "obj", "fbx", "pmx", "dae"])]),
@@ -163,7 +172,7 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
         }
         let picked = match kind {
             Ask::LibraryAdd => d.pick_files(),
-            Ask::Open | Ask::Reference | Ask::Tip | Ask::Blot | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_) | Ask::ImportPreset => d.pick_file().map(|p| vec![p]),
+            Ask::Open | Ask::Reference | Ask::Tip | Ask::Blot | Ask::OpenWasm | Ask::Watermark | Ask::Model3d(_) | Ask::ImportPreset | Ask::ImportCanvasPreset => d.pick_file().map(|p| vec![p]),
             _ => {
                 if let Some(n) = name {
                     d = d.set_file_name(n);

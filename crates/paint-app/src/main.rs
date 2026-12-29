@@ -51,6 +51,7 @@ mod gpu_fill;
 mod liquify;
 mod layer_style;
 mod canvas_settings;
+mod canvas_presets;
 mod layer_row_ui;
 mod new_canvas;
 mod home_calendar;
@@ -2243,6 +2244,11 @@ struct PaintApp {
     show_canvas_settings: bool,
     /// Миниатюры текстур бумаги для сетки окна «Настройки холста».
     paper_thumbs: HashMap<String, egui::TextureHandle>,
+    /// Пресеты окна «Настройки холста» (папка `presets/canvas`) и выбранный пресет.
+    paper_presets: canvas_presets::Store,
+    paper_preset_sel: Option<String>,
+    paper_preset_ask_new: Option<String>,
+    paper_preset_rename: Option<(String, String)>,
     /// Имена форм (`blotmap`) и текстур кисти (`brushtex`) из папки SAI.
     grain_names: Option<GrainNames>,
     /// Слепок папок `tips` и время последней проверки: новые картинки видны без перезапуска.
@@ -2857,6 +2863,10 @@ impl PaintApp {
             paper_names: None,
             show_canvas_settings: false,
             paper_thumbs: HashMap::new(),
+            paper_presets: canvas_presets::Store::open(),
+            paper_preset_sel: None,
+            paper_preset_ask_new: None,
+            paper_preset_rename: None,
             grain_names: None,
             tip_stamp: None,
             tip_scan_at: None,
@@ -8748,6 +8758,14 @@ app.open_canvas_dialog(d == "resolution")
             (files::Answer::Path(p), files::Ask::SavePreset) => self.export_presets_to(p),
             (files::Answer::Path(p), files::Ask::ImportPreset) => self.import_preset_file(&p),
             (files::Answer::Unavailable, files::Ask::SavePreset) | (files::Answer::Unavailable, files::Ask::ImportPreset) => {
+                self.status = String::from(tr("Окно выбора файла недоступно"))
+            }
+            (files::Answer::Path(p), files::Ask::SaveCanvasPreset(id)) => self.export_canvas_preset_to(&id, p),
+            (files::Answer::Path(p), files::Ask::SaveCanvasPresets) => self.export_canvas_presets_to(p),
+            (files::Answer::Path(p), files::Ask::ImportCanvasPreset) => self.import_canvas_preset_file(&p),
+            (files::Answer::Unavailable, files::Ask::SaveCanvasPreset(_))
+            | (files::Answer::Unavailable, files::Ask::SaveCanvasPresets)
+            | (files::Answer::Unavailable, files::Ask::ImportCanvasPreset) => {
                 self.status = String::from(tr("Окно выбора файла недоступно"))
             }
             (files::Answer::Unavailable, files::Ask::Open) => self.show_open = true,
@@ -15484,7 +15502,11 @@ app.open_canvas_dialog(d == "resolution")
             }
             // пятая кнопка ряда — вход в «Настройки холста» (бумага слоя), как на макете
             if sai_ui::icon_button_flat(ui, b2, self.show_canvas_settings, true, tr("Настройки холста"), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "params")).clicked() {
-                self.show_canvas_settings = !self.show_canvas_settings;
+                if self.show_canvas_settings {
+                    self.show_canvas_settings = false;
+                } else {
+                    self.open_canvas_settings();
+                }
             }
         });
             });
@@ -19689,6 +19711,15 @@ impl eframe::App for PaintApp {
             self.plugin_log.push(e);
         }
         let all: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        // файлы пресетов холста — в свою папку `presets/canvas`
+        let (canvas_preset_files, all): (Vec<PathBuf>, Vec<PathBuf>) = all.into_iter().partition(|p| {
+            p.is_file()
+                && (p.extension().is_some_and(|e| e.eq_ignore_ascii_case(canvas_presets::EXT))
+                    || canvas_presets::Store::is_preset_archive(p))
+        });
+        for p in canvas_preset_files {
+            self.import_canvas_preset_file(&p);
+        }
         // файлы пресетов — в свою папку, отдельно от кистей и картинок
         let (preset_files, all): (Vec<PathBuf>, Vec<PathBuf>) = all.into_iter().partition(|p| {
             p.is_file()
