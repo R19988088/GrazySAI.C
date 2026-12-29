@@ -989,31 +989,22 @@ impl PaintApp {
 /// сиреневой рамкой, у своих пресетов при наведении справа появляется крестик удаления,
 /// правый щелчок тоже удаляет.
 fn canvas_preset_row(ui: &mut egui::Ui, text: &str, selected: bool, width: f32, deletable: bool) -> RowAction {
-    // Как боковые вкладки в «Параметрах кисти»: выбранная — светлая плашка с сиреневой
-    // рамкой, остальные — просто подпись на фоне тела окна.
+    // Обычная плоская кнопка приложения (как вкладки/кнопки sai_ui): прямоугольные углы,
+// одна рамка 1 px, выбранная — лавандовая заливка с сиреневой рамкой.
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     let p = ui.painter_at(rect);
-    if selected {
-        p.rect_filled(rect, 5.0, crate::sai_ui::pick(Color32::from_rgb(252, 252, 255), crate::sai_ui::gray(54)));
-        p.rect_stroke(rect.shrink(0.5), 5.0, Stroke::new(1.5_f32, crate::sai_ui::select_edge()));
+    let (bg, edge) = if selected {
+        (crate::sai_ui::select_bg(), crate::sai_ui::select_edge())
     } else if resp.hovered() {
-        p.rect_filled(rect, 5.0, crate::sai_ui::pick(crate::sai_ui::gray(236), crate::sai_ui::gray(64)));
-    }
+        (crate::sai_ui::gray(232), crate::sai_ui::gray(170))
+    } else {
+        (crate::sai_ui::gray(240), crate::sai_ui::gray(185))
+    };
+    p.rect_filled(rect, 0.0, bg);
+    p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, edge));
     let color = crate::sai_ui::ink();
     let max_w = (rect.width() - if deletable { 26.0 } else { 12.0 }).max(10.0);
     crate::sai_ui::fit_text(&p, Pos2::new(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, text, max_w, 12.0, color);
-    if selected {
-        let dx = 0.5 / ui.ctx().pixels_per_point().max(0.1);
-        crate::sai_ui::fit_text(
-            &p,
-            Pos2::new(rect.left() + 8.0 + dx, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            text,
-            max_w,
-            12.0,
-            color,
-        );
-    }
 
     let mut badge = Rect::NOTHING;
     if deletable && resp.hovered() {
