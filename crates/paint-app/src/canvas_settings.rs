@@ -14,11 +14,8 @@ use paint_core::paper::{Paper, PaperColorMode, PaperTexture, TexColorMode};
 
 const COLS: usize = 5;
 const GAP: f32 = 6.0;
-/// Ширина колонки пресетов слева и зазор до разделителя.
+/// Ширина колонки пресетов слева.
 const LEFT_W: f32 = 132.0;
-const COL_GAP: f32 = 9.0;
-/// Постоянная высота левой колонки: нижние кнопки всегда на одном месте, окно не прыгает.
-const LEFT_H: f32 = 500.0;
 const TOOLBAR_H: f32 = 24.0;
 const ROW_H: f32 = 26.0;
 
@@ -66,10 +63,10 @@ impl PaintApp {
             .id(egui::Id::new("canvas_settings"))
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
-            .min_width(488.0)
-            .max_width(488.0)
-            .default_width(488.0)
+            .resizable(true)
+            .min_width(420.0)
+            .min_height(320.0)
+            .default_size([560.0, 440.0])
             .show(ctx, |ui| self.canvas_settings_body(ui));
         if !open {
             self.show_canvas_settings = false;
@@ -337,16 +334,7 @@ impl PaintApp {
             }
         }
 
-        // Тело окна не должно перетаскивать само окно (как и раньше).
-        const BLOCK_ID: &str = "canvas_settings_body_drag_block";
-        let block_rect = ui
-            .data(|d| d.get_temp::<Rect>(egui::Id::new((BLOCK_ID, "rect"))))
-            .unwrap_or_else(|| ui.available_rect_before_wrap());
-        let _ = ui.interact(block_rect, egui::Id::new(BLOCK_ID), Sense::click_and_drag());
-
         ui.add_space(2.0);
-        let inner_w = ui.available_width().max(300.0);
-        let right_w = (inner_w - LEFT_W - COL_GAP).max(200.0);
         let preset_rows: Vec<(String, String)> = self
             .paper_presets
             .items
@@ -366,105 +354,106 @@ impl PaintApp {
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            let top = ui.cursor().min.y;
-            let left_out = ui.allocate_ui_with_layout(
-                Vec2::new(LEFT_W, LEFT_H),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    let area = Rect::from_min_size(ui.cursor().min, Vec2::new(LEFT_W, LEFT_H));
-                    let list_rect = Rect::from_min_max(area.min, Pos2::new(area.right(), area.bottom() - TOOLBAR_H - 4.0));
-                    let painter = ui.painter().clone();
-                    painter.rect_filled(list_rect, 2.0, crate::sai_ui::gray(255));
-                    painter.rect_stroke(list_rect, 2.0, Stroke::new(1.0_f32, crate::sai_ui::border()));
-                    let list_inner = list_rect.shrink(1.0);
-                    let mut list_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(list_inner)
-                            .layout(Layout::top_down(Align::Min)),
-                    );
-                    list_ui.set_clip_rect(list_inner.intersect(ui.clip_rect()));
-                    list_ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("canvas_presets_scroll")
-                        .auto_shrink([false, false])
-                        .show(&mut list_ui, |ui| {
-                            let w = ui.available_width().max(40.0);
-                            let blank_label = tr("Пустой холст");
-                            let blank_sel = !has;
-                            let out = canvas_preset_row(ui, &blank_label, blank_sel, w, false);
-                            if out.delete {
-                                // у встроенного пресета удаления нет
-                            } else if out.clicked || out.double {
-                                pick = Some(PresetPick::Blank);
-                            }
-                            for (id, name) in &preset_rows {
-                                let selected = has && sel.as_deref() == Some(id.as_str());
-                                let out = canvas_preset_row(ui, name, selected, w, true);
-                                if out.delete {
-                                    delete_req = Some(id.clone());
-                                } else if out.double {
-                                    pick = Some(PresetPick::User(id.clone()));
-                                    rename_req = Some((id.to_string(), name.to_string()));
-                                } else if out.clicked {
-                                    pick = Some(PresetPick::User(id.clone()));
-                                }
-                            }
-                        });
 
-                    let tb_rect = Rect::from_min_size(
-                        Pos2::new(area.left(), area.bottom() - TOOLBAR_H),
-                        Vec2::new(area.width(), TOOLBAR_H),
-                    );
-                    let mut tb_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(tb_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    tb_ui.spacing_mut().item_spacing.x = 4.0;
-                    let b = Vec2::new(24.0, TOOLBAR_H);
-                    let import_tip = tr("Импорт пресета холста…");
-                    if crate::sai_ui::icon_button(&mut tb_ui, b, false, true, import_tip, |p, r, c| {
-                        crate::sai_ui::glyph(p, r, c, "preset_import")
-                    })
-                    .clicked()
-                    {
-                        import_pressed = true;
-                    }
-                    let new_tip = tr("Сохранить как новый пресет…");
-                    if crate::sai_ui::icon_button(&mut tb_ui, b, false, has, new_tip, |p, r, c| {
-                        crate::sai_ui::glyph(p, r, c, "plus")
-                    })
-                    .clicked()
-                    {
-                        new_pressed = true;
-                    }
-                    let save_tip = if user_sel { tr("Обновить пресет") } else { tr("Сохранить как новый пресет…") };
-                    if crate::sai_ui::icon_button(&mut tb_ui, b, false, has, save_tip, |p, r, c| {
-                        crate::sai_ui::glyph(p, r, c, "save")
-                    })
-                    .clicked()
-                    {
-                        save_pressed = true;
-                    }
-                    let export_ok = user_sel || has_presets;
-                    let export_tip = if user_sel {
-                        tr("Экспорт пресета холста…")
-                    } else if has_presets {
-                        tr("Экспорт всех пресетов холста в ZIP…")
-                    } else {
-                        tr("Нет пресетов холста для экспорта")
-                    };
-                    if crate::sai_ui::icon_button(&mut tb_ui, b, false, export_ok, export_tip, |p, r, c| {
-                        crate::sai_ui::glyph(p, r, c, "export")
-                    })
-                    .clicked()
-                    {
-                        export_pressed = true;
-                    }
-                },
-            );
-            let left_rect = left_out.response.rect;
-            ui.add_space(COL_GAP);
+            // Левая колонка: список пресетов на всю высоту окна (сама прокручивается),
+            // внизу — закреплённая панель кнопок. Высота не фиксирована: окно можно тянуть.
+            let left_out = ui.vertical(|ui| {
+                ui.set_width(LEFT_W);
+                ui.set_max_width(LEFT_W);
+                ui.set_min_height(ui.available_height());
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+                let list_h = (ui.available_height() - TOOLBAR_H).max(90.0);
+                let (list_rect, _) = ui.allocate_exact_size(Vec2::new(LEFT_W, list_h), Sense::hover());
+                let painter = ui.painter().clone();
+                painter.rect_filled(list_rect, 2.0, crate::sai_ui::gray(255));
+                painter.rect_stroke(list_rect, 2.0, Stroke::new(1.0_f32, crate::sai_ui::border()));
+                let list_inner = list_rect.shrink(1.0);
+                let mut list_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(list_inner)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                list_ui.set_clip_rect(list_inner.intersect(ui.clip_rect()));
+                list_ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("canvas_presets_scroll")
+                    .auto_shrink([false, false])
+                    .show(&mut list_ui, |ui| {
+                        let w = ui.available_width().max(40.0);
+                        let blank_label = tr("Пустой холст");
+                        let blank_sel = !has;
+                        let out = canvas_preset_row(ui, &blank_label, blank_sel, w, false);
+                        if out.delete {
+                            // у встроенного пресета удаления нет
+                        } else if out.clicked || out.double {
+                            pick = Some(PresetPick::Blank);
+                        }
+                        for (id, name) in &preset_rows {
+                            let selected = has && sel.as_deref() == Some(id.as_str());
+                            let out = canvas_preset_row(ui, name, selected, w, true);
+                            if out.delete {
+                                delete_req = Some(id.clone());
+                            } else if out.double {
+                                pick = Some(PresetPick::User(id.clone()));
+                                rename_req = Some((id.to_string(), name.to_string()));
+                            } else if out.clicked {
+                                pick = Some(PresetPick::User(id.clone()));
+                            }
+                        }
+                    });
+
+                let (tb_rect, _) = ui.allocate_exact_size(Vec2::new(LEFT_W, TOOLBAR_H), Sense::hover());
+                let mut tb_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(tb_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                tb_ui.spacing_mut().item_spacing.x = 4.0;
+                let b = Vec2::new(24.0, TOOLBAR_H);
+                let import_tip = tr("Импорт пресета холста…");
+                if crate::sai_ui::icon_button(&mut tb_ui, b, false, true, import_tip, |p, r, c| {
+                    crate::sai_ui::glyph(p, r, c, "preset_import")
+                })
+                .clicked()
+                {
+                    import_pressed = true;
+                }
+                let new_tip = tr("Сохранить как новый пресет…");
+                if crate::sai_ui::icon_button(&mut tb_ui, b, false, has, new_tip, |p, r, c| {
+                    crate::sai_ui::glyph(p, r, c, "plus")
+                })
+                .clicked()
+                {
+                    new_pressed = true;
+                }
+                let save_tip = if user_sel { tr("Обновить пресет") } else { tr("Сохранить как новый пресет…") };
+                if crate::sai_ui::icon_button(&mut tb_ui, b, false, has, save_tip, |p, r, c| {
+                    crate::sai_ui::glyph(p, r, c, "save")
+                })
+                .clicked()
+                {
+                    save_pressed = true;
+                }
+                let export_ok = user_sel || has_presets;
+                let export_tip = if user_sel {
+                    tr("Экспорт пресета холста…")
+                } else if has_presets {
+                    tr("Экспорт всех пресетов холста в ZIP…")
+                } else {
+                    tr("Нет пресетов холста для экспорта")
+                };
+                if crate::sai_ui::icon_button(&mut tb_ui, b, false, export_ok, export_tip, |p, r, c| {
+                    crate::sai_ui::glyph(p, r, c, "export")
+                })
+                .clicked()
+                {
+                    export_pressed = true;
+                }
+            });
+            let _ = left_out;
+            ui.add_space(5.0);
+            ui.separator();
+            ui.add_space(5.0);
 
             // Выбор пресета применяется сразу, до отрисовки правой колонки.
             if let Some(act) = pick {
@@ -509,231 +498,228 @@ impl PaintApp {
                 }
             }
 
-            let right_out = ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            // Правая колонка: одна вертикальная прокрутка на все настройки; высота окна
+            // свободно меняется за нижний/верхний край, содержимое подстраивается.
+            ui.vertical(|ui| {
+                let right_w = ui.available_width().max(180.0);
                 ui.set_width(right_w);
                 ui.set_max_width(right_w);
-                let avail = (ui.available_width() - 2.0).max(120.0);
-                // Сетка миниатюр: 5 столбцов, две строки видны сразу, остальное — прокруткой.
-                // Ширина без боковой полосы прокрутки (10 px), чтобы ряд из 5 клеток не обрезался.
-                let grid_w = (avail - 10.0).max(80.0);
-                let tile = ((grid_w - GAP * (COLS as f32 - 1.0)) / COLS as f32).floor().clamp(24.0, 72.0);
-                let current_name = if has { Some(p.name.as_str()) } else { None };
-                let mut pick_tex: Option<Option<String>> = None;
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                let pane_h = ui.available_height().max(60.0);
                 egui::ScrollArea::vertical()
-                    .id_salt("canvas_settings_tex_scroll")
-                    .max_height(tile * 2.0 + GAP)
+                    .id_salt("canvas_settings_right_scroll")
+                    .max_height(pane_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let avail = ui.available_width().max(120.0);
+                        // Сетка миниатюр: 5 столбцов; если не влезает — правая колонка прокручивается.
+                        let grid_w = (avail - 8.0).max(80.0);
+                        let tile = ((grid_w - GAP * (COLS as f32 - 1.0)) / COLS as f32).floor().clamp(24.0, 72.0);
+                        let current_name = if has { Some(p.name.as_str()) } else { None };
+                        let mut pick_tex: Option<Option<String>> = None;
                         if names.is_empty() {
                             ui.label(egui::RichText::new(tr("[ Нет ]")).color(crate::sai_ui::dim()));
-                            return;
+                        } else {
+                            ui.spacing_mut().item_spacing = Vec2::new(GAP, GAP);
+                            egui::Grid::new("canvas_settings_tex_grid")
+                                .num_columns(COLS)
+                                .spacing([GAP, GAP])
+                                .show(ui, |ui| {
+                                    for (i, name) in names.iter().enumerate() {
+                                        if i > 0 && i % COLS == 0 {
+                                            ui.end_row();
+                                        }
+                                        let selected = current_name == Some(name.as_str());
+                                        if let Some(act) = self.paper_thumb_tile(ui, name, tile, selected, has) {
+                                            pick_tex = Some(act);
+                                        }
+                                    }
+                                });
                         }
-                        ui.spacing_mut().item_spacing = Vec2::new(GAP, GAP);
-                        egui::Grid::new("canvas_settings_tex_grid")
-                            .num_columns(COLS)
-                            .spacing([GAP, GAP])
-                            .show(ui, |ui| {
-                                for (i, name) in names.iter().enumerate() {
-                                    if i > 0 && i % COLS == 0 {
-                                        ui.end_row();
-                                    }
-                                    let selected = current_name == Some(name.as_str());
-                                    if let Some(act) = self.paper_thumb_tile(ui, name, tile, selected, has) {
-                                        pick_tex = Some(act);
+                        // Отступ между сеткой текстур и строками параметров.
+                        ui.add_space(8.0);
+                        if let Some(act) = pick_tex {
+                            match act {
+                                Some(name) => {
+                                    let cur = if has { Some(p.name.as_str()) } else { None };
+                                    if cur != Some(name.as_str()) {
+                                        let (strength, scale, flag) = if has { (p.strength, p.scale, p.flag) } else { (15, 100, 0) };
+                                        let mut np = Paper::new(&name, strength, scale, flag);
+                                        if has {
+                                            np.rotation = p.rotation;
+                                            np.tex_color = p.tex_color;
+                                            np.color_mode = p.color_mode;
+                                            np.curve = p.curve.clone();
+                                        }
+                                        p = np;
+                                        has = true;
+                                        changed = true;
                                     }
                                 }
-                            });
-                    });
-                // Отступ между сеткой текстур и строками параметров.
-                ui.add_space(8.0);
-                if let Some(act) = pick_tex {
-                    match act {
-                        Some(name) => {
-                            let cur = if has { Some(p.name.as_str()) } else { None };
-                            if cur != Some(name.as_str()) {
-                                let (strength, scale, flag) = if has { (p.strength, p.scale, p.flag) } else { (15, 100, 0) };
-                                let mut np = Paper::new(&name, strength, scale, flag);
-                                if has {
-                                    np.rotation = p.rotation;
-                                    np.tex_color = p.tex_color;
-                                    np.color_mode = p.color_mode;
-                                    np.curve = p.curve.clone();
+                                None => {
+                                    if has {
+                                        has = false;
+                                        changed = true;
+                                    }
+                                    sel = None;
                                 }
-                                p = np;
-                                has = true;
+                            }
+                        }
+
+                        // Если текстура не найдена — предупреждение, как в прежней панели бумаги.
+                        if has && p.texture.is_none() {
+                            let warn = trf("Файл «{0}.bmp» не найден", &[&p.name]);
+                            ui.label(egui::RichText::new(warn).color(Color32::from_rgb(190, 70, 50)).small());
+                        }
+
+                        let labels = [
+                            tr("МасштабБумаги"),
+                            tr("Поворот"),
+                            tr("Режим текстуры"),
+                            tr("Режим цвета"),
+                            tr("Сила"),
+                            tr("Кривая силы"),
+                        ];
+                        let lw = crate::sai_ui::label_w(ui, 58.0, &labels);
+                        let ctrl_w = (avail - lw).max(60.0);
+
+                        // Масштаб: 10…500 %.
+                        let mut scale_v = p.scale as f32;
+                        let mut scale_changed = false;
+                        crate::sai_ui::row(ui, tr("МасштабБумаги"), lw, has, |ui| {
+                            let w = ui.available_width();
+                            let v = &mut scale_v;
+                            let text = format!("{:.0}%", v.round());
+                            if crate::sai_ui::size_stepper(ui, v, 10.0, 500.0, 1.0, text, w).changed() {
+                                scale_changed = true;
+                            }
+                        });
+                        if scale_changed {
+                            let ns = scale_v.round().clamp(10.0, 500.0) as u16;
+                            if ns != p.scale {
+                                p.scale = ns;
                                 changed = true;
                             }
                         }
-                        None => {
-                            if has {
-                                has = false;
+
+                        // Поворот вокруг центра холста: −180…180°, положительный — по часовой стрелке.
+                        let mut rot_v = p.rotation.round().clamp(-180.0, 180.0);
+                        let mut rot_changed = false;
+                        crate::sai_ui::row(ui, tr("Поворот"), lw, has, |ui| {
+                            let w = ui.available_width();
+                            let v = &mut rot_v;
+                            let text = format!("{:.0}°", v.round());
+                            if crate::sai_ui::size_stepper(ui, v, -180.0, 180.0, 1.0, text, w).changed() {
+                                rot_changed = true;
+                            }
+                        });
+                        if rot_changed {
+                            let nr = rot_v.round().clamp(-180.0, 180.0);
+                            if (nr - p.rotation).abs() > 1e-4 {
+                                p.rotation = nr;
                                 changed = true;
                             }
-                            sel = None;
                         }
-                    }
-                }
 
-                // Если текстура не найдена — предупреждение, как в прежней панели бумаги.
-                if has && p.texture.is_none() {
-                    let warn = trf("Файл «{0}.bmp» не найден", &[&p.name]);
-                    ui.label(egui::RichText::new(warn).color(Color32::from_rgb(190, 70, 50)).small());
-                }
-
-                let labels = [
-                    tr("МасштабБумаги"),
-                    tr("Поворот"),
-                    tr("Режим текстуры"),
-                    tr("Режим цвета"),
-                    tr("Сила"),
-                    tr("Кривая силы"),
-                ];
-                let lw = crate::sai_ui::label_w(ui, 58.0, &labels);
-                let ctrl_w = (avail - lw).max(60.0);
-
-                // Масштаб: 10…500 %.
-                let mut scale_v = p.scale as f32;
-                let mut scale_changed = false;
-                crate::sai_ui::row(ui, tr("МасштабБумаги"), lw, has, |ui| {
-                    let w = ui.available_width();
-                    let v = &mut scale_v;
-                    let text = format!("{:.0}%", v.round());
-                    if crate::sai_ui::size_stepper(ui, v, 10.0, 500.0, 1.0, text, w).changed() {
-                        scale_changed = true;
-                    }
-                });
-                if scale_changed {
-                    let ns = scale_v.round().clamp(10.0, 500.0) as u16;
-                    if ns != p.scale {
-                        p.scale = ns;
-                        changed = true;
-                    }
-                }
-
-                // Поворот вокруг центра холста: −180…180°, положительный — по часовой стрелке.
-                let mut rot_v = p.rotation.round().clamp(-180.0, 180.0);
-                let mut rot_changed = false;
-                crate::sai_ui::row(ui, tr("Поворот"), lw, has, |ui| {
-                    let w = ui.available_width();
-                    let v = &mut rot_v;
-                    let text = format!("{:.0}°", v.round());
-                    if crate::sai_ui::size_stepper(ui, v, -180.0, 180.0, 1.0, text, w).changed() {
-                        rot_changed = true;
-                    }
-                });
-                if rot_changed {
-                    let nr = rot_v.round().clamp(-180.0, 180.0);
-                    if (nr - p.rotation).abs() > 1e-4 {
-                        p.rotation = nr;
-                        changed = true;
-                    }
-                }
-
-                // Режим текстуры: серая (как SAI) или исходные цвета файла.
-                let mut tex_mode = p.tex_color;
-                let seg_w = ((ctrl_w - 4.0) / 2.0).max(36.0);
-                crate::sai_ui::row(ui, tr("Режим текстуры"), lw, has, |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if crate::sai_ui::tab_button(ui, tr("Монохромная"), tex_mode == TexColorMode::Mono, seg_w).clicked() {
-                        tex_mode = TexColorMode::Mono;
-                    }
-                    if crate::sai_ui::tab_button(ui, tr("Исходные цвета"), tex_mode == TexColorMode::Original, seg_w).clicked() {
-                        tex_mode = TexColorMode::Original;
-                    }
-                });
-                if tex_mode != p.tex_color {
-                    p.tex_color = tex_mode;
-                    changed = true;
-                }
-
-                // Режим цвета: прежний SAI (по альфе) или «小p» (линейный затемнитель + кривая силы).
-                let mut color_mode = p.color_mode;
-                crate::sai_ui::row(ui, tr("Режим цвета"), lw, has, |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if crate::sai_ui::tab_button(ui, "sai", color_mode == PaperColorMode::Sai, seg_w).clicked() {
-                        color_mode = PaperColorMode::Sai;
-                    }
-                    if crate::sai_ui::tab_button(ui, "小p", color_mode == PaperColorMode::XiaoP, seg_w).clicked() {
-                        color_mode = PaperColorMode::XiaoP;
-                    }
-                });
-                if color_mode != p.color_mode {
-                    p.color_mode = color_mode;
-                    changed = true;
-                }
-
-                if p.color_mode == PaperColorMode::Sai {
-                    // Сила SAI 0…100 %.
-                    let mut str_v = p.strength as f32;
-                    let mut str_changed = false;
-                    crate::sai_ui::row(ui, tr("Сила"), lw, has, |ui| {
-                        let w = (ui.available_width() - 2.0).max(36.0);
-                        let v = &mut str_v;
-                        if crate::sai_ui::bar(ui, v, 0.0, 100.0, format!("{:.0}", v.round()), w, has).changed() {
-                            *v = v.round().clamp(0.0, 100.0);
-                            str_changed = true;
-                        }
-                    });
-                    if str_changed {
-                        let ns = str_v.round().clamp(0.0, 100.0) as u16;
-                        if ns != p.strength {
-                            p.strength = ns;
+                        // Режим текстуры: серая (как SAI) или исходные цвета файла.
+                        let mut tex_mode = p.tex_color;
+                        let seg_w = ((ctrl_w - 4.0) / 2.0).max(36.0);
+                        crate::sai_ui::row(ui, tr("Режим текстуры"), lw, has, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if crate::sai_ui::tab_button(ui, tr("Монохромная"), tex_mode == TexColorMode::Mono, seg_w).clicked() {
+                                tex_mode = TexColorMode::Mono;
+                            }
+                            if crate::sai_ui::tab_button(ui, tr("Исходные цвета"), tex_mode == TexColorMode::Original, seg_w).clicked() {
+                                tex_mode = TexColorMode::Original;
+                            }
+                        });
+                        if tex_mode != p.tex_color {
+                            p.tex_color = tex_mode;
                             changed = true;
                         }
-                    }
-                } else {
-                    // «小p»: кривые силы как у слоя коррекции «Кривые» — вкладки RGB / R / G / B,
-                    // квадратный график, ровно 4 узла на кривую.
-                    crate::sai_ui::row(ui, tr("Кривая силы"), lw, has, |_ui| {});
-                    let mut curves = paint_core::paper::sanitize_curves(&p.curve);
-                    let mut curve_changed = false;
-                    let side = (avail - 12.0).clamp(120.0, 264.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(4.0);
-                        ui.vertical(|ui| {
-                            crate::layer_style::curves_editor_fixed4(ui, &mut curves, &mut curve_changed, has, side);
-                        });
-                    });
-                    if curve_changed && has {
-                        p.curve = paint_core::paper::sanitize_curves(&curves);
-                        changed = true;
-                    }
-                    ui.add_space(2.0);
-                    let mut reset = false;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.add_space(lw);
-                        ui.add_enabled_ui(has, |ui| {
-                            if ui
-                                .add(egui::Button::new(tr("Сброс")).min_size(Vec2::new(64.0, crate::sai_ui::CTRL_H)))
-                                .clicked()
-                            {
-                                reset = true;
+
+                        // Режим цвета: прежний SAI (по альфе) или «小p» (линейный затемнитель + кривая силы).
+                        let mut color_mode = p.color_mode;
+                        crate::sai_ui::row(ui, tr("Режим цвета"), lw, has, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if crate::sai_ui::tab_button(ui, "sai", color_mode == PaperColorMode::Sai, seg_w).clicked() {
+                                color_mode = PaperColorMode::Sai;
+                            }
+                            if crate::sai_ui::tab_button(ui, "小p", color_mode == PaperColorMode::XiaoP, seg_w).clicked() {
+                                color_mode = PaperColorMode::XiaoP;
                             }
                         });
-                    });
-                    if reset && !paint_core::paper::is_identity_curves(&p.curve) {
-                        p.curve = paint_core::paper::default_curve();
-                        changed = true;
-                    }
-                }
+                        if color_mode != p.color_mode {
+                            p.color_mode = color_mode;
+                            changed = true;
+                        }
 
-                // «Применить к перу».
-                let mut flag = p.flag != 0;
-                crate::sai_ui::check_enabled(ui, has, &mut flag, tr("Применить к перу"));
-                if flag != (p.flag != 0) {
-                    p.flag = if flag { 1 } else { 0 };
-                    changed = true;
-                }
+                        if p.color_mode == PaperColorMode::Sai {
+                            // Сила SAI 0…100 %.
+                            let mut str_v = p.strength as f32;
+                            let mut str_changed = false;
+                            crate::sai_ui::row(ui, tr("Сила"), lw, has, |ui| {
+                                let w = (ui.available_width() - 2.0).max(36.0);
+                                let v = &mut str_v;
+                                if crate::sai_ui::bar(ui, v, 0.0, 100.0, format!("{:.0}", v.round()), w, has).changed() {
+                                    *v = v.round().clamp(0.0, 100.0);
+                                    str_changed = true;
+                                }
+                            });
+                            if str_changed {
+                                let ns = str_v.round().clamp(0.0, 100.0) as u16;
+                                if ns != p.strength {
+                                    p.strength = ns;
+                                    changed = true;
+                                }
+                            }
+                        } else {
+                            // «小p»: кривые силы как у слоя коррекции «Кривые» — вкладки RGB / R / G / B,
+                            // квадратный график, ровно 4 узла на кривую.
+                            crate::sai_ui::row(ui, tr("Кривая силы"), lw, has, |_ui| {});
+                            let mut curves = paint_core::paper::sanitize_curves(&p.curve);
+                            let mut curve_changed = false;
+                            let side = (avail - 12.0).clamp(120.0, 264.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                ui.vertical(|ui| {
+                                    crate::layer_style::curves_editor_fixed4(ui, &mut curves, &mut curve_changed, has, side);
+                                });
+                            });
+                            if curve_changed && has {
+                                p.curve = paint_core::paper::sanitize_curves(&curves);
+                                changed = true;
+                            }
+                            ui.add_space(2.0);
+                            let mut reset = false;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.add_space(lw);
+                                ui.add_enabled_ui(has, |ui| {
+                                    if ui
+                                        .add(egui::Button::new(tr("Сброс")).min_size(Vec2::new(64.0, crate::sai_ui::CTRL_H)))
+                                        .clicked()
+                                    {
+                                        reset = true;
+                                    }
+                                });
+                            });
+                            if reset && !paint_core::paper::is_identity_curves(&p.curve) {
+                                p.curve = paint_core::paper::default_curve();
+                                changed = true;
+                            }
+                        }
+
+                        // «Применить к перу».
+                        let mut flag = p.flag != 0;
+                        crate::sai_ui::check_enabled(ui, has, &mut flag, tr("Применить к перу"));
+                        if flag != (p.flag != 0) {
+                            p.flag = if flag { 1 } else { 0 };
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                    });
             });
-            let right_rect = right_out.response.rect;
-            let sep_x = left_rect.right() + COL_GAP * 0.5;
-            let bottom = left_rect.bottom().max(right_rect.bottom());
-            ui.painter().line_segment(
-                [Pos2::new(sep_x, top), Pos2::new(sep_x, bottom)],
-                Stroke::new(1.0_f32, crate::sai_ui::border()),
-            );
         });
 
         if let Some((id, name)) = rename_req {
@@ -792,15 +778,6 @@ impl PaintApp {
             }
         }
 
-        // Запоминаем фактическое тело (с полями рамки окна 12×10) для drag-приёмника
-        // следующего кадра — он не даёт протяжкой внутри панели сдвинуть окно.
-        let used = ui.min_rect();
-        let body_rect = Rect::from_min_max(
-            used.min - Vec2::new(12.0, 12.0),
-            used.max + Vec2::new(16.0, 10.0),
-        );
-        ui.data_mut(|d| d.insert_temp(egui::Id::new((BLOCK_ID, "rect")), body_rect));
-
         self.paper_preset_sel = sel;
 
         if changed {
@@ -847,7 +824,6 @@ impl PaintApp {
             self.dirty = true;
         }
     }
-
     /// Одна клетка сетки текстур: миниатюра, рамка выбранной, крестик «убрать» при наведении,
     /// правый клик — убрать бумагу. Возвращает выбранное действие: `Some(name)` или `None` (убрать).
     fn paper_thumb_tile(
