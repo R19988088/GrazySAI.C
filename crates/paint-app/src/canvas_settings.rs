@@ -334,6 +334,10 @@ impl PaintApp {
             }
         }
 
+        // Высоту содержимого задаём один раз и строго меньше внутренней высоты окна.
+        // Никакие дочерние виджеты (включая разделитель) не должны растягиваться
+        // на всю доступную высоту: иначе egui Resize каждый кадр увеличивает окно.
+        let content_h = (ui.available_height() - 12.0).max(60.0);
         ui.add_space(2.0);
         let preset_rows: Vec<(String, String)> = self
             .paper_presets
@@ -361,9 +365,7 @@ impl PaintApp {
                 ui.set_width(LEFT_W);
                 ui.set_max_width(LEFT_W);
                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
-                // Оставляем запас 2 px: содержимое должно быть строго ниже доступной высоты,
-                // иначе resizable-окно каждый кадр расширяет себя до размера содержимого.
-                let list_h = (ui.available_height() - TOOLBAR_H - ui.spacing().item_spacing.y - 4.0).max(90.0);
+                let list_h = (content_h - TOOLBAR_H - ui.spacing().item_spacing.y).max(40.0);
                 let (list_rect, _) = ui.allocate_exact_size(Vec2::new(LEFT_W, list_h), Sense::hover());
                 let painter = ui.painter().clone();
                 painter.rect_filled(list_rect, 2.0, crate::sai_ui::gray(255));
@@ -453,7 +455,12 @@ impl PaintApp {
             });
             let _ = left_out;
             ui.add_space(5.0);
-            ui.separator();
+            let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, content_h), Sense::hover());
+            ui.painter().vline(
+                sep_rect.center().x,
+                sep_rect.y_range(),
+                ui.visuals().widgets.noninteractive.bg_stroke,
+            );
             ui.add_space(5.0);
 
             // Выбор пресета применяется сразу, до отрисовки правой колонки.
@@ -502,15 +509,13 @@ impl PaintApp {
             // Правая колонка: одна вертикальная прокрутка на все настройки; высота окна
             // свободно меняется за нижний/верхний край, содержимое подстраивается.
             ui.vertical(|ui| {
-                let right_w = ui.available_width().max(180.0);
+                let right_w = (ui.available_width() - 2.0).max(120.0);
                 ui.set_width(right_w);
                 ui.set_max_width(right_w);
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-                // Тоже с запасом 4 px от доступной высоты — см. комментарий у левой колонки.
-                let pane_h = (ui.available_height() - 8.0).max(60.0);
                 egui::ScrollArea::vertical()
                     .id_salt("canvas_settings_right_scroll")
-                    .max_height(pane_h)
+                    .max_height(content_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let avail = ui.available_width().max(120.0);
