@@ -9951,6 +9951,25 @@ app.open_canvas_dialog(d == "resolution")
                 None
             }
         });
+        // Слой активного штриха без GPU-превью (смешивающая кисть / CPU-предпросмотр):
+        // его плитки всегда берём из актуальных CPU-данных для всех затронутых ключей,
+        // а не только из списков layer_keys — иначе пропущенный ключ навсегда застревает
+        // в атласе старым содержимым (квадраты 64×64).
+        let active_uid = if preview_uid.is_none() {
+            self.live.as_ref().and_then(|l| self.doc.layer(&l.path).map(|lay| lay.uid))
+        } else {
+            None
+        };
+        let all_dirty_src: Vec<Key> = {
+            let mut s = std::collections::HashSet::new();
+            for keys in dirty.values() {
+                for k in keys {
+                    s.insert(*k);
+                }
+            }
+            s.into_iter().collect()
+        };
+        let mut dropped_dirty: Vec<(Key, std::collections::HashSet<Key>)> = Vec::new();
         let preview_all: std::collections::HashSet<Key> = if preview_uid.is_some() {
             self.gpu_live_preview_keys.clone()
         } else {
@@ -9996,6 +10015,25 @@ app.open_canvas_dialog(d == "resolution")
                     }
                 }
             }
+            if let Some(uid) = active_uid {
+                if let Some(l) = stack.iter().find_map(|op| match op {
+                    paint_core::document::GpuOp::Layer(l, _, _) if l.uid == uid => Some(*l),
+                    paint_core::document::GpuOp::ClipGroup { base, clips, .. } => {
+                        if base.uid == uid {
+                            Some(*base)
+                        } else {
+                            clips.iter().find(|c| c.layer.uid == uid).map(|c| c.layer)
+                        }
+                    }
+                    _ => None,
+                }) {
+                    for k in &all_dirty_src {
+                        st.force_tile(l.uid, *k, l.pixels.tiles.get(k));
+                        n_force += 1;
+                    }
+                    other_edited = true;
+                }
+            }
             if other_edited {
                 gpu_live::chroma_cache_clear();
             }
@@ -10008,12 +10046,13 @@ app.open_canvas_dialog(d == "resolution")
                 let (w, h) = (doc.width as i32, doc.height as i32);
                 let mut targets: Vec<(std::sync::Arc<gpu_live::GpuTileInner>, (i32, i32), Vec<Key>)> = Vec::new();
                 for (dk, keys) in dirty {
-                    let Some(tile) = display.get_mut(&dk) else { continue };
+                    let Some(tile) = display.get_mut(&dk) else { dropped_dirty.push((dk, keys)); continue };
                     if tile.gpu.as_ref().is_some_and(|g| g.options != options) {
                         return false;
                     }
                     if tile.gpu.is_none() {
                         if tile.texture.is_none() && !Self::tile_ready(tile, dk, level, w, h) {
+                            dropped_dirty.push((dk, keys));
                             continue;
                         }
                         let Some(gt) = st.new_display_tile(&tile.pixels, options) else { return false };
@@ -10061,7 +10100,7 @@ app.open_canvas_dialog(d == "resolution")
             let cs = 64i32 >> level;
             let (w, h) = (doc.width as i32, doc.height as i32);
             for (dk, keys) in dirty {
-                let Some(tile) = display.get_mut(&dk) else { continue };
+                let Some(tile) = display.get_mut(&dk) else { dropped_dirty.push((dk, keys)); continue };
                 if tile.gpu.as_ref().is_some_and(|g| g.options != options) {
                     // Фильтр сменился у GPU-текстуры, в которой есть правки только с видеокарты:
                     // пересоздавать её из устаревшей CPU-тени нельзя — уходим на CPU-догон.
@@ -10069,6 +10108,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 if tile.gpu.is_none() {
                     if tile.texture.is_none() && !Self::tile_ready(tile, dk, level, w, h) {
+                        dropped_dirty.push((dk, keys));
                         continue;
                     }
                     let tnt = Instant::now();
@@ -10183,6 +10223,16 @@ app.open_canvas_dialog(d == "resolution")
             has
         })
         .unwrap_or(false);
+        // Пропущенные в этом кадре экранные плитки (ещё не готовы / текстура исчезла) нельзя
+        // выбрасывать: возвращаем их в очередь грязных, иначе они навсегда остаются дырами.
+        if has_pending && !dropped_dirty.is_empty() {
+            for (dk, keys) in dropped_dirty.drain(..) {
+                self.gpu_live_dirty.entry(dk).or_default().extend(keys);
+            }
+            if let Some(c) = &self.ctx {
+                c.request_repaint();
+            }
+        }
         // Синк не смог отрисовать изменившиеся экранные плитки — не оставляем старый GPU-показ
         // без финальных пикселей: возвращаем устаревшие ключи в CPU-очередь.
         if dirty_any && !has_pending {
@@ -11291,6 +11341,11 @@ app.open_canvas_dialog(d == "resolution")
         // от этого край отставал на кадр и ложился поверх уже подкрашенной плитки.
         if live.stroke.is_mixing() {
             let extra = self.doc.flush_live_vram(&mut live);
+            if !extra.is_empty() {
+                // Эти плитки пришли из видеопамяти уже после live_update: их нельзя терять,
+                // иначе в атласе останется старая версия плитки (дырки 64×64 в кадре).
+                self.gpu_live_note(&live, &extra);
+            }
             keys.extend(extra);
         }
         self.live = Some(live);

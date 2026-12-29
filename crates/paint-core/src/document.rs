@@ -6732,8 +6732,8 @@ mod smoke_tests {
             dynamic_blur: 100.0,
         }));
         let r_max = spatial_reach_px(&[chroma.clone()], canvas);
-        assert_eq!(r_max, 148, "actual shader maximum after corner normalization fix");
-        assert_eq!(style_ring(&[chroma.clone()], canvas), 3);
+        assert_eq!(r_max, 294, "actual shader maximum after corner normalization and 2x offset");
+        assert_eq!(style_ring(&[chroma.clone()], canvas), 5);
         chroma.visible = false;
         assert_eq!(spatial_reach_px(&[chroma], canvas), 0, "hidden adjustment must not invalidate neighbours");
 

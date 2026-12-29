@@ -101,7 +101,7 @@ impl Default for ChromaticAberration {
 impl ChromaticAberration {
     /// Базовый сдвиг каналов в пикселях.
     pub fn base_offset(&self) -> f32 {
-        (self.strength / 100.0 * 12.0).max(0.25)
+        (self.strength / 100.0 * 24.0).max(0.25)
     }
 
     /// Радиус размытия в пикселях.
@@ -117,7 +117,7 @@ impl ChromaticAberration {
         if strength <= 1e-6 {
             return 0;
         }
-        let base_offset = (strength / 100.0 * 12.0).max(0.25);
+        let base_offset = (strength / 100.0 * 24.0).max(0.25);
         let edge = self.edge_sharpen.clamp(0.0, 100.0) / 100.0;
         let corner = self.corner_boost.clamp(0.0, 500.0) / 500.0;
         let scale = 1.0 + edge * 1.5 + corner * 5.25;
@@ -552,7 +552,7 @@ mod tests {
             }
         }
         // Прежняя формула давала 274 для максимума; фактический максимум шейдера ~147.
-        assert!(worst <= 148, "unexpected max reach {worst}");
+        assert!(worst <= 295, "unexpected max reach {worst}");
     }
 
     #[test]
