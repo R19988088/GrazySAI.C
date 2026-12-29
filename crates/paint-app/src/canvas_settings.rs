@@ -16,6 +16,9 @@ const COLS: usize = 5;
 const GAP: f32 = 6.0;
 /// Ширина колонки пресетов слева.
 const LEFT_W: f32 = 132.0;
+/// Фиксированная ширина окна (как у старых настроек холста — окно не тянется по ширине),
+/// подобранная под макет: слева список пресетов, справа параметры.
+const WIN_W: f32 = 450.0;
 const TOOLBAR_H: f32 = 24.0;
 const ROW_H: f32 = 26.0;
 
@@ -63,10 +66,11 @@ impl PaintApp {
             .id(egui::Id::new("canvas_settings"))
             .open(&mut open)
             .collapsible(false)
-            .resizable(true)
-            .min_width(420.0)
+            .resizable([false, true])
+            .min_width(WIN_W)
+            .max_width(WIN_W)
             .min_height(320.0)
-            .default_size([560.0, 440.0])
+            .default_size([WIN_W, 440.0])
             .show(ctx, |ui| self.canvas_settings_body(ui));
         if !open {
             self.show_canvas_settings = false;
@@ -509,7 +513,9 @@ impl PaintApp {
             // Правая колонка: одна вертикальная прокрутка на все настройки; высота окна
             // свободно меняется за нижний/верхний край, содержимое подстраивается.
             ui.vertical(|ui| {
-                let right_w = (ui.available_width() - 2.0).max(120.0);
+                // Занимаем ровно оставшуюся ширину (суммарно = внутренней ширине окна),
+                // не больше: иначе содержимое распирает окно по горизонтали.
+                let right_w = ui.available_width().max(120.0);
                 ui.set_width(right_w);
                 ui.set_max_width(right_w);
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
@@ -518,7 +524,9 @@ impl PaintApp {
                     .max_height(content_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let avail = ui.available_width().max(120.0);
+                        // Запас справа, чтобы строки/сетка/кривая не вылезали за область прокрутки
+                        // и не расширяли окно по горизонтали.
+                        let avail = (ui.available_width() - 6.0).max(100.0);
                         // Сетка миниатюр: 5 столбцов; если не влезает — правая колонка прокручивается.
                         let grid_w = (avail - 8.0).max(80.0);
                         let tile = ((grid_w - GAP * (COLS as f32 - 1.0)) / COLS as f32).floor().clamp(24.0, 72.0);
@@ -588,7 +596,9 @@ impl PaintApp {
                             tr("Кривая силы"),
                         ];
                         let lw = crate::sai_ui::label_w(ui, 58.0, &labels);
-                        let ctrl_w = (avail - lw).max(60.0);
+                        // В row() после подписи остаётся 4 px отступа и 4 px до правого края:
+                        // ширина контролов считается от реально доступной области.
+                        let ctrl_w = (avail - lw - 12.0).max(40.0);
 
                         // Масштаб: 10…500 %.
                         let mut scale_v = p.scale as f32;
@@ -630,7 +640,7 @@ impl PaintApp {
 
                         // Режим текстуры: серая (как SAI) или исходные цвета файла.
                         let mut tex_mode = p.tex_color;
-                        let seg_w = ((ctrl_w - 4.0) / 2.0).max(36.0);
+                        let seg_w = ((ctrl_w - 4.0) / 2.0).max(30.0);
                         crate::sai_ui::row(ui, tr("Режим текстуры"), lw, has, |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if crate::sai_ui::tab_button(ui, tr("Монохромная"), tex_mode == TexColorMode::Mono, seg_w).clicked() {
@@ -686,7 +696,7 @@ impl PaintApp {
                             crate::sai_ui::row(ui, tr("Кривая силы"), lw, has, |_ui| {});
                             let mut curves = paint_core::paper::sanitize_curves(&p.curve);
                             let mut curve_changed = false;
-                            let side = (avail - 12.0).clamp(120.0, 264.0);
+                            let side = (avail - 16.0).clamp(120.0, 264.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(4.0);
                                 ui.vertical(|ui| {
