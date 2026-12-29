@@ -16848,7 +16848,7 @@ app.open_canvas_dialog(d == "resolution")
                 // штрих снова становится ломаной. Если сырых точек нет — берём события кадра.
                 let mut tracked = self.willow_track_points(ui.ctx(), pointer.or_else(|| touch_moves.last().copied()));
                 tracked.retain(|p| rect.contains(*p));
-                if tracked.len() >= 2 {
+                if !tracked.is_empty() {
                     for pos in tracked {
                         let c = to_canvas(pos, self.zoom, self.offset);
                         self.willow_move(c);

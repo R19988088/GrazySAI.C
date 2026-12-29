@@ -232,25 +232,43 @@ impl PaintApp {
     }
 
     /// Позиции курсора, собранные между кадрами (Windows): физические пиксели экрана
-    /// привязываются к текущей позиции указателя и переводятся в egui-точки.
+    /// переводятся в точки окна через начало клиентской области.
+    ///
+    /// Раньше координаты привязывались к `anchor` (текущему egui-pointer) и самому свежему
+    /// сырому сэмплу. Но egui-pointer приходит из событий окна и может отставать от сырого
+    /// курсора на разное число миллисекунд каждый кадр — вся пачка точек сдвигалась вперёд/
+    /// назад на эту разницу, и контур листка получал зубцы на каждом кадре. Теперь все
+    /// сэмплы переводятся в одну постоянную систему координат клиентской области.
     pub(crate) fn willow_track_points(&mut self, ctx: &egui::Context, anchor: Option<Pos2>) -> Vec<Pos2> {
         let samples = crate::mouse_track::drain();
-        if samples.len() < 2 {
+        if samples.is_empty() {
             return Vec::new();
         }
-        let Some(anchor) = anchor else { return Vec::new() };
-        let first = samples[0];
-        let newest = samples[samples.len() - 1];
-        let span = ((first.0 - newest.0).powi(2) + (first.1 - newest.1).powi(2)).sqrt();
-        if span < 2.0 {
-            return Vec::new();
+        #[cfg(windows)]
+        {
+            let Some((ox, oy)) = crate::mouse_track::client_origin(self.hwnd) else { return Vec::new() };
+            let scale = self.ppp.max(1e-3);
+            return raw_points_to_egui(&samples, (ox as f32, oy as f32), scale);
         }
-        let scale = if cfg!(windows) { ctx.pixels_per_point().max(1e-3) as f32 } else { 1.0 };
-        let flip_y = if cfg!(windows) { 1.0 } else { -1.0 };
-        samples
-            .iter()
-            .map(|(x, y)| anchor + Vec2::new((*x - newest.0) / scale, (*y - newest.1) * flip_y))
-            .collect()
+        #[cfg(not(windows))]
+        {
+            if samples.len() < 2 {
+                return Vec::new();
+            }
+            let Some(anchor) = anchor else { return Vec::new() };
+            let first = samples[0];
+            let newest = samples[samples.len() - 1];
+            let span = ((first.0 - newest.0).powi(2) + (first.1 - newest.1).powi(2)).sqrt();
+            if span < 2.0 {
+                return Vec::new();
+            }
+            let scale = ctx.pixels_per_point().max(1e-3) as f32;
+            let flip_y = -1.0;
+            samples
+                .iter()
+                .map(|(x, y)| anchor + Vec2::new((*x - newest.0) / scale, (*y - newest.1) * flip_y))
+                .collect()
+        }
     }
 
     /// Панель настроек: непрозрачность, разброс цвета и сглаживание края.
@@ -277,6 +295,14 @@ impl PaintApp {
             self.willow_drop_session();
         }
     }
+}
+
+/// Физические пиксели экрана → точки окна (egui), без привязки к кадру/указателю.
+fn raw_points_to_egui(samples: &[(f32, f32)], origin: (f32, f32), scale: f32) -> Vec<Pos2> {
+    samples
+        .iter()
+        .map(|(x, y)| Pos2::new((*x - origin.0) / scale, (*y - origin.1) / scale))
+        .collect()
 }
 
 /// Разложить отрезок `last → p` точками через `WILLOW_POINT_SPACING` документных пикселей.
@@ -411,5 +437,22 @@ mod tests {
             let d = (w[1].x - w[0].x - WILLOW_POINT_SPACING).abs();
             assert!(d < 1e-3, "шаг между точками {} вместо {}", w[1].x - w[0].x, WILLOW_POINT_SPACING);
         }
+    }
+
+    #[test]
+    fn raw_track_coordinates_are_absolute_and_frame_independent() {
+        let origin = (100.0, 50.0);
+        let scale = 2.0;
+        // Один и тот же сырой путь, разбитый на кадры по-разному, даёт одинаковые координаты.
+        let path = [(200.0, 150.0), (204.0, 152.0), (208.0, 156.0), (212.0, 162.0)];
+        let one = raw_points_to_egui(&path, origin, scale);
+        let mut two = raw_points_to_egui(&path[..2], origin, scale);
+        two.extend(raw_points_to_egui(&path[2..], origin, scale));
+        assert_eq!(one, two);
+        assert_eq!(one[0], Pos2::new(50.0, 50.0));
+        assert_eq!(one[3], Pos2::new(56.0, 56.0));
+        // Неподвижный указатель/другой anchor следующего кадра не сдвигает уже полученные точки.
+        let again = raw_points_to_egui(&path[2..], origin, scale);
+        assert_eq!(again, one[2..].to_vec());
     }
 }
