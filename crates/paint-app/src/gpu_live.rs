@@ -4407,7 +4407,9 @@ fn encode_chain_compute(
         return None;
     }
     let budget = (storage_limit * 3 / 4).max(per_key_bytes);
-    let CHUNK: usize = ((budget / per_key_bytes.max(1)) as usize).clamp(1, 16);
+    // Верхняя граница пачки: 256 плиток достаточно, чтобы большой мазок на 3000×3000
+    // укладывался в считанные залпы, а не в сотни отдельных submit'ов по 16 плиток.
+    let CHUNK: usize = ((budget / per_key_bytes.max(1)) as usize).clamp(1, 256);
     const ALIGN: u64 = 256;
     let align_up = |v: u64| -> u64 { (v + ALIGN - 1) / ALIGN * ALIGN };
     let mut job_bytes_vec: Vec<Vec<u8>> = Vec::new();
@@ -4636,20 +4638,6 @@ pub(crate) fn render_live_chroma_fast(
         st.chroma_cache_reset();
         st.chroma_cache_sig = sig;
     }
-    if st.chroma_cache_buf.is_none() {
-        let limit = (st.device.limits().max_storage_buffer_binding_size as u64).min(128 * 1024 * 1024);
-        let cap = ((limit / (4096u64 * 16)).max(32) as u32).min(1024);
-        let buf = st.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gpu_live_chroma_cache"),
-            size: cap as u64 * 4096 * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        st.chroma_cache_buf = Some(buf);
-        st.chroma_cache_cap = cap;
-        st.chroma_cache_reset();
-        st.chroma_cache_sig = sig;
-    }
     let cs = TILE as i32 >> level;
     let mut key_index: HashMap<Key, u32> = HashMap::new();
     let mut all_keys: Vec<Key> = Vec::new();
@@ -4697,6 +4685,31 @@ pub(crate) fn render_live_chroma_fast(
     }
     let mut required: Vec<Key> = required_set.into_iter().collect();
     required.sort_unstable();
+    // Кэш растёт под фактическое число исходных плиток кадра (огромный мазок на 3000×3000
+    // требует все ~2200 плиток), вплоть до лимита storage-binding видеокарты и 512 МиБ.
+    // Раньше был жёсткий предел 1024 слота: на большом мазке путь молча отдавал кадр
+    // общему цепочечному проходу и снова появлялись отстающие квадраты.
+    let slot_bytes = 4096u64 * 16;
+    let cache_limit = (st.device.limits().max_storage_buffer_binding_size as u64).min(512 * 1024 * 1024);
+    let max_slots = (cache_limit / slot_bytes).min(u32::MAX as u64) as u32;
+    if required.len() as u32 > max_slots {
+        st.chroma_cache_reset();
+        return None;
+    }
+    if st.chroma_cache_buf.is_none() || st.chroma_cache_cap < required.len() as u32 {
+        let want = (required.len() as u32).max(64);
+        let cap = want.checked_next_power_of_two().unwrap_or(max_slots).min(max_slots).max(want);
+        let buf = st.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_live_chroma_cache"),
+            size: cap as u64 * slot_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        st.chroma_cache_buf = Some(buf);
+        st.chroma_cache_cap = cap;
+        st.chroma_cache_reset();
+        st.chroma_cache_sig = sig;
+    }
     st.chroma_cache_frame += 1;
     let cf = st.chroma_cache_frame;
     st.chroma_cache_used.clear();
@@ -4740,17 +4753,28 @@ pub(crate) fn render_live_chroma_fast(
     if !need_refresh.is_empty() {
         let mut caller_copies = std::mem::take(&mut st.preview_copies);
         if !caller_copies.is_empty() {
-            let had = caller_copies.len();
             caller_copies.retain(|(k, _)| crate::gpu_tip::vram_views_ready(&[*k]));
-            let _ = had;
+            caller_copies.sort_unstable();
+            caller_copies.dedup();
         }
-        for chunk in need_refresh.chunks(16) {
+        let mut caller_done = false;
+        // Та же формула, что и внутренняя CHUNK в encode_chain_compute: одна внешняя пачка
+        // = ровно одна внутренняя, поэтому слоты результата в chain_a_buf не перетираются.
+        let storage_limit = (st.device.limits().max_storage_buffer_binding_size as u64).min(128 * 1024 * 1024);
+        let per_key_bytes = (base_plan.max_stride as u64) * 16;
+        let budget = (storage_limit * 3 / 4).max(per_key_bytes);
+        let base_chunk = ((budget / per_key_bytes.max(1)) as usize).clamp(1, 256);
+        for chunk in need_refresh.chunks(base_chunk) {
             let mut fill_copies: Vec<(Key, u32)> = Vec::new();
             let slots_all = fill_chain_slots(st, doc, &base_plan, chunk, preview_uid, preview_keys, Some(&mut fill_copies));
             let mut enc = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_chroma_base") });
             flush_atlas_uploads(st, &mut enc);
             if let Some(atlas) = st.atlas.clone() {
-                let mut copies = caller_copies.clone();
+                let mut copies: Vec<(Key, u32)> = Vec::new();
+                if !caller_done {
+                    copies.extend(caller_copies.iter().copied());
+                    caller_done = true;
+                }
                 copies.extend(fill_copies);
                 if !copies.is_empty() {
                     copies.sort_unstable();
@@ -6846,7 +6870,7 @@ mod tests {
         base.pixels.write_rect(0, 0, 512, 512, &px);
         doc.layers.push(base);
         let mut ca = Layer::new("chroma");
-        ca.adjust = Some(Adjust::ChromaticAberration(ChromaticAberration { strength: 55.0, edge_sharpen: 25.0, angle: 15.0, corner_boost: 40.0, dynamic_blur: 12.0 }));
+        ca.adjust = Some(Adjust::ChromaticAberration(ChromaticAberration { strength: 89.0, edge_sharpen: 100.0, angle: -82.0, corner_boost: 77.0, dynamic_blur: 80.0 }));
         doc.layers.push(ca);
         let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("gpu stack");
         let paper = doc.canvas_paper_fx();
@@ -7056,6 +7080,142 @@ mod tests {
             let cold_ms = t2.elapsed().as_secs_f64() * 1000.0 / 10.0;
             eprintln!("chroma_fast_probe {name}: old={old_ms:.3} ms/frame(4 tiles) new_warm={warm_ms:.3} new_cold={cold_ms:.3}");
         }
+    }
+
+    #[test]
+    #[ignore = "интеграционный (глобальный gpu_tip)"]
+    fn chroma_fast_preview_stroke_no_holes() {
+        let Some((d, q)) = device() else { return };
+        use paint_core::adjust::ChromaticAberration;
+        use paint_core::layer::Layer;
+        use paint_core::{BrushParams, InputPoint, LiveStroke, Stroke};
+        crate::gpu_tip::set_current(&d, &q);
+        let mut doc = Document::new(1024, 1024);
+        doc.layers.clear();
+        doc.layers.push(Layer::new("paint"));
+        let mut ch = Layer::new("chroma");
+        ch.adjust = Some(Adjust::ChromaticAberration(ChromaticAberration { strength: 89.0, edge_sharpen: 100.0, angle: -82.0, corner_boost: 77.0, dynamic_blur: 80.0 }));
+        doc.layers.push(ch);
+        let base_uid = doc.layers[0].uid;
+        let post0 = doc.gpu_live_post(true);
+        let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+        let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+        {
+            let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("gpu stack");
+            let resources = atlas_resources(&stack);
+            assert!(st.ensure_atlas(doc_tile_count(&doc), resources));
+            st.step();
+            let paper = doc.canvas_paper_fx();
+            st.set_params(bg, &stack, isolate, (1024, 1024), paper.as_ref(), post0);
+        }
+        let blank = vec![egui::Color32::TRANSPARENT; 256 * 256];
+        let mut displays: HashMap<(i32, i32), Arc<GpuTileInner>> = HashMap::new();
+        for dy in 0..4 { for dx in 0..4 {
+            let tex = st.new_display_tile(&blank, egui::TextureOptions::NEAREST).expect("display tile");
+            displays.insert((dx, dy), tex.inner());
+        }}
+        let read_tex = |inner: &GpuTileInner| -> Vec<u8> {
+            let buf = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("chroma_prev_read"), size: 256 * 256 * 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            });
+            let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            enc.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: &inner.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(256 * 4), rows_per_image: Some(256) } },
+                wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+            );
+            let sub = q.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            d.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+            assert!(rx.recv().ok().and_then(|r| r.ok()).is_some(), "map read");
+            let out = { slice.get_mapped_range().to_vec() };
+            drop(slice);
+            out
+        };
+        let mut bp = BrushParams::default();
+        bp.size = 700.0;
+        bp.hardness = 0.5;
+        bp.spacing = 0.1;
+        bp.density = 1.0;
+        bp.size_by_pressure = false;
+        bp.density_by_pressure = false;
+        let mut live = LiveStroke::new(vec![0], Stroke::new(bp), [30, 60, 200]);
+        paint_core::tip_gpu::set_live_preview(true);
+        let mut all: HashSet<Key> = HashSet::new();
+        let mut holes_total = 0usize;
+        let reach = 75i32;
+        for i in 0..10 {
+            let t = i as f32 / 9.0;
+            live.stroke.add_point(InputPoint { x: 400.0 + t * 250.0, y: 500.0 + (t * 3.0).sin() * 80.0, pressure: 1.0 });
+            let keys = doc.live_update(&mut live);
+            eprintln!("frame {i} live_update keys={} ", keys.len());
+            if keys.is_empty() { continue; }
+            let cur: HashSet<Key> = keys.iter().copied().collect();
+            all.extend(keys.iter().copied());
+            let mut copies = Vec::new();
+            for k in &cur {
+                if let Some(slot) = st.ensure_preview_tile(base_uid, *k) { copies.push((*k, slot)); }
+            }
+            // Как в main: в грязные цели попадают только ключи с новых отпечатков и
+            // плитки в пределах reach от их фактического bbox.
+            let mut dirty_keys: HashSet<Key> = HashSet::new();
+            for &k in &cur {
+                dirty_keys.insert(k);
+                if let Some(b) = live.stroke.live_tile_bbox(k) {
+                    let gx0 = k.0 * 64 + b[0] - reach;
+                    let gx1 = k.0 * 64 + b[1] + reach;
+                    let gy0 = k.1 * 64 + b[2] - reach;
+                    let gy1 = k.1 * 64 + b[3] + reach;
+                    for ty in gy0.div_euclid(64).max(0)..=gy1.div_euclid(64).min(15) {
+                        for tx in gx0.div_euclid(64).max(0)..=gx1.div_euclid(64).min(15) {
+                            dirty_keys.insert((tx, ty));
+                        }
+                    }
+                }
+            }
+            let mut targets = Vec::new();
+            for dy in 0..4i32 { for dx in 0..4i32 {
+                let dk = (dx, dy);
+                let ks: Vec<Key> = dirty_keys.iter().copied().filter(|k| k.0 >= 0 && k.1 >= 0 && k.0 < 16 && k.1 < 16 && k.0 / 4 == dx && k.1 / 4 == dy).collect();
+                if !ks.is_empty() { targets.push((displays[&dk].clone(), dk, ks)); }
+            }}
+            st.set_preview_copies(copies);
+            let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("gpu stack");
+            let paper = doc.canvas_paper_fx();
+            let post = doc.gpu_live_post(true);
+            st.set_params(bg, &stack, isolate, (1024, 1024), paper.as_ref(), post);
+            let ok = render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, Some(base_uid), &all, &cur);
+            eprintln!("frame {i}: all={} cur={} dirty={} ok={ok:?}", all.len(), cur.len(), dirty_keys.len());
+            assert_eq!(ok, Some(true));
+            d.poll(wgpu::Maintain::Wait);
+            let _ = &read_tex;
+            // Проверяем, что все окрашенные плитки предпросмотра имеют непрозрачные
+            // пиксели (дырка = целиком прозрачная плитка).
+            let mut hole_keys = Vec::new();
+            for k in &all {
+                if k.0 < 0 || k.1 < 0 || k.0 >= 16 || k.1 >= 16 { continue; }
+                let dk = (k.0 / 4, k.1 / 4);
+                let data = read_tex(&displays[&dk]);
+                let ox = ((k.0 % 4) * 64) as usize;
+                let oy = ((k.1 % 4) * 64) as usize;
+                let mut nonz = 0usize;
+                for y in 0..64 { for x in 0..64 {
+                    let a = data[((oy + y) * 256 + ox + x) * 4 + 3];
+                    if a > 0 { nonz += 1; }
+                }}
+                if nonz == 0 { hole_keys.push(*k); }
+            }
+            if !hole_keys.is_empty() {
+                holes_total += hole_keys.len();
+                eprintln!("HOLE frame {i}: n={} keys={:?}", hole_keys.len(), &hole_keys[..hole_keys.len().min(12)]);
+            }
+        }
+        paint_core::tip_gpu::set_live_preview(false);
+        let _ = doc.live_finish(live);
+        assert_eq!(holes_total, 0, "transparent preview tiles (white holes)");
     }
 
     #[test]
@@ -7954,5 +8114,200 @@ mod tests {
             cpu_p50 / gpu_p50.max(0.001),
             cpu_p50 / 2.0 / (gpu_p50 / 2.0).max(0.001),
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn inspect_recovery_doc() {
+        let path = std::path::Path::new(r"C:\Users\画画的\AppData\Roaming\GrazySAI\recovery\recovery-58506b326538u1885827051290626.sai2");
+        let loaded = paint_formats::sai2_doc::load(path).expect("load recovery");
+        println!("doc {}x{} layers={}", loaded.document.width, loaded.document.height, loaded.document.layers.len());
+        fn walk(ls: &[paint_core::layer::Layer], depth: usize) {
+            for l in ls {
+                let mut tiles = 0usize;
+                let mut nonzero = 0usize;
+                for t in l.pixels.tiles.values() {
+                    tiles += 1;
+                    if t.0.iter().any(|p| p.iter().any(|c| *c != 0)) { nonzero += 1; }
+                }
+                println!("{}name={:?} uid={} vis={} op={} adj={} tiles={} nz={} style={} child={} clip={} mask={} effect={:?}",
+                    "  ".repeat(depth), l.name, l.uid, l.visible, l.opacity, l.adjust.is_some(), tiles, nonzero, l.styles.is_some(), l.children.is_some(), l.clipping, l.mask.is_some(), l.effect.is_some());
+                if let Some(a) = &l.adjust {
+                    println!("{}   adjust={:?}", "  ".repeat(depth), a);
+                }
+                if let Some(ch) = &l.children { walk(ch, depth + 2); }
+            }
+        }
+        walk(&loaded.document.layers, 0);
+        let (_, stack, iso) = loaded.document.gpu_stack_with(None).expect("stack");
+        println!("stack ops={} iso={iso}", stack.len());
+        for (i, op) in stack.iter().enumerate() {
+            println!("  op{i}: {}", match op {
+                paint_core::document::GpuOp::Layer(l, m, o) => format!("Layer uid={} name={:?} mode={m:?} op={o} tiles={}", l.uid, l.name, l.pixels.tiles.len()),
+                paint_core::document::GpuOp::Chroma { ca, .. } => format!("Chroma {:?}", ca),
+                paint_core::document::GpuOp::Point { .. } => "Point".into(),
+                paint_core::document::GpuOp::Brightness { .. } => "Brightness".into(),
+                paint_core::document::GpuOp::Curves { .. } => "Curves".into(),
+                paint_core::document::GpuOp::Cmyk(..) => "Cmyk".into(),
+                paint_core::document::GpuOp::Halftone(..) => "Halftone".into(),
+                paint_core::document::GpuOp::LineArt(..) => "LineArt".into(),
+                paint_core::document::GpuOp::Details(..) => "Details".into(),
+                paint_core::document::GpuOp::ClipGroup { .. } => "ClipGroup".into(),
+            });
+        }
+        let r = loaded.document.display_render();
+        let (w, h) = (loaded.document.width, loaded.document.height);
+        let mut img = vec![255u8; (w * h * 4) as usize];
+        for y in 0..w as i32 { for x in 0..((h + 63) / 64) as i32 { let _ = (x, y); } }
+        let tw = (w as i32 + 63) / 64;
+        let th = (h as i32 + 63) / 64;
+        for ty in 0..th { for tx in 0..tw {
+            let t = loaded.document.render_tile_with((tx, ty), &r);
+            for py in 0..64i32 { for px in 0..64i32 {
+                let gx = tx * 64 + px;
+                let gy = ty * 64 + py;
+                if gx >= w as i32 || gy >= h as i32 { continue; }
+                let si = ((py * 64 + px) * 4) as usize;
+                let di = ((gy as u32 * w + gx as u32) * 4) as usize;
+                img[di..di + 4].copy_from_slice(&t[si..si + 4]);
+            }}
+        }}
+        image::save_buffer(r"E:\000 app\GrazySAI\dist\_debug-recovery.png", &img, w, h, image::ColorType::Rgba8).expect("save png");
+        println!("saved debug png");
+    }
+
+    #[test]
+    #[ignore]
+    fn repro_huge_stroke_on_recovery_doc() {
+        use paint_core::{BrushParams, InputPoint, LiveStroke, Stroke};
+        let Some((d, q)) = device() else { return };
+        eprintln!("adapter max_binding={} max_buf={}", d.limits().max_storage_buffer_binding_size, d.limits().max_buffer_size);
+        crate::gpu_tip::set_current(&d, &q);
+        let path = std::path::Path::new(r"C:\Users\画画的\AppData\Roaming\GrazySAI\recovery\recovery-58506b326538u1885827051290626.sai2");
+        let loaded = paint_formats::sai2_doc::load(path).expect("load recovery");
+        let mut doc = loaded.document;
+        doc.layers[0].pixels.tiles.clear();
+        let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+        let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu state");
+        let (_, stack, isolate) = doc.gpu_stack_with(None).expect("stack");
+        let paper = doc.canvas_paper_fx();
+        let post = doc.gpu_live_post(true);
+        assert!(st.ensure_atlas(doc_tile_count(&doc), atlas_resources(&stack)));
+        st.step();
+        st.set_params([1.0, 1.0, 1.0, 1.0], &stack, isolate, (3000, 3000), paper.as_ref(), post);
+        drop(stack);
+        let base_uid = doc.layers[0].uid;
+        let blank = vec![egui::Color32::TRANSPARENT; 256 * 256];
+        let mut displays: HashMap<(i32, i32), Arc<GpuTileInner>> = HashMap::new();
+        for dy in 0..12 { for dx in 0..12 {
+            let tex = st.new_display_tile(&blank, egui::TextureOptions::NEAREST).expect("display tile");
+            displays.insert((dx, dy), tex.inner());
+        }}
+        let read_tex = |inner: &GpuTileInner| -> Vec<u8> {
+            let buf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("huge_read"), size: 256 * 256 * 4, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            enc.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: &inner.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(256 * 4), rows_per_image: Some(256) } },
+                wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+            );
+            let sub = q.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            d.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+            assert!(rx.recv().ok().and_then(|r| r.ok()).is_some(), "map read");
+            let out = { slice.get_mapped_range().to_vec() };
+            drop(slice);
+            out
+        };
+        let mut bp = BrushParams::default();
+        bp.size = 2400.0;
+        bp.hardness = 0.5;
+        bp.spacing = 0.1;
+        bp.density = 1.0;
+        bp.size_by_pressure = false;
+        bp.density_by_pressure = false;
+        let mut live = LiveStroke::new(vec![0], Stroke::new(bp), [30, 60, 200]);
+        live.stroke.set_bounds(3000, 3000);
+        paint_core::tip_gpu::set_live_preview(true);
+        live.stroke.add_point(InputPoint { x: 1500.0, y: 1500.0, pressure: 1.0 });
+        let keys = doc.live_update(&mut live);
+        eprintln!("huge keys={} active={}", keys.len(), live.stroke.plain_vram_active());
+        let cur: HashSet<Key> = keys.iter().copied().collect();
+        let mut copies = Vec::new();
+        for k in &cur {
+            if let Some(slot) = st.ensure_preview_tile(base_uid, *k) { copies.push((*k, slot)); }
+        }
+        st.set_preview_copies(copies);
+        let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("stack");
+        let paper = doc.canvas_paper_fx();
+        let post = doc.gpu_live_post(true);
+        st.set_params(bg, &stack, isolate, (3000, 3000), paper.as_ref(), post);
+        // dirty = все плитки документа (как при огромном отпечатке)
+        let mut targets = Vec::new();
+        for dy in 0..12i32 { for dx in 0..12i32 {
+            let mut ks = Vec::new();
+            for ky in dy * 4..dy * 4 + 4 { for kx in dx * 4..dx * 4 + 4 { if kx < 47 && ky < 47 { ks.push((kx, ky)); } } }
+            targets.push((displays[&(dx, dy)].clone(), (dx, dy), ks));
+        }}
+        let t_fast = std::time::Instant::now();
+        let fast = render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, Some(base_uid), &cur, &cur);
+        d.poll(wgpu::Maintain::Wait);
+        eprintln!("fast={fast:?} cold_ms={:.2}", t_fast.elapsed().as_secs_f64() * 1000.0);
+        let ok = if fast == Some(true) { true } else {
+            st.set_preview_copies(Vec::new());
+            let mut copies2 = Vec::new();
+            for k in &cur {
+                if let Some(slot) = st.ensure_preview_tile(base_uid, *k) { copies2.push((*k, slot)); }
+            }
+            st.set_preview_copies(copies2);
+            render_live_chain(&mut st, &doc, &stack, 0, &targets, Some(base_uid), &cur)
+        };
+        eprintln!("render ok={ok}");
+        if fast == Some(true) {
+            match render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, Some(base_uid), &cur, &HashSet::new()) {
+                Some(true) => {}
+                _ => {}
+            }
+            d.poll(wgpu::Maintain::Wait);
+            let t_warm = std::time::Instant::now();
+            let _ = render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, Some(base_uid), &cur, &HashSet::new());
+            d.poll(wgpu::Maintain::Wait);
+            eprintln!("fast warm_ms={:.2}", t_warm.elapsed().as_secs_f64() * 1000.0);
+            let mut copies2 = Vec::new();
+            for k in &cur {
+                if let Some(slot) = st.ensure_preview_tile(base_uid, *k) { copies2.push((*k, slot)); }
+            }
+            st.set_preview_copies(copies2);
+            let t_old = std::time::Instant::now();
+            let old_ok = render_live_chain(&mut st, &doc, &stack, 0, &targets, Some(base_uid), &cur);
+            d.poll(wgpu::Maintain::Wait);
+            eprintln!("old_ok={old_ok} old_ms={:.2}", t_old.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut holes = 0usize;
+        let mut checked = 0usize;
+        let mut test_keys: Vec<Key> = cur.iter().copied().filter(|k| {
+            let cx = k.0 * 64 + 32 - 1500;
+            let cy = k.1 * 64 + 32 - 1500;
+            cx * cx + cy * cy < 600 * 600
+        }).collect();
+        test_keys.sort_unstable();
+        for k in test_keys.iter().step_by(5) {
+            if k.0 < 0 || k.1 < 0 { continue; }
+            let dk = (k.0 / 4, k.1 / 4);
+            if !displays.contains_key(&dk) { continue; }
+            let data = read_tex(&displays[&dk]);
+            let ox = ((k.0 % 4) * 64) as usize;
+            let oy = ((k.1 % 4) * 64) as usize;
+            let mut nonwhite = 0usize;
+            for y in 0..64 { for x in 0..64 {
+                let i = ((oy + y) * 256 + ox + x) * 4;
+                if data[i] != 255 || data[i + 1] != 255 || data[i + 2] != 255 { nonwhite += 1; }
+            }}
+            checked += 1;
+            if nonwhite == 0 { holes += 1; }
+        }
+        println!("checked {checked} holes {holes}");
     }
 }
