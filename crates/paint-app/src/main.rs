@@ -9381,10 +9381,19 @@ app.open_canvas_dialog(d == "resolution")
             0
         };
         let mut fresh = Vec::new();
+        // Кольцо reach у края холста выходит за сетку документа: ключи вне 0..tw/0..th
+        // не существуют (нет плитки и ячейки в chroma_grid) — отбрасываем их сразу, иначе
+        // GPU-показ получает фиктивные ключи вроде (x, th) и падает по индексу.
+        let dt = TILE as i32;
+        let doc_tw = ((self.doc.width as i32 + dt - 1) / dt).max(1);
+        let doc_th = ((self.doc.height as i32 + dt - 1) / dt).max(1);
         for key in todo {
             for dy in -n..=n {
                 for dx in -n..=n {
                     let k = (key.0 + dx, key.1 + dy);
+                    if k.0 < 0 || k.1 < 0 || k.0 >= doc_tw || k.1 >= doc_th {
+                        continue;
+                    }
                     if gpu_defer {
                         // `shown` не трогаем: экранная плитка считается готовой (её ведёт GPU),
                         // чтобы следующий мазок снова подхватился видеокартой.

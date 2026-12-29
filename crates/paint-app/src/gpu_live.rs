@@ -4704,6 +4704,12 @@ pub(crate) fn render_live_chroma_fast(
         let mut v = Vec::new();
         for &k in keys {
             let (ox, oy) = key_origin(k, *dk, level);
+            // Keys outside the document tile grid (the reach ring spills past the canvas edge)
+            // have no layer tile and no chroma_grid cell; keep them out of all_keys so the fast
+            // path never indexes chroma_grid[(k.1 * tw + k.0)] out of bounds.
+            if k.0 < 0 || k.1 < 0 || k.0 >= (doc.width as i32 + TILE as i32 - 1) / TILE as i32 || k.1 >= (doc.height as i32 + TILE as i32 - 1) / TILE as i32 {
+                continue;
+            }
             if ox < 0 || oy < 0 || ox + cs > 256 || oy + cs > 256 {
                 continue;
             }
@@ -5092,6 +5098,12 @@ pub(crate) fn render_live_chain(
         let mut v = Vec::new();
         for &k in keys {
             let (ox, oy) = key_origin(k, *dk, level);
+            // Keys outside the document tile grid (the reach ring spills past the canvas edge)
+            // have no layer tile and no chroma_grid cell; keep them out of all_keys so the fast
+            // path never indexes chroma_grid[(k.1 * tw + k.0)] out of bounds.
+            if k.0 < 0 || k.1 < 0 || k.0 >= (doc.width as i32 + TILE as i32 - 1) / TILE as i32 || k.1 >= (doc.height as i32 + TILE as i32 - 1) / TILE as i32 {
+                continue;
+            }
             if ox < 0 || oy < 0 || ox + cs > 256 || oy + cs > 256 {
                 continue;
             }
@@ -7082,6 +7094,43 @@ mod tests {
             check(&doc, &data4, "preview_slot");
             assert_ne!(data3, data4, "preview slot was not used");
         }
+    }
+
+    #[test]
+    fn chroma_fast_skips_keys_outside_document_grid() {
+        let Some((d, q)) = device() else { return };
+        use paint_core::adjust::ChromaticAberration;
+        // 300×300 → 网格 5×5. Ключ (0,5) лежит ниже холста: его добавляло кольцо reach у края
+        // (len=25, index 5) и быстрый путь падал на chroma_grid[(k.1 * tw + k.0)].
+        let mut doc = Document::new(300, 300);
+        doc.layers.clear();
+        let mut base = Layer::new("paint");
+        let mut px = vec![[0u16; 4]; 300 * 300];
+        for y in 0..300 {
+            for x in 0..300 {
+                px[y * 300 + x] = from_f32([0.2 + 0.5 * x as f32 / 299.0, 0.3, 0.8 - 0.4 * y as f32 / 299.0, 1.0]);
+            }
+        }
+        base.pixels.write_rect(0, 0, 300, 300, &px);
+        doc.layers.push(base);
+        let mut ca = Layer::new("chroma");
+        ca.adjust = Some(Adjust::ChromaticAberration(ChromaticAberration { strength: 80.0, edge_sharpen: 60.0, angle: 30.0, corner_boost: 50.0, dynamic_blur: 40.0 }));
+        doc.layers.push(ca);
+        let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("gpu stack");
+        let paper = doc.canvas_paper_fx();
+        let post = doc.gpu_live_post(true);
+        let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+        let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+        let resources = atlas_resources(&stack);
+        assert!(st.ensure_atlas(doc_tile_count(&doc), resources));
+        st.step();
+        st.set_params(bg, &stack, isolate, (300, 300), paper.as_ref(), post);
+        let blank = vec![egui::Color32::TRANSPARENT; 256 * 256];
+        let inner = st.new_display_tile(&blank, egui::TextureOptions::NEAREST).expect("display tile").inner();
+        let dk = (0i32, 1i32);
+        let targets = vec![(inner, dk, vec![(0, 4), (0, 5), (1, 5), (-1, 2)])];
+        let empty = HashSet::new();
+        assert_eq!(render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, None, &empty, &empty), Some(true));
     }
 
     #[test]
