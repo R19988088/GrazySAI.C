@@ -179,15 +179,9 @@ impl PaintApp {
         if distance < 1e-4 {
             return;
         }
-        let (ux, uy) = (dx / distance, dy / distance);
-        let mut remaining = distance;
-        while remaining + self.willow_accum + 1e-6 >= WILLOW_POINT_SPACING {
-            let step = WILLOW_POINT_SPACING - self.willow_accum;
-            self.willow_points.push(last + Vec2::new(ux * step, uy * step));
-            remaining -= step;
-            self.willow_accum = 0.0;
-        }
-        self.willow_accum += remaining;
+        let mut accum = self.willow_accum;
+        willow_resample(last, p, &mut accum, &mut self.willow_points);
+        self.willow_accum = accum;
         // Следующий отрезок начинается от реального сырого сэмпла, а не от последней
         // выпущенной точки: иначе остаток каждого события превращал бы путь в хорды.
         self.willow_last = Some(p);
@@ -285,6 +279,36 @@ impl PaintApp {
     }
 }
 
+/// Разложить отрезок `last → p` точками через `WILLOW_POINT_SPACING` документных пикселей.
+/// `accum` — пройденный путь после последней выпущенной точки; он переносится на следующий
+/// отрезок. Позиции считаются накопительно вдоль отрезка (`t`, `t + spacing`, ...), а не
+/// от его начала: при быстром движении/уменьшении масштаба один сырой сэмпл длиннее шага
+/// и раньше все точки отрезка схлопывались в одну, а остаток отрезка терялся (край шёл
+/// зубцами/волной).
+fn willow_resample(last: Vec2, p: Vec2, accum: &mut f32, out: &mut Vec<Vec2>) {
+    let (dx, dy) = (p.x - last.x, p.y - last.y);
+    let distance = (dx * dx + dy * dy).sqrt();
+    if distance < 1e-4 {
+        return;
+    }
+    let (ux, uy) = (dx / distance, dy / distance);
+    let spacing = WILLOW_POINT_SPACING;
+    let mut t = if *accum > 0.0 { spacing - *accum } else { spacing };
+    let mut emitted_at = f32::NEG_INFINITY;
+    let mut emitted = false;
+    while t <= distance + 1e-6 {
+        out.push(last + Vec2::new(ux * t, uy * t));
+        emitted_at = t;
+        emitted = true;
+        t += spacing;
+    }
+    if emitted {
+        *accum = (distance - emitted_at).max(0.0);
+    } else {
+        *accum += distance;
+    }
+}
+
 /// Splitmix64: a small deterministic value in 0..1 from a stroke seed and a stream id.
 fn rand_unit(seed: u64, stream: u64) -> f32 {
     let mut x = seed.wrapping_add(stream.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -341,5 +365,51 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
         3 => [p, q, v],
         4 => [t, p, v],
         _ => [v, p, q],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resample_long_segment_emits_all_points_in_order() {
+        let mut out = Vec::new();
+        let mut accum = 0.0;
+        willow_resample(Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0), &mut accum, &mut out);
+        assert_eq!(out, vec![Vec2::new(4.0, 0.0), Vec2::new(8.0, 0.0), Vec2::new(12.0, 0.0)]);
+        assert_eq!(accum, 0.0);
+    }
+
+    #[test]
+    fn resample_carries_remainder_across_segments() {
+        let mut out = Vec::new();
+        let mut accum = 0.0;
+        willow_resample(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), &mut accum, &mut out);
+        assert_eq!(out, vec![Vec2::new(4.0, 0.0)]);
+        assert!((accum - 1.0).abs() < 1e-5);
+        out.clear();
+        willow_resample(Vec2::new(5.0, 0.0), Vec2::new(10.0, 0.0), &mut accum, &mut out);
+        // Остаток 1 px + отрезок 5 px: следующая точка на 3 px от начала, затем ещё через 4.
+        assert_eq!(out, vec![Vec2::new(8.0, 0.0)]);
+        assert!((accum - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn resample_many_short_samples_no_duplicates_or_jumps() {
+        let mut out = Vec::new();
+        let mut accum = 0.0;
+        let mut last = Vec2::new(0.0, 0.0);
+        for i in 1..=20 {
+            let p = Vec2::new(i as f32 * 2.3, 0.0);
+            willow_resample(last, p, &mut accum, &mut out);
+            last = p;
+        }
+        assert!(out.len() >= 11, "len={}", out.len());
+        for w in out.windows(2) {
+            assert!(w[1].x > w[0].x, "точки должны идти строго вперёд: {:?}", w);
+            let d = (w[1].x - w[0].x - WILLOW_POINT_SPACING).abs();
+            assert!(d < 1e-3, "шаг между точками {} вместо {}", w[1].x - w[0].x, WILLOW_POINT_SPACING);
+        }
     }
 }
