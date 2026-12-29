@@ -113,7 +113,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let sin = p0.w;
     let corner_boost = p1.x;
     let dynamic_blur = p1.y;
-    let base_offset = max(strength / 100.0 * 24.0, 0.25);
+    let base_offset = max(strength / 100.0 * 48.0, 0.25);
 
     let base = sample(ax, ay);
     let center_luma = luma(base);

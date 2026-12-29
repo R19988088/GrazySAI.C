@@ -2355,6 +2355,9 @@ pub struct Stroke {
     plain_disabled: bool,
     /// Влажный штрих сейчас показывает `view` из видеопамяти без возврата плиток на CPU.
     wet_preview: bool,
+    /// Смешивающий штрих без влажного края показывает готовую краску прямо из
+    /// видеопамяти (`paint`), не выгружая плитки на CPU каждый кадр.
+    mixed_live: bool,
     /// Фактические границы отпечатков (в координатах плитки 0..63) в видеопамятном
     /// предпросмотре: по ним во время штриха расширяются только реально задетые соседи.
     live_bbox: HashMap<Key, [i32; 4]>,
@@ -2489,6 +2492,7 @@ impl Stroke {
             plain: None,
             plain_disabled: false,
             wet_preview: false,
+            mixed_live: false,
             live_bbox: HashMap::new(),
             mask: MaskMap::new(),
             last: None,
@@ -4041,6 +4045,7 @@ impl Stroke {
     /// в `pigment`, чтобы обычный путь продолжил штрих с того же места. Возвращает плитки,
     /// которые успели измениться в видеопамяти.
     fn vram_sync_to_cpu(&mut self, pixels: &mut ColorMap, originals: &HashMap<Key, Option<Tile<Px>>>, gpu: &dyn crate::tip_gpu::TipGpu) -> Vec<Key> {
+        self.mixed_live = false;
         let Some(vr) = self.vram.take() else { return Vec::new() };
         let keys: Vec<Key> = vr.uploaded.iter().copied().collect();
         let flags: Vec<bool> = keys.iter().map(|k| vr.viewed.contains(k)).collect();
@@ -4107,6 +4112,20 @@ impl Stroke {
         self.plain.is_some() || self.wet_preview
     }
 
+    /// Смешивающий штрих без влажного края показывает `paint` прямо из видеопамяти.
+    pub fn mixed_live_active(&self) -> bool {
+        self.mixed_live
+    }
+
+    /// Все плитки, залитые в видеопамять текущего смешивающего штриха (актуальная
+    /// краска для GPU-показа без возврата на CPU).
+    pub fn mixed_live_keys(&self) -> Vec<Key> {
+        let Some(vr) = self.vram.as_ref() else { return Vec::new() };
+        let mut out: Vec<Key> = vr.uploaded.iter().copied().filter(|k| self.tile_in_bounds(*k)).collect();
+        out.sort_unstable();
+        out
+    }
+
     /// Фактические границы отпечатков в плитке (0..63 по x/y) для видеопамятного
     /// предпросмотра: расширять соседей пространственных коррекций нужно только от них.
     pub fn live_tile_bbox(&self, key: Key) -> Option<[i32; 4]> {
@@ -4125,6 +4144,11 @@ impl Stroke {
                 set.extend(v.viewed.iter().copied());
             }
         }
+        if self.mixed_live {
+            if let Some(v) = self.vram.as_ref() {
+                set.extend(v.uploaded.iter().copied().filter(|k| self.tile_in_bounds(*k)));
+            }
+        }
         let mut out: Vec<Key> = set.into_iter().collect();
         out.sort_unstable();
         out
@@ -4140,6 +4164,7 @@ impl Stroke {
             }
         }
         self.wet_preview = false;
+        self.mixed_live = false;
     }
 
     /// Выгрузить уже посчитанные `view`-плитки обычного/влажного штриха на процессор (откат
@@ -4173,6 +4198,28 @@ impl Stroke {
             return all;
         }
         Vec::new()
+    }
+
+    /// Выгрузить готовую краску смешивающего живого штриха (`paint`) на процессор, если
+    /// GPU-показ сняли посреди мазка. Отложенные отметки не трогаем: финал заберёт их сам.
+    pub(crate) fn flush_mixed_preview(&mut self, pixels: &mut ColorMap) -> Vec<Key> {
+        if !self.mixed_live {
+            return Vec::new();
+        }
+        self.mixed_live = false;
+        let Some(vr) = self.vram.as_ref() else { return Vec::new() };
+        let mut all: Vec<Key> = vr.uploaded.iter().copied().filter(|k| self.tile_in_bounds(*k)).collect();
+        all.sort_unstable();
+        if all.is_empty() {
+            return Vec::new();
+        }
+        let Some(gpu) = crate::tip_gpu::get() else { return Vec::new() };
+        let flags = vec![false; all.len()];
+        if !gpu.vram_flush(&all, &flags, &mut pixels.tiles) {
+            return Vec::new();
+        }
+        self.touched.extend(all.iter().copied());
+        all
     }
 
     fn plain_vram_bail(&mut self, gpu: &dyn crate::tip_gpu::TipGpu) -> Option<Vec<Key>> {
@@ -4764,12 +4811,14 @@ impl Stroke {
         let softness = 1.0 - self.params.hardness.clamp(0.0, 1.0);
         let wet_now = self.params.wet.filter(|w| w.active());
         let Some(mix) = self.params.mix else {
+            self.mixed_live = false;
             if std::env::var_os("PAINT_VRAM_DEBUG").is_some() { eprintln!("vram fallback {}", line!()); }
             return VramResult::Fallback(Vec::new());
         };
         crate::prof::bump_calls();
         let Some(gpu) = crate::tip_gpu::get() else {
             self.vram = None;
+            self.mixed_live = false;
             return VramResult::Fallback(Vec::new());
         };
         let mut changed: HashSet<Key> = HashSet::new();
@@ -5132,6 +5181,7 @@ impl Stroke {
                 }
             }
             self.vram = None;
+            self.mixed_live = false;
             gpu.vram_end();
             for k in &uploaded_originals {
                 changed.insert(*k);
@@ -5167,6 +5217,9 @@ impl Stroke {
             }
         }
         changed.extend(deferred_fin);
+        if !meta.is_empty() && !finish && wet_now.is_none() && self.vram.is_some() && crate::tip_gpu::live_preview() {
+            self.mixed_live = true;
+        }
         let keys: Vec<Key> = changed.into_iter().collect();
         self.touched.extend(keys.iter().copied());
         VramResult::Done(keys)
@@ -5731,6 +5784,7 @@ impl Stroke {
                 gpu.vram_flush(&uploaded_originals, &flags, &mut pixels.tiles);
             }
             self.vram = None;
+            self.mixed_live = false;
             gpu.vram_end();
             for k in &uploaded_originals {
                 changed.insert(*k);

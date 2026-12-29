@@ -1294,6 +1294,12 @@ impl Document {
         live.stroke.flush_plain_preview(&mut layer.pixels, preserve)
     }
 
+    /// Вернуть на процессор готовую краску смешивающего живого штриха (GPU-показ сняли).
+    pub fn flush_mixed_preview(&mut self, live: &mut LiveStroke) -> Vec<Key> {
+        let Some(layer) = self.layer_mut(&live.path) else { return Vec::new() };
+        live.stroke.flush_mixed_preview(&mut layer.pixels)
+    }
+
     /// Убрать штрих, который ещё рисуется: плитки слоя — как до него, в историю ничего.
     pub fn live_cancel(&mut self, mut live: LiveStroke) -> Vec<Key> {
         self.live_over = None;
@@ -6732,8 +6738,8 @@ mod smoke_tests {
             dynamic_blur: 100.0,
         }));
         let r_max = spatial_reach_px(&[chroma.clone()], canvas);
-        assert_eq!(r_max, 294, "actual shader maximum after corner normalization and 2x offset");
-        assert_eq!(style_ring(&[chroma.clone()], canvas), 5);
+        assert_eq!(r_max, 586, "actual shader maximum after corner normalization and 4x offset");
+        assert_eq!(style_ring(&[chroma.clone()], canvas), 10);
         chroma.visible = false;
         assert_eq!(spatial_reach_px(&[chroma], canvas), 0, "hidden adjustment must not invalidate neighbours");
 

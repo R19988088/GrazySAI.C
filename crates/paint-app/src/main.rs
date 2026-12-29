@@ -9597,7 +9597,11 @@ app.open_canvas_dialog(d == "resolution")
 /// посреди мазка (смена вида/слоя/настройки показа): CPU должен рисовать актуальные пиксели.
     fn flush_live_plain_preview(&mut self) {
         let keys = if let Some(live) = self.live.as_mut() {
-            self.doc.flush_plain_preview(live)
+            let mut keys = self.doc.flush_plain_preview(live);
+            if keys.is_empty() && live.stroke.mixed_live_active() {
+                keys = self.doc.flush_mixed_preview(live);
+            }
+            keys
         } else {
             Vec::new()
         };
@@ -9818,7 +9822,7 @@ app.open_canvas_dialog(d == "resolution")
             paint_core::tip_gpu::set_live_preview(true);
             // Если предпросмотр уже успел накопиться в видеопамяти до включения показа,
             // досинхронизируем все его плитки, иначе ранняя часть штриха останется старой.
-            if live.stroke.plain_vram_active() && paint_core::tip_gpu::live_preview() {
+            if (live.stroke.plain_vram_active() || live.stroke.mixed_live_active()) && paint_core::tip_gpu::live_preview() {
                 let old_keys = live.stroke.live_preview_keys();
                 if !old_keys.is_empty() {
                     self.gpu_live_preview_keys.extend(old_keys.iter().copied());
@@ -9829,7 +9833,7 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         let Some(uid) = self.doc.layer(&live.path).map(|l| l.uid) else { return };
-        if live.stroke.plain_vram_active() && paint_core::tip_gpu::live_preview() {
+        if (live.stroke.plain_vram_active() || live.stroke.mixed_live_active()) && paint_core::tip_gpu::live_preview() {
             self.gpu_live_preview_keys.extend(keys.iter().copied());
         }
         self.gpu_live_note_layer(uid, keys);
@@ -9929,7 +9933,7 @@ app.open_canvas_dialog(d == "resolution")
             if self.gpu_live_active && self.liquify_session.as_ref().is_some_and(|s| s.live_pending()) {
                 self.liquify_finish_live();
             }
-            if self.live.as_ref().is_some_and(|l| l.stroke.plain_vram_active()) {
+            if self.live.as_ref().is_some_and(|l| l.stroke.plain_vram_active() || l.stroke.mixed_live_active()) {
                 self.flush_live_plain_preview();
             }
             self.gpu_live_release_to_cpu();
@@ -9945,7 +9949,7 @@ app.open_canvas_dialog(d == "resolution")
         let layer_keys = std::mem::take(&mut self.gpu_live_layer_keys);
         let level = self.disp_level;
         let preview_uid = self.live.as_ref().and_then(|l| {
-            if l.stroke.plain_vram_active() && paint_core::tip_gpu::live_preview() {
+            if (l.stroke.plain_vram_active() || l.stroke.mixed_live_active()) && paint_core::tip_gpu::live_preview() {
                 self.doc.layer(&l.path).map(|lay| lay.uid)
             } else {
                 None
@@ -11091,7 +11095,7 @@ app.open_canvas_dialog(d == "resolution")
             live.stroke.add_point(q);
         }
         let mut keys = self.doc.live_update(&mut live);
-        if live.stroke.is_mixing() {
+        if live.stroke.is_mixing() && !live.stroke.mixed_live_active() {
             keys.extend(self.doc.flush_live_vram(&mut live));
         }
         self.gpu_live_note(&live, &keys);
@@ -11135,7 +11139,7 @@ app.open_canvas_dialog(d == "resolution")
             live.stroke.add_point(p);
         }
         let mut keys = self.doc.live_update(&mut live);
-        if live.stroke.is_mixing() {
+        if live.stroke.is_mixing() && !live.stroke.mixed_live_active() {
             keys.extend(self.doc.flush_live_vram(&mut live));
         }
         self.gpu_live_note(&live, &keys);
@@ -11300,7 +11304,7 @@ app.open_canvas_dialog(d == "resolution")
         // Влажный край уже посчитан в самой пачке (`Stroke::paint_mixed`, ветвь Preview):
         // одна и та же плитка не должна пересобираться второй раз отдельным проходом —
         // от этого край отставал на кадр и ложился поверх уже подкрашенной плитки.
-        if live.stroke.is_mixing() {
+        if live.stroke.is_mixing() && !live.stroke.mixed_live_active() {
             let extra = self.doc.flush_live_vram(&mut live);
             if !extra.is_empty() {
                 // Эти плитки пришли из видеопамяти уже после live_update: их нельзя терять,

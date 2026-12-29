@@ -32,7 +32,7 @@ pub fn chromatic_apply(
     let corner_boost = ca.corner_boost.clamp(0.0, 500.0) / 500.0;
     let dynamic_blur = ca.dynamic_blur.clamp(0.0, 100.0) / 100.0;
     let (cos, sin) = (angle.cos(), angle.sin());
-    let base_offset = (strength / 100.0 * 24.0).max(0.25);
+    let base_offset = (strength / 100.0 * 48.0).max(0.25);
     let lum = [0.299f32, 0.587, 0.114];
     let cwm1 = cw.max(1) - 1;
     let chm1 = ch.max(1) - 1;

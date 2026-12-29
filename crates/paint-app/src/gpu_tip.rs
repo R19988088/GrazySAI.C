@@ -2722,6 +2722,9 @@ struct Vram {    cap: u32,
     paint: wgpu::Buffer,
     base: wgpu::Buffer,
     view: wgpu::Buffer,
+    /// Показ для копирования в атлас лежит в `paint` (смешивающий живой штрих без влажного края),
+    /// а не в `view`.
+    preview_is_paint: bool,
     cov_cap: u32,
     cov: wgpu::Buffer,
     pooled: wgpu::Buffer,
@@ -4380,6 +4383,7 @@ impl Gpu {
             paint: self.vram_slab("gpu_tip_vram_paint", px),
             base: self.vram_slab("gpu_tip_vram_base", px),
             view: self.vram_slab("gpu_tip_vram_view", px),
+            preview_is_paint: false,
             cov_cap: cap,
             cov: self.vram_slab("gpu_tip_vram_cov", cap as u64 * Self::VRAM_COV_BYTES),
             pooled,
@@ -4420,6 +4424,7 @@ impl Gpu {
                 old.cov_next = 0;
                 old.pending.clear();
                 old.last_paint = None;
+                old.preview_is_paint = false;
                 self.queue.write_buffer(&old.mix_state, 0, &[0u8; 32]);
                 old
             }
@@ -5002,8 +5007,9 @@ impl Gpu {
         if n == 0 {
             return true;
         }
-        let guard = self.vram.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(v) = guard.as_ref() else { return false };
+        let mut guard = self.vram.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(v) = guard.as_mut() else { return false };
+        v.preview_is_paint = false;
         let mut job_data = Vec::with_capacity(n * 64);
         let mut slots = Vec::with_capacity(n);
         for j in jobs.iter() {
@@ -5231,6 +5237,7 @@ impl Gpu {
         }
         let mut guard = self.vram.lock().unwrap_or_else(|e| e.into_inner());
         let Some(v) = guard.as_mut() else { return false };
+        v.preview_is_paint = false;
         let pipe = self.wet_plain_pipeline.get_or_init(|| {
                 let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("gpu_tip_wet_plain_shader"),
@@ -5340,6 +5347,7 @@ impl Gpu {
         }
         let mut guard = self.vram.lock().unwrap_or_else(|e| e.into_inner());
         let Some(v) = guard.as_mut() else { return false };
+        v.preview_is_paint = pkeys.is_empty();
         let mut flat: Vec<TipDab> = Vec::new();
         let mut s_ranges: Vec<(Key, u32, u32, u32, u32)> = Vec::with_capacity(ns);
         if do_sample {
@@ -5653,6 +5661,7 @@ impl Gpu {
                 prev_n: 0,
                 keys: keys.to_vec(),
             });
+            v.preview_is_paint = true;
             return true;
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -5686,6 +5695,7 @@ impl Gpu {
             prev_n: 0,
             keys: keys.to_vec(),
         });
+        v.preview_is_paint = true;
         true
     }
 
@@ -6380,11 +6390,12 @@ impl Gpu {
         }
         let guard = self.vram.lock().unwrap_or_else(|e| e.into_inner());
         let Some(v) = guard.as_ref() else { return false };
+        let src_buf = if v.preview_is_paint { &v.paint } else { &v.view };
         for (key, dst) in copies {
             let Some(&src) = v.slots.get(key) else { continue };
             enc.copy_buffer_to_texture(
                 wgpu::ImageCopyBuffer {
-                    buffer: &v.view,
+                    buffer: src_buf,
                     layout: wgpu::ImageDataLayout {
                         offset: src as u64 * Self::VRAM_TILE_BYTES,
                         bytes_per_row: Some(64 * 8),

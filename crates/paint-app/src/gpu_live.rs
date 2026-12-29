@@ -1262,7 +1262,7 @@ fn chain_chroma(c: vec4<f32>, base: u32, in_b: u32, min_m: i32, kx: i32, ky: i32
     let sin = p0.w;
     let corner_boost = p1.x;
     let dynamic_blur = p1.y;
-    let base_offset = max(strength / 100.0 * 24.0, 0.25);
+    let base_offset = max(strength / 100.0 * 48.0, 0.25);
     let cw = max(i32(job[4]), 1);
     let ch = max(i32(job[5]), 1);
     let base_rgb = chain_sample(in_b, base, min_m, kx, ky, gx, gy);
@@ -1787,7 +1787,7 @@ fn chroma_fast_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let sin = bitcast<f32>(job[8]);
         let corner_boost = bitcast<f32>(job[9]);
         let dynamic_blur = bitcast<f32>(job[10]);
-        let base_offset = max(strength / 100.0 * 24.0, 0.25);
+        let base_offset = max(strength / 100.0 * 48.0, 0.25);
         let cw = max(i32(job[3]), 1);
         let ch = max(i32(job[4]), 1);
         let base_rgb = chroma_fast_sample(kx, ky, side, half, table, gx, gy);
@@ -8806,8 +8806,8 @@ mod tests {
                 layer_keys.extend(k.iter().copied());
                 frame_keys.extend(k.iter().copied());
             }
-            let extra = doc.flush_live_vram(&mut live);
-            frame_keys.extend(extra.iter().copied());
+            assert!(live.stroke.mixed_live_active(), "frame {i}: mixed live preview must stay active");
+            let preview_all: HashSet<Key> = live.stroke.mixed_live_keys().into_iter().collect();
             if frame_keys.is_empty() { continue; }
             let mut mask_n = 0usize;
             let mut cpu_alpha = 0usize;
@@ -8826,36 +8826,39 @@ mod tests {
             let mut gpu_missing_cpu = 0usize;
             let mut gpu_diff_tiles = 0usize;
             let mut gpu_worst = 0i32;
+            let mut vr_tiles: HashMap<Key, paint_core::tile::Tile<paint_core::pixel::Px>> = HashMap::new();
             if let Some(gpu) = paint_core::tip_gpu::get() {
-                let ks: Vec<Key> = frame_keys.iter().copied().collect();
+                let ks: Vec<Key> = preview_all.iter().copied().collect();
                 let flags = vec![false; ks.len()];
-                let mut vr_tiles: HashMap<Key, paint_core::tile::Tile<paint_core::pixel::Px>> = HashMap::new();
-                if gpu.vram_flush(&ks, &flags, &mut vr_tiles) {
-                    for k in &ks {
-                        let Some(gt) = vr_tiles.get(k) else { continue };
-                        let ga = gt.0.iter().map(|p| p[3]).max().unwrap_or(0);
-                        match doc.layers[0].pixels.tiles.get(k) {
-                            None => if ga > 0 { gpu_missing_cpu += 1; gpu_diff_tiles += 1; gpu_worst = gpu_worst.max(ga as i32); },
-                            Some(ct) => {
-                                let mut d = 0i32;
-                                for (a, b) in gt.0.iter().zip(ct.0.iter()) {
-                                    for ch in 0..4 { d = d.max((a[ch] as i32 - b[ch] as i32).abs()); }
-                                }
-                                if d > 16 { gpu_diff_tiles += 1; gpu_worst = gpu_worst.max(d); }
+                assert!(gpu.vram_flush(&ks, &flags, &mut vr_tiles), "read vram paint for reference");
+                for k in &frame_keys {
+                    let Some(gt) = vr_tiles.get(k) else { gpu_missing_cpu += 1; continue };
+                    let ga = gt.0.iter().map(|p| p[3]).max().unwrap_or(0);
+                    match doc.layers[0].pixels.tiles.get(k) {
+                        None => if ga > 0 { gpu_missing_cpu += 1; gpu_diff_tiles += 1; gpu_worst = gpu_worst.max(ga as i32); },
+                        Some(ct) => {
+                            let mut d = 0i32;
+                            for (a, b) in gt.0.iter().zip(ct.0.iter()) {
+                                for ch in 0..4 { d = d.max((a[ch] as i32 - b[ch] as i32).abs()); }
                             }
+                            if d > 16 { gpu_diff_tiles += 1; gpu_worst = gpu_worst.max(d); }
                         }
                     }
                 }
             }
             st.step();
-            // Как main::gpu_live_sync при mixing-кисти: preview_uid=None, force только layer_keys.
+            // Как main::gpu_live_sync при живом смешивающем штрихе: берём `paint` прямо из
+            // видеопамяти в preview-слоты атласа, без возврата плиток на CPU.
             let mut n_forced = 0usize;
+            let mut copies: Vec<(Key, u32)> = Vec::new();
             for k in &frame_keys {
-                if let Some(t) = doc.layers[0].pixels.tiles.get(k) {
-                    st.force_tile(base_uid, *k, Some(t));
+                assert!(preview_all.contains(k), "frame key {k:?} missing from preview_all");
+                if let Some(slot) = st.ensure_preview_tile(base_uid, *k) {
+                    copies.push((*k, slot));
                     n_forced += 1;
                 }
             }
+            let preview_changed: HashSet<Key> = frame_keys.clone();
             // dirty-расширение как live_spatial_keys (для mixing mask может быть пуст, тогда полная плитка).
             let mut dirty_keys: HashSet<Key> = HashSet::new();
             for &k in &frame_keys {
@@ -8879,21 +8882,24 @@ mod tests {
                 ks.sort_unstable();
                 if !ks.is_empty() { targets.push((displays[&(dx, dy)].clone(), (dx, dy), ks)); }
             }
-            st.set_preview_copies(Vec::new());
+            st.set_preview_copies(copies.clone());
             let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("stack");
             let paper = doc.canvas_paper_fx();
             st.set_params(bg, &stack, isolate, (3000, 3000), paper.as_ref(), post);
             let empty_keys = HashSet::new();
             let t_fast = std::time::Instant::now();
-            let fast = render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, None, &empty_keys, &frame_keys);
+            let fast = render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, Some(base_uid), &preview_all, &preview_changed);
             d.poll(wgpu::Maintain::Wait);
             let fast_ms = t_fast.elapsed().as_secs_f64() * 1000.0;
             let fast_snap: Vec<Vec<u8>> = pick.iter().map(|p| read_one(&displays[p])).collect();
-            // Полный эталон: заливаем в атлас ВСЕ актуальные плитки слоя из frame_keys/dirty.
-            let mut all_upload: HashSet<Key> = frame_keys.iter().copied().collect();
-            all_upload.extend(dirty_keys.iter().copied());
-            for k in &all_upload {
-                if let Some(t) = doc.layers[0].pixels.tiles.get(k) { st.force_tile(base_uid, *k, Some(t)); }
+            // Полный эталон: заливаем в атлас ВСЕ актуальные плитки слоя из видеопамяти
+            // (paint) и не тронутые штрихом CPU-плитки.
+            for k in &preview_all {
+                if let Some(t) = vr_tiles.get(k) {
+                    st.force_tile(base_uid, *k, Some(t));
+                } else if let Some(t) = doc.layers[0].pixels.tiles.get(k) {
+                    st.force_tile(base_uid, *k, Some(t));
+                }
             }
             let mut full_targets = Vec::new();
             for &(dx, dy) in &pick {
@@ -8919,12 +8925,14 @@ mod tests {
                 }
                 if bdiff > 8 { blocks_diff += 1; }
             }
-            eprintln!("mix frame {i}: keys={} layer_keys={} extra={} forced={} mask_n={mask_n} cpu_alpha={cpu_alpha} mask_empty={mask_but_empty} max_a={max_a} gpu_missing_cpu={gpu_missing_cpu} gpu_diff_tiles={gpu_diff_tiles} gpu_worst={gpu_worst} fast={fast:?} fast_ms={fast_ms:.2} old={old_ok} worst={worst} over8={over} diff_displays={blocks_diff} colored={nonwhite}", frame_keys.len(), layer_keys.len(), extra.len(), n_forced);
+            eprintln!("mix frame {i}: keys={} layer_keys={} preview_all={} extra=0 preview_slots={} mask_n={mask_n} cpu_alpha={cpu_alpha} mask_empty={mask_but_empty} max_a={max_a} gpu_missing_cpu={gpu_missing_cpu} gpu_diff_tiles={gpu_diff_tiles} gpu_worst={gpu_worst} fast={fast:?} fast_ms={fast_ms:.2} old={old_ok} worst={worst} over8={over} diff_displays={blocks_diff} colored={nonwhite}", frame_keys.len(), layer_keys.len(), preview_all.len(), n_forced);
             assert_eq!(fast, Some(true), "mix frame {i} fast failed");
             assert!(old_ok);
             assert_eq!(over, 0, "mix frame {i} fast differs from full current: worst={worst}");
         }
-        let _ = doc.live_finish(live);
+        let fin = doc.live_finish(live);
+        assert!(!fin.is_empty(), "live_finish returned no changed tiles");
+        assert!(fin.iter().any(|k| doc.layers[0].pixels.tiles.get(k).is_some_and(|t| t.0.iter().any(|p| p[3] > 0))), "finished mixing stroke did not reach CPU tiles");
         paint_core::tip_gpu::set_live_preview(false);
     }
 }
