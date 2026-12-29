@@ -9951,24 +9951,6 @@ app.open_canvas_dialog(d == "resolution")
                 None
             }
         });
-        // Слой активного штриха без GPU-превью (смешивающая кисть / CPU-предпросмотр):
-        // его плитки всегда берём из актуальных CPU-данных для всех затронутых ключей,
-        // а не только из списков layer_keys — иначе пропущенный ключ навсегда застревает
-        // в атласе старым содержимым (квадраты 64×64).
-        let active_uid = if preview_uid.is_none() {
-            self.live.as_ref().and_then(|l| self.doc.layer(&l.path).map(|lay| lay.uid))
-        } else {
-            None
-        };
-        let all_dirty_src: Vec<Key> = {
-            let mut s = std::collections::HashSet::new();
-            for keys in dirty.values() {
-                for k in keys {
-                    s.insert(*k);
-                }
-            }
-            s.into_iter().collect()
-        };
         let mut dropped_dirty: Vec<(Key, std::collections::HashSet<Key>)> = Vec::new();
         let preview_all: std::collections::HashSet<Key> = if preview_uid.is_some() {
             self.gpu_live_preview_keys.clone()
@@ -9988,7 +9970,6 @@ app.open_canvas_dialog(d == "resolution")
             let mut preview_keys: std::collections::HashSet<Key> = std::collections::HashSet::new();
             let mut preview_changed: std::collections::HashSet<Key> = std::collections::HashSet::new();
             let mut copies: Vec<(Key, u32)> = Vec::new();
-            let mut other_edited = false;
             for (uid, keys) in &layer_keys {
                 let layer = stack.iter().find_map(|op| match op {
                     paint_core::document::GpuOp::Layer(l, _, _) if l.uid == *uid => Some(*l),
@@ -10010,32 +9991,12 @@ app.open_canvas_dialog(d == "resolution")
                         }
                     } else if let Some(l) = layer {
                         st.force_tile(l.uid, *k, l.pixels.tiles.get(k));
-                        n_force += 1;
-                        other_edited = true;
-                    }
-                }
-            }
-            if let Some(uid) = active_uid {
-                if let Some(l) = stack.iter().find_map(|op| match op {
-                    paint_core::document::GpuOp::Layer(l, _, _) if l.uid == uid => Some(*l),
-                    paint_core::document::GpuOp::ClipGroup { base, clips, .. } => {
-                        if base.uid == uid {
-                            Some(*base)
-                        } else {
-                            clips.iter().find(|c| c.layer.uid == uid).map(|c| c.layer)
-                        }
-                    }
-                    _ => None,
-                }) {
-                    for k in &all_dirty_src {
-                        st.force_tile(l.uid, *k, l.pixels.tiles.get(k));
+                        // Содержимое этой плитки изменилось: в быстром кэше «色散» сбрасываем
+                        // только её слот, остальные соседние плитки остаются готовыми.
+                        preview_changed.insert(*k);
                         n_force += 1;
                     }
-                    other_edited = true;
                 }
-            }
-            if other_edited {
-                gpu_live::chroma_cache_clear();
             }
             let t_force = sync_t0.elapsed();
             let paper_fx = doc.canvas_paper_fx();

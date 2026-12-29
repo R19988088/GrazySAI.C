@@ -4638,6 +4638,13 @@ pub(crate) fn render_live_chroma_fast(
         st.chroma_cache_reset();
         st.chroma_cache_sig = sig;
     }
+    // Только изменившиеся базовые плитки теряют слот в кэше. Остальные (включая соседей
+    // в пределах reach) остаются в f32-кэше между кадрами и не пересчитываются заново.
+    for k in preview_changed {
+        if let Some(v) = st.chroma_cache.remove(k) {
+            st.chroma_cache_free.push(v.slot);
+        }
+    }
     let cs = TILE as i32 >> level;
     let mut key_index: HashMap<Key, u32> = HashMap::new();
     let mut all_keys: Vec<Key> = Vec::new();
@@ -8843,13 +8850,12 @@ mod tests {
             st.step();
             // Как main::gpu_live_sync при mixing-кисти: preview_uid=None, force только layer_keys.
             let mut n_forced = 0usize;
-            for k in &layer_keys {
+            for k in &frame_keys {
                 if let Some(t) = doc.layers[0].pixels.tiles.get(k) {
                     st.force_tile(base_uid, *k, Some(t));
                     n_forced += 1;
                 }
             }
-            st.chroma_cache_reset();
             // dirty-расширение как live_spatial_keys (для mixing mask может быть пуст, тогда полная плитка).
             let mut dirty_keys: HashSet<Key> = HashSet::new();
             for &k in &frame_keys {
@@ -8878,8 +8884,10 @@ mod tests {
             let paper = doc.canvas_paper_fx();
             st.set_params(bg, &stack, isolate, (3000, 3000), paper.as_ref(), post);
             let empty_keys = HashSet::new();
-            let fast = render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, None, &empty_keys, &empty_keys);
+            let t_fast = std::time::Instant::now();
+            let fast = render_live_chroma_fast(&mut st, &doc, &stack, 0, &targets, None, &empty_keys, &frame_keys);
             d.poll(wgpu::Maintain::Wait);
+            let fast_ms = t_fast.elapsed().as_secs_f64() * 1000.0;
             let fast_snap: Vec<Vec<u8>> = pick.iter().map(|p| read_one(&displays[p])).collect();
             // Полный эталон: заливаем в атлас ВСЕ актуальные плитки слоя из frame_keys/dirty.
             let mut all_upload: HashSet<Key> = frame_keys.iter().copied().collect();
@@ -8887,7 +8895,6 @@ mod tests {
             for k in &all_upload {
                 if let Some(t) = doc.layers[0].pixels.tiles.get(k) { st.force_tile(base_uid, *k, Some(t)); }
             }
-            st.chroma_cache_reset();
             let mut full_targets = Vec::new();
             for &(dx, dy) in &pick {
                 let ks: Vec<Key> = (0..4i32).flat_map(|j| (0..4i32).map(move |i| (dx * 4 + i, dy * 4 + j))).collect();
@@ -8912,7 +8919,7 @@ mod tests {
                 }
                 if bdiff > 8 { blocks_diff += 1; }
             }
-            eprintln!("mix frame {i}: keys={} layer_keys={} extra={} forced={} mask_n={mask_n} cpu_alpha={cpu_alpha} mask_empty={mask_but_empty} max_a={max_a} gpu_missing_cpu={gpu_missing_cpu} gpu_diff_tiles={gpu_diff_tiles} gpu_worst={gpu_worst} fast={fast:?} old={old_ok} worst={worst} over8={over} diff_displays={blocks_diff} colored={nonwhite}", frame_keys.len(), layer_keys.len(), extra.len(), n_forced);
+            eprintln!("mix frame {i}: keys={} layer_keys={} extra={} forced={} mask_n={mask_n} cpu_alpha={cpu_alpha} mask_empty={mask_but_empty} max_a={max_a} gpu_missing_cpu={gpu_missing_cpu} gpu_diff_tiles={gpu_diff_tiles} gpu_worst={gpu_worst} fast={fast:?} fast_ms={fast_ms:.2} old={old_ok} worst={worst} over8={over} diff_displays={blocks_diff} colored={nonwhite}", frame_keys.len(), layer_keys.len(), extra.len(), n_forced);
             assert_eq!(fast, Some(true), "mix frame {i} fast failed");
             assert!(old_ok);
             assert_eq!(over, 0, "mix frame {i} fast differs from full current: worst={worst}");
