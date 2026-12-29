@@ -360,9 +360,10 @@ impl PaintApp {
             let left_out = ui.vertical(|ui| {
                 ui.set_width(LEFT_W);
                 ui.set_max_width(LEFT_W);
-                ui.set_min_height(ui.available_height());
                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
-                let list_h = (ui.available_height() - TOOLBAR_H).max(90.0);
+                // Оставляем запас 2 px: содержимое должно быть строго ниже доступной высоты,
+                // иначе resizable-окно каждый кадр расширяет себя до размера содержимого.
+                let list_h = (ui.available_height() - TOOLBAR_H - ui.spacing().item_spacing.y - 4.0).max(90.0);
                 let (list_rect, _) = ui.allocate_exact_size(Vec2::new(LEFT_W, list_h), Sense::hover());
                 let painter = ui.painter().clone();
                 painter.rect_filled(list_rect, 2.0, crate::sai_ui::gray(255));
@@ -505,7 +506,8 @@ impl PaintApp {
                 ui.set_width(right_w);
                 ui.set_max_width(right_w);
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-                let pane_h = ui.available_height().max(60.0);
+                // Тоже с запасом 4 px от доступной высоты — см. комментарий у левой колонки.
+                let pane_h = (ui.available_height() - 8.0).max(60.0);
                 egui::ScrollArea::vertical()
                     .id_salt("canvas_settings_right_scroll")
                     .max_height(pane_h)
