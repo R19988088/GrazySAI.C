@@ -2943,12 +2943,14 @@ pub fn dialog_frame_color() -> Color32 {
 }
 
 /// Малая мягкая тень под всплывающим окном (размеры в физических пикселях).
+/// Тень окна увеличена втрое относительно прежней (смещение, размытие и плотность).
 pub fn dialog_shadow(opacity: f32, ppp: f32) -> egui::epaint::Shadow {
-    let a = if is_dark() { 120.0 } else { 90.0 } * opacity;
+    let scale = 3.0;
+    let a = (if is_dark() { 120.0 } else { 90.0 } * scale * opacity).min(255.0);
     let k = 1.0 / ppp.max(0.1);
     egui::epaint::Shadow {
-        offset: Vec2::new(0.0, 2.0 * k),
-        blur: 6.0 * k,
+        offset: Vec2::new(0.0, 2.0 * scale * k),
+        blur: 6.0 * scale * k,
         spread: 0.0,
         color: Color32::from_black_alpha(a.round() as u8),
     }
@@ -2970,6 +2972,7 @@ pub fn paint_bold(painter: &Painter, pos: Pos2, text: &str, size: f32, color: Co
 pub struct Dialog<'open> {
     window: egui::Window<'open>,
     title: egui::WidgetText,
+    id: Option<egui::Id>,
     open: Option<&'open mut bool>,
     pad: egui::Margin,
     opacity: f32,
@@ -2977,6 +2980,8 @@ pub struct Dialog<'open> {
     form: bool,
     /// Убрать внешнюю рамку слева, справа и снизу (остаётся только тёмная полоса заголовка).
     top_frame: bool,
+    /// Можно ли тянуть окно (только за полосу заголовка, не за тело).
+    movable: bool,
 }
 
 /// Создать всплывающее окно с заголовком (замена `egui::Window::new`).
@@ -2985,16 +2990,19 @@ pub fn dialog<'open>(title: impl Into<egui::WidgetText>) -> Dialog<'open> {
     Dialog {
         window: egui::Window::new(title.clone()),
         title,
+        id: None,
         open: None,
         pad: egui::Margin::symmetric(12.0, 10.0),
         opacity: 1.0,
         form: false,
         top_frame: false,
+        movable: true,
     }
 }
 
 impl<'open> Dialog<'open> {
     pub fn id(mut self, id: egui::Id) -> Self {
+        self.id = Some(id);
         self.window = self.window.id(id);
         self
     }
@@ -3005,7 +3013,7 @@ impl<'open> Dialog<'open> {
     }
 
     pub fn movable(mut self, movable: bool) -> Self {
-        self.window = self.window.movable(movable);
+        self.movable = movable;
         self
     }
 
@@ -3045,11 +3053,13 @@ impl<'open> Dialog<'open> {
     }
 
     pub fn fixed_pos(mut self, pos: impl Into<Pos2>) -> Self {
+        self.movable = false;
         self.window = self.window.fixed_pos(pos);
         self
     }
 
     pub fn anchor(mut self, align: Align2, offset: impl Into<Vec2>) -> Self {
+        self.movable = false;
         self.window = self.window.anchor(align, offset);
         self
     }
@@ -3114,10 +3124,20 @@ impl<'open> Dialog<'open> {
                 return None;
             }
         }
-        let Dialog { window, title, mut open, pad, opacity, form, top_frame } = self;
+        let Dialog { window, title, id, mut open, pad, opacity, form, top_frame, movable } = self;
         let has_open = open.is_some();
         let title_text = title.text().to_string();
+        let area_id = id.unwrap_or_else(|| egui::Id::new(title_text.clone()));
         let ppp = ctx.pixels_per_point().max(0.1);
+        let pos_id = area_id.with("dialog_pos");
+        let grab_id = area_id.with("dialog_title_grab");
+        let title_drag_h = dialog_frame(ppp) + dialog_title_h(ppp);
+        let mut pos = ctx
+            .data(|d| d.get_temp::<egui::Pos2>(pos_id))
+            .or_else(|| ctx.memory(|m| m.area_rect(area_id)).map(|r| r.min));
+        if movable {
+            drag_dialog_by_title(ctx, area_id, pos_id, grab_id, &mut pos, title_drag_h);
+        }
         let (pad, window) = if form {
             use crate::dialog_form::{CONTENT_W, PAD_X, PAD_Y};
             let pad = egui::Margin { left: PAD_X / ppp, right: PAD_X / ppp, top: PAD_Y / ppp, bottom: PAD_Y / ppp };
@@ -3133,6 +3153,14 @@ impl<'open> Dialog<'open> {
         let shadow = dialog_shadow(opacity, ppp);
         let title_color = Color32::WHITE.gamma_multiply(opacity);
         let mut close_clicked = false;
+        // egui не должен тянуть окно за тело: перетаскивание только за полосу заголовка
+        // обрабатывается выше, а встроенный drag области отключён.
+        let mut window = window.movable(false);
+        if movable {
+            if let Some(p) = pos {
+                window = window.current_pos(p);
+            }
+        }
         let inner = window
             .title_bar(false)
             .collapsible(false)
@@ -3144,15 +3172,21 @@ impl<'open> Dialog<'open> {
                     } else {
                         egui::Margin::same(frame_w)
                     })
-                    .rounding(egui::Rounding::ZERO)
+                    .rounding(egui::Rounding::same(2.0))
                     .shadow(shadow),
             )
             .show(ctx, |ui| {
                 let origin = ui.cursor().min;
                 // Полоса заголовка — это просто тёмный фон рамки; тело начинается ниже.
                 ui.add_space(title_h);
+                let body_rounding = if top_frame {
+                    egui::Rounding { nw: 0.0, ne: 0.0, sw: 2.0, se: 2.0 }
+                } else {
+                    egui::Rounding::same(2.0)
+                };
                 let body = egui::Frame::none()
                     .fill(body_fill)
+                    .rounding(body_rounding)
                     .inner_margin(pad)
                     .show(ui, |ui| add_contents(ui));
                 let content = ui.min_rect();
@@ -3189,7 +3223,70 @@ impl<'open> Dialog<'open> {
                 *o = false;
             }
         }
+        if movable {
+            if let Some(rect) = ctx.memory(|m| m.area_rect(area_id)) {
+                ctx.data_mut(|d| d.insert_temp(pos_id, rect.min));
+            }
+        }
         inner
+    }
+}
+
+/// Перетаскивание диалога только за полосу заголовка. Встроенный drag egui отключён
+/// (`Window::movable(false)`), поэтому тело окна не двигает окно.
+fn drag_dialog_by_title(
+    ctx: &egui::Context,
+    area: egui::Id,
+    pos_id: egui::Id,
+    grab_id: egui::Id,
+    pos: &mut Option<Pos2>,
+    title_h: f32,
+) -> bool {
+    let (pressed, down) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+    if pressed {
+        let hit = ctx
+            .memory(|m| m.area_rect(area))
+            .zip(ctx.input(|i| i.pointer.interact_pos()));
+        if let Some((rect, p)) = hit {
+            if pos.is_none() {
+                *pos = Some(rect.min);
+                ctx.data_mut(|d| d.insert_temp(pos_id, rect.min));
+            }
+            let bar = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), title_h));
+            let on_top = ctx.layer_id_at(p).is_some_and(|l| l.id == area);
+            if on_top && bar.contains(p) {
+                ctx.data_mut(|d| d.insert_temp(grab_id, p - rect.min));
+            }
+        }
+    }
+    let grab = ctx.data(|d| d.get_temp::<egui::Vec2>(grab_id));
+    match (grab, down) {
+        (Some(grab), true) => {
+            if pos.is_none() {
+                if let Some(rect) = ctx.memory(|m| m.area_rect(area)) {
+                    *pos = Some(rect.min);
+                }
+            }
+            if let Some(p) = ctx.input(|i| i.pointer.latest_pos()) {
+                let screen = ctx.screen_rect();
+                let w = ctx.memory(|m| m.area_rect(area)).map_or(240.0, |r| r.width());
+                if pos.is_some() {
+                    let np = egui::pos2(
+                        (p.x - grab.x).clamp(screen.left() - w + 48.0, screen.right() - 48.0),
+                        (p.y - grab.y).clamp(screen.top(), screen.bottom() - 28.0),
+                    );
+                    *pos = Some(np);
+                    ctx.data_mut(|d| d.insert_temp(pos_id, np));
+                }
+            }
+            ctx.request_repaint();
+            true
+        }
+        (Some(_), false) => {
+            ctx.data_mut(|d| d.remove::<egui::Vec2>(grab_id));
+            true
+        }
+        _ => false,
     }
 }
 
