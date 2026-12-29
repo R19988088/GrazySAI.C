@@ -20753,6 +20753,30 @@ fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result
         // не входит. В запасном glow-режиме поле не используется.
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             supported_backends: eframe::wgpu::Backends::PRIMARY,
+            // egui-wgpu 默认请求 Limits::default()，其中 max_storage_buffers_per_shader_stage 只有 8；
+            // 链式 GPU 调整层布局 gpu_live_chain 一次需要 11 个 storage buffer，创建布局时 wgpu
+            // 会校验并直接 panic（启动第一帧就崩，窗口都出不来）。这里改成按适配器实际支持的
+            // storage buffer 数量申请，其余上限沿用默认值，保证窗口设备能承载全部 GPU 实时路径。
+            device_descriptor: std::sync::Arc::new(|adapter| {
+                let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+                    eframe::wgpu::Limits::downlevel_webgl2_defaults()
+                } else {
+                    eframe::wgpu::Limits::default()
+                };
+                let adapter_limits = adapter.limits();
+                eframe::wgpu::DeviceDescriptor {
+                    label: Some("GrazySAI window device"),
+                    required_features: eframe::wgpu::Features::default(),
+                    required_limits: eframe::wgpu::Limits {
+                        max_texture_dimension_2d: base_limits.max_texture_dimension_2d.max(8192).min(adapter_limits.max_texture_dimension_2d),
+                        max_storage_buffers_per_shader_stage: base_limits
+                            .max_storage_buffers_per_shader_stage
+                            .max(adapter_limits.max_storage_buffers_per_shader_stage),
+                        ..base_limits
+                    },
+                    memory_hints: eframe::wgpu::MemoryHints::default(),
+                }
+            }),
             // Очередь кадров 1 вместо 2: экран показывает кадр на один обмен с видеокартой
             // раньше, поэтому кружок кисти отстаёт от пера вдвое меньше.
             desired_maximum_frame_latency: Some(1),

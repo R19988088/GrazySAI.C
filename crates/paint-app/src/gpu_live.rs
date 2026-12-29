@@ -2403,7 +2403,9 @@ impl GpuState {
         renderer: Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>,
     ) -> Option<Self> {
         let limits = device.limits();
-        if limits.max_texture_dimension_2d < 4096 || limits.max_texture_array_layers < 1 {
+        // gpu_live_chain 的计算布局需要 11 个 storage buffer（绑定 3/4/5/7/9/10/12/13/15/17/18）。
+        // wgpu 创建绑定组布局时超出设备上限会直接 panic，所以在建状态前先拒绝，由上层回落。
+        if limits.max_texture_dimension_2d < 4096 || limits.max_texture_array_layers < 1 || limits.max_storage_buffers_per_shader_stage < 11 {
             return None;
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
