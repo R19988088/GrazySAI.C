@@ -14,13 +14,15 @@ use paint_core::paper::{Paper, PaperColorMode, PaperTexture, TexColorMode};
 
 const COLS: usize = 5;
 const GAP: f32 = 6.0;
-/// Ширина колонки пресетов слева.
-const LEFT_W: f32 = 132.0;
-/// Фиксированная ширина окна (как у старых настроек холста — окно не тянется по ширине),
-/// подобранная под макет: слева список пресетов, справа параметры.
+/// Ширина окна: фиксированная, как у старых настроек холста.
 const WIN_W: f32 = 450.0;
+/// Колонка пресетов и зазор до разделителя/правой колонки — как в «Параметрах кисти».
+const LEFT_W: f32 = 104.0;
+const SIDEBAR_GAP: f32 = 12.0;
+/// Высота тела по умолчанию (дальше меняется только перетаскиванием нижней полоски).
+const BODY_H_DEFAULT: f32 = 380.0;
 const TOOLBAR_H: f32 = 24.0;
-const ROW_H: f32 = 26.0;
+const ROW_H: f32 = 24.0;
 
 enum PresetPick {
     Blank,
@@ -62,16 +64,40 @@ impl PaintApp {
             return;
         }
         let mut open = true;
+        // Оформление как у окна «Параметры кисти»: только тёмная полоса заголовка,
+        // без внешней рамки вокруг тела; высота — ровно по содержимому + нижняя полоска тяги.
+        let body_font = ctx.style().text_styles.get(&egui::TextStyle::Body).cloned().unwrap_or_else(|| FontId::proportional(12.0));
+        let half_text = ctx.fonts(|f| f.row_height(&body_font)) * 0.5;
+        let half_char = ctx.fonts(|f| f.glyph_width(&body_font, '中')) * 0.5;
+        let scr = ctx.screen_rect();
+        let mon = ctx.input(|i| i.viewport().monitor_size);
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let mut space = scr.size();
+        if let Some(m) = mon {
+            if space.x > m.x || space.y > m.y {
+                space = space / ppp;
+            }
+            space = Vec2::new(space.x.min(m.x), space.y.min(m.y));
+        }
+        let list_cap = (space.y - 190.0).max(200.0);
+        let h_id = egui::Id::new("canvas_settings_body_h");
+        let h = ctx
+            .data(|d| d.get_temp::<f32>(h_id))
+            .unwrap_or(BODY_H_DEFAULT)
+            .clamp(160.0, list_cap);
+        let body_h = h + 14.0 + half_text + half_char;
         crate::sai_ui::dialog(tr("Настройки холста"))
             .id(egui::Id::new("canvas_settings"))
             .open(&mut open)
             .collapsible(false)
-            .resizable([false, true])
+            .top_frame()
+            .padding(egui::Margin { left: half_char, right: half_char, top: half_text, bottom: half_char })
+            .resizable(false)
             .min_width(WIN_W)
             .max_width(WIN_W)
-            .min_height(320.0)
-            .default_size([WIN_W, 440.0])
-            .show(ctx, |ui| self.canvas_settings_body(ui));
+            .default_width(WIN_W)
+            .default_height(body_h + crate::sai_ui::dialog_title_h(ppp))
+            .show(ctx, |ui| self.canvas_settings_body(ui, h, list_cap));
         if !open {
             self.show_canvas_settings = false;
             self.paper_preset_ask_new = None;
@@ -310,7 +336,7 @@ impl PaintApp {
         }
     }
 
-    fn canvas_settings_body(&mut self, ui: &mut egui::Ui) {
+    fn canvas_settings_body(&mut self, ui: &mut egui::Ui, h: f32, list_cap: f32) {
         if self.paper_names.is_none() {
             self.paper_names = Some(paint_core::paper::names());
         }
@@ -338,11 +364,14 @@ impl PaintApp {
             }
         }
 
-        // Высоту содержимого задаём один раз и строго меньше внутренней высоты окна.
-        // Никакие дочерние виджеты (включая разделитель) не должны растягиваться
-        // на всю доступную высоту: иначе egui Resize каждый кадр увеличивает окно.
-        let content_h = (ui.available_height() - 12.0).max(60.0);
-        ui.add_space(2.0);
+        // Вся раскладка — как в «Параметрах кисти»: плоские колонки прямо на фоне тела окна,
+        // один тонкий разделитель, без вложенных рамок и «коробок в коробке».
+        let divider_top = ui.cursor().top();
+        let inner_w = ui.available_width().max(120.0);
+        ui.set_min_width(inner_w);
+        let full_w = ui.max_rect().width();
+        let content_w = (full_w - LEFT_W - SIDEBAR_GAP).max(120.0);
+        let mut divider_x = 0.0_f32;
         let preset_rows: Vec<(String, String)> = self
             .paper_presets
             .items
@@ -363,53 +392,52 @@ impl PaintApp {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-            // Левая колонка: список пресетов на всю высоту окна (сама прокручивается),
-            // внизу — закреплённая панель кнопок. Высота не фиксирована: окно можно тянуть.
-            let left_out = ui.vertical(|ui| {
-                ui.set_width(LEFT_W);
-                ui.set_max_width(LEFT_W);
-                ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
-                let list_h = (content_h - TOOLBAR_H - ui.spacing().item_spacing.y).max(40.0);
-                let (list_rect, _) = ui.allocate_exact_size(Vec2::new(LEFT_W, list_h), Sense::hover());
-                let painter = ui.painter().clone();
-                painter.rect_filled(list_rect, 2.0, crate::sai_ui::gray(255));
-                painter.rect_stroke(list_rect, 2.0, Stroke::new(1.0_f32, crate::sai_ui::border()));
-                let list_inner = list_rect.shrink(1.0);
-                let mut list_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(list_inner)
-                        .layout(Layout::top_down(Align::Min)),
-                );
-                list_ui.set_clip_rect(list_inner.intersect(ui.clip_rect()));
-                list_ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("canvas_presets_scroll")
-                    .auto_shrink([false, false])
-                    .show(&mut list_ui, |ui| {
-                        let w = ui.available_width().max(40.0);
-                        let blank_label = tr("Пустой холст");
-                        let blank_sel = !has;
-                        let out = canvas_preset_row(ui, &blank_label, blank_sel, w, false);
-                        if out.delete {
-                            // у встроенного пресета удаления нет
-                        } else if out.clicked || out.double {
-                            pick = Some(PresetPick::Blank);
-                        }
-                        for (id, name) in &preset_rows {
-                            let selected = has && sel.as_deref() == Some(id.as_str());
-                            let out = canvas_preset_row(ui, name, selected, w, true);
+            // Левая колонка: плоский список пресетов прямо на фоне окна (без рамки/подложки),
+            // внизу — закреплённая полоска значков; разделитель рисуем позже одной линией.
+            let side = ui.allocate_ui_with_layout(
+                Vec2::new(LEFT_W, h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(LEFT_W);
+                    ui.set_max_width(LEFT_W);
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    let list_h = (h - TOOLBAR_H - 4.0).max(20.0);
+                    let (list_rect, _) = ui.allocate_exact_size(Vec2::new(LEFT_W, list_h), Sense::hover());
+                    let mut list_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(list_rect)
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    list_ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+                    list_ui.spacing_mut().item_spacing = Vec2::new(0.0, 3.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("canvas_presets_scroll")
+                        .auto_shrink([false, false])
+                        .show(&mut list_ui, |ui| {
+                            let w = ui.available_width().max(40.0);
+                            let blank_label = tr("Пустой холст");
+                            let blank_sel = !has;
+                            let out = canvas_preset_row(ui, &blank_label, blank_sel, w, false);
                             if out.delete {
-                                delete_req = Some(id.clone());
-                            } else if out.double {
-                                pick = Some(PresetPick::User(id.clone()));
-                                rename_req = Some((id.to_string(), name.to_string()));
-                            } else if out.clicked {
-                                pick = Some(PresetPick::User(id.clone()));
+                                // у встроенного пресета удаления нет
+                            } else if out.clicked || out.double {
+                                pick = Some(PresetPick::Blank);
                             }
-                        }
-                    });
-
-                let (tb_rect, _) = ui.allocate_exact_size(Vec2::new(LEFT_W, TOOLBAR_H), Sense::hover());
+                            for (id, name) in &preset_rows {
+                                let selected = has && sel.as_deref() == Some(id.as_str());
+                                let out = canvas_preset_row(ui, name, selected, w, true);
+                                if out.delete {
+                                    delete_req = Some(id.clone());
+                                } else if out.double {
+                                    pick = Some(PresetPick::User(id.clone()));
+                                    rename_req = Some((id.to_string(), name.to_string()));
+                                } else if out.clicked {
+                                    pick = Some(PresetPick::User(id.clone()));
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                    let (tb_rect, _) = ui.allocate_exact_size(Vec2::new(LEFT_W, TOOLBAR_H), Sense::hover());
                 let mut tb_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(tb_rect)
@@ -456,16 +484,11 @@ impl PaintApp {
                 {
                     export_pressed = true;
                 }
-            });
-            let _ = left_out;
-            ui.add_space(5.0);
-            let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, content_h), Sense::hover());
-            ui.painter().vline(
-                sep_rect.center().x,
-                sep_rect.y_range(),
-                ui.visuals().widgets.noninteractive.bg_stroke,
+            },
             );
-            ui.add_space(5.0);
+            let side_right = side.response.rect.right();
+            divider_x = side_right + SIDEBAR_GAP * 0.5;
+            ui.add_space(SIDEBAR_GAP);
 
             // Выбор пресета применяется сразу, до отрисовки правой колонки.
             if let Some(act) = pick {
@@ -510,23 +533,22 @@ impl PaintApp {
                 }
             }
 
-            // Правая колонка: одна вертикальная прокрутка на все настройки; высота окна
-            // свободно меняется за нижний/верхний край, содержимое подстраивается.
-            ui.vertical(|ui| {
-                // Занимаем ровно оставшуюся ширину (суммарно = внутренней ширине окна),
-                // не больше: иначе содержимое распирает окно по горизонтали.
-                let right_w = ui.available_width().max(120.0);
-                ui.set_width(right_w);
-                ui.set_max_width(right_w);
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("canvas_settings_right_scroll")
-                    .max_height(content_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        // Запас справа, чтобы строки/сетка/кривая не вылезали за область прокрутки
-                        // и не расширяли окно по горизонтали.
-                        let avail = (ui.available_width() - 6.0).max(100.0);
+            // Правая колонка: плоские строки параметров, одна вертикальная прокрутка.
+            ui.allocate_ui_with_layout(
+                Vec2::new(content_w, h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_min_width(content_w);
+                    ui.set_max_width(content_w);
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("canvas_settings_right_scroll")
+                        .max_height(h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                        // Ширина строк считается от постоянной ширины колонки (с запасом под
+                        // полосу прокрутки и поля), поэтому содержимое никогда не распирает окно.
+                        let avail = (content_w - 18.0).max(100.0);
                         // Сетка миниатюр: 5 столбцов; если не влезает — правая колонка прокручивается.
                         let grid_w = (avail - 8.0).max(80.0);
                         let tile = ((grid_w - GAP * (COLS as f32 - 1.0)) / COLS as f32).floor().clamp(24.0, 72.0);
@@ -736,8 +758,38 @@ impl PaintApp {
                         }
                         ui.add_space(4.0);
                     });
-            });
+                },
+            );
         });
+
+        // Полоска тяги высоты под содержимым — как в окне «Параметры кисти».
+        let mut drag_dy = 0.0_f32;
+        ui.horizontal(|ui| {
+            let (_, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(8.0), 8.0), Sense::drag());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+            if resp.dragged() {
+                drag_dy += resp.drag_delta().y;
+            }
+        });
+        if drag_dy != 0.0 {
+            let nh = (h + drag_dy).clamp(160.0, list_cap);
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("canvas_settings_body_h"), nh));
+            ui.ctx().request_repaint();
+        }
+
+        // Один тонкий разделитель на всю высоту светлого тела, без «коробок» вокруг колонок.
+        let divider_bottom = ui.min_rect().bottom();
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let x_px = (divider_x * ppp).floor();
+        let top_px = (divider_top * ppp).round();
+        let bottom_px = (divider_bottom * ppp).round();
+        let line_rect = Rect::from_min_max(
+            Pos2::new(x_px / ppp, top_px / ppp),
+            Pos2::new((x_px + 1.0) / ppp, bottom_px / ppp),
+        );
+        ui.ctx()
+            .layer_painter(ui.layer_id())
+            .rect_filled(line_rect, 0.0, crate::sai_ui::gray(222));
 
         if let Some((id, name)) = rename_req {
             self.paper_preset_rename = Some((id, name));
@@ -937,30 +989,19 @@ impl PaintApp {
 /// сиреневой рамкой, у своих пресетов при наведении справа появляется крестик удаления,
 /// правый щелчок тоже удаляет.
 fn canvas_preset_row(ui: &mut egui::Ui, text: &str, selected: bool, width: f32, deletable: bool) -> RowAction {
+    // Как боковые вкладки в «Параметрах кисти»: выбранная — светлая плашка с сиреневой
+    // рамкой, остальные — просто подпись на фоне тела окна.
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     let p = ui.painter_at(rect);
-    let bg = if selected {
-        crate::sai_ui::select_bg()
-    } else if resp.hovered() {
-        crate::sai_ui::gray(236)
-    } else {
-        Color32::TRANSPARENT
-    };
-    if bg != Color32::TRANSPARENT {
-        p.rect_filled(rect, 4.0, bg);
-    }
     if selected {
-        p.rect_stroke(rect.shrink(0.5), 4.0, Stroke::new(1.5_f32, crate::sai_ui::select_edge()));
-    }
-    let color = if selected {
-        crate::sai_ui::ink()
+        p.rect_filled(rect, 5.0, crate::sai_ui::pick(Color32::from_rgb(252, 252, 255), crate::sai_ui::gray(54)));
+        p.rect_stroke(rect.shrink(0.5), 5.0, Stroke::new(1.5_f32, crate::sai_ui::select_edge()));
     } else if resp.hovered() {
-        crate::sai_ui::ink()
-    } else {
-        crate::sai_ui::gray(90)
-    };
-    let max_w = (rect.width() - if deletable { 26.0 } else { 16.0 }).max(10.0);
-    crate::sai_ui::fit_text(&p, Pos2::new(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, text, max_w, 12.5, color);
+        p.rect_filled(rect, 5.0, crate::sai_ui::pick(crate::sai_ui::gray(236), crate::sai_ui::gray(64)));
+    }
+    let color = crate::sai_ui::ink();
+    let max_w = (rect.width() - if deletable { 26.0 } else { 12.0 }).max(10.0);
+    crate::sai_ui::fit_text(&p, Pos2::new(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, text, max_w, 12.0, color);
     if selected {
         let dx = 0.5 / ui.ctx().pixels_per_point().max(0.1);
         crate::sai_ui::fit_text(
@@ -969,7 +1010,7 @@ fn canvas_preset_row(ui: &mut egui::Ui, text: &str, selected: bool, width: f32, 
             egui::Align2::LEFT_CENTER,
             text,
             max_w,
-            12.5,
+            12.0,
             color,
         );
     }
