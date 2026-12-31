@@ -46,6 +46,28 @@ pub struct ImportedBrush {
     pub scatter: Option<paint_core::scatter::ScatterParams>,
     /// Настройки, которых у GrazySAI нет (имена — для сообщения).
     pub skipped: Vec<&'static str>,
+    /// Влажный край (0 — выключен).
+    pub wet_edges: f32,
+    /// Вторая кисть из файла (двойная кисть).
+    pub dual: Option<ImportedDualBrush>,
+}
+
+/// Вторая кисть из импортируемого пресета.
+#[derive(Clone, Debug)]
+pub struct ImportedDualBrush {
+    pub tip: Option<paint_core::Stamp>,
+    pub size: f32,
+    pub spacing: f32,
+    pub density: f32,
+    pub flow: f32,
+    pub hardness: f32,
+    pub roundness: f32,
+    pub angle: f32,
+    pub mode: paint_core::dual::DualMode,
+    pub scatter: f32,
+    pub count: u8,
+    pub both_axes: bool,
+    pub flip: bool,
 }
 
 impl ImportedBrush {
@@ -73,6 +95,8 @@ impl ImportedBrush {
             smudge: false,
             scatter: None,
             skipped: Vec::new(),
+            wet_edges: 0.0,
+            dual: None,
         }
     }
 }
@@ -352,10 +376,11 @@ pub fn abr_brushes(d: &[u8]) -> Res<Vec<ImportedBrush>> {
         }
         let mut sc = paint_core::scatter::ScatterParams::default();
         let mut scatter = false;
-        if on(p, "useTipDynamics") {
+        let tip_dyn = p.get("useTipDynamics").and_then(Value::bool).unwrap_or(true);
+        if tip_dyn {
             let (size_j, size_c) = var(p, "szVr");
             let min = (num(p, "minimumDiameter").unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32;
-            if size_c == 2 && min < 0.999 {
+            if size_c == 2 || on(p, "usePressureOverridesSize") {
                 b.size_pressure = Some(min);
             }
             let (angle_j, angle_c) = var(p, "angleDynamics");
@@ -376,11 +401,19 @@ pub fn abr_brushes(d: &[u8]) -> Res<Vec<ImportedBrush>> {
             sc.count_jitter = var(p, "countDynamics").0;
             scatter |= sc.scattering > 0.0 || sc.count > 1 || sc.count_jitter > 0.0;
         }
-        if on(p, "usePaintDynamics") {
-            if var(p, "opVr").1 == 2 || var(p, "prVr").1 == 2 {
-                b.density_pressure = Some(0.0);
+        let paint_dyn = p.get("usePaintDynamics").and_then(Value::bool).unwrap_or(true);
+        if paint_dyn {
+            let (op_j, op_c) = var(p, "opVr");
+            let (pr_j, pr_c) = var(p, "prVr");
+            if op_c == 2 || pr_c == 2 || on(p, "usePressureOverridesOpacity") {
+                let min = if op_c == 2 {
+                    num(p, "minimumOpacity").unwrap_or(0.0)
+                } else {
+                    p.get("prVr").and_then(|v| num(v, "Mnm ")).unwrap_or(num(p, "minimumOpacity").unwrap_or(0.0))
+                };
+                b.density_pressure = Some((min / 100.0).clamp(0.0, 1.0) as f32);
             }
-            if var(p, "opVr").0 > 0.0 || var(p, "prVr").0 > 0.0 {
+            if op_j > 0.0 || pr_j > 0.0 {
                 b.skipped.push("разброс непрозрачности");
             }
         }
@@ -402,12 +435,51 @@ pub fn abr_brushes(d: &[u8]) -> Res<Vec<ImportedBrush>> {
         if on(p, "useTexture") {
             b.skipped.push("текстура");
         }
-        if p.get("dualBrush").is_some_and(|v| on(v, "useDualBrush")) {
-            b.skipped.push("двойная кисть");
+        if let Some(db) = p.get("dualBrush").filter(|v| on(v, "useDualBrush")) {
+            if let Some(inner) = db.get("Brsh") {
+                let dsize = num(inner, "Dmtr").or_else(|| num(db, "Dmtr")).unwrap_or(40.0).clamp(1.0, 5000.0) as f32;
+                let dspacing = num(inner, "Spcn").or_else(|| num(db, "Spcn")).unwrap_or(25.0) as f32 / 100.0;
+                let dtip = match inner.class() {
+                    Some("sampledBrush") => inner.get("sampledData").and_then(Value::text).and_then(|id| images.iter().find(|(_, k, _)| k == id).map(|(_, _, st)| st.clone())),
+                    _ => None,
+                };
+                let mask_mode = match db.get("BlnM") {
+                    Some(Value::Enum(_, name)) => match name.as_str() {
+                        "Nrml" | "Normal" => paint_core::dual::DualMode::Normal,
+                        "Mltp" | "MltN" | "MltD" | "MltL" => paint_core::dual::DualMode::Multiply,
+                        "Sbtr" => paint_core::dual::DualMode::Subtract,
+                        "Drkn" => paint_core::dual::DualMode::Darken,
+                        "Ovrl" => paint_core::dual::DualMode::Overlay,
+                        "CDdg" => paint_core::dual::DualMode::ColorDodge,
+                        "CBrn" => paint_core::dual::DualMode::ColorBurn,
+                        "linearBurn" | "Lbrn" => paint_core::dual::DualMode::LinearBurn,
+                        "hardMix" => paint_core::dual::DualMode::HardMix,
+                        "linearHeight" => paint_core::dual::DualMode::LinearHeight,
+                        "height" | "Hght" => paint_core::dual::DualMode::Height,
+                        _ => paint_core::dual::DualMode::Multiply,
+                    },
+                    _ => paint_core::dual::DualMode::Multiply,
+                };
+                let dscatter = (db.get("scatterDynamics").and_then(|v| num(v, "jitter")).unwrap_or(0.0) / 100.0).clamp(0.0, 2.0) as f32;
+                b.dual = Some(ImportedDualBrush {
+                    tip: dtip,
+                    size: dsize,
+                    spacing: dspacing.clamp(0.01, 10.0),
+                    density: 1.0,
+                    flow: 1.0,
+                    hardness: if inner.get("Hrdn").is_some() { (num(inner, "Hrdn").unwrap_or(100.0) / 100.0).clamp(0.0, 1.0) as f32 } else { 1.0 },
+                    roundness: (num(inner, "Rndn").unwrap_or(100.0) / 100.0).clamp(0.01, 1.0) as f32,
+                    angle: num(inner, "Angl").unwrap_or(0.0) as f32,
+                    mode: mask_mode,
+                    scatter: dscatter,
+                    count: num(db, "Cnt ").unwrap_or(1.0).round().clamp(1.0, 16.0) as u8,
+                    both_axes: on(db, "bothAxes"),
+                    flip: on(db, "Flip"),
+                });
+            }
         }
-        if on(p, "Wtdg") {
-            b.skipped.push("кайма акварели");
-        }
+        let wet = on(p, "Wtdg") || on(tip, "Wtdg") || p.get("toolOptions").is_some_and(|o| on(o, "Wtdg"));
+        b.wet_edges = if wet { 0.5 } else { 0.0 };
         if on(p, "Nose") {
             b.skipped.push("шум");
         }

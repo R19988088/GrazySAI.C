@@ -142,6 +142,8 @@ impl Variant {
             smudge: false,
             scatter: None,
             skipped,
+            wet_edges: 0.0,
+            dual: None,
         }
     }
 }

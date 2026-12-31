@@ -31,13 +31,23 @@ pub struct Library {
 }
 
 /// Расширения файлов, которые принимает библиотека.
-pub const EXTS: [&str; 11] = ["saitdat", "saitgrp", "sut", "bfps", "kpp", "bundle", "abr", "gbr", "gih", "gsbrush", "gsbrushes"];
+pub const EXTS: [&str; 19] = [
+    "saitdat", "saitgrp", "sut", "bfps", "kpp", "bundle", "abr", "gbr", "gih", "gsbrush", "gsbrushes",
+    "tpl", "myb", "brush", "brushset", "gobrush", "gobrushes", "mdp", "ini",
+];
 
 pub fn is_brush_file(p: &Path) -> bool {
     let Some(ext) = p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase) else { return false };
-    // форма россыпи SAI 2: `.ini` с картинкой `.bmp` рядом
+    // форма россыпи SAI 2: `.ini` с картинкой `.bmp` рядом; иначе — MediBang Brush2.ini
     if ext == "ini" {
-        return p.with_extension("bmp").exists() && std::fs::read_to_string(p).is_ok_and(|t| t.contains("Scattering"));
+        if p.with_extension("bmp").exists() && std::fs::read_to_string(p).is_ok_and(|t| t.contains("Scattering")) {
+            return true;
+        }
+        if let Ok(d) = std::fs::read(p) {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            return paint_formats::brush_import::detect(&d, &name) == paint_formats::brush_import::Format::MediBang;
+        }
+        return false;
     }
     EXTS.contains(&ext.as_str())
 }

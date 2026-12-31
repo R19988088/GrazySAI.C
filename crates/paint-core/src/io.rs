@@ -142,6 +142,30 @@ fn save_image_as(path: &Path, ext: Option<&str>, width: u32, height: u32, rgba: 
     }
 }
 
+/// Быстро сохранить серый+альфа NSG-отпечаток (PNG `GrayscaleAlpha`, без `fsync`):
+/// каждая кисть импорта сохраняет до двух таких файлов, дисковый сброс на каждый файл
+/// растягивал импорт сотен кистей на десятки секунд.
+pub fn save_gray_alpha_png_fast(path: &Path, width: u32, height: u32, ga: &[u8]) -> Res<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = path.with_file_name(name);
+    let r = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut enc = png::Encoder::new(BufWriter::new(File::create(&tmp)?), width, height);
+        enc.set_color(png::ColorType::GrayscaleAlpha);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        enc.write_header()?.write_image_data(ga)?;
+        Ok(())
+    })();
+    let r = r.and_then(|_| Ok(std::fs::rename(&tmp, path)?));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
 /// PNG в память.
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Res<Vec<u8>> {
     let mut out = Vec::new();

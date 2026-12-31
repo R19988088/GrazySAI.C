@@ -913,6 +913,26 @@ pub fn text_w(p: &Painter, text: &str, size: f32) -> f32 {
     p.layout_no_wrap(text.to_string(), egui::FontId::proportional(size), ink()).size().x
 }
 
+/// Текст не шире `max_w`: обрезает с многоточием по фактической ширине шрифта.
+pub fn elide_text(ui: &Ui, text: &str, size: f32, max_w: f32) -> String {
+    let font = egui::FontId::proportional(size);
+    let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), ink()).size().x;
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while chars.len() > 1 {
+        chars.pop();
+        let mut shown: String = chars.iter().collect();
+        shown = shown.trim_end().to_string();
+        shown.push('…');
+        if width(&shown) <= max_w {
+            return shown;
+        }
+    }
+    "…".to_string()
+}
+
 /// Текст не шире `max_w`: сначала мельче (до 3/4 размера), потом с многоточием.
 pub fn fit_text(p: &Painter, pos: egui::Pos2, align: egui::Align2, text: &str, max_w: f32, size: f32, color: Color32) {
     let mut s = size;
@@ -2943,10 +2963,10 @@ pub fn dialog_frame_color() -> Color32 {
 }
 
 /// Малая мягкая тень под всплывающим окном (размеры в физических пикселях).
-/// Тень окна увеличена втрое относительно прежней (смещение, размытие и плотность).
+/// Плотность тени снижена вдвое относительно прежней.
 pub fn dialog_shadow(opacity: f32, ppp: f32) -> egui::epaint::Shadow {
     let scale = 3.0;
-    let a = (if is_dark() { 120.0 } else { 90.0 } * scale * opacity).min(255.0);
+    let a = ((if is_dark() { 120.0 } else { 90.0 } * scale * 0.5) * opacity).min(255.0);
     let k = 1.0 / ppp.max(0.1);
     egui::epaint::Shadow {
         offset: Vec2::new(0.0, 2.0 * scale * k),

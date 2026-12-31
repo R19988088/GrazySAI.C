@@ -588,10 +588,42 @@ struct Params { paint: vec4<f32>, flags: vec4<u32>, po: vec4<f32>, pf: vec4<u32>
 @group(0) @binding(11) var pat_tex: texture_2d<f32>;
 @group(0) @binding(12) var pat_smp: sampler;
 
-fn pattern_at(gx: i32, gy: i32) -> vec4<f32> {
-    if (par.pf.x == 0u) { return vec4<f32>(1.0); }
-    let uv = (vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5) - par.po.xy) / par.po.zw + vec2<f32>(0.5);
+fn pat_texel(x: f32, y: f32, dims: vec2<f32>) -> vec4<f32> {
+    let hx = dims.x * 0.5;
+    let hy = dims.y * 0.5;
+    if (x < -hx || x >= hx || y < -hy || y >= hy) { return vec4<f32>(0.0); }
+    let uv = vec2<f32>(x / dims.x + 0.5, y / dims.y + 0.5);
     return textureSampleLevel(pat_tex, pat_smp, uv, 0.0);
+}
+
+// Цвет и альфа узора для ЭТОГО отпечатка: образец растянут на диаметр и центрирован
+// в центре отпечатка (как `PatternDab` в PhotoCraft/CPU), а не приклеен к холсту.
+fn pattern_at(d: Dab, gx: i32, gy: i32) -> vec4<f32> {
+    if (par.pf.x == 0u) { return vec4<f32>(1.0); }
+    let dims = vec2<f32>(textureDimensions(pat_tex, 0));
+    if (dims.x < 1.0 || dims.y < 1.0) { return vec4<f32>(1.0); }
+    let rad = select(d.a.z, d.b.y, d.e.w > 0.0);
+    let scale = max(dims.x, dims.y) / max(2.0 * rad, 1.0);
+    let x = scale * (f32(gx) + 0.5 - d.a.x);
+    let y = scale * (f32(gy) + 0.5 - d.a.y);
+    let c = pat_texel(x, y, dims);
+    if (c.w <= 0.0001) { return c; }
+    let lo_x = -dims.x * 0.5 + 0.5;
+    let hi_x = dims.x * 0.5 - 0.5;
+    let lo_y = -dims.y * 0.5 + 0.5;
+    let hi_y = dims.y * 0.5 - 0.5;
+    let cx = clamp(x, lo_x, hi_x);
+    let cy = clamp(y, lo_y, hi_y);
+    let l = pat_texel(clamp(x - 1.0, lo_x, hi_x), cy, dims);
+    let r = pat_texel(clamp(x + 1.0, lo_x, hi_x), cy, dims);
+    let u = pat_texel(cx, clamp(y - 1.0, lo_y, hi_y), dims);
+    let dn = pat_texel(cx, clamp(y + 1.0, lo_y, hi_y), dims);
+    var w = c.w * 4.0;
+    var sum = c.rgb * (c.w * 4.0);
+    sum = sum + l.rgb * l.w + r.rgb * r.w + u.rgb * u.w + dn.rgb * dn.w;
+    w = w + l.w + r.w + u.w + dn.w;
+    let inv = 1.0 / max(w, 0.0001);
+    return vec4<f32>(sum * inv, c.w);
 }
 
 fn tex_at(layer: i32, sw: i32, sh: i32, x: i32, y: i32) -> f32 {
@@ -691,7 +723,7 @@ fn lay_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
         let base_src = select(par.paint, d.g, d.g.w >= 0.0);
         var src = base_src;
         if (par.pf.x != 0u) {
-            let pt = pattern_at(gx, gy);
+            let pt = pattern_at(d, gx, gy);
             src = vec4<f32>(pt.x * pt.w * base_src.w, pt.y * pt.w * base_src.w, pt.z * pt.w * base_src.w, pt.w * base_src.w);
         }
         var out = px + (src - px) * a;
@@ -1005,6 +1037,7 @@ struct Par { w: vec4<f32>, k: vec4<u32>, po: vec4<f32>, pf: vec4<u32> };
 @group(0) @binding(6) var<uniform> par: Par;
 @group(0) @binding(7) var pat_tex: texture_2d<f32>;
 @group(0) @binding(8) var pat_smp: sampler;
+@group(0) @binding(9) var<storage, read> pigment: array<u32>;
 
 fn pattern_at(gx: i32, gy: i32) -> vec4<f32> {
     if (par.pf.x == 0u) { return vec4<f32>(1.0); }
@@ -1215,7 +1248,24 @@ fn wet_plain_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     var outp = px;
     let a_q = cov_at(job, lx, ly);
     let has_pat = par.pf.x != 0u;
-    let pt = pattern_at(gx, gy);
+    // Узор уже разложен по отпечаткам в `v.paint` (накопитель пигмента): здесь только
+    // берём готовый цвет этого пикселя и долю прозрачности образца.
+    var pt = vec4<f32>(1.0);
+    var pat_a = 1.0;
+    if (has_pat) {
+        let po = (job.a.z * 4096u + p) * 2u;
+        let plo = pigment[po];
+        let phi = pigment[po + 1u];
+        let pig = vec4<f32>(f32(plo & 65535u), f32(plo >> 16u), f32(phi & 65535u), f32(phi >> 16u)) / 32768.0;
+        if (pig.w > 1e-6) {
+            pt = vec4<f32>(pig.x / pig.w, pig.y / pig.w, pig.z / pig.w, pig.w);
+            let sa = max(f32(a_q) / 32768.0, 1e-6);
+            pat_a = clamp(pig.w / sa, 0.0, 1.0);
+        } else {
+            pt = vec4<f32>(0.0);
+            pat_a = 0.0;
+        }
+    }
     if (par.w.x <= 0.0) {
         // Обычное наложение покрытия (без влажного края): точная целочисленная формула
         // `mask_into_tile`, чтобы результат совпадал с процессором до единицы 1/32768.
@@ -1307,7 +1357,7 @@ fn wet_plain_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         let packed = par.k.z;
         let base_paint = vec3<f32>(f32(packed & 255u), f32((packed >> 8u) & 255u), f32((packed >> 16u) & 255u)) / 255.0;
         let paint = select(base_paint, pt.xyz, has_pat);
-        let pat_a = select(1.0, pt.w, has_pat);
+        let pat_a = select(1.0, pat_a, has_pat);
         let color = wet_color(paint, dst, edge, wets, par.w.y, par.w.z);
         let eff_a = clamp(out_a * pat_a, 0.0, 1.0);
         if (par.k.y != 0u) {
@@ -1640,10 +1690,40 @@ struct Par {
 @group(0) @binding(8) var pat_tex: texture_2d<f32>;
 @group(0) @binding(9) var pat_smp: sampler;
 
-fn pattern_at(gx: i32, gy: i32) -> vec4<f32> {
-    if (par.pf.x == 0u) { return vec4<f32>(1.0); }
-    let uv = (vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5) - par.po.xy) / par.po.zw + vec2<f32>(0.5);
+fn pat_texel(x: f32, y: f32, dims: vec2<f32>) -> vec4<f32> {
+    let hx = dims.x * 0.5;
+    let hy = dims.y * 0.5;
+    if (x < -hx || x >= hx || y < -hy || y >= hy) { return vec4<f32>(0.0); }
+    let uv = vec2<f32>(x / dims.x + 0.5, y / dims.y + 0.5);
     return textureSampleLevel(pat_tex, pat_smp, uv, 0.0);
+}
+
+fn pattern_at(d: Dab, gx: i32, gy: i32) -> vec4<f32> {
+    if (par.pf.x == 0u) { return vec4<f32>(1.0); }
+    let dims = vec2<f32>(textureDimensions(pat_tex, 0));
+    if (dims.x < 1.0 || dims.y < 1.0) { return vec4<f32>(1.0); }
+    let rad = select(d.a.z, d.b.y, d.e.w > 0.0);
+    let scale = max(dims.x, dims.y) / max(2.0 * rad, 1.0);
+    let x = scale * (f32(gx) + 0.5 - d.a.x);
+    let y = scale * (f32(gy) + 0.5 - d.a.y);
+    let c = pat_texel(x, y, dims);
+    if (c.w <= 0.0001) { return c; }
+    let lo_x = -dims.x * 0.5 + 0.5;
+    let hi_x = dims.x * 0.5 - 0.5;
+    let lo_y = -dims.y * 0.5 + 0.5;
+    let hi_y = dims.y * 0.5 - 0.5;
+    let cx = clamp(x, lo_x, hi_x);
+    let cy = clamp(y, lo_y, hi_y);
+    let l = pat_texel(clamp(x - 1.0, lo_x, hi_x), cy, dims);
+    let r = pat_texel(clamp(x + 1.0, lo_x, hi_x), cy, dims);
+    let u = pat_texel(cx, clamp(y - 1.0, lo_y, hi_y), dims);
+    let dn = pat_texel(cx, clamp(y + 1.0, lo_y, hi_y), dims);
+    var w = c.w * 4.0;
+    var sum = c.rgb * (c.w * 4.0);
+    sum = sum + l.rgb * l.w + r.rgb * r.w + u.rgb * u.w + dn.rgb * dn.w;
+    w = w + l.w + r.w + u.w + dn.w;
+    let inv = 1.0 / max(w, 0.0001);
+    return vec4<f32>(sum * inv, c.w);
 }
 
 fn tex_at(layer: i32, sw: i32, sh: i32, x: i32, y: i32) -> f32 {
@@ -1789,7 +1869,7 @@ fn dab_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
         if (cov > 0.0) {
             let a = cov * op * par.k.z;
             if (a > 0.0) {
-                let bt = pattern_at(gx, gy);
+                let bt = pattern_at(d, gx, gy);
                 let src_p = select(par.paint, vec4<f32>(bt.x * bt.w, bt.y * bt.w, bt.z * bt.w, bt.w), par.pf.x != 0u);
                 var out = cur + (src_p - cur) * a;
                 if (par.f.x != 0u) {
@@ -1826,7 +1906,7 @@ fn dualize_shader(src: String) -> String {
     if let Some(pos) = out.find("struct Dab {") {
         if let Some(rel) = out[pos..].find("\n};").or_else(|| out[pos..].find("};")) {
             let at = pos + rel;
-            out.insert_str(at, "\n    h: vec4<f32>,\n    i: vec4<u32>,\n    j: vec4<f32>,\n");
+            out.insert_str(at, "\n    h: vec4<f32>,\n    i: vec4<u32>,\n    j: vec4<f32>,\n    k: vec4<f32>,\n");
         }
     }
     let has_full = out.contains("fn coverage_full(");
@@ -1851,56 +1931,56 @@ fn dualize_shader(src: String) -> String {
     }
     let helpers = r#"
 fn dual_hash(v: f32) -> f32 { return fract(sin(v * 12.9898) * 43758.5453); }
-fn dual_blend_wg(mode: u32, p0: f32, s0: f32) -> f32 {
-    let p = clamp(p0, 0.0, 1.0);
-    let s = clamp(s0, 0.0, 1.0);
-    let lifts = mode == 0u || mode == 3u || mode == 4u || mode == 7u || mode == 8u;
-    if (p <= 0.001) {
-        if (lifts) { return s; }
-        return 0.0;
-    }
-    var alpha = 0.0;
-    if (mode == 0u) { alpha = p + s - p * s; }
-    else if (mode == 1u) { alpha = p * s; }
-    else if (mode == 2u) { alpha = max(p - (1.0 - s), 0.0); }
-    else if (mode == 3u) { alpha = min(p, s); }
+// PhotoCraft `mask_combine`: d = opacity * secondary_strength, t = покрытие второй формы.
+fn dual_mask_combine(mode: u32, v0: f32, t0: f32, d0: f32) -> f32 {
+    if (v0 <= 0.0) { return 0.0; }
+    let v = clamp(v0, 0.0, 1.0);
+    let t = clamp(t0, 0.0, 1.0);
+    let d = clamp(d0, 0.0, 1.0);
+    var r = v;
+    if (mode == 0u) { r = v + d * t - v * d * t; }
+    else if (mode == 1u) { r = v * (1.0 - d + d * t); }
+    else if (mode == 2u) { r = max(v - d * (1.0 - t), 0.0); }
+    else if (mode == 3u) { r = min(v, 1.0 - d + d * t); }
     else if (mode == 4u) {
-        if (p < 0.5) { alpha = 2.0 * p * s; } else { alpha = 1.0 - 2.0 * (1.0 - p) * (1.0 - s); }
+        if (v < 0.5) { r = v + (2.0 * v * t - v) * d; } else { r = v + (1.0 - 2.0 * (1.0 - v) * (1.0 - t) - v) * d; }
     }
-    else if (mode == 5u) {
-        if (s >= 1.0) { alpha = 1.0; } else { alpha = min(p / max(1.0 - s, 0.0001), 1.0); }
-    }
-    else if (mode == 6u) {
-        if (s <= 0.0) { alpha = 0.0; } else { alpha = max(1.0 - (1.0 - p) / max(s, 0.0001), 0.0); }
-    }
-    else if (mode == 7u) { alpha = max(p + s - 1.0, 0.0); }
-    else if (mode == 8u) { if (p + s >= 1.0) { alpha = 1.0; } else { alpha = 0.0; } }
-    else if (mode == 9u) { alpha = p * (0.5 + 0.5 * s); }
-    else if (mode == 10u) { if (s >= 1.0 - p) { alpha = p; } else { alpha = 0.0; } }
-    if (lifts) { return clamp(alpha, 0.0, 1.0); }
-    return clamp(min(alpha, p), 0.0, 1.0);
+    else if (mode == 5u) { r = v + (min(v / max(1.0 - t, 1e-3), 1.0) - v) * d; }
+    else if (mode == 6u) { r = v + (1.0 - min((1.0 - v) / max(t, 1e-3), 1.0) - v) * d; }
+    else if (mode == 7u) { r = v + (max(v + t - 1.0, 0.0) - v) * d; }
+    else if (mode == 8u) { r = v + (select(0.0, 1.0, v + t > 1.0) - v) * d; }
+    else if (mode == 9u) { r = v * clamp((t - (1.0 - d * v)) * 4.0 + 0.5, 0.0, 1.0); }
+    else if (mode == 10u) { r = select(0.0, v, t >= 1.0 - d * v); }
+    return clamp(r, 0.0, 1.0);
 }
 fn dual_mask_core(d: Dab, gx: i32, gy: i32, c: f32) -> f32 {
     let pack = d.i.w;
     if ((pack & 1u) == 0u) { return c; }
     let mode = (pack >> 8u) & 255u;
-    let cnt = max((pack >> 16u) & 255u, 1u);
-    let p = clamp(c * d.h.x, 0.0, 1.0);
+    let cnt = (pack >> 16u) & 255u;
+    let p = clamp(c * clamp(d.h.x, 0.0, 1.0), 0.0, 1.5);
     var sec = 0.0;
+    let both = (pack & 8u) != 0u;
     for (var n = 0u; n < cnt; n = n + 1u) {
         let fi = f32(n);
-        var ox = 0.0;
-        var oy = 0.0;
-        if (d.j.y > 0.0 || cnt > 1u) {
-            let aa = dual_hash(d.a.x * 0.013 + d.a.y * 0.017 + fi * 3.17 + 1.0) * 6.2831853;
-            let rr = d.j.y * d.h.z * sqrt(dual_hash(d.a.x * 0.021 + d.a.y * 0.029 + fi * 7.31 + 2.0));
-            ox = cos(aa) * rr;
-            oy = sin(aa) * rr;
+        // PhotoCraft DualBuilder: два независимых signed random в [-1,1];
+        // both_axes — по X и Y, иначе только поперёк направления мазка.
+        let rx = (dual_hash(d.a.x * 0.013 + d.a.y * 0.017 + fi * 3.17 + 1.0) * 2.0 - 1.0) * d.j.y * d.h.z;
+        let ry = (dual_hash(d.a.x * 0.021 + d.a.y * 0.029 + fi * 7.31 + 2.0) * 2.0 - 1.0) * d.j.y * d.h.z;
+        var ox = rx;
+        var oy = ry;
+        if (!both) {
+            ox = -d.k.y * rx;
+            oy = d.k.x * rx;
         }
         let dx = f32(gx) + 0.5 - (d.a.x + ox);
         let dy = f32(gy) + 0.5 - (d.a.y + oy);
-        let lx = dx * d.j.z + dy * d.j.w;
+        var lx = dx * d.j.z + dy * d.j.w;
         let ly = (-dx * d.j.w + dy * d.j.z) / max(d.j.x, 0.05);
+        // Flip в PhotoCraft (legacy dual): каждый отпечаток второй кисти с шансом 50% зеркалится по X.
+        if ((pack & 2u) != 0u && (pack & 4u) == 0u) {
+            if (dual_hash(d.a.x * 0.031 + d.a.y * 0.037 + fi * 11.17 + 5.0) < 0.5) { lx = -lx; }
+        }
         var cov = 0.0;
         if ((pack & 4u) != 0u) {
             let r = max(d.h.z, 0.01);
@@ -1919,10 +1999,9 @@ fn dual_mask_core(d: Dab, gx: i32, gy: i32, c: f32) -> f32 {
         }
         sec = max(sec, cov);
     }
-    let s = clamp(sec * d.h.y, 0.0, 1.0);
-    var out = dual_blend_wg(mode, p, s);
-    if ((pack & 2u) != 0u) { out = p * (1.0 - out); }
-    return clamp(out, 0.0, 1.0);
+    let t = clamp(sec * clamp(d.k.w, 0.0, 1.0), 0.0, 1.0);
+    let dep = clamp(d.h.y * d.k.z, 0.0, 1.0);
+    return dual_mask_combine(mode, p, t, dep);
 }
 "#;
     out.push_str(helpers);
@@ -2457,10 +2536,40 @@ struct Cur {
 @group(0) @binding(11) var pat_tex: texture_2d<f32>;
 @group(0) @binding(12) var pat_smp: sampler;
 
-fn pattern_at(gx: i32, gy: i32) -> vec4<f32> {
-    if (par.pf.x == 0u) { return vec4<f32>(1.0); }
-    let uv = (vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5) - par.po.xy) / par.po.zw + vec2<f32>(0.5);
+fn pat_texel(x: f32, y: f32, dims: vec2<f32>) -> vec4<f32> {
+    let hx = dims.x * 0.5;
+    let hy = dims.y * 0.5;
+    if (x < -hx || x >= hx || y < -hy || y >= hy) { return vec4<f32>(0.0); }
+    let uv = vec2<f32>(x / dims.x + 0.5, y / dims.y + 0.5);
     return textureSampleLevel(pat_tex, pat_smp, uv, 0.0);
+}
+
+fn pattern_at(d: Dab, gx: i32, gy: i32) -> vec4<f32> {
+    if (par.pf.x == 0u) { return vec4<f32>(1.0); }
+    let dims = vec2<f32>(textureDimensions(pat_tex, 0));
+    if (dims.x < 1.0 || dims.y < 1.0) { return vec4<f32>(1.0); }
+    let rad = select(d.a.z, d.b.y, d.e.w > 0.0);
+    let scale = max(dims.x, dims.y) / max(2.0 * rad, 1.0);
+    let x = scale * (f32(gx) + 0.5 - d.a.x);
+    let y = scale * (f32(gy) + 0.5 - d.a.y);
+    let c = pat_texel(x, y, dims);
+    if (c.w <= 0.0001) { return c; }
+    let lo_x = -dims.x * 0.5 + 0.5;
+    let hi_x = dims.x * 0.5 - 0.5;
+    let lo_y = -dims.y * 0.5 + 0.5;
+    let hi_y = dims.y * 0.5 - 0.5;
+    let cx = clamp(x, lo_x, hi_x);
+    let cy = clamp(y, lo_y, hi_y);
+    let l = pat_texel(clamp(x - 1.0, lo_x, hi_x), cy, dims);
+    let r = pat_texel(clamp(x + 1.0, lo_x, hi_x), cy, dims);
+    let u = pat_texel(cx, clamp(y - 1.0, lo_y, hi_y), dims);
+    let dn = pat_texel(cx, clamp(y + 1.0, lo_y, hi_y), dims);
+    var w = c.w * 4.0;
+    var sum = c.rgb * (c.w * 4.0);
+    sum = sum + l.rgb * l.w + r.rgb * r.w + u.rgb * u.w + dn.rgb * dn.w;
+    w = w + l.w + r.w + u.w + dn.w;
+    let inv = 1.0 / max(w, 0.0001);
+    return vec4<f32>(sum * inv, c.w);
 }
 
 var<workgroup> red: array<atomic<u32>, 5>;
@@ -2639,8 +2748,6 @@ fn lay_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
                 f32(hi0 & 65535u), f32(hi0 >> 16u)) / 32768.0;
             let pc = vec4<f32>(state[0], state[1], state[2], state[3]);
             let has_pat = par.pf.x != 0u;
-            var pt = vec4<f32>(1.0);
-            if (has_pat) { pt = pattern_at(gx, gy); }
             var qa = u32(clamp(px.a, 0.0, 1.0) * 32768.0 + 0.5);
             var qr = min(u32(clamp(px.r, 0.0, 1.0) * 32768.0 + 0.5), qa);
             var qg = min(u32(clamp(px.g, 0.0, 1.0) * 32768.0 + 0.5), qa);
@@ -2658,6 +2765,7 @@ fn lay_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
                 let base = select(pc, d.g, d.g.w >= 0.0);
                 var src = base;
                 if (has_pat) {
+                    let pt = pattern_at(d, gx, gy);
                     src = vec4<f32>(pt.xyz * pt.w * base.w, pt.w * base.w);
                 }
                 var out = px + (src - px) * a;
@@ -2796,8 +2904,6 @@ fn seq_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 let gx = i32(e.x & 65535u) * 64 + i32(col);
                 let gy = i32(e.x >> 16u) * 64 + i32(row);
                 let has_pat = par.pf.x != 0u;
-                var pt = vec4<f32>(1.0);
-                if (has_pat) { pt = pattern_at(gx, gy); }
                 let o = (e.y * 4096u + p) * 2u;
                 let lo0 = pixels[o];
                 let hi0 = pixels[o + 1u];
@@ -2821,6 +2927,7 @@ fn seq_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     let base = select(pc, d.g, d.g.w >= 0.0);
                     var src = base;
                     if (has_pat) {
+                        let pt = pattern_at(d, gx, gy);
                         src = vec4<f32>(pt.xyz * pt.w * base.w, pt.w * base.w);
                     }
                     var out = px + (src - px) * a;
@@ -2963,8 +3070,8 @@ impl Gpu {
         if g.sampler.is_none() {
             g.sampler = Some(self.device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("gpu_tip_pattern_sampler"),
-                address_mode_u: wgpu::AddressMode::Repeat,
-                address_mode_v: wgpu::AddressMode::Repeat,
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
@@ -3545,13 +3652,14 @@ impl Gpu {
         Some((Arc::new(texture), Arc::new(view), layers))
     }
 
-    fn dual_fields(d: &TipDab, layer: u32) -> ([f32; 4], [u32; 4], [f32; 4]) {
+    fn dual_fields(d: &TipDab, layer: u32) -> ([f32; 4], [u32; 4], [f32; 4], [f32; 4]) {
         match d.dual.as_ref() {
             Some(u) => {
                 let circle = u.stamp.is_none();
                 let pack = 1u32
                     | (u32::from(u.flip) << 1)
                     | (u32::from(circle) << 2)
+                    | (u32::from(u.both_axes) << 3)
                     | ((u.mode as u32) << 8)
                     | ((u.count as u32 & 255u32) << 16);
                 (
@@ -3563,9 +3671,10 @@ impl Gpu {
                         pack,
                     ],
                     [u.ratio, u.scatter, u.cos, u.sin],
+                    [u.dir_x, u.dir_y, u.opacity, u.flow],
                 )
             }
-            None => ([0.0; 4], [0; 4], [0.0; 4]),
+            None => ([0.0; 4], [0; 4], [0.0; 4], [0.0; 4]),
         }
     }
 
@@ -3597,16 +3706,7 @@ impl Gpu {
             for v in g {
                 out.extend_from_slice(&v.to_le_bytes());
             }
-            let (dh, di, dj) = Self::dual_fields(d, *layer);
-            for v in dh {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in di {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in dj {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            let (dh, di, dj, dk) = Self::dual_fields(d, *layer); for v in dh { out.extend_from_slice(&v.to_le_bytes()); } for v in di { out.extend_from_slice(&v.to_le_bytes()); } for v in dj { out.extend_from_slice(&v.to_le_bytes()); } for v in dk { out.extend_from_slice(&v.to_le_bytes()); }
         }
         out
     }
@@ -3656,16 +3756,7 @@ impl Gpu {
                 for v in g {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
-                let (dh, di, dj) = Self::dual_fields(d, *layer);
-                for v in dh {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                for v in di {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                for v in dj {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
+                let (dh, di, dj, dk) = Self::dual_fields(d, *layer); for v in dh { out.extend_from_slice(&v.to_le_bytes()); } for v in di { out.extend_from_slice(&v.to_le_bytes()); } for v in dj { out.extend_from_slice(&v.to_le_bytes()); } for v in dk { out.extend_from_slice(&v.to_le_bytes()); }
                 continue;
             }
             for v in [d.x, d.y, d.r, d.cos, d.sin, d.ratio, d.opacity, d.clip_r] {
@@ -3692,16 +3783,7 @@ impl Gpu {
             for v in g {
                 out.extend_from_slice(&v.to_le_bytes());
             }
-            let (dh, di, dj) = Self::dual_fields(d, *layer);
-            for v in dh {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in di {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in dj {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            let (dh, di, dj, dk) = Self::dual_fields(d, *layer); for v in dh { out.extend_from_slice(&v.to_le_bytes()); } for v in di { out.extend_from_slice(&v.to_le_bytes()); } for v in dj { out.extend_from_slice(&v.to_le_bytes()); } for v in dk { out.extend_from_slice(&v.to_le_bytes()); }
         }
         (out, profiles)
     }
@@ -5304,12 +5386,26 @@ impl Gpu {
     }
 
     pub fn vram_lay(&self, dabs: &[TipDab], jobs: &mut [VramJob], paint: [f64; 4], preserve: bool) -> bool {
+        self.vram_lay_impl(dabs, jobs, paint, preserve, false, true)
+    }
+
+    /// Узорный штрих без смешивания: каждый отпечаток кладёт свой образец в слой
+    /// (`paint` уже инициализирован исходными плитками), предпросмотр читает `paint`.
+    /// Без ожидания результата: кадр показывает готовые плитки прямо из видеопамяти.
+    pub fn vram_pattern_lay(&self, dabs: &[TipDab], jobs: &mut [VramJob], preserve: bool) -> bool {
+        self.vram_lay_impl(dabs, jobs, [1.0; 4], preserve, true, false)
+    }
+
+    fn vram_lay_impl(&self, dabs: &[TipDab], jobs: &mut [VramJob], paint: [f64; 4], preserve: bool, preview_paint: bool, wait: bool) -> bool {
         let n = jobs.len();
         if n == 0 || dabs.is_empty() {
             return true;
         }
         let mut guard = self.vram.lock().unwrap_or_else(|e| e.into_inner());
         let Some(v) = guard.as_mut() else { return false };
+        if preview_paint {
+            v.preview_is_paint = true;
+        }
         let mut flat: Vec<TipDab> = Vec::new();
         let mut slots = Vec::with_capacity(n);
         let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(n);
@@ -5373,9 +5469,20 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(pat_g.sampler.as_ref().unwrap()) },
             ],
         });
-        let Some(data) = self.run(self.lay_pipeline(), &bind, &[(&hit_buf, hit_bytes)], hit_bytes, n as u32) else { return false };
-        for (i, j) in jobs.iter_mut().enumerate() {
-            j.hit = u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap()) != 0;
+        if wait {
+            let Some(data) = self.run(self.lay_pipeline(), &bind, &[(&hit_buf, hit_bytes)], hit_bytes, n as u32) else { return false };
+            for (i, j) in jobs.iter_mut().enumerate() {
+                j.hit = u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap()) != 0;
+            }
+        } else {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(self.lay_pipeline());
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups(n as u32, 8, 8);
+            }
+            self.queue.submit(Some(enc.finish()));
         }
         true
     }
@@ -5646,6 +5753,7 @@ impl Gpu {
                         },
                         tex2d_entry(7),
                         sampler_entry(8),
+                        storage(9, true),
                     ],
                 });
                 let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -5706,6 +5814,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 6, resource: par_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(pat_g.view.as_ref().unwrap()) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(pat_g.sampler.as_ref().unwrap()) },
+                wgpu::BindGroupEntry { binding: 9, resource: v.paint.as_entire_binding() },
             ],
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -7243,7 +7352,11 @@ impl TipGpu for Gpu {
     }
 
     fn vram_lay(&self, dabs: &[TipDab], jobs: &mut [VramJob], paint: [f64; 4], preserve: bool) -> bool {
-        Gpu::vram_lay(self, dabs, jobs, paint, preserve)
+        self.vram_lay_impl(dabs, jobs, paint, preserve, false, true)
+    }
+
+    fn vram_pattern_lay(&self, dabs: &[TipDab], jobs: &mut [VramJob], preserve: bool) -> bool {
+        self.vram_lay_impl(dabs, jobs, [1.0; 4], preserve, true, false)
     }
 
     fn vram_preview(&self, jobs: &mut [VramJob], wet: VramWet) -> bool {
@@ -7486,6 +7599,8 @@ mod tests {
     }
 
     fn draw_pattern(kind: u8) -> Vec<[u16; 4]> {
+        let steps = 32usize;
+        let kind = kind % 100;
         let mut doc = Document::new(320, 240);
         let mut bp = BrushParams::default();
         bp.size = 70.0;
@@ -7536,8 +7651,9 @@ mod tests {
         }
         stroke.set_pattern(Some(paint_core::pattern::ColorPattern::from_rgba8(50, 50, &rgba)));
         let mut live = LiveStroke::new(vec![0], stroke, [0, 255, 0]);
-        for i in 0..32 {
-            let t = i as f32 / 31.0;
+        live.stroke.set_bounds(320, 240);
+        for i in 0..steps {
+            let t = i as f32 / (steps - 1) as f32;
             live.stroke.add_point(InputPoint { x: 40.0 + t * 240.0, y: 120.0, pressure: 1.0 });
             doc.live_update(&mut live);
         }
@@ -7606,6 +7722,56 @@ mod tests {
             assert!(red > 100 && blue > 100, "kind={kind}: узор не нарисован red={red} blue={blue}");
             assert!(green * 5 < red + blue, "kind={kind}: слишком много сплошного цвета кисти green={green}");
         }
+        paint_core::tip_gpu::set_live_preview(false);
+        paint_core::tip_gpu::set(None);
+    }
+
+    /// Узор на видеокарте центрирован на КАЖДОМ отпечатке: в середине любого отпечатка
+    /// мазка цвет совпадает с центром образца, а не «плывёт» общей обойной плиткой.
+    #[test]
+    fn pattern_gpu_dabs_centered_on_pattern() {
+        let Some((d, q)) = device() else { return };
+        let sampler = tip_sampler(&d);
+        let gpu = Gpu {
+            device: d,
+            queue: q,
+            sampler,
+            blur_pipes: Arc::default(),
+            mask_pipeline: Arc::default(),
+            lay_pipeline: Arc::default(),
+            draws: Arc::new(AtomicU32::new(0)),
+            stamp_cache: Arc::new(Mutex::new(None)),
+            resident: Arc::new(Mutex::new(None)),
+            sample_pipeline: Arc::default(),
+            mix_pipeline: Arc::default(),
+            fused_mix_pipeline: Arc::default(),
+            chain_lay_pipeline: Arc::default(),
+            preview_pipeline: Arc::default(),
+            wet_plain_pipeline: Arc::default(),
+            cov_pipeline: Arc::default(),
+            vram: Arc::new(Mutex::new(None)),
+            vram_idle: Arc::new(Mutex::new(None)),
+            grain: Arc::default(),
+            mask_scratch: Arc::default(),
+            grain_fields: Arc::default(),
+            pattern: Arc::default(),
+        };
+        paint_core::tip_gpu::set(Some(Arc::new(gpu)));
+        paint_core::tip_gpu::set_live_preview(true);
+        let px = draw_pattern(0);
+        // Отпечатки идут с шагом 10.5 px от x=50.5 при y=120; центр образца (блок 2×2
+        // шахматки 5×5) — красный. Проверяем несколько отпечатков по всей длине мазка.
+        let mut checked = 0;
+        for k in 0..16 {
+            let x = (50.5 + 10.5 * k as f32).round() as usize;
+            let p = px[120 * 320 + x];
+            assert!(p[3] > 20000, "dab {k} at x={x} has no paint: {p:?}");
+            assert!(p[0] > p[2] + 6000 && p[0] > p[1] + 6000, "dab {k} at x={x} is not centered on pattern red: {p:?}");
+            checked += 1;
+        }
+        assert_eq!(checked, 16);
+        // Вне мазка (выше кисти) узора нет — старая общая плитка залила бы весь холст.
+        assert_eq!(px[20 * 320 + 160], [0, 0, 0, 0]);
         paint_core::tip_gpu::set_live_preview(false);
         paint_core::tip_gpu::set(None);
     }
@@ -8846,7 +9012,8 @@ mod tests {
             assert!(base_draws > 0 && cut_draws > 0, "kind={kind}: GPU path not used");
             assert!(base_sum > 0, "kind={kind}: no paint");
             assert!(cut_sum * 10 < base_sum * 7, "kind={kind}: dual mask did not reduce coverage ({cut_sum} vs {base_sum})");
-            assert!(zero_sum * 20 < base_sum, "kind={kind}: multiply with zero secondary should vanish ({zero_sum} vs {base_sum})");
+            // PhotoCraft mask_combine: d = opacity * secondary_strength; d = 0 оставляет первую кисть.
+            assert_eq!(zero_sum, base_sum, "kind={kind}: secondary_strength = 0 should keep primary coverage unchanged");
         }
         paint_core::tip_gpu::set_live_preview(false);
         paint_core::tip_gpu::set(None);

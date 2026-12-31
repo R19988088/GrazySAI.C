@@ -2288,6 +2288,9 @@ pub struct Stroke {
     hairs: Option<Hairs>,
     /// Путь, пройденный после последнего отпечатка.
     carry: f32,
+    /// Пройденный путь для независимого шага второй кисти (`DualBrush::spacing`).
+    dual_walk: f32,
+    dual_last: Option<(f32, f32)>,
     /// Диаметр последнего поставленного отпечатка после динамики: шаг следующих отпечатков
     /// меряется по нему, а не по номинальному размеру кисти.
     size_now: f32,
@@ -2525,6 +2528,8 @@ impl Stroke {
             bin_prev: None,
             hairs: None,
             carry: 0.0,
+            dual_walk: 0.0,
+            dual_last: None,
             size_now: params.size.max(0.05),
             dab_count: 0,
             touched: HashSet::new(),
@@ -2586,7 +2591,7 @@ impl Stroke {
 
     /// Передать узор (или его отсутствие) на видеокарту перед GPU-проходом.
     fn sync_gpu_pattern(&self, gpu: &dyn crate::tip_gpu::TipGpu) {
-        match self.pattern.as_ref() {
+        match self.pattern.as_ref().filter(|_| self.pattern_paints()) {
             Some(p) => {
                 let (ox, oy, dia) = self.pattern_origin.unwrap_or_else(|| {
                     let q = self.last.unwrap_or(InputPoint { x: 0.0, y: 0.0, pressure: 1.0 });
@@ -3140,7 +3145,26 @@ impl Stroke {
         if self.pattern.is_some() && self.pattern_origin.is_none() {
             self.pattern_origin = Some((q.x, q.y, diameter.max(1.0)));
         }
-        let dual_dab = self.dual.as_ref().filter(|d| d.is_active()).map(|d| d.make_dab(q.x, q.y, diameter, self.heading.unwrap_or(0.0), self.dab_count as u64 + 1));
+        let dual_dab = if let Some(d) = self.dual.clone().filter(|d| d.is_active()) {
+            let spacing = if d.spacing.is_finite() && d.spacing > 0.0 { d.spacing } else { 0.25 };
+            let active = if self.dab_count == 0 {
+                true
+            } else {
+                let dist = self.dual_last.map_or(0.0, |(lx, ly)| ((q.x - lx).powi(2) + (q.y - ly).powi(2)).sqrt());
+                self.dual_walk += dist;
+                let step = (diameter * d.size_ratio * spacing).max(0.5);
+                if self.dual_walk + 1e-4 >= step {
+                    self.dual_walk = (self.dual_walk - step).max(0.0);
+                    true
+                } else {
+                    false
+                }
+            };
+            self.dual_last = Some((q.x, q.y));
+            Some(d.make_dab_active(q.x, q.y, diameter, self.heading.unwrap_or(0.0), self.dab_count as u64 + 1, active))
+        } else {
+            None
+        };
         if need_hard {
             // Смешивающие кисти на видеопамяти читают форму отпечатка прямо в шейдере и
             // `hard_mask` не используют: не считаем маску на процессоре для каждой точки,
@@ -4332,9 +4356,11 @@ impl Stroke {
         }
         let Some(gpu) = crate::tip_gpu::get() else { return None };
         self.sync_gpu_pattern(&*gpu);
+        let pattern_mode = self.pattern_paints();
         let preview_on = crate::tip_gpu::live_preview();
         if self.plain.is_none() {
-            if !preview_on || finish || self.bounds.is_none() || (self.gpu_mask_pending.is_empty() && !self.mask_deferred) {
+            let keep_finish = pattern_mode && !self.gpu_mask_pending.is_empty();
+            if !preview_on || (finish && !keep_finish) || self.bounds.is_none() || (self.gpu_mask_pending.is_empty() && !self.mask_deferred) {
                 return None;
             }
             let est = match self.bounds {
@@ -4423,8 +4449,14 @@ impl Stroke {
                         bases.push(orig);
                     }
                     let ps: Vec<Option<&Tile<Px>>> = bases.iter().map(|b| b.as_ref()).collect();
-                    let none: Vec<Option<&Tile<Px>>> = vec![None; new_keys.len()];
-                    if !gpu.vram_put(&new_keys, &none, &ps) {
+                    let uploaded = if pattern_mode {
+                        // Узорный штрих считается прямо в `paint`, начиная с исходной основы.
+                        gpu.vram_put(&new_keys, &ps, &ps)
+                    } else {
+                        let none: Vec<Option<&Tile<Px>>> = vec![None; new_keys.len()];
+                        gpu.vram_put(&new_keys, &none, &ps)
+                    };
+                    if !uploaded {
                         return self.plain_vram_bail(&*gpu);
                     }
                     let pl = self.plain.as_mut().unwrap();
@@ -4432,6 +4464,18 @@ impl Stroke {
                         pl.uploaded.insert(*k);
                     }
                 }
+                if pattern_mode {
+                    let mut jobs: Vec<tip_gpu::VramJob> = keys
+                        .iter()
+                        .map(|k| tip_gpu::VramJob { key: *k, dabs: per_tile[k].clone(), hit: false })
+                        .collect();
+                    if !gpu.vram_pattern_lay(&dabs, &mut jobs, preserve) {
+                        return self.plain_vram_bail(&*gpu);
+                    }
+                    let pl = self.plain.as_mut().unwrap();
+                    pl.dabs_sent = total;
+                    pl.hard_sent = self.pending_mask.len();
+                } else {
                 let hs = self.plain.as_ref().unwrap().hard_sent;
                 let hard: Vec<tip_gpu::HardDab> = self.pending_mask[hs..]
                     .iter()
@@ -4458,11 +4502,12 @@ impl Stroke {
                 let pl = self.plain.as_mut().unwrap();
                 pl.dabs_sent = total;
                 pl.hard_sent = self.pending_mask.len();
+                }
             }
         }
         let zero_wet = tip_gpu::VramWet { edge_d: 0, wet01: 0.0, darken: 0.0, saturation: 0.0 };
         if !keys.is_empty() {
-            if !gpu.vram_wet_plain(&keys, preserve, rgb, zero_wet, self.params.erase, self.params.effect) {
+            if !pattern_mode && !gpu.vram_wet_plain(&keys, preserve, rgb, zero_wet, self.params.erase, self.params.effect) {
                 return self.plain_vram_bail(&*gpu);
             }
             let pl = self.plain.as_mut().unwrap();
@@ -4474,7 +4519,7 @@ impl Stroke {
             let mut all: Vec<Key> = self.plain.as_ref().unwrap().viewed.iter().copied().collect();
             all.sort_unstable();
             if !all.is_empty() {
-                let flags = vec![true; all.len()];
+                let flags = vec![!pattern_mode; all.len()];
                 if !gpu.vram_flush(&all, &flags, &mut pixels.tiles) {
                     return self.plain_vram_bail(&*gpu);
                 }
@@ -4514,6 +4559,7 @@ impl Stroke {
         }
         let Some(gpu) = crate::tip_gpu::get() else { return None };
         self.sync_gpu_pattern(&*gpu);
+        let pattern_mode = self.pattern_paints();
         let dirty_raw = self.take_touched();
         let fail = |st: &mut Self, gpu: &dyn crate::tip_gpu::TipGpu, dirty: HashSet<Key>| -> Option<Vec<Key>> {
             if st.vram.take().is_some() {
@@ -4560,6 +4606,7 @@ impl Stroke {
             }
         }
         let mut new_dirty: Vec<Key> = Vec::new();
+        let mut pattern_lay: Option<(Vec<tip_gpu::TipDab>, Vec<tip_gpu::VramJob>)> = None;
         if deferred {
             let start = self.gpu_mask_sent;
             if start < self.gpu_mask_pending.len() {
@@ -4619,6 +4666,15 @@ impl Stroke {
                 if !gpu.vram_cov_add(&dabs, &jobs, 1) {
                     return fail(self, &*gpu, dirty_raw);
                 }
+                if pattern_mode {
+                    // Пигмент узора копим по отпечаткам в `v.paint` (слоты чистятся при
+                    // загрузке), а `wet_plain` затем только добавляет влажный край.
+                    let ljobs: Vec<tip_gpu::VramJob> = keys
+                        .iter()
+                        .map(|k| tip_gpu::VramJob { key: *k, dabs: per_tile[k].clone(), hit: false })
+                        .collect();
+                    pattern_lay = Some((dabs, ljobs));
+                }
                 self.gpu_mask_sent = self.gpu_mask_pending.len();
                 new_dirty = keys;
             }
@@ -4668,7 +4724,13 @@ impl Stroke {
                 originals.entry(*k).or_insert_with(|| pixels.tiles.get(k).cloned());
             }
             let ps: Vec<Option<&Tile<Px>>> = new_keys.iter().map(|k| originals.get(k).and_then(|o| o.as_ref())).collect();
-            if !gpu.vram_put(&new_keys, &ps, &ps) {
+            let uploaded = if pattern_mode {
+                let none: Vec<Option<&Tile<Px>>> = vec![None; new_keys.len()];
+                gpu.vram_put(&new_keys, &none, &ps)
+            } else {
+                gpu.vram_put(&new_keys, &ps, &ps)
+            };
+            if !uploaded {
                 return fail(self, &*gpu, dirty_raw);
             }
             let vr = self.vram.as_mut().unwrap();
@@ -4689,6 +4751,11 @@ impl Stroke {
                 self.wet_preview = false;
             }
             return Some(Vec::new());
+        }
+        if let Some((pd, mut pj)) = pattern_lay {
+            if !gpu.vram_pattern_lay(&pd, &mut pj, false) {
+                return fail(self, &*gpu, dirty_raw);
+            }
         }
         let wv = crate::tip_gpu::VramWet {
             edge_d: wet.edge_distance(),

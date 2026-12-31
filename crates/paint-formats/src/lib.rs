@@ -2,6 +2,7 @@
 //! (см. docs/03-sai2-format.md).
 
 pub mod anim_export;
+pub mod brush_import;
 pub mod brush_tip;
 pub mod convert;
 pub mod csp;

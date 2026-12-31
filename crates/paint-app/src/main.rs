@@ -1647,6 +1647,8 @@ struct PresetsUi {
     ask_new: Option<String>,
     /// Правка имени: id и текст.
     rename: Option<(String, String)>,
+    /// Правка имени группы preset'ов: старое имя и текст.
+    group_rename: Option<(String, String)>,
     /// Встроенные пресеты — виды инструментов по умолчанию.
     builtin: Vec<presets::Preset>,
     /// Образцы мазков для карточек (по id пресета).
@@ -1661,12 +1663,16 @@ struct PresetsUi {
     /// Вкладка списка: 0 — обычные кисти, 1 — двоичные (画笔 / 二值笔),
     /// 2 — свои пресеты (保存/导入/导出 только здесь).
     tab: u8,
+    /// Поиск по своим пресетам (вкладка «Свои»).
+    search: String,
+    /// Текущая группа своих пресетов (имя файла, из которого пришли кисти).
+    group: String,
 }
 
 impl Default for PresetsUi {
     fn default() -> Self {
         // Панель показывается при первом запуске; закрыли — запомнится.
-        Self { open: true, sel: None, ask_new: None, rename: None, builtin: presets::builtin(), tex: HashMap::new(), names: true, h: None, cur_h: 108.0, tab: 0 }
+        Self { open: true, sel: None, ask_new: None, rename: None, group_rename: None, builtin: presets::builtin(), tex: HashMap::new(), names: true, h: None, cur_h: 108.0, tab: 0, search: String::new(), group: presets::default_group() }
     }
 }
 
@@ -3562,6 +3568,45 @@ app.open_canvas_dialog(d == "resolution")
                 let mut r = b.kind.new_brush();
                 paint_brush::read(&mut r, &s, &format!("brush.{i}.reserved."));
                 b.reserved = Some(r);
+            }
+        }
+        // Сводим старые дубликаты отпечатков в tips/ (одинаковые пиксели — один файл),
+        // сохраняя канонические имена, на которые есть ссылки, и переписываем ссылки.
+        {
+            let mut pref: HashSet<String> = HashSet::new();
+            let mut gather = |b: &paint_brush::Brush, pref: &mut HashSet<String>| {
+                if let Some(t) = &b.grain.tip {
+                    pref.insert(t.clone());
+                }
+                if let Some(sec) = b.dual.secondary.as_deref() {
+                    if let Some(t) = &sec.grain.tip {
+                        pref.insert(t.clone());
+                    }
+                }
+            };
+            let mut gather_tool = |t: &BrushTool, pref: &mut HashSet<String>| {
+                gather(&t.brush, pref);
+                if let Some(res) = t.reserved.as_ref() {
+                    gather(res, pref);
+                }
+            };
+            for b in &self.brushes {
+                gather_tool(b, &mut pref);
+            }
+            for p in &self.presets.items {
+                gather(&p.brush, &mut pref);
+            }
+            let map = paint_core::paper::dedupe_tip_files(&pref);
+            if !map.is_empty() {
+                for b in &mut self.brushes {
+                    crate::presets::remap_brush_tips(&mut b.brush, &map);
+                    if let Some(res) = b.reserved.as_mut() {
+                        crate::presets::remap_brush_tips(res, &map);
+                    }
+                }
+                self.presets.remap_tips(&map);
+                paint_core::paper::forget_tips();
+                self.save_settings();
             }
         }
         // Один раз добавляем пластику и листок в старые списки инструментов.
@@ -6102,22 +6147,27 @@ app.open_canvas_dialog(d == "resolution")
             b
         };
         let res: Result<Imported, String> = (|| {
-            let mut skipped = Vec::new();
+            let mut skipped: Vec<String> = Vec::new();
+            let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             Ok(match ext.as_str() {
-                "sut" | "bfps" => {
-                    let list = paint_formats::csp::load(path).map_err(|e| e.to_string())?;
-                    skipped = list.iter().flat_map(|b| b.skipped.clone()).collect();
-                    (list.iter().map(|b| (imported_brush(b, "CSP", &set), b.name.clone())).collect(), "Clip Studio", skipped)
+                "sut" | "bfps" | "kpp" | "bundle" | "tpl" | "myb" | "brush" | "brushset" | "gobrush" | "gobrushes" | "mdp" => {
+                    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+                    let imp = paint_formats::brush_import::read_any(&data, &file_name)?;
+                    skipped.extend(imp.warnings);
+                    let format = imp.format.to_string();
+                    (imp.brushes.iter().map(|b| (imported_brush(b, &format, &set), b.name.clone())).collect(), format, skipped)
                 }
-                "kpp" | "bundle" => {
-                    let list = if ext == "bundle" { paint_formats::krita::load_bundle(path) } else { paint_formats::krita::load_kpp(path).map(|b| vec![b]) }.map_err(|e| e.to_string())?;
-                    skipped = list.iter().flat_map(|b| b.skipped.clone()).collect();
-                    (list.iter().map(|b| (imported_brush(b, "Krita", &set), b.name.clone())).collect(), "Krita", skipped)
+                "ini" if std::fs::read(path).ok().is_some_and(|d| paint_formats::brush_import::detect(&d, &file_name) == paint_formats::brush_import::Format::MediBang) => {
+                    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+                    let imp = paint_formats::brush_import::read_any(&data, &file_name)?;
+                    skipped.extend(imp.warnings);
+                    let format = imp.format.to_string();
+                    (imp.brushes.iter().map(|b| (imported_brush(b, &format, &set), b.name.clone())).collect(), format, skipped)
                 }
                 "abr" => {
                     let list = std::fs::read(path).map_err(|e| e.to_string()).and_then(|d| paint_formats::brush_tip::abr_brushes(&d).map_err(|e| e.to_string()))?;
-                    skipped = list.iter().flat_map(|b| b.skipped.clone()).collect();
-                    (list.iter().map(|b| (imported_brush(b, "Photoshop", &set), b.name.clone())).collect(), "Photoshop", skipped)
+                    skipped = list.iter().flat_map(|b| b.skipped.iter().map(|s| s.to_string())).collect();
+                    (list.iter().map(|b| (imported_brush(b, "Photoshop", &set), b.name.clone())).collect(), "Photoshop".to_string(), skipped)
                 }
                 "saitdat" | "saitgrp" => {
                     // инструмент или группа своих инструментов SAI 2 (папка `custool`)
@@ -6147,11 +6197,11 @@ app.open_canvas_dialog(d == "resolution")
                                 out.push((b, name));
                             }
                             Err(_) if paint_brush::sai2_tool::is_panel_tool(&t.tid) => {}
-                            Err(_) => skipped.push("бинарные инструменты контура"),
+                            Err(_) => skipped.push("бинарные инструменты контура".to_string()),
                         }
                     }
                     skipped.dedup();
-                    (out, "SAI 2", skipped)
+                    (out, "SAI 2".to_string(), skipped)
                 }
                 "ini" => {
                     // форма россыпи SAI 2: настройки и картинка `.bmp` рядом (белое — форма)
@@ -6164,37 +6214,62 @@ app.open_canvas_dialog(d == "resolution")
                     b.grain.tip = Some(saved);
                     b.custom = Some(set.clone());
                     b.extra = "SAI 2".to_string();
-                    (vec![(b, set.clone())], "SAI 2", skipped)
+                    (vec![(b, set.clone())], "SAI 2".to_string(), skipped)
                 }
                 "gbr" | "gih" => {
                     let (name, cells, random) = paint_formats::brush_tip::load_all(path).map_err(|e| e.to_string())?;
                     let saved = paint_core::paper::save_tips(&name, &cells).map_err(|e| e.to_string())?;
-                    (vec![(tip_brush(saved, random), name)], "GIMP", skipped)
+                    (vec![(tip_brush(saved, random), name)], "GIMP".to_string(), skipped)
                 }
                 _ => {
                     let files = paint_formats::pack::read(path).map_err(|e| e.to_string())?;
                     let list = paint_brush::from_files(&files, tr("Кисть"));
-                    (list.into_iter().map(|b| { let n = b.custom.clone().unwrap_or_else(|| tr(b.kind.label()).to_string()); (b, n) }).collect(), "GrazySAI", skipped)
+                    (list.into_iter().map(|b| { let n = b.custom.clone().unwrap_or_else(|| tr(b.kind.label()).to_string()); (b, n) }).collect(), "GrazySAI".to_string(), skipped)
                 }
             })
         })();
-        let lib = self.lib.as_mut().ok_or_else(|| tr("нет папки настроек").to_string())?;
         let (list, source, skipped) = res?;
         if list.is_empty() {
             return Err(tr("В файле нет кистей").to_string());
         }
-        lib.keep_original(path);
         let mut added = 0;
-        for (b, name) in &list {
-            // та же кисть того же набора уже есть — второй раз не добавляется
-            if lib.entries.iter().any(|e| e.source == source && e.set == set && e.name == *name) {
-                continue;
-            }
-            if lib.add(b, name, source, &set).is_ok() {
-                added += 1;
+        let mut grid_items: Vec<(String, paint_brush::Brush, String)> = Vec::new();
+        {
+            let lib = self.lib.as_mut().ok_or_else(|| tr("нет папки настроек").to_string())?;
+            lib.keep_original(path);
+            for (b, name) in &list {
+                // та же кисть того же набора уже есть — второй раз не добавляется
+                if lib.entries.iter().any(|e| e.source == source && e.set == set && e.name == *name) {
+                    continue;
+                }
+                if let Ok(id) = lib.add(b, name, &source, &set) {
+                    added += 1;
+                    grid_items.push((id, b.clone(), name.clone()));
+                }
             }
         }
-        Ok((added, skipped.into_iter().map(str::to_string).collect()))
+        // Импортированные инструменты сразу встают в сетку отдельной группой с именем
+        // файла (так их видно без ручного «взять из библиотеки»).
+        if !grid_items.is_empty() {
+            let group = match self.tool_groups.iter().position(|g| g == &set) {
+                Some(g) => g,
+                None => {
+                    self.tool_groups.push(set.clone());
+                    self.tool_groups.len() - 1
+                }
+            };
+            for (id, mut brush, name) in grid_items {
+                if self.brushes.iter().any(|b| b.lib_id.as_deref() == Some(id.as_str())) {
+                    continue;
+                }
+                brush.custom = Some(name);
+                brush.extra = source.clone();
+                self.brushes.push(BrushTool { brush, key: None, reserved: None, before_restore: None, group, lib_id: Some(id) });
+            }
+            self.tool_group = group;
+            self.grain_names = None;
+        }
+        Ok((added, skipped))
     }
 
     /// Окно библиотеки: отдельным окном системы (можно унести на другой монитор, «поверх
@@ -6614,49 +6689,6 @@ app.open_canvas_dialog(d == "resolution")
             .max_width(win_w)
             .resizable(false)
             .show(ctx, |ui| self.brush_params_panel(ui, list_cap));
-        // Переключатель режима смешивания двойной кисти — в правом верхнем углу заголовка.
-        if let Some(rect) = ctx.memory(|m| m.area_rect(area_id)) {
-            let ppp = ctx.pixels_per_point().max(0.1);
-            let title_h = crate::sai_ui::dialog_title_h(ppp);
-            let combo_w = 118.0_f32;
-            let at = egui::pos2(rect.right() - combo_w - 10.0, rect.top() + (title_h - 20.0) * 0.5);
-            let dual_on = self.brushes[self.brush].brush.dual.on;
-            let mut mode = self.brushes[self.brush].brush.dual.mode;
-            let mut changed = false;
-            egui::Area::new(egui::Id::new("brush_dual_mode_title_bar"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(at)
-                .interactable(true)
-                .show(ctx, |ui| {
-                    ui.set_width(combo_w);
-                    ui.visuals_mut().override_text_color = Some(Color32::from_rgb(236, 236, 240));
-                    ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(58, 58, 64);
-                    ui.visuals_mut().widgets.hovered.bg_fill = Color32::from_rgb(78, 78, 86);
-                    ui.visuals_mut().widgets.open.bg_fill = Color32::from_rgb(70, 70, 78);
-                    ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(104, 104, 114));
-                    ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 152));
-                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_rgb(58, 58, 64);
-                    ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(78, 78, 86);
-                    ui.visuals_mut().widgets.open.weak_bg_fill = Color32::from_rgb(70, 70, 78);
-                    ui.add_enabled_ui(dual_on, |ui| {
-                        egui::ComboBox::from_id_salt("brush_dual_mode_title_combo")
-                            .width(combo_w)
-                            .selected_text(dual_mode_label(mode))
-                            .show_ui(ui, |ui| {
-                                ui.visuals_mut().override_text_color = Some(Color32::from_rgb(28, 28, 30));
-                                for m in paint_core::dual::DualMode::ALL {
-                                    if ui.selectable_label(mode == m, dual_mode_label(m)).clicked() {
-                                        mode = m;
-                                        changed = true;
-                                    }
-                                }
-                            });
-                    });
-                });
-            if changed {
-                self.brushes[self.brush].brush.dual.mode = mode;
-            }
-        }
         if let Some(rect) = ctx.memory(|m| m.area_rect(area_id)) {
             ctx.data_mut(|d| d.insert_temp(pos_id, rect.min));
         }
@@ -6674,17 +6706,18 @@ app.open_canvas_dialog(d == "resolution")
         // откладываем и возвращаем в конце кадра — рисование и пресеты всегда видят основную.
         if self.bp_dual_lane == 1 {
             let b = &mut self.brushes[self.brush].brush;
-            if b.dual.on && b.dual.secondary.is_some() {
-                if let Some(sec) = b.dual.secondary.take() {
-                    let primary = std::mem::replace(b, *sec);
-                    self.bp_dual_primary = Some(primary);
-                }
-            } else {
-                self.bp_dual_lane = 0;
+            if b.dual.secondary.is_none() {
+                let mut sec = Box::new(b.clone());
+                sec.dual = paint_brush::DualSettings::default();
+                sec.params.size = (b.params.size * 0.55).max(0.1);
+                b.dual.secondary = Some(sec);
+            }
+            if let Some(sec) = b.dual.secondary.take() {
+                let primary = std::mem::replace(b, *sec);
+                self.bp_dual_primary = Some(primary);
             }
         }
         // верхняя граница светлого содержимого — после отступа пол-строки сверху (padding окна)
-        let divider_top = ui.cursor().top();
         let inner_w = ui.available_width().max(120.0);
         ui.set_min_width(inner_w);
         let full_w = ui.max_rect().width();
@@ -6692,20 +6725,79 @@ app.open_canvas_dialog(d == "resolution")
         let content_w = (full_w - Self::BP_SIDEBAR_W - Self::BP_SIDEBAR_GAP).max(120.0);
         let (blot_names, tex_names, _bristle_names, tip_names) = self.grain_names.clone().unwrap_or_default();
         let plugin_dyns: Vec<(String, String)> = self.plugins.iter().flat_map(|p| p.plugin.dynamics.iter().map(move |(n, _)| (format!("{}/{n}", p.plugin.id), format!("{} — {n}", p.plugin.name)))).collect();
-        let mut add_tip = false;
         let mut add_blot = false;
         let mut misc_act: Option<GridAction> = None;
-        let kind = self.brushes[self.brush].brush.kind;
-        let simple_tip = matches!(kind, ToolKind::Binary | ToolKind::PixelPen | ToolKind::BinEraser | ToolKind::BinSelPen | ToolKind::BinSelErs);
-        let selection_tip = matches!(kind, ToolKind::SelPen | ToolKind::SelErs | ToolKind::BinSelPen | ToolKind::BinSelErs);
-        let show_form_tex = !simple_tip && !selection_tip;
-        let show_scatter = matches!(kind, ToolKind::AirBrush | ToolKind::Brush | ToolKind::EffectPen | ToolKind::Scatter);
-        let show_wet = matches!(kind, ToolKind::Brush | ToolKind::Water);
-        let show_misc = !simple_tip && !selection_tip;
+        let show_form_tex = true;
+        let show_scatter = true;
+        let show_wet = true;
+        let show_misc = true;
         // высота окна: не меньше содержимого категории (иначе нижние строки прячутся под
 // полосой тяги) и не меньше выставленной пользователем; по содержимому вкладки
 // окно подгоняется только вверх — ужать его ниже строк нельзя.
         let h = self.bp_height(list_cap);
+        // Верхняя строка окна: слева вкладки основной/второй кисти, справа режим смешивания.
+        let editing_secondary = self.bp_dual_primary.is_some();
+        let mut want_lane: Option<u8> = None;
+        let mut picked_mode: Option<paint_core::dual::DualMode> = None;
+        let mode = if editing_secondary {
+            self.bp_dual_primary.as_ref().map(|p| p.dual.mode).unwrap_or_default()
+        } else {
+            self.brushes[self.brush].brush.dual.mode
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let lane_w = ((full_w - 12.0) * 0.20).clamp(58.0, 108.0);
+            if sai_ui::tab_button(ui, tr("Основная"), !editing_secondary, lane_w).clicked() && editing_secondary {
+                want_lane = Some(0);
+            }
+            if sai_ui::tab_button(ui, tr("Вторая"), editing_secondary, lane_w).clicked() && !editing_secondary {
+                want_lane = Some(1);
+            }
+            let combo_w = ((full_w - 12.0) * 0.32).clamp(96.0, 150.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let r = egui::ComboBox::from_id_salt("brush_dual_mode_top")
+                    .selected_text(dual_mode_label(mode))
+                    .width(combo_w)
+                    .height(320.0)
+                    .icon(sai_ui::no_combo_icon)
+                    .show_ui(ui, |ui| {
+                        for m in paint_core::dual::DualMode::ALL {
+                            if ui.selectable_label(mode == m, dual_mode_label(m)).clicked() {
+                                picked_mode = Some(m);
+                            }
+                        }
+                    });
+                sai_ui::combo_arrow_plate(ui, r.response.rect);
+            });
+        });
+        if let Some(m) = picked_mode {
+            if editing_secondary {
+                if let Some(p) = self.bp_dual_primary.as_mut() {
+                    p.dual.mode = m;
+                }
+            } else {
+                self.brushes[self.brush].brush.dual.mode = m;
+            }
+        }
+        if let Some(lane) = want_lane {
+            self.bp_dual_lane = lane;
+            if lane == 1 && !editing_secondary {
+                let b = &mut self.brushes[self.brush].brush;
+                b.dual.on = true;
+                if b.dual.secondary.is_none() {
+                    let mut sec = Box::new(b.clone());
+                    sec.dual = paint_brush::DualSettings::default();
+                    sec.params.size = (b.params.size * 0.55).max(0.1);
+                    b.dual.secondary = Some(sec);
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        let divider_top = ui.cursor().top();
+        let body_h = (h - 33.0).max(120.0);
         let mut divider_x = 0.0_f32;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -6724,6 +6816,33 @@ app.open_canvas_dialog(d == "resolution")
                     let row_w = Self::BP_SIDEBAR_W;
                     let x0 = ui.max_rect().left();
                     let mut y = ui.max_rect().top();
+                    // Сила текущей кисти — полоса вверху левой колонки, как в PhotoCraft.
+                    let mut strength_val = if editing_secondary {
+                        self.bp_dual_primary.as_ref().map(|p| p.dual.secondary_strength).unwrap_or(1.0)
+                    } else {
+                        self.brushes[self.brush].brush.dual.primary_strength
+                    };
+                    let mut strength_x = strength_val * 100.0;
+                    let bar_rect = egui::Rect::from_min_size(egui::pos2(x0, y), Vec2::new(Self::BP_SIDEBAR_W, 24.0));
+                    let mut strength_changed = false;
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+                        let text = format!("{:.0}%", strength_x);
+                        if sai_ui::bar(ui, &mut strength_x, 0.0, 100.0, text, Self::BP_SIDEBAR_W, true).changed() {
+                            strength_changed = true;
+                        }
+                    });
+                    if strength_changed {
+                        strength_val = (strength_x.round() / 100.0).clamp(0.0, 1.0);
+                        if editing_secondary {
+                            if let Some(p) = self.bp_dual_primary.as_mut() {
+                                p.dual.secondary_strength = strength_val;
+                                p.dual.on = strength_val > 0.0;
+                            }
+                        } else {
+                            self.brushes[self.brush].brush.dual.primary_strength = strength_val;
+                        }
+                    }
+                    y += 24.0 + 6.0;
                     let mut tab = self.bp_tab.min(7);
                     for (i, name) in [tr("Базовые параметры"), tr("Управление формой"), tr("Россыпь"), tr("Цвет"), tr("Зерно"), tr("Текстура"), tr("Влажный край"), tr("Смешивание")].iter().enumerate() {
                         let rect = egui::Rect::from_min_size(egui::pos2(x0, y), Vec2::new(row_w, 24.0));
@@ -6731,14 +6850,13 @@ app.open_canvas_dialog(d == "resolution")
                         // У всех однорежимных разделов (россыпь, цвет, зерно, текстура, влажный
                         // край, смешивание) — свой переключатель в строке категории. Выключенный
                         // переключатель раздел не применяет, но его значения остаются.
-                        let mix_switch = tool.params.mix.as_ref().is_some_and(|m| !m.smudge && !m.blur_only);
                         let toggle = match i {
                             2 if show_scatter => Some(tool.params.scatter.as_ref().is_some_and(|s| s.on)),
                             3 if show_scatter => Some(tool.params.scatter.as_ref().is_some_and(|s| s.color_on)),
                             4 if show_misc => Some(tool.grain.proc.as_ref().is_some_and(|p| p.on)),
                             5 if show_misc => Some(tool.grain.tex_on && tool.grain.tex != TexChoice::None),
                             6 if show_wet => Some(tool.params.wet.as_ref().is_some_and(|w| w.on)),
-                            7 if mix_switch => Some(tool.params.mix.as_ref().is_some_and(|m| m.on)),
+                            7 => Some(tool.params.mix.as_ref().is_some_and(|m| m.on)),
                             _ => None,
                         };
                         let (resp, new_toggle) = sai_ui::side_tab_button_rect(ui, rect, name, tab == i as u8, toggle);
@@ -6784,11 +6902,15 @@ app.open_canvas_dialog(d == "resolution")
                                     None if on => tool.params.wet = Some(paint_core::wetedge::WetEdge::default()),
                                     None => {}
                                 },
-                                7 => {
-                                    if let Some(m) = tool.params.mix.as_mut() {
-                                        m.on = on;
+                                7 => match tool.params.mix.as_mut() {
+                                    Some(m) => m.on = on,
+                                    None if on => {
+                                        let mut m = paint_core::mix::MixParams::new(0.0, 0.0, 0.5);
+                                        m.on = true;
+                                        tool.params.mix = Some(m);
                                     }
-                                }
+                                    None => {}
+                                },
                                 _ => {}
                             }
                         } else if resp.clicked() {
@@ -6809,7 +6931,7 @@ app.open_canvas_dialog(d == "resolution")
             ui.add_space(Self::BP_SIDEBAR_GAP);
             let tab = self.bp_tab;
             ui.allocate_ui_with_layout(
-                Vec2::new(content_w, h),
+                Vec2::new(content_w, body_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
         // возвращаем обычные отступы строк: сброс выше нужен был только колонке категорий
@@ -6825,72 +6947,6 @@ app.open_canvas_dialog(d == "resolution")
         let w = right_w;
         let section_strength_w = ((panel_w - 30.0) * 0.30).max(56.0);
         let button_w = (section_strength_w * 0.50).max(30.0);
-        // Двойная кисть: переключатель и переключатель основной/второй — одной строкой над параметрами.
-        let editing_secondary = self.bp_dual_primary.is_some();
-        let mut dual_on = if editing_secondary { self.bp_dual_primary.as_ref().unwrap().dual.on } else { self.brushes[self.brush].brush.dual.on };
-        let mut dual_changed = false;
-        let mut want_lane: Option<u8> = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let lane_w = ((panel_w - 8.0) * 0.27).clamp(56.0, 92.0);
-            if sai_ui::tab_button(ui, tr("Основная"), !editing_secondary, lane_w).clicked() && editing_secondary {
-                want_lane = Some(0);
-            }
-            if sai_ui::tab_button(ui, tr("Вторая"), editing_secondary, lane_w).clicked() && !editing_secondary {
-                want_lane = Some(1);
-            }
-            if sai_ui::check(ui, &mut dual_on, tr("Двойная")).changed() {
-                dual_changed = true;
-            }
-        });
-        if dual_changed {
-            if editing_secondary {
-                if let Some(p) = self.bp_dual_primary.as_mut() {
-                    p.dual.on = dual_on;
-                }
-            } else {
-                let b = &mut self.brushes[self.brush].brush;
-                b.dual.on = dual_on;
-                if dual_on && b.dual.secondary.is_none() {
-                    let mut sec = Box::new(b.clone());
-                    sec.dual = paint_brush::DualSettings::default();
-                    sec.params.size = (b.params.size * 0.55).max(0.1);
-                    b.dual.secondary = Some(sec);
-                }
-            }
-        }
-        if let Some(lane) = want_lane {
-            self.bp_dual_lane = lane;
-            if lane == 1 && !editing_secondary {
-                let b = &mut self.brushes[self.brush].brush;
-                if !b.dual.on {
-                    b.dual.on = true;
-                }
-                if b.dual.secondary.is_none() {
-                    let mut sec = Box::new(b.clone());
-                    sec.dual = paint_brush::DualSettings::default();
-                    sec.params.size = (b.params.size * 0.55).max(0.1);
-                    b.dual.secondary = Some(sec);
-                }
-            }
-            ui.ctx().request_repaint();
-        }
-        if dual_on {
-            let label = if editing_secondary { tr("Сила второй") } else { tr("Сила основной") };
-            let strength = if editing_secondary {
-                self.bp_dual_primary.as_mut().map(|p| &mut p.dual.secondary_strength).unwrap()
-            } else {
-                &mut self.brushes[self.brush].brush.dual.primary_strength
-            };
-            sai_ui::row_two(ui, label, lw, 0.0, w, true, |_ui| {}, |ui| {
-                let mut x = *strength * 100.0;
-                let text = format!("{:.0}", x);
-                if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
-                    *strength = (x.round() / 100.0).clamp(0.0, 1.0);
-                }
-            });
-            ui.add_space(2.0);
-        }
         let tool = &mut self.brushes[self.brush].brush;
         let (brush, grain, dyns, dyn_plugin, anti_hook) = (&mut tool.params, &mut tool.grain, &mut tool.dynamics, &mut tool.dyn_plugin, &mut tool.anti_hook);
         // проценты и масштаб 10–500 % — полоской, как в SAI
@@ -6917,7 +6973,7 @@ app.open_canvas_dialog(d == "resolution")
             .id_salt(("brush_params_scroll", tab))
             .drag_to_scroll(false)
             .auto_shrink([false, false])
-            .max_height(h)
+            .max_height(body_h)
             .show(ui, |ui| {
         match tab {
         // «Базовые параметры» (基础参数): отпечаток, его форма и универсальные «渗化»/«杂色».
@@ -6972,24 +7028,6 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(t) = pick {
             grain.tip = t;
         }
-            sai_ui::row_two(ui, tr("Отпечаток"), lw, 0.0, w, true, |_ui| {}, |ui| {
-                let round = tr("[ Круг ]");
-                let tip_combo = egui::ComboBox::from_id_salt("tip").selected_text(grain.tip.clone().unwrap_or_else(|| round.to_string())).width(w).height(400.0).icon(sai_ui::no_combo_icon).show_ui(ui, |ui| {
-                    if ui.selectable_label(grain.tip.is_none(), round).clicked() {
-                        grain.tip = None;
-                    }
-                    for n in &tip_names {
-                        if ui.selectable_label(grain.tip.as_deref() == Some(n), n).clicked() {
-                            grain.tip = Some(n.clone());
-                        }
-                    }
-                    ui.separator();
-                    if ui.button(tr("Добавить картинку…")).on_hover_text(tr("PNG, BMP и др.: тёмное на белом или непрозрачное на прозрачном; кисти GIMP .gbr")).clicked() {
-                        add_tip = true;
-                    }
-                });
-                sai_ui::combo_arrow_plate(ui, tip_combo.response.rect);
-            });
             pct_bar(ui, tr("Округлость"), &mut grain.tip_ratio, true);
             grain.tip_ratio = grain.tip_ratio.max(0.01);
             // «Жесткость»: 0–100 %, как в PhotoCraft; та же полоса с «− / +», что у шага.
@@ -7507,10 +7545,16 @@ app.open_canvas_dialog(d == "resolution")
         }
         // «Смешивание» (混色): режим смешивания и нажим размытия.
         _ => {
-        let mut any = false;
-        if let Some(mix) = brush.mix.as_mut() {
-            if !mix.smudge && !mix.blur_only {
-                any = true;
+        let had_mix = brush.mix.is_some();
+        let mut mix_tmp = brush.mix.unwrap_or_else(|| {
+            let mut m = paint_core::mix::MixParams::new(0.0, 0.0, 0.5);
+            m.on = false;
+            m
+        });
+        let mix_before = mix_tmp;
+        {
+            let mix = &mut mix_tmp;
+            {
                 let open = sai_ui::section_row_open(ui, "sec_mix_group", true, |ui| {
                     ui.label(tr("Смешивание"));
                 });
@@ -7600,9 +7644,8 @@ app.open_canvas_dialog(d == "resolution")
                 }
             }
         }
-        if !any {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(tr("Для этого инструмента нет параметров")).size(12.0).color(sai_ui::dim()));
+        if had_mix || mix_tmp != mix_before {
+            brush.mix = Some(mix_tmp);
         }
         }
         }
@@ -7654,12 +7697,6 @@ app.open_canvas_dialog(d == "resolution")
             .rect_filled(line_rect, 0.0, sai_ui::gray(222));
         if let Some(a) = misc_act {
             self.grid_action(self.brush, a);
-        }
-        if add_tip {
-            let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
-            if !self.native_dialog(files::Ask::Tip, &dir) {
-                self.status = String::from(tr("Перетащите картинку в окно с Shift — она станет отпечатком кисти"));
-            }
         }
         if add_blot {
             let dir = self.file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("x"));
@@ -7739,6 +7776,93 @@ app.open_canvas_dialog(d == "resolution")
         // «Свои» — отдельная категория: там только файлы пользователя, и только она
         // разрешает сохранять, импортировать и выгружать пресеты.
         let custom_tab = self.presets_ui.tab == 2;
+        if custom_tab {
+            // Поиск — отдельной строкой сверху; переключатель групп занимает всю
+            // следующую строку, а длинное имя группы обрезается многоточием.
+            let groups = self.presets.groups();
+            if !groups.iter().any(|g| g == &self.presets_ui.group) {
+                self.presets_ui.group = groups[0].clone();
+            }
+            let cur = groups.iter().position(|g| g == &self.presets_ui.group).unwrap_or(0);
+            let mut pick_group: Option<usize> = None;
+            let mut start_group_rename: Option<String> = None;
+            let mut delete_group: Option<String> = None;
+            let search = &mut self.presets_ui.search;
+            let h = sai_ui::CTRL_H;
+            let gap = 4.0;
+            let inset = 6.0;
+            let b = Vec2::splat(h);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(inset);
+                let search_w = (inner_w - inset * 2.0).max(40.0);
+                ui.add_sized([search_w, h], egui::TextEdit::singleline(search).hint_text(tr("Поиск")).vertical_align(egui::Align::Center));
+                ui.add_space(inset);
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let group_w = (inner_w - inset * 2.0 - h * 2.0 - gap * 2.0).max(40.0);
+                ui.add_space(inset);
+                let tri = |p: &egui::Painter, r: egui::Rect, c: egui::Color32, left: bool| {
+                    let s = r.width().min(r.height()) * 0.22;
+                    let ctr = r.center();
+                    let pts = if left {
+                        vec![ctr + Vec2::new(s * 0.7, -s), ctr + Vec2::new(-s * 0.7, 0.0), ctr + Vec2::new(s * 0.7, s)]
+                    } else {
+                        vec![ctr + Vec2::new(-s * 0.7, -s), ctr + Vec2::new(s * 0.7, 0.0), ctr + Vec2::new(-s * 0.7, s)]
+                    };
+                    p.add(egui::Shape::convex_polygon(pts, c, egui::Stroke::NONE));
+                };
+                if sai_ui::icon_button_dark_round(ui, b, false, true, tr("Предыдущая группа"), |p, r, c| tri(p, r, c, true)).clicked() {
+                    pick_group = Some((cur + groups.len() - 1) % groups.len());
+                }
+                ui.add_space(gap);
+                let label = sai_ui::elide_text(ui, &groups[cur], 12.0, (group_w - 12.0).max(8.0));
+                let group_resp = sai_ui::tab_button(ui, &label, false, group_w).on_hover_text(groups[cur].clone());
+                if group_resp.double_clicked() {
+                    start_group_rename = Some(groups[cur].clone());
+                }
+                group_resp.context_menu(|ui| {
+                    if ui.button(tr("Удалить группу")).clicked() {
+                        delete_group = Some(groups[cur].clone());
+                        ui.close_menu();
+                    }
+                });
+                ui.add_space(gap);
+                if sai_ui::icon_button_dark_round(ui, b, false, true, tr("Следующая группа"), |p, r, c| tri(p, r, c, false)).clicked() {
+                    pick_group = Some((cur + 1) % groups.len());
+                }
+                ui.add_space(inset);
+            });
+            ui.add_space(4.0);
+            if let Some(i) = pick_group {
+                self.presets_ui.group = groups[i].clone();
+            }
+            if let Some(old) = start_group_rename {
+                self.presets_ui.group_rename = Some((old.clone(), old));
+                ui.ctx().request_repaint();
+            }
+            if let Some(g) = delete_group {
+                let ids: Vec<String> = self.presets.items.iter().filter(|p| p.group_title() == g).map(|p| p.id.clone()).collect();
+                match self.presets.delete_group(&g) {
+                    Ok(n) => {
+                        for id in &ids {
+                            self.presets_ui.tex.remove(id);
+                            if self.presets_ui.sel.as_deref() == Some(id.as_str()) {
+                                self.presets_ui.sel = None;
+                            }
+                        }
+                        let gs = self.presets.groups();
+                        self.presets_ui.group = gs[0].clone();
+                        self.status = format!("{}: {}", tr("Удалить группу"), n);
+                    }
+                    Err(e) => self.status = format!("{}: {}", tr("Удалить группу"), e),
+                }
+                ui.ctx().request_repaint();
+            }
+        }
         let cell = inner_w / 4.0;
         let selected = self.presets_ui.sel.clone();
         let mut apply: Option<String> = None;
@@ -7750,9 +7874,12 @@ app.open_canvas_dialog(d == "resolution")
         let mut measured = 0.0_f32;
         // только id, подписи и значки: сами кисти в кадре не копируются
         let cards: Vec<(String, String, bool, &'static str)> = if custom_tab {
+            let q = self.presets_ui.search.trim().to_lowercase();
+            let group = self.presets_ui.group.clone();
             self.presets
                 .items
                 .iter()
+                .filter(|p| p.group_title() == group && (q.is_empty() || p.title().to_lowercase().contains(&q)))
                 .map(|p| (p.id.clone(), p.title(), false, p.brush.icon))
                 .collect()
         } else {
@@ -7765,57 +7892,75 @@ app.open_canvas_dialog(d == "resolution")
         };
         let names = self.presets_ui.names;
         if names {
-            // Та же сетка, что у кистей: рамка, клетки 4 в ряд без промежутков, пустые
-            // клетки добирают последний ряд. Отрисовка клетки — общая, `sai_ui::tool_cell`,
-            // ширина — из той же ширины панели, что у кистей.
+            // Сетка 4 в ряд без промежутков, не больше 5 видимых рядов; остальное —
+            // прокруткой внутри сетки с полупрозрачной полосой справа.
             let rows = cards.len().max(1).div_ceil(4);
-            let full_h = rows as f32 * 36.0;
-            // без собственной прокрутки: панель целиком прокручивается снаружи,
-            // иначе у сетки оставался старый сдвиг и первый ряд прятался под вкладками
-            let h = full_h.max(36.0);
+            let row_h = 36.0_f32;
+            let max_h = row_h * 5.0;
+            let view_h = (rows as f32 * row_h).min(max_h).max(row_h);
             egui::Frame::none()
                 .stroke(egui::Stroke::new(1.0_f32, sai_ui::border()))
                 .fill(sai_ui::gray(255))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    let mut draw = |ui: &mut egui::Ui| {
-                        // клетка — ровно как у сетки кистей слева (одна ширина на обе панели)
-                        let cw = cell;
-                        let cells = cards.len().max(1).div_ceil(4) * 4;
-                        for row in 0..cells / 4 {
-                            ui.horizontal(|ui| {
-                                for slot in row * 4..row * 4 + 4 {
-                                    let Some((id, title, builtin, icon)) = cards.get(slot) else {
-                                        let _ = sai_ui::tool_cell(ui, Vec2::new(cw, 36.0), false, false, "", "", "", "");
-                                        continue;
-                                    };
-                                    let sel = selected.as_deref() == Some(id.as_str());
-                                    let resp = sai_ui::tool_cell(
-                                        ui,
-                                        Vec2::new(cw, 36.0),
-                                        sel,
-                                        true,
-                                        tr("Щелчок — применить пресет; двойной щелчок по имени — переименовать"),
-                                        title,
-                                        "",
-                                        icon,
-                                    );
-                                    if resp.clicked() {
-                                        apply = Some(id.clone());
-                                    }
-                                    if resp.double_clicked() {
-                                        if *builtin {
-                                            builtin_rename = true;
-                                        } else {
-                                            start_rename = Some((id.clone(), title.clone()));
+                    ui.spacing_mut().scroll = {
+                        let mut s = egui::style::ScrollStyle::floating();
+                        s.bar_width = 8.0;
+                        s.floating_width = 4.0;
+                        s.floating_allocated_width = 0.0;
+                        s.handle_min_length = 20.0;
+                        s
+                    };
+                    {
+                        let v = ui.visuals_mut();
+                        v.extreme_bg_color = Color32::TRANSPARENT;
+                        v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(60, 60, 60, 80);
+                        v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(60, 60, 60, 120);
+                        v.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(60, 60, 60, 150);
+                    }
+                    let cw = cell;
+                    let _ = egui::ScrollArea::vertical()
+                        .id_salt("presets_names_grid")
+                        .max_height(view_h)
+                        .auto_shrink([false, true])
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .show_rows(ui, row_h, rows, |ui, row_range| {
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            for row in row_range {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                    for slot in row * 4..row * 4 + 4 {
+                                        let Some((id, title, builtin, icon)) = cards.get(slot) else {
+                                            let _ = sai_ui::tool_cell(ui, Vec2::new(cw, row_h), false, false, "", "", "", "");
+                                            continue;
+                                        };
+                                        let sel = selected.as_deref() == Some(id.as_str());
+                                        let resp = sai_ui::tool_cell(
+                                            ui,
+                                            Vec2::new(cw, row_h),
+                                            sel,
+                                            true,
+                                            tr("Щелчок — применить пресет; двойной щелчок по имени — переименовать"),
+                                            title,
+                                            "",
+                                            icon,
+                                        );
+                                        if resp.clicked() {
+                                            apply = Some(id.clone());
+                                        }
+                                        if resp.double_clicked() {
+                                            if *builtin {
+                                                builtin_rename = true;
+                                            } else {
+                                                start_rename = Some((id.clone(), title.clone()));
+                                            }
                                         }
                                     }
-                                }
-                            });
-                        }
-                    };
-                    let out = ui.allocate_ui_with_layout(Vec2::new(inner_w, h), egui::Layout::top_down(egui::Align::Min), |ui| draw(ui));
-                    measured = out.response.rect.height();
+                                });
+                            }
+                        });
+                    measured = view_h;
                 });
             // подсказка «нет своих пресетов» убрана по просьбе — под сеткой сразу кнопки
         } else {
@@ -8021,6 +8166,46 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// Окно правки имени группы пресетов (двойной щелчок по переключателю группы).
+    fn rename_group_window(&mut self, ctx: &egui::Context) {
+        let Some((old, mut name)) = self.presets_ui.group_rename.clone() else { return };
+        let mut ok = false;
+        let mut cancel = false;
+        let mut open = true;
+        crate::sai_ui::dialog(tr("Переименовать"))
+            .id(egui::Id::new("preset_group_rename_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tr("Группа:"));
+                    let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(180.0));
+                    if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
+                    }
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        ok = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ok |= ui.button(tr("Переименовать")).clicked();
+                });
+            });
+        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if ok && !name.trim().is_empty() {
+            self.rename_group(&old, name.trim());
+            self.presets_ui.group_rename = None;
+        } else if cancel {
+            self.presets_ui.group_rename = None;
+        } else {
+            self.presets_ui.group_rename = Some((old, name));
+        }
+    }
+
     fn selected_preset(&self, id: &str) -> Option<presets::Preset> {
         self.presets_ui.builtin.iter().chain(self.presets.items.iter()).find(|p| p.id == id).cloned()
     }
@@ -8071,7 +8256,8 @@ app.open_canvas_dialog(d == "resolution")
     /// Новый пресет из текущих настроек.
     fn create_preset(&mut self, name: &str) {
         let b = self.brushes[self.brush].brush.clone();
-        match self.presets.create(name, &b) {
+        let group = self.presets_ui.group.clone();
+        match self.presets.create_in_group(name, &b, &group) {
             Ok(id) => {
                 self.presets_ui.sel = Some(id);
                 // сохранение живёт в «Своих»: после записи остаёмся в этой категории
@@ -8090,6 +8276,21 @@ app.open_canvas_dialog(d == "resolution")
         }
         match self.presets.rename(id, name.trim()) {
             Ok(()) => self.status = tr("Пресет переименован").to_string(),
+            Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&name, &e]),
+        }
+    }
+
+    /// Новое имя группе пресетов: переписываем поле `group` во всех её файлах.
+    fn rename_group(&mut self, old: &str, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || old == name {
+            return;
+        }
+        match self.presets.rename_group(old, name) {
+            Ok(_) => {
+                self.presets_ui.group = name.chars().take(64).collect();
+                self.status = tr("Пресет переименован").to_string();
+            }
             Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&name, &e]),
         }
     }
@@ -8117,15 +8318,86 @@ app.open_canvas_dialog(d == "resolution")
 
     /// Взять файл пресета или ZIP-архив (из окна выбора или перетащенный) в свою папку.
     fn import_preset_file(&mut self, path: &std::path::Path) {
+        let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+        let own = ext == crate::presets::EXT || (ext == "zip" && crate::presets::Store::is_preset_archive(path));
+        if !own {
+            // Чужие кисти (Clip Studio, Krita, Photoshop, Procreate, MyPaint, GIMP, SAI 2,
+            // MediBang, Corel Painter, 天生会画, свои .gsbrush) — в свои пресеты:
+            // имя файла без расширения становится группой, данные переводятся в
+            // собственный формат `.gspreset` (JSON + PNG), выгрузка — тоже своя.
+            match foreign_brush_list(path) {
+                Ok((_source, set, list)) => {
+                    let mut ids = Vec::new();
+                    let mut seen: HashSet<String> = HashSet::new();
+                    let mut fresh: Vec<(paint_brush::Brush, String)> = Vec::new();
+                    for (b, name) in list {
+                        if let Some(p) = self.presets.items.iter().find(|p| p.group_title() == set && p.title() == name) {
+                            ids.push(p.id.clone());
+                            continue;
+                        }
+                        if !seen.insert(name.clone()) {
+                            continue;
+                        }
+                        fresh.push((b, name));
+                    }
+                    if !fresh.is_empty() {
+                        let reserved = self.presets.reserve_ids(fresh.len());
+                        let jobs: Vec<(String, String, paint_brush::Brush)> = reserved
+                            .into_iter()
+                            .zip(fresh.into_iter().map(|(b, name)| (name, b)))
+                            .map(|(id, (name, b))| (id, name, b))
+                            .collect();
+                        let prepared: Vec<Result<(String, String, paint_brush::Brush, Vec<u8>), String>> =
+                            parallel_map(&jobs, |(id, name, b)| {
+                                Ok((id.clone(), name.clone(), b.clone(), crate::presets::file_bytes(name, b, &set)?))
+                            });
+                        let mut ready = Vec::with_capacity(prepared.len());
+                        for r in prepared {
+                            match r {
+                                Ok(v) => ready.push(v),
+                                Err(e) => {
+                                    self.status = tr("Не удалось сохранить пресет").to_string() + &format!(": {e}");
+                                    return;
+                                }
+                            }
+                        }
+                        match self.presets.create_prepared_in_group(ready, &set) {
+                            Ok(new_ids) => ids.extend(new_ids),
+                            Err(e) => {
+                                self.status = tr("Не удалось сохранить пресет").to_string() + &format!(": {e}");
+                                return;
+                            }
+                        }
+                    }
+                    if ids.is_empty() {
+                        self.status = tr("В файле нет кистей").to_string();
+                        return;
+                    }
+                    self.presets_ui.tab = 2;
+                    self.presets_ui.group = set.clone();
+                    self.presets_ui.search.clear();
+                    self.presets_ui.sel = ids.last().cloned();
+                    self.save_settings();
+                    self.status = trf("Импортировано пресетов: {0} (группа «{1}»)", &[&ids.len().to_string(), &set]);
+                    return;
+                }
+                Err(e) => {
+                    self.status = trf("Не удалось открыть {0}: {1}", &[&path.display(), &e]);
+                    return;
+                }
+            }
+        }
         match self.presets.import_any(path) {
             Ok(ids) if !ids.is_empty() => {
                 let last = ids.last().cloned();
                 self.presets_ui.sel = last.clone();
                 // импорт — тоже действие категории «Свои»: показываем его там
                 self.presets_ui.tab = 2;
+                self.presets_ui.search.clear();
                 self.save_settings();
                 if ids.len() == 1 {
-                    let name = last.and_then(|id| self.presets.get(&id)).map(presets::Preset::title).unwrap_or_default();
+                    let name = last.as_ref().and_then(|id| self.presets.get(id)).map(presets::Preset::title).unwrap_or_default();
+                    self.presets_ui.group = last.as_ref().and_then(|id| self.presets.get(id)).map(presets::Preset::group_title).unwrap_or_else(presets::default_group);
                     self.status = trf("Пресет импортирован: {0}", &[&name]);
                 } else {
                     self.status = trf("Импортировано пресетов: {0}", &[&ids.len().to_string()]);
@@ -14257,13 +14529,6 @@ app.open_canvas_dialog(d == "resolution")
             {
                 self.color_views[3] = !self.color_views[3];
             }
-            if sai_ui::icon_button(ui, b, self.color_views[4], true, tr("Образцы цвета"), |p, r, c| {
-                sai_ui::glyph_or_bmp(p, r, c, "view_swatch")
-            })
-            .clicked()
-            {
-                self.color_views[4] = !self.color_views[4];
-            }
             if sai_ui::icon_button(ui, b, self.color_views[5], true, tr("Черновик"), |p, r, c| {
                 sai_ui::glyph_or_bmp(p, r, c, "view_draft")
             })
@@ -14994,7 +15259,16 @@ app.open_canvas_dialog(d == "resolution")
                 }
             },
         );
-        if let Some(mix) = brush.mix.as_mut() {
+        {
+            let had_mix = brush.mix.is_some();
+            let mut mix_tmp = brush.mix.unwrap_or_else(|| {
+                let mut m = paint_core::mix::MixParams::new(0.0, 0.0, 0.5);
+                m.on = false;
+                m
+            });
+            let mix_before = mix_tmp;
+            {
+            let mix = &mut mix_tmp;
             // Смешивание с холстом (как у Кисти, Акварели и Маркера в SAI).
             let pct = |ui: &mut egui::Ui, label: &str, v: &mut f32| {
                 sai_ui::row_two(ui, label, lw, 0.0, w, true, |_ui| {}, |ui| {
@@ -15050,6 +15324,10 @@ app.open_canvas_dialog(d == "resolution")
                 mix.blend_by_pressure = blend_press;
                 pct(ui, tr("Разбавление"), &mut mix.dilution);
                 pct(ui, tr("Стойкость"), &mut mix.persistence);
+            }
+            }
+            if had_mix || mix_tmp != mix_before {
+                brush.mix = Some(mix_tmp);
             }
         }
         // Ниже — пусто: разделы «Россыпь / Влажный край / Форма / Текстура / Динамика /
@@ -18545,6 +18823,7 @@ impl PaintApp {
         }
         self.new_preset_window(ctx);
         self.rename_preset_window(ctx);
+        self.rename_group_window(ctx);
         self.brush_params_window(ctx);
         if self.popup_at.is_some() {
             self.popup_palette(ctx);
@@ -21171,14 +21450,131 @@ fn sai2_set(path: &std::path::Path) -> String {
 }
 
 /// Кисти одного файла для библиотеки: кисти с именами, откуда, что пропущено при переносе.
-type Imported = (Vec<(paint_brush::Brush, String)>, &'static str, Vec<&'static str>);
+type Imported = (Vec<(paint_brush::Brush, String)>, String, Vec<String>);
 
 /// Кисть другой программы (CSP, Krita, Photoshop) — кисть GrazySAI: картинки и текстура — в свою
 /// папку программы под именем «откуда набор кисть»; `from` — подпись во второй строке ячейки.
+/// Прочитать чужой файл кистей (или свой `.gsbrush/.gsbrushes`) в кисти GrazySAI.
+/// Возвращает (подпись источника, группа = имя файла без расширения, кисти).
+/// Параллельная карта по элементам с сохранением порядка (тяжёлые превью/отпечатки
+/// импорта кистей не должны выполняться по очереди в UI-потоке).
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let n = items.len();
+    if n < 8 {
+        return items.iter().map(f).collect();
+    }
+    let workers = std::thread::available_parallelism().map_or(4, |x| x.get()).min(n).min(16);
+    let chunk = n.div_ceil(workers);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|c| {
+                let f = &f;
+                s.spawn(move || c.iter().map(f).collect::<Vec<R>>())
+            })
+            .collect();
+        let mut out = Vec::with_capacity(n);
+        for h in handles {
+            match h.join() {
+                Ok(v) => out.extend(v),
+                Err(_) => {}
+            }
+        }
+        out
+    })
+}
+
+fn foreign_brush_list(path: &std::path::Path) -> Result<(String, String, Vec<(paint_brush::Brush, String)>), String> {
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+    let set = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tip_brush = |tip: String, random: bool, from: &str, name: String| {
+        let mut b = ToolKind::Pencil.new_brush();
+        b.params.size = 40.0;
+        b.params.spacing = 0.1;
+        b.grain.tip = Some(tip);
+        b.grain.tip_random = random;
+        b.custom = Some(name.clone());
+        b.extra = from.to_string();
+        (b, name)
+    };
+    let generic = |source: &str, list: &[paint_formats::brush_tip::ImportedBrush]| -> Vec<(paint_brush::Brush, String)> {
+        parallel_map(list, |b| (imported_brush(b, source, &set), b.name.clone()))
+    };
+    match ext.as_str() {
+        "sut" | "bfps" | "kpp" | "bundle" | "tpl" | "myb" | "brush" | "brushset" | "gobrush" | "gobrushes" | "mdp" => {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            let imp = paint_formats::brush_import::read_any(&data, &file_name)?;
+            let format = imp.format.to_string();
+            let out = generic(&format, &imp.brushes);
+            Ok((format, set, out))
+        }
+        "ini" if std::fs::read(path).ok().is_some_and(|d| paint_formats::brush_import::detect(&d, &file_name) == paint_formats::brush_import::Format::MediBang) => {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            let imp = paint_formats::brush_import::read_any(&data, &file_name)?;
+            let format = imp.format.to_string();
+            let out = generic(&format, &imp.brushes);
+            Ok((format, set, out))
+        }
+        "abr" => {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            let list = paint_formats::brush_tip::abr_brushes(&data).map_err(|e| e.to_string())?;
+            let out = generic("Photoshop", &list);
+            Ok(("Photoshop".to_string(), set, out))
+        }
+        "gbr" | "gih" => {
+            let (name, cells, random) = paint_formats::brush_tip::load_all(path).map_err(|e| e.to_string())?;
+            let saved = paint_core::paper::save_tips(&name, &cells).map_err(|e| e.to_string())?;
+            Ok(("GIMP".to_string(), set, vec![tip_brush(saved, random, "GIMP", name)]))
+        }
+        "saitdat" | "saitgrp" => {
+            let dir = path.parent().unwrap_or(std::path::Path::new("."));
+            let read = |id: &str| -> Option<paint_brush::sai2_tool::Sai2Tool> {
+                let t = paint_brush::sai2_tool::parse(&std::fs::read_to_string(dir.join(format!("{id}.saitdat"))).ok()?);
+                t.or_else(|| {
+                    let v = paint_brush::sai2_tool::values(&std::fs::read_to_string(dir.join(format!("{id}.saitlnk"))).ok()?);
+                    paint_brush::sai2_tool::parse(&std::fs::read_to_string(dir.join(format!("{}.saitdat", v.get("tarid")?))).ok()?)
+                })
+            };
+            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let tools: Vec<paint_brush::sai2_tool::Sai2Tool> = if ext == "saitgrp" {
+                let (_, cells) = paint_brush::sai2_tool::parse_group(&text).ok_or_else(|| tr("Не группа инструментов SAI 2").to_string())?;
+                cells.iter().filter_map(|(_, id)| read(&id.to_string())).collect()
+            } else {
+                vec![paint_brush::sai2_tool::parse(&text).ok_or_else(|| tr("Не инструмент SAI 2").to_string())?]
+            };
+            let mut out = Vec::new();
+            for t in &tools {
+                if let Ok(mut b) = paint_brush::sai2_tool::to_brush(t) {
+                    b.extra = "SAI 2".to_string();
+                    let name = if t.name.is_empty() { tr(b.kind.label()).to_string() } else { t.name.clone() };
+                    b.custom = Some(name.clone());
+                    out.push((b, name));
+                }
+            }
+            Ok(("SAI 2".to_string(), set, out))
+        }
+        _ => {
+            let files = paint_formats::pack::read(path).map_err(|e| e.to_string())?;
+            let list = paint_brush::from_files(&files, tr("Кисть"));
+            let out = list
+                .into_iter()
+                .map(|b| {
+                    let n = b.custom.clone().unwrap_or_else(|| tr(b.kind.label()).to_string());
+                    (b, n)
+                })
+                .collect();
+            Ok(("GrazySAI".to_string(), set, out))
+        }
+    }
+}
+
 fn imported_brush(b: &paint_formats::brush_tip::ImportedBrush, from: &str, set: &str) -> paint_brush::Brush {
         let file = if set.is_empty() { format!("{from} {}", b.name) } else { format!("{from} {set} {}", b.name) };
         let kind = if b.erase {
             ToolKind::Eraser
+        } else if b.smudge {
+            ToolKind::Smudge
         } else if b.scatter.is_some() {
             ToolKind::Scatter
         } else if b.mix.is_some() {
@@ -21197,8 +21593,12 @@ fn imported_brush(b: &paint_formats::brush_tip::ImportedBrush, from: &str, set: 
             density_by_pressure: b.density_pressure.is_some(),
             hardness: step,
             spacing: b.spacing.unwrap_or(0.0),
-            mix: b.mix.map(|(blend, dilute)| MixParams::new(blend, dilute, 0.5)),
-            scatter: if kind == ToolKind::Scatter { b.scatter } else { t.params.scatter },
+            mix: b.mix.map(|(blend, dilute)| {
+                let mut m = MixParams::new(blend, dilute, 0.5);
+                m.smudge = b.smudge;
+                m
+            }),
+            scatter: b.scatter,
             ..t.params
         };
         t.custom = Some(b.name.clone());
@@ -21221,6 +21621,42 @@ fn imported_brush(b: &paint_formats::brush_tip::ImportedBrush, from: &str, set: 
         t.grain.tip_angle = b.tip_angle;
         t.grain.tip_ratio = b.tip_ratio;
         t.grain.tip_follow = b.tip_follow;
+        if b.wet_edges > 0.0 {
+            let mut wet = paint_core::wetedge::WetEdge::default();
+            wet.on = true;
+            wet.strength = (b.wet_edges * 2.0).clamp(0.0, 2.0);
+            t.params.wet = Some(wet);
+        }
+        if let Some(d) = &b.dual {
+            let mut sec = ToolKind::Pencil.new_brush();
+            let sec_step = paint_core::brush::HARDNESS_STEPS.iter().copied().min_by(|x, y| (x - d.hardness).abs().total_cmp(&(y - d.hardness).abs())).unwrap_or(1.0);
+            sec.params.size = d.size.max(0.1);
+            sec.params.density = d.density.clamp(0.0, 1.0);
+            sec.params.hardness = sec_step;
+            sec.params.spacing = d.spacing.clamp(0.01, 10.0);
+            sec.grain.tip_angle = d.angle;
+            sec.grain.tip_ratio = d.roundness;
+            if let Some(tip) = &d.tip {
+                if let Ok(name) = paint_core::paper::save_tips(&format!("{file} 2"), std::slice::from_ref(tip)) {
+                    sec.grain.tip = Some(name);
+                }
+            }
+            if d.scatter > 0.0 || d.count > 1 {
+                let mut sc = paint_core::scatter::ScatterParams::default();
+                sc.on = true;
+                sc.scattering = d.scatter;
+                sc.count = d.count.max(1);
+                sc.all_directions = d.both_axes;
+                sec.params.scatter = Some(sc);
+            }
+            t.dual.on = true;
+            t.dual.mode = d.mode;
+            t.dual.primary_strength = 1.0;
+            t.dual.secondary_strength = 1.0;
+            t.dual.flow = d.flow.clamp(0.0, 1.0);
+            t.dual.flip = d.flip;
+            t.dual.secondary = Some(Box::new(sec));
+        }
     t.brush
 }
 

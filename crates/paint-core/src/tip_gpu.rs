@@ -95,10 +95,16 @@ pub struct DualDab {
     pub ratio: f32,
     pub cos: f32,
     pub sin: f32,
+    /// Направление мазка (для одноосного разброса `both_axes = false`).
+    pub dir_x: f32,
+    pub dir_y: f32,
     pub mode: u8,
     pub primary_strength: f32,
     pub secondary_strength: f32,
+    pub opacity: f32,
+    pub flow: f32,
     pub scatter: f32,
+    pub both_axes: bool,
     pub count: u8,
     pub flip: bool,
     pub stamp: Option<Arc<Stamp>>,
@@ -310,6 +316,10 @@ pub trait TipGpu: Send + Sync {
     }
     /// Наложить краску пачки в сляб чистой краски. `hit` у заданий заполняется.
     fn vram_lay(&self, _dabs: &[TipDab], _jobs: &mut [VramJob], _paint: [f64; 4], _preserve: bool) -> bool {
+        false
+    }
+    /// Как `vram_lay`, но для узорного штриха: предпросмотр берётся из `paint`.
+    fn vram_pattern_lay(&self, _dabs: &[TipDab], _jobs: &mut [VramJob], _preserve: bool) -> bool {
         false
     }
     /// Пересчитать показываемое состояние с влажным краем в сляб `view`. `hit` заполняется.

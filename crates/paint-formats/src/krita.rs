@@ -230,6 +230,8 @@ fn parse(xml: &str, fallback_name: &str, find: impl Fn(&str) -> Option<Vec<u8>>)
         smudge,
         scatter: None,
         skipped,
+        wet_edges: 0.0,
+        dual: None,
     })
 }
 

@@ -1716,3 +1716,9 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paisagem)
 Жёсткое смешение = Mistura forte
 Линейная высота = Altura linear
 Высота = Altura
+
+# Группы пресетов
+Группа 1 = Grupo 1
+Предыдущая группа = Grupo anterior
+Следующая группа = Próximo grupo
+Импортировано пресетов: {0} (группа «{1}») = Presets importados: {0} (grupo «{1}»)

@@ -31,6 +31,13 @@ pub struct Preset {
     pub builtin: bool,
     /// Файл своего пресета (у встроенного — `None`).
     pub file: Option<PathBuf>,
+    /// Группа (имя файла, из которого пришли кисти); пусто — группа по умолчанию.
+    pub group: String,
+}
+
+/// Имя группы по умолчанию для своих пресетов.
+pub fn default_group() -> String {
+    crate::i18n::tr("Группа 1").to_string()
 }
 
 impl Preset {
@@ -40,6 +47,15 @@ impl Preset {
             crate::i18n::tr(self.brush.kind.label()).to_string()
         } else {
             self.name.clone()
+        }
+    }
+
+    /// Группа для показа: пустая — группа по умолчанию.
+    pub fn group_title(&self) -> String {
+        if self.group.trim().is_empty() {
+            default_group()
+        } else {
+            self.group.clone()
         }
     }
 }
@@ -91,13 +107,29 @@ impl Store {
         files.sort();
         for f in files {
             let Some(id) = f.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).map(str::to_string) else { continue };
-            let Some((name, brush)) = read_file(&f) else { continue };
-            self.items.push(Preset { id, name, brush, builtin: false, file: Some(f) });
+            let Some((name, brush, group)) = read_file_group(&f) else { continue };
+            self.items.push(Preset { id, name, brush, builtin: false, file: Some(f), group });
         }
     }
 
     pub fn get(&self, id: &str) -> Option<&Preset> {
         self.items.iter().find(|p| p.id == id)
+    }
+
+    /// Группы своих пресетов в порядке появления; пустой список всё равно содержит
+    /// группу по умолчанию, чтобы переключатель групп не был пустым.
+    pub fn groups(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for p in &self.items {
+            let g = p.group_title();
+            if !out.contains(&g) {
+                out.push(g);
+            }
+        }
+        if out.is_empty() {
+            out.push(default_group());
+        }
+        out
     }
 
     fn fresh_id(&self) -> String {
@@ -114,20 +146,30 @@ impl Store {
 
     /// Новый пресет из настроек кисти; возвращает его id.
     pub fn create(&mut self, name: &str, b: &Brush) -> Result<String, String> {
-        let id = self.save_new(name, b)?;
-        self.reload();
-        Ok(id)
+        self.save_new(name, b)
+    }
+
+    /// Новый пресет в заданной группе (файл кисти, из которого он импортирован).
+    /// `save_new_in` already appends to `items`, so no full disk reload per brush here —
+    /// reloading every existing preset for each imported brush made large imports quadratic.
+    pub fn create_in_group(&mut self, name: &str, b: &Brush, group: &str) -> Result<String, String> {
+        self.save_new_in(name, b, group)
     }
 
     /// Записать новый файл без перечитывания папки (для пакетного импорта архива).
     fn save_new(&mut self, name: &str, b: &Brush) -> Result<String, String> {
+        self.save_new_in(name, b, "")
+    }
+
+    fn save_new_in(&mut self, name: &str, b: &Brush, group: &str) -> Result<String, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let id = self.fresh_id();
         let path = self.dir.join(format!("{id}.{EXT}"));
         let mut brush = b.clone();
         brush.custom = Some(name.to_string());
-        save_at(&path, name, &brush)?;
-        self.items.push(Preset { id: id.clone(), name: name.to_string(), brush, builtin: false, file: Some(path) });
+        let group = group.trim().to_string();
+        save_at_group(&path, name, &brush, &group)?;
+        self.items.push(Preset { id: id.clone(), name: name.to_string(), brush, builtin: false, file: Some(path), group });
         Ok(id)
     }
 
@@ -137,7 +179,7 @@ impl Store {
         let path = p.file.clone().ok_or("builtin preset")?;
         let mut brush = b.clone();
         brush.custom = Some(p.name.clone());
-        save_at(&path, &p.name, &brush)?;
+        save_at_group(&path, &p.name, &brush, &p.group)?;
         self.reload();
         Ok(p.name)
     }
@@ -156,9 +198,57 @@ impl Store {
         Ok(())
     }
 
+    /// Переименовать группу: обновляет поле `group` в файлах всех её пресетов,
+    /// не перекодируя `preview.png`. Возвращает число затронутых пресетов.
+    pub fn rename_group(&mut self, old: &str, new: &str) -> Result<usize, String> {
+        let new: String = new.trim().chars().take(64).collect();
+        if new.is_empty() {
+            return Err("empty group".to_string());
+        }
+        if old == new {
+            return Ok(0);
+        }
+        let paths: Vec<PathBuf> = self
+            .items
+            .iter()
+            .filter(|p| p.group_title() == old)
+            .filter_map(|p| p.file.clone())
+            .collect();
+        for path in &paths {
+            let mut files = paint_formats::pack::read(path).map_err(|e| e.to_string())?;
+            let at = files.iter().position(|(n, _)| n.eq_ignore_ascii_case(FILE_JSON)).ok_or("no json")?;
+            let mut v: serde_json::Value = serde_json::from_slice(&files[at].1).map_err(|e| e.to_string())?;
+            v["group"] = serde_json::Value::String(new.clone());
+            files[at].1 = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+            paint_formats::pack::write_fast(path, &files).map_err(|e| e.to_string())?;
+        }
+        self.reload();
+        Ok(paths.len())
+    }
+
+    /// Удалить всю группу: удаляет файлы всех её пресетов с диска.
+    pub fn delete_group(&mut self, group: &str) -> Result<usize, String> {
+        let paths: Vec<PathBuf> = self
+            .items
+            .iter()
+            .filter(|p| p.group_title() == group)
+            .filter_map(|p| p.file.clone())
+            .collect();
+        let mut removed = 0usize;
+        for path in &paths {
+            match std::fs::remove_file(path) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        self.reload();
+        Ok(removed)
+    }
+
     /// Добавить чужой файл пресета к себе (копией); возвращает id нового пресета.
     pub fn import(&mut self, path: &Path) -> Result<String, String> {
-        read_file(path).ok_or("bad preset")?;
+        read_file_group(path).ok_or("bad preset")?;
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let id = self.fresh_id();
         let dest = self.dir.join(format!("{id}.{EXT}"));
@@ -171,6 +261,39 @@ impl Store {
     /// Возвращает id добавленных пресетов (у одиночного файла — один).
     pub fn import_any(&mut self, path: &Path) -> Result<Vec<String>, String> {
         if let Ok(files) = paint_formats::pack::read(path) {
+            // Образцы отпечатков из архива: `tips/<имя>.png` (+ кадры `<имя>.<N>.png`).
+            // Файлы уже дедуплицированы при импорте кисти, здесь восстанавливаем их без
+            // перекодирования (качество не меняется).
+            if let Some(dir) = paint_core::paper::user_dir("tips") {
+                let mut restored = false;
+                for (n, raw) in &files {
+                    let Some(rel) = n.strip_prefix("tips/") else { continue };
+                    if rel.is_empty() || rel.contains(['/', '\\', ':']) || rel.starts_with('.') || !rel.to_ascii_lowercase().ends_with(".png") {
+                        continue;
+                    }
+                    let target = dir.join(rel);
+                    if target.exists() {
+                        continue;
+                    }
+                    if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&target, raw).is_ok() {
+                        restored = true;
+                        // Одиночный кадр сразу кладём в индекс дедупликации, чтобы повторный
+                        // импорт того же образца под другим именем не писал дубль.
+                        if !rel.contains('/') {
+                            let stem = rel.trim_end_matches(".png");
+                            let is_frame = stem.rsplit_once('.').is_some_and(|(_, k)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
+                            if !is_frame {
+                                if let Ok((w, h, px)) = paint_core::io::decode_png(raw) {
+                                    paint_core::paper::register_tip_rgba(stem, w as usize, h as usize, &px);
+                                }
+                            }
+                        }
+                    }
+                }
+                if restored {
+                    paint_core::paper::forget_tips();
+                }
+            }
             // Общий список архива: `presets.json` (массив всех настроек).
             let all = files.iter().find(|(n, _)| n.eq_ignore_ascii_case("presets.json")).map(|(_, raw)| raw.clone());
             if let Some(raw) = all {
@@ -178,8 +301,8 @@ impl Store {
                 let list = v.as_array().ok_or("bad preset")?;
                 let mut ids = Vec::new();
                 for item in list {
-                    if let Some((name, brush)) = from_json(item) {
-                        ids.push(self.save_new(&name, &brush)?);
+                    if let Some((name, brush, group)) = from_json_group(item) {
+                        ids.push(self.save_new_in(&name, &brush, &group)?);
                     }
                 }
                 if ids.is_empty() {
@@ -196,8 +319,8 @@ impl Store {
                     continue;
                 }
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) {
-                    if let Some((name, brush)) = from_json(&v) {
-                        ids.push(self.save_new(&name, &brush)?);
+                    if let Some((name, brush, group)) = from_json_group(&v) {
+                        ids.push(self.save_new_in(&name, &brush, &group)?);
                     }
                 }
             }
@@ -239,15 +362,48 @@ impl Store {
     pub fn export_all(&self, dest: &Path) -> Result<usize, String> {
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let mut all = Vec::new();
+        let mut tip_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut gather = |b: &paint_brush::Brush, set: &mut std::collections::BTreeSet<String>| {
+            if let Some(t) = b.grain.tip.as_ref() {
+                set.insert(t.clone());
+            }
+            if let Some(sec) = b.dual.secondary.as_deref() {
+                if let Some(t) = sec.grain.tip.as_ref() {
+                    set.insert(t.clone());
+                }
+            }
+        };
         for (n, p) in self.items.iter().enumerate() {
-            let json = to_json(&p.name, &p.brush);
+            let json = to_json(&p.name, &p.brush, &p.group);
             let stem = format!("{:02}-{}", n + 1, crate::safe_file_stem(&p.title()));
             files.push((format!("{stem}.json"), serde_json::to_vec_pretty(&json).map_err(|e| e.to_string())?));
             let (w, h) = PREVIEW;
             if let Ok(png) = paint_core::io::encode_png(w, h, &p.brush.preview_layer_rgba(w, h)) {
                 files.push((format!("{stem}.png"), png));
             }
+            gather(&p.brush, &mut tip_names);
             all.push(json);
+        }
+        // Вкладываем уникальные отпечатки из папки tips; одинаковые имена (общий файл для
+        // дубликатов) попадают в архив один раз.
+        if let Some(tdir) = paint_core::paper::user_dir("tips") {
+            let entries: Vec<String> = std::fs::read_dir(&tdir)
+                .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned())).collect())
+                .unwrap_or_default();
+            for name in &tip_names {
+                let base = format!("{name}.png");
+                let prefix = format!("{name}.");
+                for file in &entries {
+                    let is_frame = file.starts_with(&prefix)
+                        && file.to_ascii_lowercase().ends_with(".png")
+                        && file[prefix.len()..file.len() - 4].chars().all(|c| c.is_ascii_digit());
+                    if file == &base || is_frame {
+                        if let Ok(bytes) = std::fs::read(tdir.join(file)) {
+                            files.push((format!("tips/{file}"), bytes));
+                        }
+                    }
+                }
+            }
         }
         let all = serde_json::Value::Array(all);
         files.push(("presets.json".to_string(), serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?));
@@ -277,12 +433,12 @@ pub fn builtin() -> Vec<Preset> {
     // «Основные» и «Двоичные» — обе вкладки пресетов должны быть с готовыми образцами
     [Pencil, AirBrush, Brush, Water, Marker, Eraser, SelPen, SelErs, Gradient, Liquify, Willow, Binary, PixelPen, BinEraser, BinSelPen, BinSelErs]
         .into_iter()
-        .map(|k| Preset { id: format!("b:{}", k.key()), name: String::new(), brush: k.new_brush(), builtin: true, file: None })
+        .map(|k| Preset { id: format!("b:{}", k.key()), name: String::new(), brush: k.new_brush(), builtin: true, file: None, group: String::new() })
         .collect()
 }
 
 /// Настройки кисти — в JSON: `params` — те же ключи, что у файла кисти, числа числами.
-fn to_json(name: &str, b: &Brush) -> serde_json::Value {
+fn to_json(name: &str, b: &Brush, group: &str) -> serde_json::Value {
     let mut kv = Kv::default();
     paint_brush::write(b, &mut kv, "");
     let mut params = serde_json::Map::new();
@@ -295,10 +451,10 @@ fn to_json(name: &str, b: &Brush) -> serde_json::Value {
         };
         params.insert(k.trim().to_string(), value);
     }
-    serde_json::json!({ "format": FORMAT, "version": VERSION, "name": name, "tool": b.kind.key(), "params": params })
+    serde_json::json!({ "format": FORMAT, "version": VERSION, "name": name, "group": group, "tool": b.kind.key(), "params": params })
 }
 
-fn from_json(v: &serde_json::Value) -> Option<(String, Brush)> {
+fn from_json_group(v: &serde_json::Value) -> Option<(String, Brush, String)> {
     let kind = v.get("tool").and_then(|t| t.as_str()).and_then(ToolKind::from_key).unwrap_or(ToolKind::Pencil);
     let mut b = kind.new_brush();
     let mut kv = Kv::default();
@@ -334,25 +490,156 @@ fn from_json(v: &serde_json::Value) -> Option<(String, Brush)> {
     let name: String = v.get("name").and_then(|n| n.as_str()).unwrap_or("").trim().chars().take(64).collect();
     let name = if name.is_empty() { b.kind.label().to_string() } else { name };
     b.custom = Some(name.clone());
-    Some((name, b))
+    let group: String = v.get("group").and_then(|g| g.as_str()).unwrap_or("").trim().chars().take(64).collect();
+    Some((name, b, group))
+}
+
+fn from_json(v: &serde_json::Value) -> Option<(String, Brush)> {
+    from_json_group(v).map(|(name, brush, _)| (name, brush))
 }
 
 fn read_file(path: &Path) -> Option<(String, Brush)> {
+    read_file_group(path).map(|(name, brush, _)| (name, brush))
+}
+
+fn read_file_group(path: &Path) -> Option<(String, Brush, String)> {
     let files = paint_formats::pack::read(path).ok()?;
     let (_, json) = files.iter().find(|(n, _)| n.eq_ignore_ascii_case(FILE_JSON))?;
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
-    from_json(&v)
+    from_json_group(&v)
 }
 
 /// Записать пресет: `preset.json` чистым текстом и `preview.png` отдельным файлом.
 pub fn save_at(path: &Path, name: &str, b: &Brush) -> Result<(), String> {
-    let json = serde_json::to_vec_pretty(&to_json(name, b)).map_err(|e| e.to_string())?;
+    save_at_group(path, name, b, "")
+}
+
+/// Собрать файл пресета в память (JSON + PNG): тяжёлая генерация превью может идти
+/// параллельно в нескольких потоках, запись на диск — потом.
+pub fn file_bytes(name: &str, b: &Brush, group: &str) -> Result<Vec<u8>, String> {
+    let mut brush = b.clone();
+    brush.custom = Some(name.to_string());
+    let json = serde_json::to_vec_pretty(&to_json(name, &brush, group)).map_err(|e| e.to_string())?;
+    let (w, h) = PREVIEW;
+    let png = paint_core::io::encode_png(w, h, &brush.preview_layer_rgba(w, h)).map_err(|e| e.to_string())?;
+    Ok(paint_formats::pack::bytes(&[(FILE_JSON.to_string(), json), (FILE_PNG.to_string(), png)]))
+}
+
+impl Store {
+    /// Запас свободных id для параллельной подготовки пачки пресетов.
+    pub fn reserve_ids(&self, n: usize) -> Vec<String> {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+        let mut out = Vec::with_capacity(n);
+        let mut i = 0usize;
+        while out.len() < n {
+            let id = format!("p{t:x}{i}");
+            i += 1;
+            if self.items.iter().any(|p| p.id == id) || self.dir.join(format!("{id}.{EXT}")).exists() || out.contains(&id) {
+                continue;
+            }
+            out.push(id);
+        }
+        out
+    }
+
+    /// Записать уже подготовленные в памяти файлы пресетов в группу (порядок сохраняется).
+    pub fn create_prepared_in_group(&mut self, prepared: Vec<(String, String, Brush, Vec<u8>)>, group: &str) -> Result<Vec<String>, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let group = group.trim().to_string();
+        let mut ids = Vec::with_capacity(prepared.len());
+        for (id, name, b, bytes) in prepared {
+            let path = self.dir.join(format!("{id}.{EXT}"));
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+            let mut brush = b;
+            brush.custom = Some(name.clone());
+            self.items.push(Preset { id: id.clone(), name, brush, builtin: false, file: Some(path), group: group.clone() });
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+}
+
+/// Переименовать ссылки на отпечатки в кисти (основной и второй).
+pub fn remap_brush_tips(b: &mut Brush, map: &std::collections::HashMap<String, String>) -> bool {
+    let mut changed = false;
+    let mut fix = |t: &mut Option<String>| {
+        if let Some(old) = t.as_ref() {
+            if let Some(new) = map.get(old) {
+                if new != old {
+                    *t = Some(new.clone());
+                    changed = true;
+                }
+            }
+        }
+    };
+    fix(&mut b.grain.tip);
+    if let Some(sec) = b.dual.secondary.as_deref_mut() {
+        fix(&mut sec.grain.tip);
+    }
+    changed
+}
+
+/// Быстро переписать ссылки `tip` / `dual.b.tip` в JSON пресета, не пересоздавая превью.
+fn rewrite_preset_tips(path: &Path, map: &std::collections::HashMap<String, String>) -> Result<(), String> {
+    let files = paint_formats::pack::read(path).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(files.len());
+    let mut changed = false;
+    for (name, data) in files {
+        if name.eq_ignore_ascii_case(FILE_JSON) {
+            let mut v: serde_json::Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+            if let Some(params) = v.get_mut("params").and_then(|p| p.as_object_mut()) {
+                for key in ["tip", "dual.b.tip"] {
+                    if let Some(val) = params.get_mut(key).and_then(|x| x.as_str()) {
+                        if let Some(new) = map.get(val) {
+                            if new != val {
+                                *params.get_mut(key).unwrap() = serde_json::Value::String(new.clone());
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let json = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+            out.push((name, json));
+        } else {
+            out.push((name, data));
+        }
+    }
+    if changed {
+        paint_formats::pack::write_fast(path, &out).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Заменить в своих пресетах ссылки на удалённые дубликаты отпечатков.
+    pub fn remap_tips(&mut self, map: &std::collections::HashMap<String, String>) -> usize {
+        if map.is_empty() {
+            return 0;
+        }
+        let mut n = 0usize;
+        for p in &mut self.items {
+            let changed = remap_brush_tips(&mut p.brush, map);
+            if changed {
+                if let Some(f) = &p.file {
+                    if rewrite_preset_tips(f, map).is_ok() {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    }
+}
+
+pub fn save_at_group(path: &Path, name: &str, b: &Brush, group: &str) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(&to_json(name, b, group)).map_err(|e| e.to_string())?;
     let (w, h) = PREVIEW;
     let png = paint_core::io::encode_png(w, h, &b.preview_layer_rgba(w, h)).map_err(|e| e.to_string())?;
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    paint_formats::pack::write(path, &[(FILE_JSON.to_string(), json), (FILE_PNG.to_string(), png)]).map_err(|e| e.to_string())
+    paint_formats::pack::write_fast(path, &[(FILE_JSON.to_string(), json), (FILE_PNG.to_string(), png)]).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

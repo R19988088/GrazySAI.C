@@ -118,6 +118,8 @@ pub struct DualSettings {
     pub mode: paint_core::dual::DualMode,
     pub primary_strength: f32,
     pub secondary_strength: f32,
+    /// Поток второй кисти (`flow` в PhotoCraft): вклад каждого её отпечатка.
+    pub flow: f32,
     pub flip: bool,
     pub secondary: Option<Box<Brush>>,
 }
@@ -129,6 +131,7 @@ impl Default for DualSettings {
             mode: paint_core::dual::DualMode::Multiply,
             primary_strength: 1.0,
             secondary_strength: 1.0,
+            flow: 1.0,
             flip: false,
             secondary: None,
         }
@@ -655,8 +658,10 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
     if let Some(v) = s.str(&k("dual_mode")) { b.dual.mode = paint_core::dual::DualMode::from_key(v); }
     s.read_f32(&k("dual_primary_strength"), &mut b.dual.primary_strength);
     s.read_f32(&k("dual_secondary_strength"), &mut b.dual.secondary_strength);
+    s.read_f32(&k("dual_flow"), &mut b.dual.flow);
     b.dual.primary_strength = b.dual.primary_strength.clamp(0.0, 1.0);
     b.dual.secondary_strength = b.dual.secondary_strength.clamp(0.0, 1.0);
+    b.dual.flow = if b.dual.flow.is_finite() { b.dual.flow.clamp(0.0, 1.0) } else { 1.0 };
     s.read_bool(&k("dual_flip"), &mut b.dual.flip);
     let pre = k("dual.b.");
     if let Some(sec) = b.dual.secondary.as_mut() {
@@ -787,6 +792,7 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
     s.set(&k("dual_mode"), b.dual.mode.key());
     s.set(&k("dual_primary_strength"), b.dual.primary_strength);
     s.set(&k("dual_secondary_strength"), b.dual.secondary_strength);
+    s.set(&k("dual_flow"), b.dual.flow);
     s.set(&k("dual_flip"), b.dual.flip as u8);
     if let Some(sec) = &b.dual.secondary {
         write(sec, s, &pre);
@@ -1008,18 +1014,23 @@ impl Brush {
             stamp = Some(Arc::new(paint_core::stroke::Stamp::disc(sec.params.hardness)));
         }
         let scatter = sec.params.scatter.as_ref().filter(|s| s.on);
+        let spacing = if sec.params.spacing.is_finite() && sec.params.spacing > 0.0 { sec.params.spacing } else { 0.25 };
         Some(paint_core::dual::DualParams {
             enabled: true,
             mode: self.dual.mode,
             primary_strength: self.dual.primary_strength.clamp(0.0, 1.0),
-            secondary_strength: (self.dual.secondary_strength * sec.params.density.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+            secondary_strength: self.dual.secondary_strength.clamp(0.0, 1.0),
             size_ratio: (sec.params.size / self.params.size.max(0.1)).clamp(0.02, 4.0),
             hardness: sec.params.hardness.clamp(0.0, 1.0),
+            spacing,
+            both_axes: scatter.is_some_and(|s| s.all_directions),
+            opacity: sec.params.density.clamp(0.0, 1.0),
+            flow: if self.dual.flow.is_finite() { self.dual.flow.clamp(0.0, 1.0) } else { 1.0 },
             ratio: sec.grain.tip_ratio.clamp(0.05, 1.0),
             angle: sec.grain.tip_angle.to_radians(),
             follow: sec.grain.tip_follow,
-            scatter: scatter.map(|s| (s.scattering / 100.0 * 2.0).clamp(0.0, 2.0)).unwrap_or(0.0),
-            count: scatter.map(|s| s.count.clamp(1, 8) as u8).unwrap_or(1),
+            scatter: scatter.map(|s| s.scattering.clamp(0.0, 2.0)).unwrap_or(0.0),
+            count: scatter.map(|s| s.count.clamp(1, 16) as u8).unwrap_or(1),
             flip: self.dual.flip,
             stamp,
         })

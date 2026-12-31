@@ -1716,3 +1716,9 @@ A3, 300 dpi (альбом) = A3, 300 dpi (Querformat)
 Жёсткое смешение = Hart mischen
 Линейная высота = Lineare Höhe
 Высота = Höhe
+
+# Группы пресетов
+Группа 1 = Gruppe 1
+Предыдущая группа = Vorherige Gruppe
+Следующая группа = Nächste Gruppe
+Импортировано пресетов: {0} (группа «{1}») = Presets importiert: {0} (Gruppe „{1}“)

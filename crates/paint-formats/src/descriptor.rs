@@ -153,14 +153,20 @@ impl R<'_> {
     }
 }
 
-/// Описание с номером версии впереди (16).
-pub fn read(d: &[u8]) -> Res<Value> {
+/// Описание с номером версии впереди (16), плюс число прочитанных байт.
+pub fn read_prefix(d: &[u8]) -> Res<(Value, usize)> {
     let mut r = R { d, p: 0, nodes: 0 };
     let version = r.u32()?;
     if version != 16 {
         return Err(format!("описание: версия {version}").into());
     }
-    r.object(0)
+    let v = r.object(0)?;
+    Ok((v, r.p))
+}
+
+/// Описание с номером версии впереди (16).
+pub fn read(d: &[u8]) -> Res<Value> {
+    Ok(read_prefix(d)?.0)
 }
 
 #[cfg(test)]

@@ -1728,3 +1728,9 @@ A3, 300 dpi (альбом) = A3, 300 dpi (landscape)
 Жёсткое смешение = Hard Mix
 Линейная высота = Linear Height
 Высота = Height
+
+# Группы пресетов
+Группа 1 = Group 1
+Предыдущая группа = Previous group
+Следующая группа = Next group
+Импортировано пресетов: {0} (группа «{1}») = Presets imported: {0} (group “{1}”)

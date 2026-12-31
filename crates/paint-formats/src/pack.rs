@@ -11,6 +11,18 @@ pub fn write(path: &Path, entries: &[(String, Vec<u8>)]) -> Res<()> {
     Ok(())
 }
 
+/// Собрать архив в память.
+pub fn bytes(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    crate::ora::zip(entries)
+}
+
+/// Пакетная запись без синхронного сброса на диск: импорт сотен пресетов не должен
+/// платить `fsync` за каждый файл.
+pub fn write_fast(path: &Path, entries: &[(String, Vec<u8>)]) -> Res<()> {
+    std::fs::write(path, bytes(entries))?;
+    Ok(())
+}
+
 /// Прочитать все файлы архива.
 pub fn read(path: &Path) -> Res<Vec<(String, Vec<u8>)>> {
     crate::ora::unzip(&std::fs::read(path)?)

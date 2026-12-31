@@ -1338,44 +1338,328 @@ pub fn tip_names() -> Vec<String> {
     out
 }
 
-/// Сохранить набор картинок отпечатка (первая — `<имя>.png`, следующие — `<имя>.2.png`…).
-pub fn save_tips(name: &str, cells: &[crate::stroke::Stamp]) -> Result<String, Box<dyn std::error::Error>> {
-    let first = cells.first().ok_or("нет картинок")?;
-    let n = save_tip(name, first)?;
-    let dir = user_dir("tips").ok_or("нет папки настроек")?;
-    for (i, s) in cells.iter().enumerate().skip(1) {
-        let rgba: Vec<u8> = s.alpha.iter().flat_map(|&a| [0, 0, 0, a]).collect();
-        crate::io::save_image(&dir.join(format!("{n}.{}.png", i + 1)), s.width as u32, s.height as u32, &rgba)?;
+/// Содержимое набора отпечатков: размеры и точные пиксели всех кадров. Ничего не масштабируется
+/// и не пересжимается с потерей — одинаковые картинки получают одну и ту же строку-ключ.
+fn tip_hash_eat(a: &mut u64, b: &mut u64, bytes: &[u8], salt: u64) {
+    for &v in bytes {
+        *a ^= u64::from(v);
+        *a = a.wrapping_mul(0x0000_0100_0000_01b3);
+        *b ^= u64::from(v) ^ salt;
+        *b = b.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(13);
     }
-    // лишние картинки прежнего набора с тем же именем
-    for i in cells.len() + 1.. {
-        if std::fs::remove_file(dir.join(format!("{n}.{i}.png"))).is_err() {
-            break;
-        }
-    }
-    Ok(n)
 }
 
-/// Сохранить отпечаток в свою папку программы (`tips/<имя>.png`: чёрное с прозрачностью) под
-/// свободным именем; возвращает имя.
-pub fn save_tip(name: &str, s: &crate::stroke::Stamp) -> Result<String, Box<dyn std::error::Error>> {
+fn tip_hash_frame(a: &mut u64, b: &mut u64, width: usize, height: usize, alpha: &[u8], i: u64) {
+    tip_hash_eat(a, b, &(width as u64).to_le_bytes(), i);
+    tip_hash_eat(a, b, &(height as u64).to_le_bytes(), i ^ 0x55aa);
+    tip_hash_eat(a, b, alpha, i);
+}
+
+fn tip_content_key(cells: &[crate::stroke::Stamp]) -> u128 {
+    let frames: Vec<(usize, usize, &[u8])> = cells.iter().map(|s| (s.width, s.height, s.alpha.as_slice())).collect();
+    tip_frames_key(&frames)
+}
+
+fn tip_frames_key(frames: &[(usize, usize, &[u8])]) -> u128 {
+    let (mut a, mut b) = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+    for (i, &(width, height, alpha)) in frames.iter().enumerate() {
+        tip_hash_frame(&mut a, &mut b, width, height, alpha, i as u64);
+    }
+    (u128::from(a) << 64) | u128::from(b)
+}
+
+fn single_tip_key(width: usize, height: usize, alpha: &[u8]) -> u128 {
+    let (mut a, mut b) = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+    tip_hash_frame(&mut a, &mut b, width, height, alpha, 0);
+    (u128::from(a) << 64) | u128::from(b)
+}
+
+fn tip_index() -> &'static Mutex<HashMap<u128, String>> {
+    static INDEX: OnceLock<Mutex<HashMap<u128, String>>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map = HashMap::new();
+        if let Some(dir) = user_dir("tips") {
+            if let Ok(text) = std::fs::read_to_string(dir.join(".dedup")) {
+                for line in text.lines() {
+                    if let Some((key, name)) = line.split_once('\t') {
+                        if let Ok(k) = u128::from_str_radix(key.trim(), 16) {
+                            map.insert(k, name.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Mutex::new(map)
+    })
+}
+
+fn remember_tip(key: u128, name: &str) {
+    if let Some(dir) = user_dir("tips") {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(".dedup")) {
+            let _ = writeln!(f, "{key:032x}\t{name}");
+        }
+    }
+}
+
+/// Запомнить уже лежащий на диске одиночный отпечаток (`<name>.png`) в индексе дедупликации,
+/// чтобы последующий импорт того же содержимого (даже под другим именем) переиспользовал файл.
+pub fn register_tip_rgba(name: &str, width: usize, height: usize, rgba: &[u8]) -> bool {
+    if width == 0 || height == 0 || rgba.len() != width * height * 4 {
+        return false;
+    }
+    let alpha: Vec<u8> = rgba.chunks_exact(4).map(|p| p[3]).collect();
+    let key = single_tip_key(width, height, &alpha);
+    tip_index().lock().unwrap().insert(key, name.to_string());
+    remember_tip(key, name);
+    true
+}
+
+/// Свести уже лежащие в `tips/` файлы с одинаковым точным содержимым к одному файлу и
+/// переписать индекс. Возвращает карту «удалённое имя → оставшееся имя»; имена, на которые
+/// есть ссылки (`preferred`), по возможности сохраняются как канонические.
+pub fn dedupe_tip_files(preferred: &std::collections::HashSet<String>) -> std::collections::HashMap<String, String> {
+    let mut mapping = std::collections::HashMap::new();
+    let Some(dir) = user_dir("tips") else { return mapping };
+    let png_files = || -> Vec<String> {
+        std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().is_file() && e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("png")))
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let files = png_files();
+    if files.is_empty() {
+        return mapping;
+    }
+    let marker = format!("#v2\t{}", files.len());
+    if std::fs::read_to_string(dir.join(".dedup")).ok().and_then(|t| t.lines().next().map(str::to_string)).as_deref() == Some(marker.as_str()) {
+        return mapping;
+    }
+    let _guard = TIP_SAVE_LOCK.lock().unwrap();
+    // Базовые имена: `name.png` — первый кадр, `name.N.png` — дополнительные кадры набора.
+    let mut bases: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for file in &files {
+        let stem = file[..file.len() - 4].to_string();
+        let base = match stem.rsplit_once('.') {
+            Some((head, tail))
+                if !head.is_empty()
+                    && !tail.is_empty()
+                    && tail.bytes().all(|b| b.is_ascii_digit())
+                    && dir.join(format!("{head}.png")).is_file() =>
+            {
+                head.to_string()
+            }
+            _ => stem,
+        };
+        if dir.join(format!("{base}.png")).is_file() {
+            bases.insert(base);
+        }
+    }
+    // key → список имён с файлами этой группы
+    let mut raw_groups: HashMap<u128, Vec<(String, Vec<String>)>> = HashMap::new();
+    for base in bases {
+        let mut paths = Vec::new();
+        let mut loaded: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        for i in 0.. {
+            let fname = tip_frame_name(&base, i);
+            let Ok(raw) = std::fs::read(dir.join(&fname)) else { break };
+            let Ok((w, h, px)) = crate::io::decode_png(&raw) else { break };
+            let alpha: Vec<u8> = px.chunks_exact(4).map(|p| p[3]).collect();
+            loaded.push((w as usize, h as usize, alpha));
+            paths.push(fname);
+        }
+        if loaded.is_empty() {
+            continue;
+        }
+        let refs: Vec<(usize, usize, &[u8])> = loaded.iter().map(|(w, h, a)| (*w, *h, a.as_slice())).collect();
+        let key = tip_frames_key(&refs);
+        raw_groups.entry(key).or_default().push((base, paths));
+    }
+    let mut groups: HashMap<u128, (String, Vec<String>)> = HashMap::new();
+    for (key, list) in raw_groups {
+        let canon = list
+            .iter()
+            .map(|(n, _)| n)
+            .min_by(|a, b| (!preferred.contains(*a), a.len(), a.as_str()).cmp(&(!preferred.contains(*b), b.len(), b.as_str())))
+            .cloned()
+            .unwrap_or_default();
+        for (name, _) in &list {
+            if name != &canon {
+                mapping.insert(name.clone(), canon.clone());
+            }
+        }
+        let all: Vec<String> = list.into_iter().flat_map(|(_, files)| files).collect();
+        groups.insert(key, (canon, all));
+    }
+    if mapping.is_empty() {
+        // Всё уникально — просто обновляем маркер, чтобы не пересканировать на каждом запуске.
+        let mut text = String::new();
+        text.push_str(&format!("#v2\t{}\n", files.len()));
+        for (key, (name, _)) in &groups {
+            text.push_str(&format!("{key:032x}\t{name}\n"));
+        }
+        let tmp = dir.join(".dedup.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join(".dedup"));
+        }
+        let mut idx = tip_index().lock().unwrap();
+        idx.clear();
+        for (key, (name, _)) in &groups {
+            idx.insert(*key, name.clone());
+        }
+        return mapping;
+    }
+    // Удаляем все файлы, кроме канонического имени каждой группы.
+    for (canon, all_files) in groups.values() {
+        let keep_prefix = format!("{canon}.");
+        for f in all_files {
+            if f == &format!("{canon}.png") || (f.starts_with(&keep_prefix) && f[keep_prefix.len()..f.len() - 4].bytes().all(|b| b.is_ascii_digit())) {
+                continue;
+            }
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+    }
+    let remaining = png_files();
+    let mut text = format!("#v2\t{}\n", remaining.len());
+    for (key, (name, _)) in &groups {
+        text.push_str(&format!("{key:032x}\t{name}\n"));
+    }
+    let tmp = dir.join(".dedup.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(".dedup"));
+    }
+    let mut idx = tip_index().lock().unwrap();
+    idx.clear();
+    for (key, (name, _)) in &groups {
+        idx.insert(*key, name.clone());
+    }
+    // Индекс уже указывает на канонические имена.
+    mapping
+}
+
+/// Сериализует решение «индекс → имя → запись», чтобы параллельный импорт не создавал
+/// одинаковые файлы, пока первый ещё не успел дописать PNG.
+static TIP_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn tip_clean_name(name: &str) -> String {
+    let clean: String = name.chars().map(|c| if c.is_alphanumeric() || " -_().".contains(c) { c } else { '_' }).collect();
+    if clean.trim().is_empty() { "tip".to_string() } else { clean.trim().to_string() }
+}
+
+fn tip_frame_name(base: &str, index: usize) -> String {
+    if index == 0 { format!("{base}.png") } else { format!("{base}.{}.png", index + 1) }
+}
+
+/// Проверяет, что на диске лежит ровно такой же набор кадров (точные размеры и alpha).
+fn tip_set_matches(dir: &std::path::Path, name: &str, cells: &[crate::stroke::Stamp]) -> bool {
+    cells.iter().enumerate().all(|(i, s)| {
+        std::fs::read(dir.join(tip_frame_name(name, i)))
+            .ok()
+            .and_then(|d| crate::io::decode_png(&d).ok())
+            .is_some_and(|(w, h, px)| {
+                (w as usize, h as usize) == (s.width, s.height)
+                    && px.len() == s.alpha.len() * 4
+                    && px.chunks_exact(4).zip(s.alpha.iter()).all(|(p, &a)| p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == a)
+            })
+    })
+}
+
+fn tip_set_exists(dir: &std::path::Path, name: &str, frames: usize) -> bool {
+    (0..frames.max(1)).all(|i| dir.join(tip_frame_name(name, i)).exists())
+}
+
+/// Сохранить набор картинок отпечатка. Одинаковые по точному содержимому отпечатки
+/// переиспользуют один файл (без изменения размера и пикселей).
+pub fn save_tips(name: &str, cells: &[crate::stroke::Stamp]) -> Result<String, Box<dyn std::error::Error>> {
+    let first = cells.first().ok_or("нет картинок")?;
     let dir = user_dir("tips").ok_or("нет папки настроек")?;
     std::fs::create_dir_all(&dir)?;
-    let clean: String = name.chars().map(|c| if c.is_alphanumeric() || " -_().".contains(c) { c } else { '_' }).collect();
-    let clean = if clean.trim().is_empty() { "tip".to_string() } else { clean.trim().to_string() };
-    let rgba: Vec<u8> = s.alpha.iter().flat_map(|&a| [0, 0, 0, a]).collect();
+    if cells.len() == 1 {
+        return save_tip(name, first);
+    }
+    let key = tip_content_key(cells);
+    let clean = tip_clean_name(name);
+    let _guard = TIP_SAVE_LOCK.lock().unwrap();
+    if let Some(old) = tip_index().lock().unwrap().get(&key).cloned() {
+        if tip_set_exists(&dir, &old, cells.len()) {
+            return Ok(old);
+        }
+    }
     let mut n = clean.clone();
     let mut i = 2;
-    while dir.join(format!("{n}.png")).exists() {
-        // тот же отпечаток уже есть (повторный импорт) — он и берётся
-        let same = std::fs::read(dir.join(format!("{n}.png"))).ok().and_then(|d| crate::io::decode_png(&d).ok()).is_some_and(|(w, h, px)| (w as usize, h as usize) == (s.width, s.height) && px == rgba);
-        if same {
+    loop {
+        if !dir.join(tip_frame_name(&n, 0)).exists() {
+            break;
+        }
+        if tip_set_matches(&dir, &n, cells) {
+            let mut index = tip_index().lock().unwrap();
+            index.insert(key, n.clone());
+            drop(index);
+            remember_tip(key, &n);
             return Ok(n);
         }
         n = format!("{clean} {i}");
         i += 1;
     }
-    crate::io::save_image(&dir.join(format!("{n}.png")), s.width as u32, s.height as u32, &rgba)?;
+    tip_index().lock().unwrap().insert(key, n.clone());
+    let mut written = Vec::new();
+    for (frame, s) in cells.iter().enumerate() {
+        let ga: Vec<u8> = s.alpha.iter().flat_map(|&a| [0u8, a]).collect();
+        let path = dir.join(tip_frame_name(&n, frame));
+        if let Err(e) = crate::io::save_gray_alpha_png_fast(&path, s.width as u32, s.height as u32, &ga) {
+            for p in written {
+                let _ = std::fs::remove_file(p);
+            }
+            tip_index().lock().unwrap().remove(&key);
+            return Err(e.into());
+        }
+        written.push(path);
+    }
+    remember_tip(key, &n);
+    Ok(n)
+}
+
+/// Сохранить отпечаток в свою папку программы под человекочитаемым именем. Точные дубликаты
+/// (в том числе между основной и второй кистью) переиспользуют уже сохранённый файл.
+pub fn save_tip(name: &str, s: &crate::stroke::Stamp) -> Result<String, Box<dyn std::error::Error>> {
+    let dir = user_dir("tips").ok_or("нет папки настроек")?;
+    std::fs::create_dir_all(&dir)?;
+    let key = tip_content_key(std::slice::from_ref(s));
+    let clean = tip_clean_name(name);
+    let _guard = TIP_SAVE_LOCK.lock().unwrap();
+    if let Some(old) = tip_index().lock().unwrap().get(&key).cloned() {
+        if dir.join(tip_frame_name(&old, 0)).exists() {
+            return Ok(old);
+        }
+    }
+    let cells = std::slice::from_ref(s);
+    let mut n = clean.clone();
+    let mut i = 2;
+    loop {
+        let path = dir.join(tip_frame_name(&n, 0));
+        if !path.exists() {
+            break;
+        }
+        // тот же отпечаток уже есть (например, папка перенесена без индекса) — берём его
+        if tip_set_matches(&dir, &n, cells) {
+            tip_index().lock().unwrap().insert(key, n.clone());
+            remember_tip(key, &n);
+            return Ok(n);
+        }
+        n = format!("{clean} {i}");
+        i += 1;
+    }
+    tip_index().lock().unwrap().insert(key, n.clone());
+    let ga: Vec<u8> = s.alpha.iter().flat_map(|&a| [0u8, a]).collect();
+    if let Err(e) = crate::io::save_gray_alpha_png_fast(&dir.join(tip_frame_name(&n, 0)), s.width as u32, s.height as u32, &ga) {
+        tip_index().lock().unwrap().remove(&key);
+        return Err(e.into());
+    }
+    remember_tip(key, &n);
     Ok(n)
 }
 
@@ -1952,4 +2236,44 @@ mod tests {
         assert_eq!(old.curve.master[0].input, 0.0);
         assert_eq!(old.curve.master[3].input, 1.0);
     }
+
+    #[test]
+    fn tip_dedup_reuses_exact_content_without_touching_pixels() {
+        let old_user = USER.lock().unwrap().clone();
+        let root = std::env::temp_dir().join(format!("grazysai-tip-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        set_user_dir(Some(root.clone()));
+        let mk = |v: u8| {
+            let mut rgba = vec![0u8; 16];
+            for (i, p) in rgba.chunks_exact_mut(4).enumerate() {
+                p[3] = v.wrapping_add((i as u8) * 7);
+            }
+            crate::stroke::Stamp::from_rgba(2, 2, &rgba)
+        };
+        let a = mk(10);
+        let b = mk(10);
+        let c = mk(90);
+        let n1 = save_tip("First", &a).unwrap();
+        let n2 = save_tip("Second", &b).unwrap();
+        let n3 = save_tip("Third", &c).unwrap();
+        assert_eq!(n1, n2, "одинаковое содержимое должно использовать один файл");
+        assert_ne!(n1, n3);
+        let count_png = || std::fs::read_dir(root.join("tips")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "png")).count();
+        assert_eq!(count_png(), 2);
+        // Пиксели/размер сохранённого файла совпадают с исходным отпечатком (без потери качества).
+        let raw = std::fs::read(root.join("tips").join(format!("{n1}.png"))).unwrap();
+        let (w, h, px) = crate::io::decode_png(&raw).unwrap();
+        assert_eq!((w as usize, h as usize), (a.width, a.height));
+        assert!(px.chunks_exact(4).zip(a.alpha.iter()).all(|(p, &al)| p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == al));
+        // Набор из нескольких кадров дедуплицируется отдельно от одиночного отпечатка.
+        let m1 = save_tips("Set", &[a.clone(), c.clone()]).unwrap();
+        let m2 = save_tips("Other set", &[b.clone(), c.clone()]).unwrap();
+        assert_eq!(m1, m2);
+        assert!(root.join("tips").join(format!("{m1}.2.png")).exists());
+        assert_eq!(count_png(), 4);
+        set_user_dir(old_user);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
+

@@ -98,7 +98,7 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
         ),
         Ask::LibraryAdd => (
             tr("Добавить кисти в библиотеку"),
-            vec![(tr("Кисти (SAI 2, Clip Studio, Krita, Photoshop, GIMP, GrazySAI)").to_string(), vec!["saitdat", "saitgrp", "sut", "bfps", "kpp", "bundle", "abr", "gbr", "gih", "gsbrush", "gsbrushes"])],
+            vec![(tr("Кисти (SAI 2, Clip Studio, Krita, Photoshop, Procreate, MyPaint, GIMP, 天生会画, MediBang, Corel Painter, GrazySAI)").to_string(), vec!["saitdat", "saitgrp", "sut", "bfps", "kpp", "bundle", "abr", "tpl", "gbr", "gih", "myb", "brush", "brushset", "gobrush", "gobrushes", "mdp", "ini", "gsbrush", "gsbrushes"])],
         ),
         Ask::Tip => (
             tr("Отпечаток кисти"),
@@ -116,7 +116,12 @@ pub fn ask(ask: Ask, suggested: &Path, ctx: &eframe::egui::Context) -> Pending {
         Ask::SaveBrushSet => (tr("Сохранить набор кистей"), vec![(tr("Набор кистей GrazySAI").to_string(), vec!["gsbrushes"])]),
         Ask::SavePlugin => (tr("Сохранить плагин"), vec![(tr("Плагины GrazySAI").to_string(), vec!["gsplugin"])]),
         Ask::SavePreset => (tr("Экспорт всех пресетов в ZIP…"), vec![(tr("Архив ZIP").to_string(), vec!["zip"])]),
-        Ask::ImportPreset => (tr("Импорт пресета…"), vec![(tr("Пресеты GrazySAI").to_string(), vec![crate::presets::EXT, "zip"])]),
+        Ask::ImportPreset => (
+            tr("Импорт пресета…"),
+            vec![
+                (tr("Пресеты GrazySAI и кисти").to_string(), vec![crate::presets::EXT, "zip", "saitdat", "saitgrp", "sut", "bfps", "kpp", "bundle", "abr", "tpl", "gbr", "gih", "myb", "brush", "brushset", "gobrush", "gobrushes", "mdp", "ini", "gsbrush", "gsbrushes"]),
+            ],
+        ),
         Ask::SaveCanvasPreset(_) => (tr("Экспорт пресета холста…"), vec![(tr("Пресеты холста GrazySAI").to_string(), vec![crate::canvas_presets::EXT])]),
         Ask::SaveCanvasPresets => (tr("Экспорт всех пресетов холста в ZIP…"), vec![(tr("Архив ZIP").to_string(), vec!["zip"])]),
         Ask::ImportCanvasPreset => (tr("Импорт пресета холста…"), vec![(tr("Пресеты холста GrazySAI").to_string(), vec![crate::canvas_presets::EXT, "zip"])]),
