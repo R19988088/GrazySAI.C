@@ -10,6 +10,7 @@ pub mod colorize;
 pub mod curve;
 pub mod curves;
 pub mod dynamics;
+pub mod dual;
 pub mod blend;
 pub mod brush;
 pub mod canvas_ops;
@@ -28,6 +29,7 @@ pub mod history_disk;
 pub mod history_pack;
 pub mod paper;
 pub mod par;
+pub mod pattern;
 pub mod pixel;
 pub mod prof;
 pub mod puppet;
@@ -50,6 +52,7 @@ pub use adjust_fx::{details_build_field, details_build_luma, details_combine_til
 pub use brush::BrushParams;
 pub use document::{Change, Document, LiveStroke, StepInfo, StepKind};
 pub use layer::Layer;
+pub use pattern::ColorPattern;
 pub use stabilizer::Stabilizer;
 pub use stroke::{InputPoint, Mirror, Radial, Stamp, Stroke, Tip};
 

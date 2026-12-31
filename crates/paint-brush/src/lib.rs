@@ -107,6 +107,32 @@ pub struct Brush {
     /// Инструмент слоя контура, который включает эта кисть (перенесённая из SAI 2):
     /// 0 — никакой, 1 — перо, 2 — линия, 3 — кривая.
     pub line_tool: u8,
+    /// Двойная кисть: вторая кисть со своими полными параметрами и силой.
+    pub dual: DualSettings,
+}
+
+/// Настройки двойной кисти: переключатель, режим смешивания, силы и вторая кисть целиком.
+#[derive(Clone)]
+pub struct DualSettings {
+    pub on: bool,
+    pub mode: paint_core::dual::DualMode,
+    pub primary_strength: f32,
+    pub secondary_strength: f32,
+    pub flip: bool,
+    pub secondary: Option<Box<Brush>>,
+}
+
+impl Default for DualSettings {
+    fn default() -> Self {
+        Self {
+            on: false,
+            mode: paint_core::dual::DualMode::Multiply,
+            primary_strength: 1.0,
+            secondary_strength: 1.0,
+            flip: false,
+            secondary: None,
+        }
+    }
 }
 
 /// Вид инструмента сетки — как в меню SAI 2017 по правому щелчку на пустой ячейке.
@@ -329,7 +355,7 @@ impl ToolKind {
                 BrushParams { size_by_pressure: false, density_by_pressure: true, sharpness: 0.5, mix: Some(MixParams { blur: true, blur_only: true, ..MixParams::new(0.0, 0.0, 0.5) }), ..b(50.0, 0.0, 1.0) },
             ),
         };
-        Brush { kind: self, name, icon, params, enabled: true, grain: GrainSettings::default(), custom: None, extra: String::new(), dynamics: Vec::new(), dyn_plugin: None, anti_hook: 0.0, argb_pick: false, line_tool: 0 }
+        Brush { kind: self, name, icon, params, enabled: true, grain: GrainSettings::default(), custom: None, extra: String::new(), dynamics: Vec::new(), dyn_plugin: None, anti_hook: 0.0, argb_pick: false, line_tool: 0, dual: DualSettings::default() }
     }
 }
 
@@ -624,6 +650,25 @@ pub fn read(b: &mut Brush, s: &Kv, prefix: &str) {
     } else {
         g.proc = None;
     }
+    // Двойная кисть
+    if let Some(v) = s.bool(&k("dual_on")) { b.dual.on = v; }
+    if let Some(v) = s.str(&k("dual_mode")) { b.dual.mode = paint_core::dual::DualMode::from_key(v); }
+    s.read_f32(&k("dual_primary_strength"), &mut b.dual.primary_strength);
+    s.read_f32(&k("dual_secondary_strength"), &mut b.dual.secondary_strength);
+    b.dual.primary_strength = b.dual.primary_strength.clamp(0.0, 1.0);
+    b.dual.secondary_strength = b.dual.secondary_strength.clamp(0.0, 1.0);
+    s.read_bool(&k("dual_flip"), &mut b.dual.flip);
+    let pre = k("dual.b.");
+    if let Some(sec) = b.dual.secondary.as_mut() {
+        if s.str(&k("dual.b.size")).is_some() || s.str(&k("dual.b.tip")).is_some() {
+            read(sec, s, &pre);
+        }
+    } else if s.str(&k("dual.b.size")).is_some() {
+        let mut sec = Box::new(b.clone());
+        sec.dual = DualSettings::default();
+        read(&mut sec, s, &pre);
+        b.dual.secondary = Some(sec);
+    }
 }
 
 /// Параметры инструмента сетки в настройки (обратное к [`read`]).
@@ -736,6 +781,15 @@ pub fn write(b: &Brush, s: &mut Kv, prefix: &str) {
         s.set(&k("grain_control"), pg.control.code() as u32);
         s.set(&k("grain_brightness_control"), pg.brightness_control.code() as u32);
         s.set(&k("grain_flow_control"), pg.flow_control.code() as u32);
+    }
+    let pre = k("dual.b.");
+    s.set(&k("dual_on"), b.dual.on as u8);
+    s.set(&k("dual_mode"), b.dual.mode.key());
+    s.set(&k("dual_primary_strength"), b.dual.primary_strength);
+    s.set(&k("dual_secondary_strength"), b.dual.secondary_strength);
+    s.set(&k("dual_flip"), b.dual.flip as u8);
+    if let Some(sec) = &b.dual.secondary {
+        write(sec, s, &pre);
     }
 }
 
@@ -938,11 +992,45 @@ impl Brush {
         })
     }
 
+    /// Параметры двойной кисти для движка: вторая кисть целиком (форма, tip, угол, сплюснутость,
+    /// разброс), её размер относительный к первой и силы.
+    pub fn stroke_dual(&self) -> Option<paint_core::dual::DualParams> {
+        if !self.dual.on {
+            return None;
+        }
+        let sec: &Brush = self.dual.secondary.as_deref().unwrap_or(self);
+        let mut stamp: Option<Arc<paint_core::stroke::Stamp>> = sec
+            .grain
+            .tip
+            .as_deref()
+            .and_then(|n| paint_core::paper::stamps_of(n).into_iter().next());
+        if stamp.is_none() && (sec.grain.tip_ratio < 0.999 || sec.grain.tip_follow || sec.grain.tip_angle_jitter > 0.0) {
+            stamp = Some(Arc::new(paint_core::stroke::Stamp::disc(sec.params.hardness)));
+        }
+        let scatter = sec.params.scatter.as_ref().filter(|s| s.on);
+        Some(paint_core::dual::DualParams {
+            enabled: true,
+            mode: self.dual.mode,
+            primary_strength: self.dual.primary_strength.clamp(0.0, 1.0),
+            secondary_strength: (self.dual.secondary_strength * sec.params.density.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+            size_ratio: (sec.params.size / self.params.size.max(0.1)).clamp(0.02, 4.0),
+            hardness: sec.params.hardness.clamp(0.0, 1.0),
+            ratio: sec.grain.tip_ratio.clamp(0.05, 1.0),
+            angle: sec.grain.tip_angle.to_radians(),
+            follow: sec.grain.tip_follow,
+            scatter: scatter.map(|s| (s.scattering / 100.0 * 2.0).clamp(0.0, 2.0)).unwrap_or(0.0),
+            count: scatter.map(|s| s.count.clamp(1, 8) as u8).unwrap_or(1),
+            flip: self.dual.flip,
+            stamp,
+        })
+    }
+
     /// Мазок этой кистью (без цвета): параметры, форма и динамика.
     pub fn stroke(&self, paper: Option<(Arc<paint_core::paper::PaperTexture>, u16, f32)>) -> paint_core::Stroke {
         let mut st = paint_core::Stroke::new(self.params);
         st.set_grain(self.stroke_grain(paper));
         st.dynamics = self.dynamics.clone();
+        st.set_dual(self.stroke_dual());
         st
     }
 

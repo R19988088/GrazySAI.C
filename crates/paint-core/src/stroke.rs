@@ -8,6 +8,7 @@
 
 use crate::brush::BrushParams;
 use crate::dab::{step_factor, Dab, DabInput};
+use crate::pattern::{ColorPattern, PatternDab};
 
 /// Симметрия штриха: оси x = `x` (отражение слева направо) и/или y = `y` (сверху вниз).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -615,6 +616,14 @@ impl Shape {
             _ => 0.0,
         }
     }
+    /// Радиус отпечатка для масштаба узора (половина диаметра кисти).
+    fn radius(&self) -> f32 {
+        match self {
+            Shape::Sai(d, _) => d.outer(),
+            Shape::Binary(r, _) => *r,
+            Shape::Stamp(s) => s.r,
+        }
+    }
     /// Квадрат радиуса, внутри которого покрытие постоянно (`coverage(0)`): там не нужны ни
     /// корень, ни степень — у большой кисти это почти весь отпечаток.
     fn flat_r2(&self) -> f32 {
@@ -1021,6 +1030,8 @@ struct Placed {
     /// Номер группы наложения: отпечатки одной точки пера (с маской формы) накладываются
     /// вместе, между точками маска штриха успевает вырасти — группы идут по порядку.
     group: u32,
+    /// Двойная кисть: вторая форма этого отпечатка (маска для покрытия первой).
+    dual: Option<tip_gpu::DualDab>,
 }
 
 /// `floor` в i32 без вызова libm: на цели без SSE4.1 `f32::floor` — это вызов функции
@@ -1520,7 +1531,7 @@ unsafe fn paint_flat_avx2(p: *mut u16, n: usize, flat_a: u32, cap: u32) -> (bool
 }
 
 impl Placed {
-    fn new(p: InputPoint, shape: Shape, density: f32, grain: Option<DabGrain>) -> Self {
+    fn new(p: InputPoint, shape: Shape, density: f32, grain: Option<DabGrain>, dual: Option<tip_gpu::DualDab>) -> Self {
         let opacity = shape.opacity();
         let cap = (density * ONE as f32 + 0.5) as u32;
         let reach = shape.outer() + 1.0;
@@ -1552,6 +1563,7 @@ impl Placed {
             flat_a: (flat_cov * opacity * ONE as f32 + 0.5) as u32,
             shape,
             group: 0,
+            dual,
         }
     }
 
@@ -1631,6 +1643,7 @@ impl Placed {
                     grain: proc,
                     gpu_grain,
                     paint: None,
+                    dual: self.dual.clone(),
                 });
             }
         };
@@ -1655,6 +1668,7 @@ impl Placed {
             grain: proc,
             gpu_grain,
             paint: None,
+            dual: self.dual.clone(),
         })
     }
 
@@ -2134,6 +2148,8 @@ struct Pending {
     /// Щетина ставит много мелких отпечатков волосков: их выгоднее считать на видеокарте
     /// даже при малом радиусе, иначе вся пачка уходит на CPU.
     force_gpu: bool,
+    /// Двойная кисть: вторая форма отпечатка (маска покрытия).
+    dual: Option<tip_gpu::DualDab>,
 }
 
 impl Pending {
@@ -2146,6 +2162,7 @@ impl Pending {
             && !self.force_gpu
             && self.grain.is_none()
             && self.color.is_none()
+            && self.dual.is_none()
         {
             return None;
         }
@@ -2215,6 +2232,7 @@ impl Pending {
                     grain: proc,
                     gpu_grain,
                     paint,
+                    dual: self.dual.clone(),
                 });
             }
         };
@@ -2237,6 +2255,7 @@ impl Pending {
             grain: proc,
             gpu_grain,
             paint,
+            dual: self.dual.clone(),
         })
     }
 }
@@ -2253,6 +2272,13 @@ pub struct InputPoint {
 pub struct Stroke {
     pub params: BrushParams,
     pub mask: MaskMap,
+    /// Узор, взятый пипеткой с холста (режим «Узор»): отпечатки кладут цвет и альфу образца
+    /// вместо сплошного цвета кисти.
+    pub pattern: Option<ColorPattern>,
+    /// Центр, с которого начат узор этого штриха, и его диаметр в точках холста.
+    pattern_origin: Option<(f32, f32, f32)>,
+    /// Двойная кисть: вторая форма маскирует покрытие первой.
+    dual: Option<crate::dual::DualParams>,
     /// Симметрия: отпечатки повторяются отражёнными (по умолчанию выключена).
     pub mirror: Mirror,
     last: Option<InputPoint>,
@@ -2526,6 +2552,9 @@ impl Stroke {
             at: 0.0,
             speed: 0.0,
             masked_dabs: false,
+            pattern: None,
+            pattern_origin: None,
+            dual: None,
             mirror: Mirror::default(),
             seed: 0,
             shape_colors: None,
@@ -2542,7 +2571,32 @@ impl Stroke {
         });
         self.hairs = None;
         self.grain_cache = Default::default();
+    }
+
+    /// Включить узор, снятый с холста (None — сплошной цвет кисти).
+    pub fn set_pattern(&mut self, pattern: Option<ColorPattern>) {
+        self.pattern = pattern;
+        self.pattern_origin = None;
+    }
+
+    /// Включить вторую кисть (двойная кисть). `None` — обычная одиночная кисть.
+    pub fn set_dual(&mut self, dual: Option<crate::dual::DualParams>) {
+        self.dual = dual.filter(|d| d.is_active());
+    }
+
+    /// Передать узор (или его отсутствие) на видеокарту перед GPU-проходом.
+    fn sync_gpu_pattern(&self, gpu: &dyn crate::tip_gpu::TipGpu) {
+        match self.pattern.as_ref() {
+            Some(p) => {
+                let (ox, oy, dia) = self.pattern_origin.unwrap_or_else(|| {
+                    let q = self.last.unwrap_or(InputPoint { x: 0.0, y: 0.0, pressure: 1.0 });
+                    (q.x, q.y, self.params.size.max(1.0))
+                });
+                gpu.set_pattern(Some(p), [ox, oy], dia.max(1.0));
             }
+            None => gpu.set_pattern(None, [0.0, 0.0], 1.0),
+        }
+    }
 
     /// Нужен ли отпечатку порог «пятна»/«шума»: тогда круглый отпечаток берёт мягкий край
     /// (`dab_make_node`, ветка «пятна») — порог режет именно его.
@@ -2693,7 +2747,10 @@ impl Stroke {
 
     /// Краска смешивается с холстом: штрих рисуется прямо в слой ([`Stroke::paint_mixed`]).
     pub fn is_mixing(&self) -> bool {
-        (self.params.mix.is_some() || self.colored_shapes()) && !self.params.erase
+        // Узор без видеокарты (или с цветными формами) идёт через CPU-ветку `paint_mixed`,
+        // где отпечатки кладутся в `pending`; на GPU обычный узорный мазок — не смешивающий.
+        let cpu_pattern = self.pattern_paints() && (crate::tip_gpu::get().is_none() || self.colored_shapes());
+        (self.params.mix.is_some() || self.colored_shapes() || cpu_pattern) && !self.params.erase
     }
 
     /// Смешивающий штрих можно вести пачкой точек за кадр: fused GPU-путь не зависит
@@ -2750,6 +2807,14 @@ impl Stroke {
     /// Кисть-разброс кладёт каждую форму своим цветом; цветной отпечаток — своими цветами.
     fn colored_shapes(&self) -> bool {
         self.jitter_shapes() || self.colored_tip()
+    }
+
+    /// Отпечатки кладут узор с холста: любая красящая кисть (не ластик, не перо эффектов).
+    fn pattern_paints(&self) -> bool {
+        self.pattern.is_some()
+            && !self.params.erase
+            && self.params.effect.is_none()
+            && !self.params.mix.as_ref().is_some_and(|m| m.smudge || m.blur_only)
     }
 
     /// Кисть-разброс с цветом у каждой формы.
@@ -3072,6 +3137,10 @@ impl Stroke {
 
     #[allow(clippy::too_many_arguments)]
     fn emit_at(&mut self, q: InputPoint, shape: &Shape, density: f32, diameter: f32, with_grain: bool, color: Option<[f64; 4]>, opacity: f32, need_hard: bool) {
+        if self.pattern.is_some() && self.pattern_origin.is_none() {
+            self.pattern_origin = Some((q.x, q.y, diameter.max(1.0)));
+        }
+        let dual_dab = self.dual.as_ref().filter(|d| d.is_active()).map(|d| d.make_dab(q.x, q.y, diameter, self.heading.unwrap_or(0.0), self.dab_count as u64 + 1));
         if need_hard {
             // Смешивающие кисти на видеопамяти читают форму отпечатка прямо в шейдере и
             // `hard_mask` не используют: не считаем маску на процессоре для каждой точки,
@@ -3103,7 +3172,7 @@ impl Stroke {
         let grain = if with_grain { self.dab_grain(q, diameter, shape.outer() + 1.0) } else { None };
         if self.wet_active() {
             // C3 V1 `stroke.a`: отдельная карта с потолком плотности и потоком отпечатка.
-            let placed = Placed::new(q, shape.clone(), density, grain.clone());
+            let placed = Placed::new(q, shape.clone(), density, grain.clone(), dual_dab.clone());
             let gpu_ok = placed.gpu_dab().is_some() && crate::tip_gpu::get().is_some() && Self::vram_enabled();
             let mut deferred = false;
             if self.is_mixing() && gpu_ok && self.gpu_wet_active {
@@ -3136,7 +3205,7 @@ impl Stroke {
             }
         }
         if self.is_mixing() {
-            self.pending.push(Pending { x: q.x, y: q.y, pressure: q.pressure, shape: shape.clone(), grain, color, opacity, force_gpu: self.grain.as_ref().is_some_and(|g| g.bristle.is_some()) });
+            self.pending.push(Pending { x: q.x, y: q.y, pressure: q.pressure, shape: shape.clone(), grain, color, opacity, force_gpu: self.pattern.is_some() || dual_dab.is_some() || self.grain.as_ref().is_some_and(|g| g.bristle.is_some()), dual: dual_dab });
         } else {
             if std::env::var_os("PAINT_STROKE_DEBUG").is_some() && self.grain.as_ref().is_some_and(|g| g.bristle.is_some()) {
                 static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3144,7 +3213,7 @@ impl Stroke {
                     eprintln!("bristle non-mix: mix={} erase={} colored={} q=({:.1},{:.1})", self.params.mix.is_some(), self.params.erase, self.colored_shapes(), q.x, q.y);
                 }
             }
-            let mut pl = Placed::new(q, shape.clone(), density, grain);
+            let mut pl = Placed::new(q, shape.clone(), density, grain, dual_dab);
             pl.group = self.flush_gen;
             self.queued.push(pl);
         }
@@ -3622,6 +3691,21 @@ impl Stroke {
         finish: bool,
         _bg: Option<[u8; 3]>,
     ) -> Vec<Key> {
+        // Узор без видеокарты (или цветной кончик, который GPU-путь не берёт): кладём
+        // образец через покрытие отпечатков на процессоре. На GPU узор идёт через
+        // обычные проходы (покрытие/влажный край/смешивание), поэтому все параметры кисти
+        // продолжают работать.
+        if self.pattern_paints() && (crate::tip_gpu::get().is_none() || self.colored_shapes()) {
+            let batch = std::mem::take(&mut self.pending);
+            let mut changed = HashSet::new();
+            lay_batch(pixels, &batch, &self.hard_mask, [0.0; 4], None, preserve_opacity, sel, originals, &mut changed, true, self.pattern.as_ref());
+            if finish {
+                self.wet_finish(pixels, originals, &mut changed, sel);
+            }
+            let keys: Vec<Key> = changed.into_iter().collect();
+            self.touched.extend(keys.iter().copied());
+            return keys;
+        }
         let Some(mix) = self.params.mix else {
             // кисть-разброс с цветом у каждой формы: формы кладутся по очереди своей краской
             let mut early: Vec<Key> = Vec::new();
@@ -3635,7 +3719,7 @@ impl Stroke {
             let batch = std::mem::take(&mut self.pending);
             let mut changed = HashSet::new();
             let t_lay = std::time::Instant::now();
-            lay_batch(pixels, &batch, &self.hard_mask, [0.0; 4], None, preserve_opacity, sel, originals, &mut changed, true);
+            lay_batch(pixels, &batch, &self.hard_mask, [0.0; 4], None, preserve_opacity, sel, originals, &mut changed, true, None);
             if crate::debug_timing() {
                 eprintln!("lay_batch(цветной) n={} {:.2} ms", batch.len(), t_lay.elapsed().as_secs_f64() * 1000.0);
             }
@@ -3698,7 +3782,7 @@ impl Stroke {
                 if !part.lay_done {
                     {
                         let _t = crate::prof::T::new(crate::prof::LAY);
-                        lay_keys(pixels, &part.batch, &self.hard_mask, part.paint, part.marker, preserve_opacity, sel, originals, &mut changed, false, &mut part.lay_todo, part.slice);
+                        lay_keys(pixels, &part.batch, &self.hard_mask, part.paint, part.marker, preserve_opacity, sel, originals, &mut changed, false, &mut part.lay_todo, part.slice, None);
                     }
                     if !part.lay_todo.is_empty() {
                         self.mix_partial = Some(part);
@@ -3958,7 +4042,7 @@ impl Stroke {
     /// Цветные формы разброса (`mix == None`): те же слоты видеопамяти, но без выборки
     /// среднего цвета — только укладка своей краской каждого отпечатка.
     fn colored_vram_ok(&self) -> bool {
-        self.params.mix.is_none() && self.jitter_shapes() && !self.params.erase && self.params.effect.is_some() == false && !self.wet_active()
+        self.params.mix.is_none() && self.jitter_shapes() && !self.pattern_paints() && !self.params.erase && self.params.effect.is_some() == false && !self.wet_active()
     }
 
     fn vram_try_start(&mut self, sel: &crate::selection::Selection) -> bool {
@@ -4247,6 +4331,7 @@ impl Stroke {
             return None;
         }
         let Some(gpu) = crate::tip_gpu::get() else { return None };
+        self.sync_gpu_pattern(&*gpu);
         let preview_on = crate::tip_gpu::live_preview();
         if self.plain.is_none() {
             if !preview_on || finish || self.bounds.is_none() || (self.gpu_mask_pending.is_empty() && !self.mask_deferred) {
@@ -4428,6 +4513,7 @@ impl Stroke {
             return None;
         }
         let Some(gpu) = crate::tip_gpu::get() else { return None };
+        self.sync_gpu_pattern(&*gpu);
         let dirty_raw = self.take_touched();
         let fail = |st: &mut Self, gpu: &dyn crate::tip_gpu::TipGpu, dirty: HashSet<Key>| -> Option<Vec<Key>> {
             if st.vram.take().is_some() {
@@ -4821,6 +4907,7 @@ impl Stroke {
             self.mixed_live = false;
             return VramResult::Fallback(Vec::new());
         };
+        self.sync_gpu_pattern(&*gpu);
         let mut changed: HashSet<Key> = HashSet::new();
         let mut deferred_fin: Vec<Key> = Vec::new();
         if finish && self.vram.as_ref().is_some_and(|vr| !vr.pending_keys.is_empty()) {
@@ -5532,6 +5619,7 @@ impl Stroke {
             self.vram = None;
             return VramResult::Fallback(Vec::new());
         };
+        self.sync_gpu_pattern(&*gpu);
         let mut changed: HashSet<Key> = HashSet::new();
         let dirty_cov: Vec<Key> = match self.vram.as_mut() {
             Some(vr) => {
@@ -6232,6 +6320,7 @@ fn lay_batch(
     // Брать цвет из отпечатка-картинки (цветной кончик). У смешивающей кисти цвет даёт
     // `paint`, иначе собственные цвета кончика полностью перекрывают смешивание с холстом.
     tip_colour: bool,
+    pattern: Option<&ColorPattern>,
 ) {
     let dbg = crate::debug_timing();
     let t_build = std::time::Instant::now();
@@ -6259,8 +6348,9 @@ fn lay_batch(
         .map(|(k, t, _)| if originals.contains_key(k) { None } else { Some(t.clone()) })
         .collect();
     // Чистые отпечатки-картинки (и цветной разброс с общей краской у каждой формы) — на
-    // видеокарту; маркер и цветной кончик-картинка остаются на CPU: у них свой цвет на пиксель.
-    if marker.is_none() {
+    // видеокарту; маркер, цветной кончик-картинка и узор с холста остаются на CPU: у них свой
+    // цвет на пиксель.
+    if marker.is_none() && pattern.is_none() {
         if let Some(accel) = tip_gpu::get() {
             if let Some(gpu_dabs) = batch.iter().map(Pending::gpu_dab).collect::<Option<Vec<_>>>() {
                 let mut gpu_jobs: Vec<tip_gpu::LayJob> = jobs
@@ -6305,7 +6395,7 @@ fn lay_batch(
             pixels.tiles.insert(key, t);
         }
     }
-    lay_keys(pixels, batch, mask, paint, marker, preserve_opacity, sel, originals, changed, tip_colour, &mut todo, None);
+    lay_keys(pixels, batch, mask, paint, marker, preserve_opacity, sel, originals, changed, tip_colour, &mut todo, None, pattern);
 }
 
 /// Уложить краску пачки в перечисленные плитки (остаток — в `todo`). Плитки независимы: краска
@@ -6325,6 +6415,7 @@ fn lay_keys(
     tip_colour: bool,
     todo: &mut Vec<Key>,
     slice: Option<usize>,
+    pattern: Option<&ColorPattern>,
 ) {
     if todo.is_empty() {
         return;
@@ -6368,7 +6459,7 @@ fn lay_keys(
                 let (key, tile, _, hit) = job;
                 let list = &per_tile[key];
                 let sel_tile = if sel_all { None } else { sel.mask.tiles.get(key) };
-                *hit = lay_one(tile, *key, list, batch, mask, paint, marker, preserve_opacity, sel_all, sel_tile, tip_colour);
+                *hit = lay_one(tile, *key, list, batch, mask, paint, marker, preserve_opacity, sel_all, sel_tile, tip_colour, pattern);
             });
         }
         for (key, tile, base, hit) in jobs {
@@ -6402,6 +6493,7 @@ fn lay_one(
     sel_all: bool,
     sel_tile: Option<&Tile<u16>>,
     tip_colour: bool,
+    pattern: Option<&ColorPattern>,
 ) -> bool {
     let (tx0, ty0) = (tx * TILE, ty * TILE);
     let mut h = false;
@@ -6415,10 +6507,15 @@ fn lay_one(
         } else {
             d.shape.opacity()
         } * if marker.is_some() { marker_dab_scale() } else { 1.0 };
+        // Узор с холста: длинная сторона образца растягивается на диаметр отпечатка.
+        let pat = pattern.filter(|_| tip_colour);
+        let pat_scale = pat.map_or(1.0, |p| p.width.max(p.height) as f32 / (2.0 * d.shape.radius()).max(1.0));
+        let plan = pat.filter(|p| p.is_valid()).map(|p| PatternDab::new(p, tx0, ty0, TILE as usize, TILE as usize, d.x, d.y, pat_scale));
         for_rows(d, mask, ty0..ty0 + TILE, tx0..tx0 + TILE, |y, ra, rb, covs| {
             if y < ty0 || y >= ty0 + TILE {
                 return;
             }
+            let pat_row = plan.as_ref().map(|pl| pl.row((y - ty0) as usize));
             for x in ra.max(tx0)..=rb.min(tx0 + TILE - 1) {
                 let cov = covs[(x - ra) as usize];
                 if cov <= 0.0 {
@@ -6432,6 +6529,26 @@ fn lay_one(
                 let cov = cov * s as f32 / ONE as f32;
                 let a = (cov * opacity) as f64;
                 if a <= 0.0 {
+                    continue;
+                }
+                if let Some(p) = pat {
+                    // Как в PhotoCraft: альфа образца умножает покрытие, цвет — premultiplied
+                    // на альфу образца; прозрачные места образца не красятся.
+                    let rgba = match (&plan, pat_row) {
+                        (Some(pl), Some(pr)) => pl.sample_row(&p.pixels, (x - tx0) as usize, pr),
+                        _ => p.sample_pigment(pat_scale * (x as f32 + 0.5 - d.x), pat_scale * (y as f32 + 0.5 - d.y)),
+                    };
+                    let pa = rgba[3] as f64;
+                    if pa <= 0.0 {
+                        continue;
+                    }
+                    h = true;
+                    let t = tile.get_or_insert_with(|| Tile::filled([0; 4]));
+                    let src = [rgba[0] as f64 * pa, rgba[1] as f64 * pa, rgba[2] as f64 * pa, pa];
+                    t.0[i] = match marker {
+                        Some(brush) => lay_marker(t.0[i], src, brush, a),
+                        None => lay(t.0[i], src, a, preserve_opacity),
+                    };
                     continue;
                 }
                 h = true;
@@ -7131,7 +7248,7 @@ pub fn bench_tile_paths(iters: usize) -> (f64, f64, f64, f64) {
     }
     let mask = t0.elapsed().as_nanos() as f64 / (iters * (TILE as usize) * (TILE as usize)) as f64;
     let shape = Shape::Sai(d, o);
-    let pl = Placed::new(InputPoint { x: 500.0, y: 500.0, pressure: 1.0 }, shape, 1.0, None);
+    let pl = Placed::new(InputPoint { x: 500.0, y: 500.0, pressure: 1.0 }, shape, 1.0, None, None);
     let zero = Tile::<u16>::filled(0);
     let mut tile = Some(Tile::<u16>::filled(0));
     let t1 = std::time::Instant::now();
@@ -7754,7 +7871,7 @@ mod wet_alpha_tests {
     #[test]
     fn ceiling_limits_first_deposit() {
         let p = InputPoint { x: 32.5, y: 32.5, pressure: 1.0 };
-        let placed = Placed::new(p, Shape::Binary(10.0, 1.0), 0.5, None);
+        let placed = Placed::new(p, Shape::Binary(10.0, 1.0), 0.5, None, None);
         let mut tile = Some(Tile::filled(0u16));
         assert!(placed.paint_wet_tile((0, 0), &mut tile, None), "cap={} flat={} r2={}", placed.cap, placed.flat_cov, placed.flat_r2);
         let i = 32usize * TILE as usize + 32;
@@ -8080,6 +8197,58 @@ mod stamp_density_tests {
         assert!(c[0] > 32000 && c[2] < 1000, "без смешивания цвет кончика должен остаться красным: {c:?}");
     }
 
+    /// Узор с холста кладёт цвет и альфу образца через покрытие отпечатка.
+    #[test]
+    fn pattern_stroke_lays_patch_colours_and_alpha() {
+        // Синяя рамка 8×8 с прозрачной серединой 4×4.
+        let mut patch = vec![[0u8, 0, 255, 255]; 64];
+        for y in 2..6 {
+            for x in 2..6 {
+                patch[y * 8 + x] = [0, 0, 0, 0];
+            }
+        }
+        let pattern = ColorPattern::from_rgba8(8, 8, &patch);
+        let params = BrushParams { size: 30.0, density: 1.0, spacing: 2.0, ..BrushParams::default() };
+        let mut st = Stroke::new(params);
+        st.set_pattern(Some(pattern));
+        assert!(st.pattern_paints());
+        st.dab(InputPoint { x: 64.0, y: 64.0, pressure: 1.0 });
+        let mut pixels = ColorMap::new();
+        let mut originals = HashMap::new();
+        let sel = crate::selection::Selection::default();
+        let _ = st.paint_mixed(&mut pixels, [255, 0, 0], false, &sel, &mut originals, true, None);
+        // середина образца прозрачная — центр отпечатка не закрашен
+        assert_eq!(pixels.get(64, 64)[3], 0);
+        // вокруг центра — синий из образца
+        let c = pixels.get(54, 64);
+        assert!(c[2] > 20000 && c[0] < 1000 && c[3] > 20000, "край образца должен быть синим: {c:?}");
+    }
+
+    /// Смешивающая кисть в режиме узора тоже кладёт образец (без смешивания с холстом):
+    /// иначе «вода/смешивание» отключали узор и мазок выходил сплошным цветом.
+    #[test]
+    fn pattern_stroke_on_mixing_brush_lays_patch() {
+        let patch = vec![[0u8, 0, 255, 255]; 64];
+        let pattern = ColorPattern::from_rgba8(8, 8, &patch);
+        let params = BrushParams {
+            size: 30.0,
+            density: 1.0,
+            spacing: 2.0,
+            mix: Some(crate::mix::MixParams::new(0.5, 0.2, 0.5)),
+            ..BrushParams::default()
+        };
+        let mut st = Stroke::new(params);
+        st.set_pattern(Some(pattern));
+        assert!(st.is_mixing() && st.pattern_paints());
+        st.dab(InputPoint { x: 64.0, y: 64.0, pressure: 1.0 });
+        let mut pixels = ColorMap::new();
+        let mut originals = HashMap::new();
+        let sel = crate::selection::Selection::default();
+        let _ = st.paint_mixed(&mut pixels, [255, 0, 0], false, &sel, &mut originals, true, None);
+        let c = pixels.get(64, 64);
+        assert!(c[2] > 20000 && c[0] < 1000 && c[3] > 20000, "смешивающая кисть должна класть синий образец: {c:?}");
+    }
+
     /// Отпечаток-картинка с непрозрачностью на отпечаток: каждый следующий отпечаток
     /// продолжает смешивать цвет с той же долей, а не прыгает сразу к полной непрозрачности.
     #[test]
@@ -8093,6 +8262,7 @@ mod stamp_density_tests {
             color: None,
             opacity: 0.5,
             force_gpu: false,
+            dual: None,
         };
         let mut pixels = ColorMap::new();
         let white = crate::pixel::from_rgba8([255, 255, 255, 255]);
@@ -8101,7 +8271,7 @@ mod stamp_density_tests {
         let mut changed = HashSet::new();
         let sel = crate::selection::Selection::default();
         let mut put = |paint: [f64; 4], pixels: &mut ColorMap| {
-            lay_batch(pixels, std::slice::from_ref(&d), &MaskMap::new(), paint, None, false, &sel, &mut originals, &mut changed, false);
+            lay_batch(pixels, std::slice::from_ref(&d), &MaskMap::new(), paint, None, false, &sel, &mut originals, &mut changed, false, None);
         };
         put([1.0, 0.0, 0.0, 1.0], &mut pixels);
         let a = pixels.get(64, 64);

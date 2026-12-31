@@ -2411,10 +2411,23 @@ struct PaintApp {
     /// Выбранная категория в окне «Параметры кисти»: 0 — базовые, 1 — управление формой,
     /// 2 — россыпь, 3 — цвет, 4 — зерно, 5 — текстура, 6 — влажный край, 7 — смешивание.
     bp_tab: u8,
+    /// Какая кисть двойной пары редактируется в окне параметров: 0 — основная, 1 — вторая.
+    bp_dual_lane: u8,
+    /// Основная кисть на время редактирования второй (подмена в окне параметров).
+    bp_dual_primary: Option<paint_brush::Brush>,
     brush: usize,
     /// Основной цвет в HSV (тон хранится и у серых), фоновый — RGB.
     hsv: [f32; 3],
     back: Color32,
+    /// Переключатель у верха панели цвета: «图案» — пипетка берёт с холста узор (квадрат
+    /// размером с кисть), кисть кладёт его вместо сплошного цвета.
+    pattern_enabled: bool,
+    /// В режиме узора кисть выводит сплошной цвет, выбранный в палитре (узор остаётся снятым).
+    pattern_solid: bool,
+    /// Снятый с холста образец (как `sampled_pattern` в PhotoCraft).
+    pattern: Option<paint_core::ColorPattern>,
+    /// Образец для картинки-подсказки в панели цвета (сбрасывается при новом снятии).
+    pattern_tex: Option<egui::TextureHandle>,
     stabilizer: paint_core::stabilizer::Level,
     selected: Vec<usize>,
     live: Option<LiveStroke>,
@@ -2960,10 +2973,16 @@ impl PaintApp {
             bp_content_h: 0.0,
             bp_content_tab: 255,
             bp_tab: 0,
+            bp_dual_lane: 0,
+            bp_dual_primary: None,
             // PAINT_BRUSH — номер кисти в сетке при запуске (для проверок виртуальным пером)
             brush: std::env::var("PAINT_BRUSH").ok().and_then(|v| v.parse().ok()).filter(|&i: &usize| i != 5 && i < 8).unwrap_or(0),
             hsv: [0.0, 0.0, 0.08],
             back: Color32::WHITE,
+            pattern_enabled: false,
+            pattern_solid: false,
+            pattern: None,
+            pattern_tex: None,
             stabilizer: paint_core::stabilizer::Level::Plain(3),
             selected: vec![0],
             layer_sel: vec![vec![0]],
@@ -4952,6 +4971,10 @@ app.open_canvas_dialog(d == "resolution")
         let c = self.color();
         let fg = [c.r(), c.g(), c.b()];
         let bg = [self.back.r(), self.back.g(), self.back.b()];
+        // режим «图案»: кисть кладёт снятый с холста образец (если в палитре не выбран сплошной цвет)
+        if self.pattern_enabled && !self.pattern_solid {
+            stroke.set_pattern(self.pattern.clone());
+        }
         // цвет мазка нужен и цветному отпечатку: его не цветные картинки набора кладут его
         stroke.shape_colors = Some((fg, bg));
         let Some(sc) = stroke.params.scatter else { return fg };
@@ -5261,6 +5284,10 @@ app.open_canvas_dialog(d == "resolution")
         let fore = self.color();
         self.hsv = sai_ui::rgb_to_hsv(self.back);
         self.back = fore;
+        // смена основного цвета на сплошной (как выбор цвета в палитре)
+        if self.pattern_enabled {
+            self.pattern_solid = true;
+        }
     }
 
     /// Основной цвет из RGB; у серого тон не определён — прежний остаётся.
@@ -6497,6 +6524,22 @@ app.open_canvas_dialog(d == "resolution")
     /// Высота окна по умолчанию: дальше её меняет только тяга за нижнюю полоску.
     const BP_H_DEFAULT: f32 = 420.0;
 
+    fn dual_mode_key(m: paint_core::dual::DualMode) -> &'static str {
+        match m {
+            paint_core::dual::DualMode::Normal => "Обычный",
+            paint_core::dual::DualMode::Multiply => "Умножение",
+            paint_core::dual::DualMode::Subtract => "Вычитание",
+            paint_core::dual::DualMode::Darken => "Затемнение",
+            paint_core::dual::DualMode::Overlay => "Перекрытие",
+            paint_core::dual::DualMode::ColorDodge => "Осветление",
+            paint_core::dual::DualMode::ColorBurn => "Затемнение края",
+            paint_core::dual::DualMode::LinearBurn => "Линейное затемнение",
+            paint_core::dual::DualMode::HardMix => "Жёсткое смешение",
+            paint_core::dual::DualMode::LinearHeight => "Линейная высота",
+            paint_core::dual::DualMode::Height => "Высота",
+        }
+    }
+
     /// Высота правой колонки окна «Параметры кисти»: не меньше высоты содержимого
     /// выбранной категории, чтобы строки не обрезались у нижней полосы тяги; больше —
     /// только если окно растянули вручную. Сверху ограничена экраном (`list_cap`).
@@ -6571,6 +6614,49 @@ app.open_canvas_dialog(d == "resolution")
             .max_width(win_w)
             .resizable(false)
             .show(ctx, |ui| self.brush_params_panel(ui, list_cap));
+        // Переключатель режима смешивания двойной кисти — в правом верхнем углу заголовка.
+        if let Some(rect) = ctx.memory(|m| m.area_rect(area_id)) {
+            let ppp = ctx.pixels_per_point().max(0.1);
+            let title_h = crate::sai_ui::dialog_title_h(ppp);
+            let combo_w = 118.0_f32;
+            let at = egui::pos2(rect.right() - combo_w - 10.0, rect.top() + (title_h - 20.0) * 0.5);
+            let dual_on = self.brushes[self.brush].brush.dual.on;
+            let mut mode = self.brushes[self.brush].brush.dual.mode;
+            let mut changed = false;
+            egui::Area::new(egui::Id::new("brush_dual_mode_title_bar"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(at)
+                .interactable(true)
+                .show(ctx, |ui| {
+                    ui.set_width(combo_w);
+                    ui.visuals_mut().override_text_color = Some(Color32::from_rgb(236, 236, 240));
+                    ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(58, 58, 64);
+                    ui.visuals_mut().widgets.hovered.bg_fill = Color32::from_rgb(78, 78, 86);
+                    ui.visuals_mut().widgets.open.bg_fill = Color32::from_rgb(70, 70, 78);
+                    ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(104, 104, 114));
+                    ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 152));
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_rgb(58, 58, 64);
+                    ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(78, 78, 86);
+                    ui.visuals_mut().widgets.open.weak_bg_fill = Color32::from_rgb(70, 70, 78);
+                    ui.add_enabled_ui(dual_on, |ui| {
+                        egui::ComboBox::from_id_salt("brush_dual_mode_title_combo")
+                            .width(combo_w)
+                            .selected_text(dual_mode_label(mode))
+                            .show_ui(ui, |ui| {
+                                ui.visuals_mut().override_text_color = Some(Color32::from_rgb(28, 28, 30));
+                                for m in paint_core::dual::DualMode::ALL {
+                                    if ui.selectable_label(mode == m, dual_mode_label(m)).clicked() {
+                                        mode = m;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                });
+            if changed {
+                self.brushes[self.brush].brush.dual.mode = mode;
+            }
+        }
         if let Some(rect) = ctx.memory(|m| m.area_rect(area_id)) {
             ctx.data_mut(|d| d.insert_temp(pos_id, rect.min));
         }
@@ -6584,6 +6670,19 @@ app.open_canvas_dialog(d == "resolution")
     /// «Смешивание» — смешивание. У однорежимных категорий (Россыпь, Зерно, Влажный край)
     /// переключатель включения вынесен в левую колонку к кнопке.
     fn brush_params_panel(&mut self, ui: &mut egui::Ui, list_cap: f32) {
+        // Редактирование второй кисти: подменяем активную кисть её копией, а основную
+        // откладываем и возвращаем в конце кадра — рисование и пресеты всегда видят основную.
+        if self.bp_dual_lane == 1 {
+            let b = &mut self.brushes[self.brush].brush;
+            if b.dual.on && b.dual.secondary.is_some() {
+                if let Some(sec) = b.dual.secondary.take() {
+                    let primary = std::mem::replace(b, *sec);
+                    self.bp_dual_primary = Some(primary);
+                }
+            } else {
+                self.bp_dual_lane = 0;
+            }
+        }
         // верхняя граница светлого содержимого — после отступа пол-строки сверху (padding окна)
         let divider_top = ui.cursor().top();
         let inner_w = ui.available_width().max(120.0);
@@ -6726,6 +6825,72 @@ app.open_canvas_dialog(d == "resolution")
         let w = right_w;
         let section_strength_w = ((panel_w - 30.0) * 0.30).max(56.0);
         let button_w = (section_strength_w * 0.50).max(30.0);
+        // Двойная кисть: переключатель и переключатель основной/второй — одной строкой над параметрами.
+        let editing_secondary = self.bp_dual_primary.is_some();
+        let mut dual_on = if editing_secondary { self.bp_dual_primary.as_ref().unwrap().dual.on } else { self.brushes[self.brush].brush.dual.on };
+        let mut dual_changed = false;
+        let mut want_lane: Option<u8> = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let lane_w = ((panel_w - 8.0) * 0.27).clamp(56.0, 92.0);
+            if sai_ui::tab_button(ui, tr("Основная"), !editing_secondary, lane_w).clicked() && editing_secondary {
+                want_lane = Some(0);
+            }
+            if sai_ui::tab_button(ui, tr("Вторая"), editing_secondary, lane_w).clicked() && !editing_secondary {
+                want_lane = Some(1);
+            }
+            if sai_ui::check(ui, &mut dual_on, tr("Двойная")).changed() {
+                dual_changed = true;
+            }
+        });
+        if dual_changed {
+            if editing_secondary {
+                if let Some(p) = self.bp_dual_primary.as_mut() {
+                    p.dual.on = dual_on;
+                }
+            } else {
+                let b = &mut self.brushes[self.brush].brush;
+                b.dual.on = dual_on;
+                if dual_on && b.dual.secondary.is_none() {
+                    let mut sec = Box::new(b.clone());
+                    sec.dual = paint_brush::DualSettings::default();
+                    sec.params.size = (b.params.size * 0.55).max(0.1);
+                    b.dual.secondary = Some(sec);
+                }
+            }
+        }
+        if let Some(lane) = want_lane {
+            self.bp_dual_lane = lane;
+            if lane == 1 && !editing_secondary {
+                let b = &mut self.brushes[self.brush].brush;
+                if !b.dual.on {
+                    b.dual.on = true;
+                }
+                if b.dual.secondary.is_none() {
+                    let mut sec = Box::new(b.clone());
+                    sec.dual = paint_brush::DualSettings::default();
+                    sec.params.size = (b.params.size * 0.55).max(0.1);
+                    b.dual.secondary = Some(sec);
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        if dual_on {
+            let label = if editing_secondary { tr("Сила второй") } else { tr("Сила основной") };
+            let strength = if editing_secondary {
+                self.bp_dual_primary.as_mut().map(|p| &mut p.dual.secondary_strength).unwrap()
+            } else {
+                &mut self.brushes[self.brush].brush.dual.primary_strength
+            };
+            sai_ui::row_two(ui, label, lw, 0.0, w, true, |_ui| {}, |ui| {
+                let mut x = *strength * 100.0;
+                let text = format!("{:.0}", x);
+                if sai_ui::bar(ui, &mut x, 0.0, 100.0, text, w, true).changed() {
+                    *strength = (x.round() / 100.0).clamp(0.0, 1.0);
+                }
+            });
+            ui.add_space(2.0);
+        }
         let tool = &mut self.brushes[self.brush].brush;
         let (brush, grain, dyns, dyn_plugin, anti_hook) = (&mut tool.params, &mut tool.grain, &mut tool.dynamics, &mut tool.dyn_plugin, &mut tool.anti_hook);
         // проценты и масштаб 10–500 % — полоской, как в SAI
@@ -7502,6 +7667,12 @@ app.open_canvas_dialog(d == "resolution")
                 self.status = String::from(tr("无法打开图片选择窗口"));
             }
         }
+        // возвращаем основную кисть после редактирования второй
+        if let Some(primary) = self.bp_dual_primary.take() {
+            let b = &mut self.brushes[self.brush].brush;
+            let sec = std::mem::replace(b, primary);
+            b.dual.secondary = Some(Box::new(sec));
+        }
     }
     fn presets_panel(&mut self, ui: &mut egui::Ui, list_cap: f32) {
         // ширина содержимого фиксируется явно: клетки считаются от постоянной ширины панели
@@ -7984,6 +8155,11 @@ app.open_canvas_dialog(d == "resolution")
         let hsv = sai_ui::rgb_to_hsv(c);
         let hue = if hsv[1] == 0.0 { self.hsv[0] } else { hsv[0] };
         self.hsv = [hue, hsv[1], hsv[2]];
+        // Как в PhotoCraft: выбор сплошного цвета в палитре в режиме узора оставляет режим
+        // включённым, но кисть выводит выбранный цвет, а не снятый образец.
+        if self.pattern_enabled {
+            self.pattern_solid = true;
+        }
     }
 
     fn color(&self) -> Color32 {
@@ -12937,6 +13113,10 @@ app.open_canvas_dialog(d == "resolution")
             }
             return;
         }
+        if self.pattern_enabled {
+            self.sample_pattern_at(x, y);
+            return;
+        }
         if self.pick_layer {
             // только текущий слой: прозрачное не берётся
             if let Some(l) = self.doc.layer(&self.selected) {
@@ -12953,6 +13133,64 @@ app.open_canvas_dialog(d == "resolution")
                 self.hsv = sai_ui::rgb_to_hsv(Color32::from_rgb(r, g, b));
             }
         }
+    }
+
+    /// Пипетка в режиме «图案»: снять с холста квадрат размером с текущую кисть (как
+    /// `document.samplePattern` в PhotoCraft), показать на месте цвета его средний цвет и
+    /// включить узор. Пиксели за краем холста повторяют крайний; прозрачные места образца при
+    /// рисовании не красятся. Если в образце нет краски, цвет остаётся прежним.
+    fn sample_pattern_at(&mut self, x: f32, y: f32) {
+        let (fx, fy) = (x.floor() as i32, y.floor() as i32);
+        let (dw, dh) = (self.doc.width as i32, self.doc.height as i32);
+        if fx < 0 || fy < 0 || fx >= dw || fy >= dh {
+            return;
+        }
+        // Размер образца — размер кисти в руке (у пипетки тоже), как в PhotoCraft.
+        let brush = self.if_eraser_pick().unwrap_or(self.brush);
+        let size = self.brushes.get(brush).map_or(1.0, |b| b.params.size).ceil().clamp(1.0, 2048.0) as u32;
+        let half = (size / 2) as i32;
+        let (left, top) = (fx - half, fy - half);
+        let px: Vec<[u8; 4]> = if self.pick_layer {
+            let Some(l) = self.doc.layer(&self.selected) else { return };
+            let mut out = Vec::with_capacity((size * size) as usize);
+            for yy in 0..size {
+                let sy = (top + yy as i32).clamp(0, dh - 1);
+                for xx in 0..size {
+                    let sx = (left + xx as i32).clamp(0, dw - 1);
+                    out.push(paint_core::pixel::to_rgba8(l.pixels.get(sx, sy)));
+                }
+            }
+            out
+        } else {
+            let out = self.doc.sample_patch_current_and_below_unadjusted(&self.selected, left, top, size, size);
+            if out.len() != (size * size) as usize {
+                return;
+            }
+            out
+        };
+        let pattern = paint_core::ColorPattern::from_rgba8(size, size, &px);
+        let avg = pattern.average();
+        if avg[3] > 0.0 {
+            let c = Color32::from_rgb(
+                (avg[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (avg[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (avg[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+            );
+            let hsv = sai_ui::rgb_to_hsv(c);
+            let hue = if hsv[1] == 0.0 { self.hsv[0] } else { hsv[0] };
+            self.hsv = [hue, hsv[1], hsv[2]];
+        }
+        self.pattern = Some(pattern);
+        self.pattern_solid = false;
+        self.pattern_enabled = true;
+        self.pattern_tex = None;
+        self.transparent = false;
+        self.status = trf("Узор с холста: {0}×{1}", &[&size, &size]);
+    }
+
+    /// Кисть-ластик в руке? Тогда размер образца — у ластика (он и рисует после снятия).
+    fn if_eraser_pick(&self) -> Option<usize> {
+        matches!(self.kind(), ToolKind::Eraser | ToolKind::BinEraser).then(|| self.eraser_index())
     }
 
     /// Новый слой контура над текущим: рисовать пером — получаются кривые, как в SAI.
@@ -13992,7 +14230,8 @@ app.open_canvas_dialog(d == "resolution")
     fn left_panel(&mut self, ui: &mut egui::Ui, color: bool, tools: bool) {
         if color {
         // Переключатели панели цвета, как у образца: круг, ползунки RGB, ползунки HSV — каждый
-        // показывается или прячется отдельно.
+        // показывается или прячется отдельно. Справа в той же строке — источник краски кисти:
+        // сплошной цвет или узор, снятый с холста пипеткой.
         ui.horizontal(|ui| {
             let b = Vec2::splat(18.0);
             if sai_ui::icon_button(ui, b, self.color_views[0], true, tr("Цветовой круг"), |p, r, c| {
@@ -14032,11 +14271,33 @@ app.open_canvas_dialog(d == "resolution")
             {
                 self.color_views[5] = !self.color_views[5];
             }
+            let rest = ui.available_width();
+            if rest >= 28.0 {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let w = ((rest - 2.0) / 2.0).max(12.0);
+                if sai_ui::tab_button(ui, tr("Сплошной"), !self.pattern_enabled, w).clicked() {
+                    self.pattern_enabled = false;
+                    self.pattern_solid = false;
+                }
+                if sai_ui::tab_button(ui, tr("Узор"), self.pattern_enabled, w)
+                    .on_hover_text(tr("Узор: пипетка берёт с холста квадрат размером с кисть; выбор цвета в палитре — снова сплошной цвет"))
+                    .clicked()
+                {
+                    // повторный щелчок по «图案» после выбора сплошного цвета возвращает вывод узора
+                    self.pattern_enabled = true;
+                    self.pattern_solid = false;
+                }
+            }
         });
         if self.color_views[0] {
+            let mut wheel_changed = false;
             ui.vertical_centered(|ui| {
-                sai_ui::color_wheel(ui, &mut self.hsv, 178.0);
+                wheel_changed = sai_ui::color_wheel(ui, &mut self.hsv, 178.0);
             });
+            // Круг меняет цвет напрямую: в режиме узора это выбор сплошного цвета.
+            if wheel_changed && self.pattern_enabled {
+                self.pattern_solid = true;
+            }
         }
         if self.color_views[1] {
             let c = sai_ui::hsv_to_rgb(self.hsv[0], self.hsv[1], self.hsv[2]);
@@ -14055,6 +14316,9 @@ app.open_canvas_dialog(d == "resolution")
                 // у серого тон не определён — прежний тон оставить
                 let hue = if hsv[1] == 0.0 { self.hsv[0] } else { hsv[0] };
                 self.hsv = [hue, hsv[1], hsv[2]];
+                if self.pattern_enabled {
+                    self.pattern_solid = true;
+                }
             }
         }
         if self.color_views[2] {
@@ -14069,18 +14333,25 @@ app.open_canvas_dialog(d == "resolution")
                 let (s, v) = sai_ui::hsv_from_sliders(mode, a, b);
                 sai_ui::hsv_to_rgb(hsv[0], s, v)
             };
+            let mut moved = false;
             if sai_ui::channel_slider(ui, "H", &mut h, 359.0, |t| sai_ui::hsv_to_rgb(t * 359.0 / 360.0, 1.0, 1.0)) {
                 self.hsv[0] = h / 360.0;
+                moved = true;
             }
             if sai_ui::channel_slider(ui, "S", &mut sat, 100.0, |t| rgb_of(t, b)) {
                 let (s, v) = sai_ui::hsv_from_sliders(mode, sat / 100.0, b);
                 self.hsv[1] = s;
                 self.hsv[2] = v;
+                moved = true;
             }
             if sai_ui::channel_slider(ui, if mode == 1 { "L" } else { "V" }, &mut val, 100.0, |t| rgb_of(a, t)) {
                 let (s, v) = sai_ui::hsv_from_sliders(mode, a, val / 100.0);
                 self.hsv[1] = s;
                 self.hsv[2] = v;
+                moved = true;
+            }
+            if moved && self.pattern_enabled {
+                self.pattern_solid = true;
             }
         }
         if self.color_views[3] {
@@ -14224,8 +14495,31 @@ app.open_canvas_dialog(d == "resolution")
             p.rect_filled(back, 0.0, self.back);
             p.rect_stroke(back, 0.0, egui::Stroke::new(1.0_f32, sai_ui::border()));
             let fore = Rect::from_min_size(rect.min + Vec2::new(2.0, 2.0), Vec2::splat(26.0));
+            // В режиме узора основной квадрат показывает снятый с холста образец (как плашка
+            // узора в PhotoCraft); средний цвет при этом лежит на круге/ползунках.
+            let show_pattern = self.pattern_enabled && !self.pattern_solid && self.pattern.is_some();
+            if show_pattern && self.pattern_tex.is_none() {
+                if let Some(pat) = self.pattern.as_ref() {
+                    let mut bytes = Vec::with_capacity((pat.width * pat.height * 4) as usize);
+                    for c in pat.pixels.iter() {
+                        bytes.extend_from_slice(&[
+                            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (c[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ]);
+                    }
+                    let img = egui::ColorImage::from_rgba_unmultiplied([pat.width as usize, pat.height as usize], &bytes);
+                    self.pattern_tex = Some(ui.ctx().load_texture("pattern_preview", img, egui::TextureOptions::NEAREST));
+                }
+            }
             if self.transparent {
                 sai_ui::checker(p, fore, 6.5);
+            } else if show_pattern {
+                p.rect_filled(fore, 0.0, Color32::WHITE);
+                if let Some(tex) = self.pattern_tex.as_ref() {
+                    p.image(tex.id(), fore.shrink(1.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                }
             } else {
                 p.rect_filled(fore, 0.0, self.color());
             }
@@ -19411,6 +19705,10 @@ fn close_panel_button(ui: &mut egui::Ui, rect: egui::Rect, label: &str, s: f32) 
 }
 
 /// Высота полосы заголовка окна: тёмная рамка плюс полоса заголовка диалога.
+fn dual_mode_label(m: paint_core::dual::DualMode) -> &'static str {
+    tr(PaintApp::dual_mode_key(m))
+}
+
 fn window_title_height(ctx: &egui::Context) -> f32 {
     let ppp = ctx.pixels_per_point();
     crate::sai_ui::dialog_frame(ppp) + crate::sai_ui::dialog_title_h(ppp)

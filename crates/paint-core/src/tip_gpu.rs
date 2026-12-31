@@ -84,6 +84,26 @@ pub struct TipGrainGpu {
     pub flags: u32,
 }
 
+/// Вторая форма двойной кисти для одного отпечатка (уже в координатах холста).
+#[derive(Clone)]
+pub struct DualDab {
+    pub x: f32,
+    pub y: f32,
+    /// Радиус второй формы на холсте.
+    pub radius: f32,
+    pub hardness: f32,
+    pub ratio: f32,
+    pub cos: f32,
+    pub sin: f32,
+    pub mode: u8,
+    pub primary_strength: f32,
+    pub secondary_strength: f32,
+    pub scatter: f32,
+    pub count: u8,
+    pub flip: bool,
+    pub stamp: Option<Arc<Stamp>>,
+}
+
 /// Один отпечаток-картинка либо круглый отпечаток, подготовленный для видеокарты.
 #[derive(Clone)]
 pub struct TipDab {
@@ -120,6 +140,8 @@ pub struct TipDab {
     /// Своя краска отпечатка (кисть-разброс с цветом у каждой формы), предумноженная:
     /// `[r·k, g·k, b·k, k]`. `None` — общая краска всей пачки.
     pub paint: Option<[f32; 4]>,
+    /// Вторая кисть двойного отпечатка (`None` — обычная кисть).
+    pub dual: Option<DualDab>,
 }
 
 /// Плитка покрытия обычного (несмешивающего) штриха.
@@ -237,6 +259,9 @@ pub trait TipGpu: Send + Sync {
     fn mask(&self, dabs: &[TipDab], hard: &[HardDab], jobs: &mut [MaskJob]) -> bool;
     /// Наложить отпечатки смешивающей кисти в пиксели слоя.
     fn lay(&self, dabs: &[TipDab], jobs: &mut [LayJob], paint: [f64; 4], preserve: bool, sel: &Selection) -> bool;
+    /// Загрузить образец узора на видеокарту (образец закреплён на холсте: центр `origin`,
+    /// длинная сторона образца равна `diameter` точек холста, дальше повторяется).
+    fn set_pattern(&self, _pattern: Option<&crate::pattern::ColorPattern>, _origin: [f32; 2], _diameter: f32) {}
 
     // ---- Видеопамять на время штриха (по умолчанию не поддерживается) ----
     // Пока `vram_begin`..`vram_end`, ускоритель держит три сляба плиток одного слоя:

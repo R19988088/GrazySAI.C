@@ -574,7 +574,7 @@ struct Dab {
     g: vec4<f32>, // своя краска отпечатка: rgb «premul» + плотность (w < 0 — общая краска пачки)
 };
 struct Job { j: vec4<u32>, k: vec4<u32> }; // j: tx, ty, первый отпечаток, сколько; k.x: слот, k.w: слой выпеченного зерна
-struct Params { paint: vec4<f32>, flags: vec4<u32> };
+struct Params { paint: vec4<f32>, flags: vec4<u32>, po: vec4<f32>, pf: vec4<u32> };
 
 @group(0) @binding(0) var<storage, read> dabs: array<Dab>;
 @group(0) @binding(1) var<storage, read> jobs: array<Job>;
@@ -585,6 +585,14 @@ struct Params { paint: vec4<f32>, flags: vec4<u32> };
 @group(0) @binding(6) var<uniform> par: Params;
 @group(0) @binding(7) var<storage, read> sel: array<u32>;
 @group(0) @binding(8) var stamp_sampler: sampler;
+@group(0) @binding(11) var pat_tex: texture_2d<f32>;
+@group(0) @binding(12) var pat_smp: sampler;
+
+fn pattern_at(gx: i32, gy: i32) -> vec4<f32> {
+    if (par.pf.x == 0u) { return vec4<f32>(1.0); }
+    let uv = (vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5) - par.po.xy) / par.po.zw + vec2<f32>(0.5);
+    return textureSampleLevel(pat_tex, pat_smp, uv, 0.0);
+}
 
 fn tex_at(layer: i32, sw: i32, sh: i32, x: i32, y: i32) -> f32 {
     if (x < 0 || y < 0 || x >= sw || y >= sh) { return 0.0; }
@@ -680,7 +688,12 @@ fn lay_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
         let px = vec4<f32>(
             f32(lo & 65535u), f32(lo >> 16u),
             f32(hi & 65535u), f32(hi >> 16u)) / 32768.0;
-        let src = select(par.paint, d.g, d.g.w >= 0.0);
+        let base_src = select(par.paint, d.g, d.g.w >= 0.0);
+        var src = base_src;
+        if (par.pf.x != 0u) {
+            let pt = pattern_at(gx, gy);
+            src = vec4<f32>(pt.x * pt.w * base_src.w, pt.y * pt.w * base_src.w, pt.z * pt.w * base_src.w, pt.w * base_src.w);
+        }
         var out = px + (src - px) * a;
         if (par.flags.x != 0u) {
             let olda = px.a;
@@ -981,7 +994,7 @@ struct Job {
     n1: vec4<u32>,
     n2: vec4<u32>,
 };
-struct Par { w: vec4<f32>, k: vec4<u32> };
+struct Par { w: vec4<f32>, k: vec4<u32>, po: vec4<f32>, pf: vec4<u32> };
 
 @group(0) @binding(0) var<storage, read> jobs: array<Job>;
 @group(0) @binding(1) var<storage, read> base: array<u32>;
@@ -990,6 +1003,14 @@ struct Par { w: vec4<f32>, k: vec4<u32> };
 @group(0) @binding(4) var<storage, read> cov: array<u32>;
 @group(0) @binding(5) var<storage, read> pooled: array<f32>;
 @group(0) @binding(6) var<uniform> par: Par;
+@group(0) @binding(7) var pat_tex: texture_2d<f32>;
+@group(0) @binding(8) var pat_smp: sampler;
+
+fn pattern_at(gx: i32, gy: i32) -> vec4<f32> {
+    if (par.pf.x == 0u) { return vec4<f32>(1.0); }
+    let uv = (vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5) - par.po.xy) / par.po.zw + vec2<f32>(0.5);
+    return textureSampleLevel(pat_tex, pat_smp, uv, 0.0);
+}
 
 fn cov_at(job: Job, lx: i32, ly: i32) -> u32 {
     var cx: i32 = 0;
@@ -1184,6 +1205,8 @@ fn wet_plain_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let job = jobs[wg.x];
     let lx = i32(wg.y) * 8 + i32(lid.x);
     let ly = i32(wg.z) * 8 + i32(lid.y);
+    let gx = bitcast<i32>(job.a.x) * 64 + lx;
+    let gy = bitcast<i32>(job.a.y) * 64 + ly;
     let p = u32(ly * 64 + lx);
     let o = (job.a.z * 4096u + p) * 2u;
     let blo = base[o];
@@ -1191,6 +1214,8 @@ fn wet_plain_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let px = vec4<u32>(blo & 65535u, blo >> 16u, bhi & 65535u, bhi >> 16u);
     var outp = px;
     let a_q = cov_at(job, lx, ly);
+    let has_pat = par.pf.x != 0u;
+    let pt = pattern_at(gx, gy);
     if (par.w.x <= 0.0) {
         // Обычное наложение покрытия (без влажного края): точная целочисленная формула
         // `mask_into_tile`, чтобы результат совпадал с процессором до единицы 1/32768.
@@ -1208,6 +1233,24 @@ fn wet_plain_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
                     (px.y * inv + 16384u) / 32768u,
                     (px.z * inv + 16384u) / 32768u,
                     (px.w * inv + 16384u) / 32768u);
+            } else if (has_pat) {
+                // Узор с холста: на каждый пиксель свой цвет и своя альфа образца.
+                if (!(par.k.y != 0u && px.w == 0u)) {
+                    let dst = vec4<f32>(f32(px.x), f32(px.y), f32(px.z), f32(px.w)) / 32768.0;
+                    let src = vec4<f32>(pt.x * pt.w, pt.y * pt.w, pt.z * pt.w, pt.w);
+                    var out = blend_composite(select(mode - 1u, 0u, mode == 0u), dst, src, f32(a_q) / 32768.0);
+                    if (par.k.y != 0u) {
+                        let olda = dst.w;
+                        var sc = 0.0;
+                        if (out.w > 1e-9) { sc = olda / out.w; }
+                        out = vec4<f32>(out.x * sc, out.y * sc, out.z * sc, olda);
+                    }
+                    let qa = u32(clamp(out.w, 0.0, 1.0) * 32768.0 + 0.5);
+                    let qr = min(u32(clamp(out.x, 0.0, 1.0) * 32768.0 + 0.5), qa);
+                    let qg = min(u32(clamp(out.y, 0.0, 1.0) * 32768.0 + 0.5), qa);
+                    let qb = min(u32(clamp(out.z, 0.0, 1.0) * 32768.0 + 0.5), qa);
+                    outp = vec4<u32>(qr, qg, qb, qa);
+                }
             } else if (mode != 0u) {
                 if (!(par.k.y != 0u && px.w == 0u)) {
                     let dst = vec4<f32>(f32(px.x), f32(px.y), f32(px.z), f32(px.w)) / 32768.0;
@@ -1262,20 +1305,23 @@ fn wet_plain_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         let out_a = clamp(base_a + edge * (rim - base_a), 0.0, 1.0);
         let dst = vec4<f32>(f32(px.x), f32(px.y), f32(px.z), f32(px.w)) / kk;
         let packed = par.k.z;
-        let paint = vec3<f32>(f32(packed & 255u), f32((packed >> 8u) & 255u), f32((packed >> 16u) & 255u)) / 255.0;
+        let base_paint = vec3<f32>(f32(packed & 255u), f32((packed >> 8u) & 255u), f32((packed >> 16u) & 255u)) / 255.0;
+        let paint = select(base_paint, pt.xyz, has_pat);
+        let pat_a = select(1.0, pt.w, has_pat);
         let color = wet_color(paint, dst, edge, wets, par.w.y, par.w.z);
+        let eff_a = clamp(out_a * pat_a, 0.0, 1.0);
         if (par.k.y != 0u) {
             let pa = dst.w;
-            let rq = min(u32(clamp(color.x * pa * out_a + dst.x * (1.0 - out_a), 0.0, 1.0) * kk + 0.5), u32(pa * kk + 0.5));
-            let gq = min(u32(clamp(color.y * pa * out_a + dst.y * (1.0 - out_a), 0.0, 1.0) * kk + 0.5), u32(pa * kk + 0.5));
-            let bq = min(u32(clamp(color.z * pa * out_a + dst.z * (1.0 - out_a), 0.0, 1.0) * kk + 0.5), u32(pa * kk + 0.5));
+            let rq = min(u32(clamp(color.x * pa * eff_a + dst.x * (1.0 - eff_a), 0.0, 1.0) * kk + 0.5), u32(pa * kk + 0.5));
+            let gq = min(u32(clamp(color.y * pa * eff_a + dst.y * (1.0 - eff_a), 0.0, 1.0) * kk + 0.5), u32(pa * kk + 0.5));
+            let bq = min(u32(clamp(color.z * pa * eff_a + dst.z * (1.0 - eff_a), 0.0, 1.0) * kk + 0.5), u32(pa * kk + 0.5));
             outp = vec4<u32>(rq, gq, bq, px.w);
         } else {
-            let out_alpha = clamp(out_a + dst.w * (1.0 - out_a), 0.0, 1.0);
+            let out_alpha = clamp(eff_a + dst.w * (1.0 - eff_a), 0.0, 1.0);
             let alpha_q = u32(out_alpha * kk + 0.5);
-            let rq = min(u32(clamp(color.x * out_a + dst.x * (1.0 - out_a), 0.0, 1.0) * kk + 0.5), alpha_q);
-            let gq = min(u32(clamp(color.y * out_a + dst.y * (1.0 - out_a), 0.0, 1.0) * kk + 0.5), alpha_q);
-            let bq = min(u32(clamp(color.z * out_a + dst.z * (1.0 - out_a), 0.0, 1.0) * kk + 0.5), alpha_q);
+            let rq = min(u32(clamp(color.x * eff_a + dst.x * (1.0 - eff_a), 0.0, 1.0) * kk + 0.5), alpha_q);
+            let gq = min(u32(clamp(color.y * eff_a + dst.y * (1.0 - eff_a), 0.0, 1.0) * kk + 0.5), alpha_q);
+            let bq = min(u32(clamp(color.z * eff_a + dst.z * (1.0 - eff_a), 0.0, 1.0) * kk + 0.5), alpha_q);
             outp = vec4<u32>(rq, gq, bq, alpha_q);
         }
     }
@@ -1580,6 +1626,8 @@ struct Par {
     k: vec4<f32>, // strength, keep, colour, opacity
     w: vec4<i32>, // wx0, wy0, side, dab_index
     f: vec4<u32>, // preserve, 0, 0, 0
+    po: vec4<f32>, // узор: центр x, y, период x, период y
+    pf: vec4<u32>, // узор: x != 0 — включён
 };
 
 @group(0) @binding(0) var<storage, read> dabs: array<Dab>;
@@ -1589,6 +1637,14 @@ struct Par {
 @group(0) @binding(4) var<storage, read_write> dirty: array<atomic<u32>>;
 @group(0) @binding(5) var stamps: texture_2d_array<u32>;
 @group(0) @binding(6) var<uniform> par: Par;
+@group(0) @binding(8) var pat_tex: texture_2d<f32>;
+@group(0) @binding(9) var pat_smp: sampler;
+
+fn pattern_at(gx: i32, gy: i32) -> vec4<f32> {
+    if (par.pf.x == 0u) { return vec4<f32>(1.0); }
+    let uv = (vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5) - par.po.xy) / par.po.zw + vec2<f32>(0.5);
+    return textureSampleLevel(pat_tex, pat_smp, uv, 0.0);
+}
 
 fn tex_at(layer: i32, sw: i32, sh: i32, x: i32, y: i32) -> f32 {
     if (x < 0 || y < 0 || x >= sw || y >= sh) { return 0.0; }
@@ -1733,7 +1789,9 @@ fn dab_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
         if (cov > 0.0) {
             let a = cov * op * par.k.z;
             if (a > 0.0) {
-                var out = cur + (par.paint - cur) * a;
+                let bt = pattern_at(gx, gy);
+                let src_p = select(par.paint, vec4<f32>(bt.x * bt.w, bt.y * bt.w, bt.z * bt.w, bt.w), par.pf.x != 0u);
+                var out = cur + (src_p - cur) * a;
                 if (par.f.x != 0u) {
                     let olda = cur.a;
                     var scale = 0.0;
@@ -1756,6 +1814,133 @@ fn dab_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
     if (changed) { atomicMax(&dirty[slot], 1u); }
 }
 "#;
+
+/// Двойная кисть: дописывает в каждый шейдер с `struct Dab` поля второй формы и оборачивает
+/// функции покрытия (`coverage`/`coverage_full`/`coverage_legacy`), чтобы основное покрытие
+/// умножилось/смешалось со второй формой ровно по формулам PhotoCraft (`dual_blend`).
+fn dualize_shader(src: String) -> String {
+    if !src.contains("struct Dab {") || src.contains("fn dual_mask_core") {
+        return src;
+    }
+    let mut out = src;
+    if let Some(pos) = out.find("struct Dab {") {
+        if let Some(rel) = out[pos..].find("\n};").or_else(|| out[pos..].find("};")) {
+            let at = pos + rel;
+            out.insert_str(at, "\n    h: vec4<f32>,\n    i: vec4<u32>,\n    j: vec4<f32>,\n");
+        }
+    }
+    let has_full = out.contains("fn coverage_full(");
+    let has_legacy = out.contains("fn coverage_legacy(");
+    let sig6 = "fn coverage(d: Dab, job: Job, gx: i32, gy: i32, gl: u32, mask_c: f32) -> f32";
+    let sig4 = "fn coverage(d: Dab, gx: i32, gy: i32, gl: u32) -> f32";
+    let sig3 = "fn coverage(d: Dab, gx: i32, gy: i32) -> f32";
+    let kind = if out.contains(sig6) {
+        6
+    } else if out.contains(sig4) {
+        4
+    } else if out.contains(sig3) {
+        3
+    } else {
+        0
+    };
+    out = out.replace("fn coverage_full(", "fn dual_primary_coverage_full(");
+    out = out.replace("fn coverage_legacy(", "fn dual_primary_coverage_legacy(");
+    out = out.replacen("fn coverage(", "fn dual_primary_coverage(", 1);
+    if kind == 0 && !has_full && !has_legacy {
+        return out;
+    }
+    let helpers = r#"
+fn dual_hash(v: f32) -> f32 { return fract(sin(v * 12.9898) * 43758.5453); }
+fn dual_blend_wg(mode: u32, p0: f32, s0: f32) -> f32 {
+    let p = clamp(p0, 0.0, 1.0);
+    let s = clamp(s0, 0.0, 1.0);
+    let lifts = mode == 0u || mode == 3u || mode == 4u || mode == 7u || mode == 8u;
+    if (p <= 0.001) {
+        if (lifts) { return s; }
+        return 0.0;
+    }
+    var alpha = 0.0;
+    if (mode == 0u) { alpha = p + s - p * s; }
+    else if (mode == 1u) { alpha = p * s; }
+    else if (mode == 2u) { alpha = max(p - (1.0 - s), 0.0); }
+    else if (mode == 3u) { alpha = min(p, s); }
+    else if (mode == 4u) {
+        if (p < 0.5) { alpha = 2.0 * p * s; } else { alpha = 1.0 - 2.0 * (1.0 - p) * (1.0 - s); }
+    }
+    else if (mode == 5u) {
+        if (s >= 1.0) { alpha = 1.0; } else { alpha = min(p / max(1.0 - s, 0.0001), 1.0); }
+    }
+    else if (mode == 6u) {
+        if (s <= 0.0) { alpha = 0.0; } else { alpha = max(1.0 - (1.0 - p) / max(s, 0.0001), 0.0); }
+    }
+    else if (mode == 7u) { alpha = max(p + s - 1.0, 0.0); }
+    else if (mode == 8u) { if (p + s >= 1.0) { alpha = 1.0; } else { alpha = 0.0; } }
+    else if (mode == 9u) { alpha = p * (0.5 + 0.5 * s); }
+    else if (mode == 10u) { if (s >= 1.0 - p) { alpha = p; } else { alpha = 0.0; } }
+    if (lifts) { return clamp(alpha, 0.0, 1.0); }
+    return clamp(min(alpha, p), 0.0, 1.0);
+}
+fn dual_mask_core(d: Dab, gx: i32, gy: i32, c: f32) -> f32 {
+    let pack = d.i.w;
+    if ((pack & 1u) == 0u) { return c; }
+    let mode = (pack >> 8u) & 255u;
+    let cnt = max((pack >> 16u) & 255u, 1u);
+    let p = clamp(c * d.h.x, 0.0, 1.0);
+    var sec = 0.0;
+    for (var n = 0u; n < cnt; n = n + 1u) {
+        let fi = f32(n);
+        var ox = 0.0;
+        var oy = 0.0;
+        if (d.j.y > 0.0 || cnt > 1u) {
+            let aa = dual_hash(d.a.x * 0.013 + d.a.y * 0.017 + fi * 3.17 + 1.0) * 6.2831853;
+            let rr = d.j.y * d.h.z * sqrt(dual_hash(d.a.x * 0.021 + d.a.y * 0.029 + fi * 7.31 + 2.0));
+            ox = cos(aa) * rr;
+            oy = sin(aa) * rr;
+        }
+        let dx = f32(gx) + 0.5 - (d.a.x + ox);
+        let dy = f32(gy) + 0.5 - (d.a.y + oy);
+        let lx = dx * d.j.z + dy * d.j.w;
+        let ly = (-dx * d.j.w + dy * d.j.z) / max(d.j.x, 0.05);
+        var cov = 0.0;
+        if ((pack & 4u) != 0u) {
+            let r = max(d.h.z, 0.01);
+            let dist = sqrt(lx * lx + ly * ly) / r;
+            let hard = clamp(d.h.w, 0.0, 0.99);
+            let f = clamp((1.0 - dist) / max(1.0 - hard, 0.01), 0.0, 1.0);
+            cov = f * f * (3.0 - 2.0 * f);
+        } else {
+            let sw = i32(d.i.y);
+            let sh = i32(d.i.z);
+            let r = max(d.h.z, 0.01);
+            let k = f32(max(sw, sh)) / (2.0 * r);
+            let u = lx * k + f32(sw) / 2.0;
+            let v = ly * k + f32(sh) / 2.0;
+            cov = sample_stamp(i32(d.i.x), sw, sh, u, v);
+        }
+        sec = max(sec, cov);
+    }
+    let s = clamp(sec * d.h.y, 0.0, 1.0);
+    var out = dual_blend_wg(mode, p, s);
+    if ((pack & 2u) != 0u) { out = p * (1.0 - out); }
+    return clamp(out, 0.0, 1.0);
+}
+"#;
+    out.push_str(helpers);
+    if kind == 6 {
+        out.push_str("fn coverage(d: Dab, job: Job, gx: i32, gy: i32, gl: u32, mask_c: f32) -> f32 { let c = dual_primary_coverage(d, job, gx, gy, gl, mask_c); return dual_mask_core(d, gx, gy, c); }\n");
+    } else if kind == 4 {
+        out.push_str("fn coverage(d: Dab, gx: i32, gy: i32, gl: u32) -> f32 { let c = dual_primary_coverage(d, gx, gy, gl); return dual_mask_core(d, gx, gy, c); }\n");
+    } else if kind == 3 {
+        out.push_str("fn coverage(d: Dab, gx: i32, gy: i32) -> f32 { let c = dual_primary_coverage(d, gx, gy); return dual_mask_core(d, gx, gy, c); }\n");
+    }
+    if has_full {
+        out.push_str("fn coverage_full(d: Dab, job: Job, gx: i32, gy: i32, gl: u32, mask_c: f32) -> f32 { let c = dual_primary_coverage_full(d, job, gx, gy, gl, mask_c); return dual_mask_core(d, gx, gy, c); }\n");
+    }
+    if has_legacy {
+        out.push_str("fn coverage_legacy(d: Dab, gx: i32, gy: i32, gl: u32) -> f32 { let c = dual_primary_coverage_legacy(d, gx, gy, gl); return dual_mask_core(d, gx, gy, c); }\n");
+    }
+    out
+}
 
 /// Заголовок шейдера отпечатка с зерном C3: буфер заранее выпеченного поля (`grain_buf`,
 /// биндинг `binding`) и `grain_apply` — точная копия `paint_core::grain::apply_grain`.
@@ -2249,6 +2434,8 @@ struct FusedPar {
     preserve: u32,
     tile_count: u32,
     pad: u32,
+    po: vec4<f32>,
+    pf: vec4<u32>,
 };
 struct Cur {
     idx: u32,
@@ -2267,6 +2454,14 @@ struct Cur {
 @group(0) @binding(8) var<storage, read> batches: array<vec4<u32>>;
 @group(0) @binding(9) var<storage, read> stages: array<vec4<f32>>;
 @group(0) @binding(10) var<storage, read_write> sums: array<atomic<u32>>;
+@group(0) @binding(11) var pat_tex: texture_2d<f32>;
+@group(0) @binding(12) var pat_smp: sampler;
+
+fn pattern_at(gx: i32, gy: i32) -> vec4<f32> {
+    if (par.pf.x == 0u) { return vec4<f32>(1.0); }
+    let uv = (vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5) - par.po.xy) / par.po.zw + vec2<f32>(0.5);
+    return textureSampleLevel(pat_tex, pat_smp, uv, 0.0);
+}
 
 var<workgroup> red: array<atomic<u32>, 5>;
 var<workgroup> wrote: atomic<u32>;
@@ -2443,6 +2638,9 @@ fn lay_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
                 f32(lo0 & 65535u), f32(lo0 >> 16u),
                 f32(hi0 & 65535u), f32(hi0 >> 16u)) / 32768.0;
             let pc = vec4<f32>(state[0], state[1], state[2], state[3]);
+            let has_pat = par.pf.x != 0u;
+            var pt = vec4<f32>(1.0);
+            if (has_pat) { pt = pattern_at(gx, gy); }
             var qa = u32(clamp(px.a, 0.0, 1.0) * 32768.0 + 0.5);
             var qr = min(u32(clamp(px.r, 0.0, 1.0) * 32768.0 + 0.5), qa);
             var qg = min(u32(clamp(px.g, 0.0, 1.0) * 32768.0 + 0.5), qa);
@@ -2457,7 +2655,11 @@ fn lay_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
                 if (c <= 0.0) { continue; }
                 let a = c * clamp(d.b.z, 0.0, 1.0);
                 if (a <= 0.0) { continue; }
-                let src = select(pc, d.g, d.g.w >= 0.0);
+                let base = select(pc, d.g, d.g.w >= 0.0);
+                var src = base;
+                if (has_pat) {
+                    src = vec4<f32>(pt.xyz * pt.w * base.w, pt.w * base.w);
+                }
                 var out = px + (src - px) * a;
                 if (par.preserve != 0u) {
                     let olda = px.a;
@@ -2593,6 +2795,9 @@ fn seq_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 let e = tiles[wi];
                 let gx = i32(e.x & 65535u) * 64 + i32(col);
                 let gy = i32(e.x >> 16u) * 64 + i32(row);
+                let has_pat = par.pf.x != 0u;
+                var pt = vec4<f32>(1.0);
+                if (has_pat) { pt = pattern_at(gx, gy); }
                 let o = (e.y * 4096u + p) * 2u;
                 let lo0 = pixels[o];
                 let hi0 = pixels[o + 1u];
@@ -2613,7 +2818,11 @@ fn seq_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                     if (c <= 0.0) { continue; }
                     let a = c * clamp(d.b.z, 0.0, 1.0);
                     if (a <= 0.0) { continue; }
-                    let src = select(pc, d.g, d.g.w >= 0.0);
+                    let base = select(pc, d.g, d.g.w >= 0.0);
+                    var src = base;
+                    if (has_pat) {
+                        src = vec4<f32>(pt.xyz * pt.w * base.w, pt.w * base.w);
+                    }
                     var out = px + (src - px) * a;
                     if (par.preserve != 0u) {
                         let olda = px.a;
@@ -2706,15 +2915,18 @@ fn mix_main() {
 fn chain_lay_shader() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
     S.get_or_init(|| {
-        let s = grain_shader(10, LAY_SHADER).replacen(
-            "@group(0) @binding(8) var stamp_sampler: sampler;",
-            "@group(0) @binding(8) var stamp_sampler: sampler;\n@group(0) @binding(9) var<storage, read> dyn_paint: array<f32>;",
-            1,
+        let s = dualize_shader(
+            grain_shader(10, LAY_SHADER).replacen(
+                "@group(0) @binding(8) var stamp_sampler: sampler;",
+                "@group(0) @binding(8) var stamp_sampler: sampler;\n@group(0) @binding(9) var<storage, read> dyn_paint: array<f32>;",
+                1,
+            )
+            .replace(
+                "let base_src = select(par.paint, d.g, d.g.w >= 0.0);",
+                "let pc = vec4<f32>(dyn_paint[0], dyn_paint[1], dyn_paint[2], dyn_paint[3]);\n        let base_src = select(pc, d.g, d.g.w >= 0.0);",
+            ),
         );
-        s.replace(
-            "let src = select(par.paint, d.g, d.g.w >= 0.0);\n        var out = px + (src - px) * a;",
-            "let pc = vec4<f32>(dyn_paint[0], dyn_paint[1], dyn_paint[2], dyn_paint[3]);\n        let src = select(pc, d.g, d.g.w >= 0.0);\n        var out = px + (src - px) * a;",
-        )
+        s
     })
 }
 
@@ -2746,6 +2958,60 @@ struct Vram {    cap: u32,
 }
 
 impl Gpu {
+    /// Текстура узора для привязки: пока узора нет — белый пиксель 1×1.
+    fn ensure_pattern_view(&self, g: &mut PatternGpu) {
+        if g.sampler.is_none() {
+            g.sampler = Some(self.device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("gpu_tip_pattern_sampler"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }));
+        }
+        if g.view.is_some() {
+            return;
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu_tip_pattern_white"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::ImageCopyTexture { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &[255u8; 4],
+            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        g.view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+        g.tex = Some(tex);
+    }
+
+    /// Захват узора для бинд-группы: страж (текстура/сэмплер), `[cx, cy, px, py]`, флаг включения.
+    fn pattern_lock(&self) -> (std::sync::MutexGuard<'_, PatternGpu>, [f32; 4], [u32; 4]) {
+        let mut g = self.pattern.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_pattern_view(&mut g);
+        let po = g.po;
+        let pf = [g.on, 0, 0, 0];
+        (g, po, pf)
+    }
+
+    /// Дописать в uniform-буфер узора `po` и `pf` (по 16 байт).
+    fn push_pattern_uniform(par: &mut Vec<u8>, po: [f32; 4], pf: [u32; 4]) {
+        for f in po {
+            par.extend_from_slice(&f.to_le_bytes());
+        }
+        for x in pf {
+            par.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+
     /// Постоянный буфер чтения (MAP_READ): создаётся один раз и переиспользуется между шагами.
     fn ensure_read<'a>(&self, slot: &'a mut Option<(wgpu::Buffer, u64)>, total: u64) -> &'a wgpu::Buffer {
         let ok = slot.as_ref().map(|(_, c)| *c >= total).unwrap_or(false);
@@ -2865,6 +3131,22 @@ pub struct Gpu {
     /// Переиспользуемые буферы маски: создание буферов на каждый залп само по себе
     /// стоило миллисекунды на толстой кисти.
     mask_scratch: Arc<Mutex<Option<MaskScratch>>>,
+    /// Узор, снятый с холста: текстура RGBA8 (повтор-заворачивание), центр и период на холсте.
+    pattern: Arc<Mutex<PatternGpu>>,
+}
+
+#[derive(Default)]
+struct PatternGpu {
+    tex: Option<wgpu::Texture>,
+    view: Option<wgpu::TextureView>,
+    sampler: Option<wgpu::Sampler>,
+    /// центр x, y и периоды x, y в точках холста
+    po: [f32; 4],
+    on: u32,
+    /// отпечаток содержимого: указатель, размеры, контрольная сумма — чтобы не заливать заново
+    key: Option<(usize, u32, u32, u64)>,
+    /// Держим исходный буфер: пока он жив, новый образец не получит тот же адрес.
+    hold: Option<Arc<[[f32; 4]]>>,
 }
 
 static CURRENT: Mutex<Option<Gpu>> = Mutex::new(None);
@@ -2927,6 +3209,7 @@ pub fn set_current(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) {
             grain: Arc::default(),
             mask_scratch: Arc::default(),
             grain_fields: Arc::default(),
+            pattern: Arc::default(),
         };
         paint_core::tip_gpu::set(Some(Arc::new(gpu.clone())));
         *cur = Some(gpu);
@@ -2943,7 +3226,7 @@ impl Gpu {
         self.mask_pipeline.get_or_init(|| {
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("gpu_tip_mask"),
-                source: wgpu::ShaderSource::Wgsl(grain_shader(6, MASK_SHADER).into()),
+                source: wgpu::ShaderSource::Wgsl(dualize_shader(grain_shader(6, MASK_SHADER)).into()),
             });
             let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("gpu_tip_mask"),
@@ -2985,7 +3268,7 @@ impl Gpu {
         self.lay_pipeline.get_or_init(|| {
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("gpu_tip_lay"),
-                source: wgpu::ShaderSource::Wgsl(grain_shader(10, LAY_SHADER).into()),
+                source: wgpu::ShaderSource::Wgsl(dualize_shader(grain_shader(10, LAY_SHADER)).into()),
             });
             let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("gpu_tip_lay"),
@@ -3005,6 +3288,8 @@ impl Gpu {
                         count: None,
                     },
                     storage(10, true),
+                    tex2d_entry(11),
+                    sampler_entry(12),
                 ],
             });
             let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3199,6 +3484,20 @@ impl Gpu {
                 });
                 layers[i] = layer;
             }
+            for (i, d) in dabs.iter().enumerate() {
+                let sub = match d.dual.as_ref().and_then(|u| u.stamp.as_ref()) {
+                    Some(s) => {
+                        let ptr = Arc::as_ptr(s) as usize;
+                        *layer_of.entry(ptr).or_insert_with(|| {
+                            let at = list.len() as u32 + 1;
+                            list.push(s.clone());
+                            at
+                        })
+                    }
+                    None => 0xffff,
+                };
+                layers[i] |= sub << 16;
+            }
             let (texture, view) = self.stamp_texture_profiled(&list, &profiles)?;
             return Some((Arc::new(texture), Arc::new(view), layers));
         }
@@ -3212,6 +3511,19 @@ impl Gpu {
                 (list.len() - 1) as u32
             });
             layers.push(layer);
+        }
+        for (i, d) in dabs.iter().enumerate() {
+            let sub = match d.dual.as_ref().and_then(|u| u.stamp.as_ref()) {
+                Some(s) => {
+                    let ptr = Arc::as_ptr(s) as usize;
+                    *layer_of.entry(ptr).or_insert_with(|| {
+                        list.push(s.clone());
+                        (list.len() - 1) as u32
+                    })
+                }
+                None => 0xffff,
+            };
+            layers[i] |= sub << 16;
         }
         if list.is_empty() {
             return None;
@@ -3233,8 +3545,32 @@ impl Gpu {
         Some((Arc::new(texture), Arc::new(view), layers))
     }
 
+    fn dual_fields(d: &TipDab, layer: u32) -> ([f32; 4], [u32; 4], [f32; 4]) {
+        match d.dual.as_ref() {
+            Some(u) => {
+                let circle = u.stamp.is_none();
+                let pack = 1u32
+                    | (u32::from(u.flip) << 1)
+                    | (u32::from(circle) << 2)
+                    | ((u.mode as u32) << 8)
+                    | ((u.count as u32 & 255u32) << 16);
+                (
+                    [u.primary_strength, u.secondary_strength, u.radius, u.hardness],
+                    [
+                        if circle { 0 } else { layer >> 16 },
+                        u.stamp.as_ref().map(|s| s.width as u32).unwrap_or(0),
+                        u.stamp.as_ref().map(|s| s.height as u32).unwrap_or(0),
+                        pack,
+                    ],
+                    [u.ratio, u.scatter, u.cos, u.sin],
+                )
+            }
+            None => ([0.0; 4], [0; 4], [0.0; 4]),
+        }
+    }
+
     fn dab_bytes(dabs: &[TipDab], layers: &[u32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(dabs.len() * 112);
+        let mut out = Vec::with_capacity(dabs.len() * 160);
         for (d, layer) in dabs.iter().zip(layers) {
             let ts = d.gpu_grain.as_ref().map(|g| g.tex_strength as f32).unwrap_or(0.0);
             for v in [d.x, d.y, d.r, d.cos, d.sin, d.ratio, d.opacity, d.clip_r] {
@@ -3243,7 +3579,7 @@ impl Gpu {
             for v in [d.x0 as u32, d.y0 as u32, d.x1 as u32, d.y1 as u32] {
                 out.extend_from_slice(&v.to_le_bytes());
             }
-            for v in [*layer, d.stamp.width as u32, d.stamp.height as u32, d.cap] {
+            for v in [*layer & 0xffff, d.stamp.width as u32, d.stamp.height as u32, d.cap] {
                 out.extend_from_slice(&v.to_le_bytes());
             }
             // Зерно C3: плотность, сила яркости, сила маски плотности, 0.
@@ -3261,13 +3597,23 @@ impl Gpu {
             for v in g {
                 out.extend_from_slice(&v.to_le_bytes());
             }
+            let (dh, di, dj) = Self::dual_fields(d, *layer);
+            for v in dh {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in di {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in dj {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
         }
         out
     }
 
     /// `dab_bytes` плюс сложенные таблицы профилей для аналитических отпечатков.
     fn dab_bytes_profiles(dabs: &[TipDab], layers: &[u32]) -> (Vec<u8>, Vec<f32>) {
-        let mut out = Vec::with_capacity(dabs.len() * 112);
+        let mut out = Vec::with_capacity(dabs.len() * 160);
         let mut profiles: Vec<f32> = Vec::new();
         let mut seen: HashMap<(usize, usize), u32> = HashMap::new();
         for (d, layer) in dabs.iter().zip(layers) {
@@ -3310,6 +3656,16 @@ impl Gpu {
                 for v in g {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
+                let (dh, di, dj) = Self::dual_fields(d, *layer);
+                for v in dh {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in di {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in dj {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
                 continue;
             }
             for v in [d.x, d.y, d.r, d.cos, d.sin, d.ratio, d.opacity, d.clip_r] {
@@ -3318,7 +3674,7 @@ impl Gpu {
             for v in [d.x0 as u32, d.y0 as u32, d.x1 as u32, d.y1 as u32] {
                 out.extend_from_slice(&v.to_le_bytes());
             }
-            for v in [*layer, d.stamp.width as u32, d.stamp.height as u32, d.cap] {
+            for v in [*layer & 0xffff, d.stamp.width as u32, d.stamp.height as u32, d.cap] {
                 out.extend_from_slice(&v.to_le_bytes());
             }
             // Зерно C3: плотность, сила яркости, сила маски плотности, 0.
@@ -3334,6 +3690,16 @@ impl Gpu {
             }
             let g = d.paint.unwrap_or([-1.0; 4]);
             for v in g {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            let (dh, di, dj) = Self::dual_fields(d, *layer);
+            for v in dh {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in di {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in dj {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
@@ -3810,13 +4176,15 @@ impl Gpu {
             contents: &sel_bytes_data,
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let mut par = Vec::<u8>::with_capacity(32);
+        let mut par = Vec::<u8>::with_capacity(64);
         for v in paint.map(|v| v as f32) {
             par.extend_from_slice(&v.to_le_bytes());
         }
         for v in [u32::from(preserve as u8), u32::from(sel_all as u8), 0, 0] {
             par.extend_from_slice(&v.to_le_bytes());
         }
+        let (pat_g, pat_po, pat_pf) = self.pattern_lock();
+        Self::push_pattern_uniform(&mut par, pat_po, pat_pf);
         let par_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("gpu_tip_lay_par"),
             contents: &par,
@@ -3837,6 +4205,8 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 7, resource: sel_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 10, resource: ready.buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(pat_g.view.as_ref().unwrap()) },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(pat_g.sampler.as_ref().unwrap()) },
             ],
         });
         let data = match self.run(
@@ -4045,13 +4415,15 @@ impl Gpu {
             contents: &sel_bytes,
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let mut par = Vec::<u8>::with_capacity(32);
+        let mut par = Vec::<u8>::with_capacity(64);
         for v in paint.map(|v| v as f32) {
             par.extend_from_slice(&v.to_le_bytes());
         }
         for v in [u32::from(preserve as u8), u32::from(sel_all as u8), 0, 0] {
             par.extend_from_slice(&v.to_le_bytes());
         }
+        let (pat_g, pat_po, pat_pf) = self.pattern_lock();
+        Self::push_pattern_uniform(&mut par, pat_po, pat_pf);
         let par_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("gpu_tip_resident_par"),
             contents: &par,
@@ -4074,6 +4446,8 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 7, resource: sel_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 10, resource: ready.buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(pat_g.view.as_ref().unwrap()) },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(pat_g.sampler.as_ref().unwrap()) },
             ],
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -4230,7 +4604,7 @@ impl Gpu {
         self.sample_pipeline.get_or_init(|| {
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("gpu_tip_sample"),
-                source: wgpu::ShaderSource::Wgsl(grain_shader(6, SAMPLE_SHADER).into()),
+                source: wgpu::ShaderSource::Wgsl(dualize_shader(grain_shader(6, SAMPLE_SHADER)).into()),
             });
             let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("gpu_tip_sample"),
@@ -4752,7 +5126,7 @@ impl Gpu {
         let pipe = self.cov_pipeline.get_or_init(|| {
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("gpu_tip_cov_shader"),
-                source: wgpu::ShaderSource::Wgsl(grain_shader(6, COV_SHADER).into()),
+                source: wgpu::ShaderSource::Wgsl(dualize_shader(grain_shader(6, COV_SHADER)).into()),
             });
             let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("gpu_tip_cov"),
@@ -4970,13 +5344,15 @@ impl Gpu {
         let cov_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_tip_vram_cov0"), contents: &[0u8; 4], usage: wgpu::BufferUsages::STORAGE });
         let hit_zero = vec![0u8; (n * 4) as usize];
         let hit_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_tip_vram_hits"), contents: &hit_zero, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC });
-        let mut par = Vec::with_capacity(32);
+        let mut par = Vec::with_capacity(64);
         for p in paint {
             par.extend_from_slice(&(p as f32).to_le_bytes());
         }
         for f in [preserve as u32, 1u32, 0u32, 0u32] {
             par.extend_from_slice(&f.to_le_bytes());
         }
+        let (pat_g, pat_po, pat_pf) = self.pattern_lock();
+        Self::push_pattern_uniform(&mut par, pat_po, pat_pf);
         let par_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_tip_vram_par"), contents: &par, usage: wgpu::BufferUsages::UNIFORM });
         let sel_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_tip_vram_sel"), contents: &[0u8; 4], usage: wgpu::BufferUsages::STORAGE });
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -4993,6 +5369,8 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 7, resource: sel_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 10, resource: ready.buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(pat_g.view.as_ref().unwrap()) },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(pat_g.sampler.as_ref().unwrap()) },
             ],
         });
         let Some(data) = self.run(self.lay_pipeline(), &bind, &[(&hit_buf, hit_bytes)], hit_bytes, n as u32) else { return false };
@@ -5085,7 +5463,7 @@ impl Gpu {
         self.fused_mix_pipeline.get_or_init(|| {
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("gpu_tip_fused_mix"),
-                source: wgpu::ShaderSource::Wgsl(FUSED_MIX_SHADER.into()),
+                source: wgpu::ShaderSource::Wgsl(dualize_shader(FUSED_MIX_SHADER.into()).into()),
             });
             let storage = |binding: u32, read_only: bool, dynamic: bool| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -5138,6 +5516,8 @@ impl Gpu {
                     storage(8, true, false),
                     storage(9, true, false),
                     storage(10, false, false),
+                    tex2d_entry(11),
+                    sampler_entry(12),
                 ],
             });
             let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -5169,7 +5549,7 @@ impl Gpu {
         self.chain_lay_pipeline.get_or_init(|| {
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("gpu_tip_chain_lay"),
-                source: wgpu::ShaderSource::Wgsl(chain_lay_shader().into()),
+                source: wgpu::ShaderSource::Wgsl(dualize_shader(chain_lay_shader().into()).into()),
             });
             let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("gpu_tip_chain_lay"),
@@ -5208,6 +5588,8 @@ impl Gpu {
                     },
                     storage(9, true),
                     storage(10, true),
+                    tex2d_entry(11),
+                    sampler_entry(12),
                 ],
             });
             let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -5262,6 +5644,8 @@ impl Gpu {
                             },
                             count: None,
                         },
+                        tex2d_entry(7),
+                        sampler_entry(8),
                     ],
                 });
                 let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -5293,7 +5677,7 @@ impl Gpu {
             }
         }
         let hit_zero = vec![0u8; (n * 4).max(4)];
-        let mut par = Vec::with_capacity(32);
+        let mut par = Vec::with_capacity(64);
         for f in [wet.wet01, wet.darken, wet.saturation, 0.0f32] {
             par.extend_from_slice(&f.to_le_bytes());
         }
@@ -5303,6 +5687,8 @@ impl Gpu {
         for x in [wet.edge_d.max(0) as u32, preserve as u32, packed, flags] {
             par.extend_from_slice(&x.to_le_bytes());
         }
+        let (pat_g, pat_po, pat_pf) = self.pattern_lock();
+        Self::push_pattern_uniform(&mut par, pat_po, pat_pf);
         use wgpu::util::DeviceExt;
         let job_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_tip_wet_plain_jobs"), contents: &job_data, usage: wgpu::BufferUsages::STORAGE });
         let hit_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_tip_wet_plain_hits"), contents: &hit_zero, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC });
@@ -5318,6 +5704,8 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 4, resource: v.cov.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: v.pooled.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: par_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(pat_g.view.as_ref().unwrap()) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(pat_g.sampler.as_ref().unwrap()) },
             ],
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -5403,12 +5791,14 @@ impl Gpu {
         mp.extend_from_slice(&(n as u32).to_le_bytes());
         mp.extend_from_slice(&[0u8; 12]);
         let do_lay_pass = do_lay && n > 0;
-        let mut par = Vec::with_capacity(32);
+        let (pat_g, pat_po, pat_pf) = self.pattern_lock();
+        let mut par = Vec::with_capacity(64);
         if do_lay_pass {
             par.extend_from_slice(&[0u8; 16]);
             for f in [preserve as u32, 1u32, 0u32, 0u32] {
                 par.extend_from_slice(&f.to_le_bytes());
             }
+            Self::push_pattern_uniform(&mut par, pat_po, pat_pf);
         }
         let pn = if wet.is_some() { pkeys.len() } else { 0 };
         let mut pjob_data = Vec::with_capacity(pn * 64);
@@ -5490,6 +5880,8 @@ impl Gpu {
                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                     wgpu::BindGroupEntry { binding: 9, resource: v.mix_state.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 10, resource: ready.buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(pat_g.view.as_ref().unwrap()) },
+                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(pat_g.sampler.as_ref().unwrap()) },
                 ],
             });
             (cov_buf, par_buf, sel_buf, lay_bind)
@@ -5588,16 +5980,18 @@ impl Gpu {
                 stage_bytes.extend_from_slice(&x.to_le_bytes());
             }
         }
-        let mut fp = Vec::with_capacity(32);
+        let mut fp = Vec::with_capacity(64);
         for f in brush {
             fp.extend_from_slice(&f.to_le_bytes());
         }
         for x in [batches.len() as u32, preserve as u32, tiles_meta.len() as u32, 0u32] {
             fp.extend_from_slice(&x.to_le_bytes());
         }
+        let (pat_g, pat_po, pat_pf) = self.pattern_lock();
+        Self::push_pattern_uniform(&mut fp, pat_po, pat_pf);
         let lim = self.device.limits();
         let salign = (lim.min_storage_buffer_offset_alignment as usize).max(16);
-        let ualign = (lim.min_uniform_buffer_offset_alignment as usize).max(16);
+        let ualign = (lim.min_uniform_buffer_offset_alignment as usize).max(64);
         let rup = |x: usize| (x + salign - 1) / salign * salign;
         let off_tiles = rup(dab_data.len());
         let off_batches = rup(off_tiles + tile_bytes.len());
@@ -5610,7 +6004,7 @@ impl Gpu {
         data_bytes[off_stages..off_stages + stage_bytes.len()].copy_from_slice(&stage_bytes);
         let ub_total = (batches.len() + 1) * ualign;
         let mut ub = vec![0u8; ub_total];
-        ub[..32].copy_from_slice(&fp);
+        ub[..64].copy_from_slice(&fp);
         for bi in 0..batches.len() {
             let at = (bi + 1) * ualign;
             ub[at..at + 4].copy_from_slice(&(bi as u32).to_le_bytes());
@@ -5637,12 +6031,14 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 2, resource: v.mix_state.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &rw_buf, offset: 0, size: wgpu::BufferSize::new(hit_bytes as u64) }) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &data_buf, offset: off_tiles as u64, size: wgpu::BufferSize::new(tile_bytes.len() as u64) }) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uni_buf, offset: 0, size: wgpu::BufferSize::new(32) }) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uni_buf, offset: 0, size: wgpu::BufferSize::new(64) }) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&tv) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uni_buf, offset: 0, size: wgpu::BufferSize::new(16) }) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &data_buf, offset: off_batches as u64, size: wgpu::BufferSize::new(batch_bytes.len() as u64) }) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &data_buf, offset: off_stages as u64, size: wgpu::BufferSize::new(stage_bytes.len() as u64) }) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &rw_buf, offset: sum_off as u64, size: wgpu::BufferSize::new((batches.len() * 32) as u64) }) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(pat_g.view.as_ref().unwrap()) },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(pat_g.sampler.as_ref().unwrap()) },
             ],
         });
         if keys.len() <= 16 && keys.len() * batches.len() <= 2048 {
@@ -5884,13 +6280,14 @@ impl Gpu {
                 return false;
             }
         }
+        let (pat_g, pat_po, pat_pf) = self.pattern_lock();
         for i in 0..nd {
             let (jbase, cnt) = ranges[i];
             if cnt == 0 {
                 continue;
             }
             let d = &par[i];
-            let mut p = Vec::with_capacity(64);
+            let mut p = Vec::with_capacity(96);
             for f in d.paint {
                 p.extend_from_slice(&f.to_le_bytes());
             }
@@ -5903,6 +6300,7 @@ impl Gpu {
             for x in [preserve as u32, jbase, 0u32, 0u32] {
                 p.extend_from_slice(&x.to_le_bytes());
             }
+            Self::push_pattern_uniform(&mut p, pat_po, pat_pf);
             let par_b = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("gpu_tip_xp_par"), contents: &p, usage: wgpu::BufferUsages::UNIFORM });
             let carry = &v.xiaop_carry.as_ref().unwrap().0;
             let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5917,6 +6315,8 @@ impl Gpu {
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&tv) },
                     wgpu::BindGroupEntry { binding: 6, resource: par_b.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 7, resource: xready.buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(pat_g.view.as_ref().unwrap()) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(pat_g.sampler.as_ref().unwrap()) },
                 ],
             });
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -6469,7 +6869,31 @@ fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// Обычная float-текстура 2D (узор).
+fn tex2d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
 fn make_pipeline(device: &wgpu::Device, label: &str, src: &str, entry: &str, entries: &[wgpu::BindGroupLayoutEntry]) -> wgpu::ComputePipeline {
+    let src = dualize_shader(src.to_string());
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -6537,7 +6961,7 @@ impl Gpu {
                 "gpu_tip_xiaop_dab",
                 &src,
                 "dab_main",
-                &[storage(0, true), storage(1, true), storage(2, false), storage(3, false), storage(4, false), tex_entry(5), uniform_entry(6), storage(7, true)],
+                &[storage(0, true), storage(1, true), storage(2, false), storage(3, false), storage(4, false), tex_entry(5), uniform_entry(6), storage(7, true), tex2d_entry(8), sampler_entry(9)],
             )
         })
     }
@@ -6724,6 +7148,65 @@ impl TipGpu for Gpu {
     fn lay(&self, dabs: &[TipDab], jobs: &mut [LayJob], paint: [f64; 4], preserve: bool, sel: &Selection) -> bool {
         self.draws.fetch_add(1, Ordering::Relaxed);
         self.lay_tiles(dabs, jobs, paint, preserve, sel)
+    }
+
+    fn set_pattern(&self, pat: Option<&paint_core::pattern::ColorPattern>, origin: [f32; 2], diameter: f32) {
+        let mut g = self.pattern.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = pat.filter(|p| p.is_valid()) else {
+            g.on = 0;
+            return;
+        };
+        // Быстрый отпечаток: указатель буфера, размеры и 16 пробных пикселей — новый образец
+        // после взятия пипеткой отличается, и текстура заливается заново.
+        let ptr = std::sync::Arc::as_ptr(&p.pixels) as *const [f32; 4] as usize;
+        let n = p.pixels.len();
+        let mut sum = 1469598103934665603u64;
+        for i in 0..n.min(16) {
+            let q = &p.pixels[(i * n.saturating_sub(1) / 15.max(1)).min(n - 1)];
+            for v in q {
+                sum ^= u64::from(v.to_bits());
+                sum = sum.wrapping_mul(1099511628211);
+            }
+        }
+        let key = (ptr, p.width, p.height, sum);
+        if g.key != Some(key) {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("gpu_tip_pattern"),
+                size: wgpu::Extent3d { width: p.width, height: p.height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let mut bytes = Vec::with_capacity((p.width * p.height * 4) as usize);
+            for c in p.pixels.iter() {
+                bytes.push((c[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+                bytes.push((c[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+                bytes.push((c[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+                bytes.push((c[3].clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+            self.queue.write_texture(
+                wgpu::ImageCopyTexture { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &bytes,
+                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(p.width * 4), rows_per_image: Some(p.height) },
+                wgpu::Extent3d { width: p.width, height: p.height, depth_or_array_layers: 1 },
+            );
+            g.view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+            g.tex = Some(tex);
+            g.key = Some(key);
+            g.hold = Some(p.pixels.clone());
+        }
+        let maxdim = p.width.max(p.height).max(1) as f32;
+        let dia = diameter.max(1.0);
+        g.po = [
+            origin[0],
+            origin[1],
+            (dia * p.width as f32 / maxdim).max(1e-3),
+            (dia * p.height as f32 / maxdim).max(1e-3),
+        ];
+        g.on = 1;
     }
 
     fn vram_begin(&self, cap: u32) -> bool {
@@ -6981,6 +7464,7 @@ mod tests {
             grain: Arc::default(),
             mask_scratch: Arc::default(),
             grain_fields: Arc::default(),
+            pattern: Arc::default(),
         };
         paint_core::tip_gpu::set(Some(Arc::new(gpu.clone())));
         for mix in [false, true] {
@@ -6998,6 +7482,131 @@ mod tests {
             eprintln!("gpu_tip mix={mix}: худшая разница {worst}");
             assert!(worst <= 3, "mix={mix}: разница {worst}");
         }
+        paint_core::tip_gpu::set(None);
+    }
+
+    fn draw_pattern(kind: u8) -> Vec<[u16; 4]> {
+        let mut doc = Document::new(320, 240);
+        let mut bp = BrushParams::default();
+        bp.size = 70.0;
+        bp.hardness = 1.0;
+        bp.spacing = 0.15;
+        bp.density = 1.0;
+        bp.density_by_pressure = false;
+        bp.size_by_pressure = false;
+        match kind {
+            1 => {
+                bp.wet = Some(paint_core::wetedge::WetEdge { on: true, width: 2.0, strength: 1.0, softness: 0.0, darken: 0.3, saturation: 0.3, solid: false });
+            }
+            2 => bp.mix = Some(paint_core::mix::MixParams::new(0.4, 0.2, 0.5)),
+            3 => {
+                let mut m = paint_core::mix::MixParams::new(0.4, 0.2, 0.5);
+                m.mode = paint_core::mix::MixMode::Xiaop;
+                bp.mix = Some(m);
+            }
+            4 => {
+                bp.mix = Some(paint_core::mix::MixParams::new(0.4, 0.2, 0.5));
+                bp.wet = Some(paint_core::wetedge::WetEdge { on: true, width: 1.0, strength: 1.0, softness: 0.0, darken: 0.15, saturation: 0.15, solid: false });
+            }
+            5 => {
+                let mut m = paint_core::mix::MixParams::new(0.4, 0.2, 0.5);
+                m.mode = paint_core::mix::MixMode::Xiaop;
+                bp.mix = Some(m);
+                bp.wet = Some(paint_core::wetedge::WetEdge { on: true, width: 1.0, strength: 1.0, softness: 0.0, darken: 0.15, saturation: 0.15, solid: false });
+            }
+            6 => {
+                bp.size = 120.0;
+                bp.spacing = 0.12;
+                let mut m = paint_core::mix::MixParams::new(0.4, 0.2, 0.5);
+                m.mode = paint_core::mix::MixMode::Xiaop;
+                bp.mix = Some(m);
+                bp.wet = Some(paint_core::wetedge::WetEdge { on: true, width: 1.0, strength: 1.0, softness: 0.0, darken: 0.15, saturation: 0.15, solid: false });
+            }
+            _ => {}
+        }
+        let mut stroke = Stroke::new(bp);
+        if kind == 6 {
+            stroke.set_grain(Some(grain(star(96))));
+        }
+        let mut rgba = vec![[0u8, 0, 0, 255]; 50 * 50];
+        for y in 0..50 {
+            for x in 0..50 {
+                rgba[y * 50 + x] = if (x / 10 + y / 10) % 2 == 0 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+            }
+        }
+        stroke.set_pattern(Some(paint_core::pattern::ColorPattern::from_rgba8(50, 50, &rgba)));
+        let mut live = LiveStroke::new(vec![0], stroke, [0, 255, 0]);
+        for i in 0..32 {
+            let t = i as f32 / 31.0;
+            live.stroke.add_point(InputPoint { x: 40.0 + t * 240.0, y: 120.0, pressure: 1.0 });
+            doc.live_update(&mut live);
+        }
+        doc.live_finish(live);
+        let mut out = Vec::with_capacity((doc.width * doc.height) as usize);
+        for y in 0..doc.height as i32 {
+            for x in 0..doc.width as i32 {
+                out.push(doc.layers[0].pixels.get(x, y));
+            }
+        }
+        out
+    }
+
+    /// Узор с холста на видеокарте: обычный мазок, влажный край, SAI-смешивание и «小p»
+    /// действительно рисуют цветами образца, а не сплошным цветом кисти.
+    #[test]
+    fn pattern_gpu_paths_draw_pattern_colours() {
+        let Some((d, q)) = device() else { return };
+        let sampler = tip_sampler(&d);
+        let gpu = Gpu {
+            device: d,
+            queue: q,
+            sampler,
+            blur_pipes: Arc::default(),
+            mask_pipeline: Arc::default(),
+            lay_pipeline: Arc::default(),
+            draws: Arc::new(AtomicU32::new(0)),
+            stamp_cache: Arc::new(Mutex::new(None)),
+            resident: Arc::new(Mutex::new(None)),
+            sample_pipeline: Arc::default(),
+            mix_pipeline: Arc::default(),
+            fused_mix_pipeline: Arc::default(),
+            chain_lay_pipeline: Arc::default(),
+            preview_pipeline: Arc::default(),
+            wet_plain_pipeline: Arc::default(),
+            cov_pipeline: Arc::default(),
+            vram: Arc::new(Mutex::new(None)),
+            vram_idle: Arc::new(Mutex::new(None)),
+            grain: Arc::default(),
+            mask_scratch: Arc::default(),
+            grain_fields: Arc::default(),
+            pattern: Arc::default(),
+        };
+        paint_core::tip_gpu::set(Some(Arc::new(gpu.clone())));
+        paint_core::tip_gpu::set_live_preview(true);
+        for kind in 0..7u8 {
+            let before = gpu.draws.load(Ordering::Relaxed);
+            let px = draw_pattern(kind);
+            let mut red = 0;
+            let mut blue = 0;
+            let mut green = 0;
+            for p in &px {
+                if p[3] < 8000 {
+                    continue;
+                }
+                if p[0] > p[2] + 4000 && p[0] > p[1] + 4000 {
+                    red += 1;
+                } else if p[2] > p[0] + 4000 && p[2] > p[1] + 4000 {
+                    blue += 1;
+                } else if p[1] > p[0] + 4000 && p[1] > p[2] + 4000 {
+                    green += 1;
+                }
+            }
+            eprintln!("pattern kind={kind}: red={red} blue={blue} green={green} draws={}", gpu.draws.load(Ordering::Relaxed) - before);
+            assert!(gpu.draws.load(Ordering::Relaxed) > before, "kind={kind}: GPU-путь узора не включился");
+            assert!(red > 100 && blue > 100, "kind={kind}: узор не нарисован red={red} blue={blue}");
+            assert!(green * 5 < red + blue, "kind={kind}: слишком много сплошного цвета кисти green={green}");
+        }
+        paint_core::tip_gpu::set_live_preview(false);
         paint_core::tip_gpu::set(None);
     }
 
@@ -7029,6 +7638,7 @@ mod tests {
             grain: Arc::default(),
             mask_scratch: Arc::default(),
             grain_fields: Arc::default(),
+            pattern: Arc::default(),
         };
         for mix in [false, true] {
             let want = {
@@ -7087,6 +7697,7 @@ mod tests {
             grain: Arc::default(),
             mask_scratch: Arc::default(),
             grain_fields: Arc::default(),
+            pattern: Arc::default(),
         };
         let tex = |seed: u32| -> Arc<PaperTexture> {
             let n = 128usize;
@@ -7216,6 +7827,7 @@ mod tests {
             grain: Arc::default(),
             mask_scratch: Arc::default(),
             grain_fields: Arc::default(),
+            pattern: Arc::default(),
         };
         for mix in [false, true] {
             let hard = draw_with_hardness(mix, 1.0);
@@ -7266,6 +7878,7 @@ mod tests {
             grain: Arc::default(),
             mask_scratch: Arc::default(),
             grain_fields: Arc::default(),
+            pattern: Arc::default(),
         };
         let keys: Vec<Key> = (0..3).flat_map(|y| (0..3).map(move |x| (x, y))).collect();
         let start: Vec<Tile<Px>> = keys
@@ -7298,6 +7911,7 @@ mod tests {
             grain: None,
             gpu_grain: None,
             paint: None,
+            dual: None,
         }];
         let job_list: Vec<(Key, Vec<usize>)> = keys.iter().map(|k| (*k, vec![0usize])).collect();
         let sel = Selection::default();
@@ -7364,6 +7978,7 @@ mod tests {
             grain: Arc::default(),
             mask_scratch: Arc::default(),
             grain_fields: Arc::default(),
+            pattern: Arc::default(),
         };
         let time = |gpu_on: bool, mix: bool| -> f64 {
             paint_core::tip_gpu::set(if gpu_on { Some(Arc::new(gpu.clone())) } else { None });
@@ -7429,6 +8044,7 @@ mod tests {
             grain: Arc::default(),
             mask_scratch: Arc::default(),
             grain_fields: Arc::default(),
+            pattern: Arc::default(),
         };
         let time = |gpu_on: bool, mix: bool, size: f32, per_update: usize| -> (f64, u32) {
             paint_core::tip_gpu::set(if gpu_on { Some(Arc::new(gpu.clone())) } else { None });
@@ -7552,6 +8168,7 @@ mod tests {
             grain: Arc::default(),
             mask_scratch: Arc::default(),
             grain_fields: Arc::default(),
+            pattern: Arc::default(),
         })
     }
 
@@ -8110,4 +8727,208 @@ mod tests {
         }
         paint_core::tip_gpu::set(None);
     }
+
+    fn dual_test_gpu() -> Option<Gpu> {
+        let (d, q) = device()?;
+        let sampler = tip_sampler(&d);
+        Some(Gpu {
+            device: d,
+            queue: q,
+            sampler,
+            blur_pipes: Arc::default(),
+            mask_pipeline: Arc::default(),
+            lay_pipeline: Arc::default(),
+            draws: Arc::new(AtomicU32::new(0)),
+            stamp_cache: Arc::new(Mutex::new(None)),
+            resident: Arc::new(Mutex::new(None)),
+            sample_pipeline: Arc::default(),
+            mix_pipeline: Arc::default(),
+            fused_mix_pipeline: Arc::default(),
+            chain_lay_pipeline: Arc::default(),
+            preview_pipeline: Arc::default(),
+            wet_plain_pipeline: Arc::default(),
+            cov_pipeline: Arc::default(),
+            vram: Arc::new(Mutex::new(None)),
+            vram_idle: Arc::new(Mutex::new(None)),
+            grain: Arc::default(),
+            mask_scratch: Arc::default(),
+            grain_fields: Arc::default(),
+            pattern: Arc::default(),
+        })
+    }
+
+    fn draw_dual_case(kind: u8, dual: Option<paint_core::dual::DualParams>) -> Vec<[u16; 4]> {
+        use std::sync::Arc;
+        let mut doc = Document::new(420, 300);
+        let mut bp = BrushParams::default();
+        bp.size = 130.0;
+        bp.hardness = 1.0;
+        bp.spacing = 0.12;
+        bp.density = 1.0;
+        bp.density_by_pressure = false;
+        bp.size_by_pressure = false;
+        match kind {
+            1 => { bp.wet = Some(paint_core::wetedge::WetEdge { on: true, width: 2.0, strength: 1.0, softness: 0.0, darken: 0.3, saturation: 0.3, solid: false }); }
+            2 => { bp.mix = Some(paint_core::mix::MixParams::new(0.4, 0.2, 0.5)); }
+            3 => { let mut m = paint_core::mix::MixParams::new(0.4, 0.2, 0.5); m.mode = paint_core::mix::MixMode::Xiaop; bp.mix = Some(m); }
+            4 => {
+                bp.mix = Some(paint_core::mix::MixParams::new(0.4, 0.2, 0.5));
+                bp.wet = Some(paint_core::wetedge::WetEdge { on: true, width: 1.0, strength: 1.0, softness: 0.0, darken: 0.15, saturation: 0.15, solid: false });
+            }
+            5 => {
+                let mut m = paint_core::mix::MixParams::new(0.4, 0.2, 0.5);
+                m.mode = paint_core::mix::MixMode::Xiaop;
+                bp.mix = Some(m);
+                bp.wet = Some(paint_core::wetedge::WetEdge { on: true, width: 1.0, strength: 1.0, softness: 0.0, darken: 0.15, saturation: 0.15, solid: false });
+            }
+            6 => {
+                bp.mix = Some(paint_core::mix::MixParams::new(0.4, 0.2, 0.5));
+                bp.wet = Some(paint_core::wetedge::WetEdge { on: true, width: 1.0, strength: 1.0, softness: 0.0, darken: 0.15, saturation: 0.15, solid: false });
+            }
+            _ => {}
+        }
+        let mut stroke = Stroke::new(bp);
+        if kind == 6 {
+            stroke.set_grain(Some(grain(star(96))));
+        }
+        // фон с узором, чтобы смешивание/влажный край/小p реально работали
+        let mut rgba = vec![[0u8, 0, 0, 255]; 50 * 50];
+        for y in 0..50 {
+            for x in 0..50 {
+                rgba[y * 50 + x] = if (x / 10 + y / 10) % 2 == 0 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+            }
+        }
+        stroke.set_pattern(Some(paint_core::pattern::ColorPattern::from_rgba8(50, 50, &rgba)));
+        stroke.set_dual(dual);
+        let mut live = LiveStroke::new(vec![0], stroke, [0, 255, 0]);
+        for i in 0..26 {
+            let t = i as f32 / 25.0;
+            live.stroke.add_point(InputPoint { x: 60.0 + t * 300.0, y: 150.0, pressure: 1.0 });
+            doc.live_update(&mut live);
+        }
+        doc.live_finish(live);
+        let mut out = Vec::with_capacity((doc.width * doc.height) as usize);
+        for y in 0..doc.height as i32 {
+            for x in 0..doc.width as i32 {
+                out.push(doc.layers[0].pixels.get(x, y));
+            }
+        }
+        let _ = Arc::new(());
+        out
+    }
+
+    #[test]
+    fn dual_brush_masks_all_gpu_paths() {
+        let Some(gpu) = dual_test_gpu() else { return };
+        paint_core::tip_gpu::set(Some(Arc::new(gpu.clone())));
+        paint_core::tip_gpu::set_live_preview(true);
+        let base_params = paint_core::dual::DualParams::default();
+        for kind in 0..7u8 {
+            let before = gpu.draws.load(Ordering::Relaxed);
+            let base = draw_dual_case(kind, None);
+            let base_draws = gpu.draws.load(Ordering::Relaxed) - before;
+            let base_sum: u64 = base.iter().map(|p| p[3] as u64).sum();
+            let before2 = gpu.draws.load(Ordering::Relaxed);
+            let mut dp = base_params.clone();
+            dp.enabled = true;
+            dp.mode = paint_core::dual::DualMode::Multiply;
+            dp.size_ratio = 0.45;
+            dp.hardness = 1.0;
+            dp.primary_strength = 1.0;
+            dp.secondary_strength = 1.0;
+            let cut = draw_dual_case(kind, Some(dp.clone()));
+            let cut_draws = gpu.draws.load(Ordering::Relaxed) - before2;
+            let cut_sum: u64 = cut.iter().map(|p| p[3] as u64).sum();
+            dp.secondary_strength = 0.0;
+            let zero = draw_dual_case(kind, Some(dp));
+            let zero_sum: u64 = zero.iter().map(|p| p[3] as u64).sum();
+            eprintln!("dual kind={kind}: base a={base_sum} draws={base_draws}; cut a={cut_sum} draws={cut_draws}; zero a={zero_sum}");
+            assert!(base_draws > 0 && cut_draws > 0, "kind={kind}: GPU path not used");
+            assert!(base_sum > 0, "kind={kind}: no paint");
+            assert!(cut_sum * 10 < base_sum * 7, "kind={kind}: dual mask did not reduce coverage ({cut_sum} vs {base_sum})");
+            assert!(zero_sum * 20 < base_sum, "kind={kind}: multiply with zero secondary should vanish ({zero_sum} vs {base_sum})");
+        }
+        paint_core::tip_gpu::set_live_preview(false);
+        paint_core::tip_gpu::set(None);
+    }
+
+    /// Замер требования пользователя: размер 2000 px, шаг 4 % (меньше 5), включено
+    /// распознавание смешивания + влажный край, двойная кисть — время одного шага кисти.
+    #[test]
+    #[ignore = "замер"]
+    fn dual_brush_perf_2000_spacing4() {
+        let Some(gpu) = dual_test_gpu() else { return };
+        paint_core::tip_gpu::set(Some(Arc::new(gpu.clone())));
+        paint_core::tip_gpu::set_live_preview(true);
+        // прогрев конвейеров и видеопамяти, чтобы не мерить компиляцию шейдеров
+        {
+            let mut doc = Document::new(512, 512);
+            let mut bp = BrushParams::default();
+            bp.size = 120.0;
+            bp.spacing = 0.04;
+            bp.mix = Some(paint_core::mix::MixParams::new(0.4, 0.2, 0.5));
+            let mut stroke = Stroke::new(bp);
+            let mut dp = paint_core::dual::DualParams::default();
+            dp.enabled = true;
+            stroke.set_dual(Some(dp));
+            let mut live = LiveStroke::new(vec![0], stroke, [30, 60, 200]);
+            for i in 0..8 {
+                live.stroke.add_point(InputPoint { x: 40.0 + i as f32 * 55.0, y: 256.0, pressure: 1.0 });
+                doc.live_update(&mut live);
+            }
+            doc.live_finish(live);
+        }
+        for &(dual_on, complex, label) in &[
+            (false, false, "single plain"),
+            (false, true, "single mix+wet"),
+            (true, false, "dual plain"),
+            (true, true, "dual mix+wet"),
+        ] {
+            let mut doc = Document::new(3000, 1800);
+            let mut bp = BrushParams::default();
+            bp.size = 2000.0;
+            bp.hardness = 0.8;
+            bp.spacing = 0.04;
+            bp.density = 1.0;
+            bp.density_by_pressure = false;
+            bp.size_by_pressure = false;
+            if complex {
+                bp.mix = Some(paint_core::mix::MixParams::new(0.4, 0.2, 0.5));
+                bp.wet = Some(paint_core::wetedge::WetEdge { on: true, width: 1.0, strength: 1.0, softness: 0.0, darken: 0.15, saturation: 0.15, solid: false });
+            }
+            let mut stroke = Stroke::new(bp);
+            if dual_on {
+                let mut dp = paint_core::dual::DualParams::default();
+                dp.enabled = true;
+                dp.mode = paint_core::dual::DualMode::Multiply;
+                dp.size_ratio = 0.55;
+                dp.hardness = 0.8;
+                stroke.set_dual(Some(dp));
+            }
+            let mut live = LiveStroke::new(vec![0], stroke, [30, 60, 200]);
+            let before = gpu.draws.load(Ordering::Relaxed);
+            let mut times = Vec::new();
+            for i in 0..20 {
+                let k = i as f32 / 19.0;
+                live.stroke.add_point(InputPoint { x: 500.0 + k * 2000.0, y: 900.0 + (k * 3.0).sin() * 150.0, pressure: 1.0 });
+                let t = std::time::Instant::now();
+                doc.live_update(&mut live);
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let finish = std::time::Instant::now();
+            doc.live_finish(live);
+            let finish_ms = finish.elapsed().as_secs_f64() * 1000.0;
+            let draws = gpu.draws.load(Ordering::Relaxed) - before;
+            let mut sorted = times.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let median = sorted[sorted.len() / 2];
+            let p90 = sorted[(sorted.len() * 9) / 10];
+            let worst = *sorted.last().unwrap();
+            eprintln!("dual perf [{label}] size=2000 spacing=4%: median {median:.2} ms, p90 {p90:.2} ms, worst {worst:.2} ms, finish {finish_ms:.2} ms, gpu draws {draws}");
+            assert!(draws > 0, "{label}: GPU path not used");
+        }
+        paint_core::tip_gpu::set_live_preview(false);
+        paint_core::tip_gpu::set(None);
+    }
 }
+

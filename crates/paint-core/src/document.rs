@@ -3966,6 +3966,46 @@ impl Document {
         Some(to_rgba8(from_f32(buf[i])))
     }
 
+    /// Проба участка пипеткой в режиме узора по тому же правилу «текущий и нижние слои без
+    /// коррекций»: `w×h` точек, начиная с `(x0, y0)`; точки за краями холста повторяют крайний
+    /// пиксель (как в PhotoCraft). Возвращает straight RGBA8 построчно.
+    pub fn sample_patch_current_and_below_unadjusted(&self, selected: &[usize], x0: i32, y0: i32, w: u32, h: u32) -> Vec<[u8; 4]> {
+        let (w, h) = (w as usize, h as usize);
+        let mut out = vec![[0u8; 4]; w * h];
+        let Some(allowed) = self.sample_allowed_uids(selected) else { return out };
+        let (dw, dh) = (self.width as i32, self.height as i32);
+        if dw <= 0 || dh <= 0 || w == 0 || h == 0 {
+            return out;
+        }
+        let cx = Rcx {
+            size: (dw, dh),
+            fx: self.fx(),
+            paper: [0.0; 4],
+            frame: None,
+            onion: None,
+            adjust: None,
+            memo: None,
+            sample_allowed: Some(Arc::new(allowed)),
+            source_only: None,
+        };
+        let mut tile_cache: HashMap<Key, Vec<[f32; 4]>> = HashMap::new();
+        for yy in 0..h {
+            let sy = (y0 + yy as i32).clamp(0, dh - 1);
+            for xx in 0..w {
+                let sx = (x0 + xx as i32).clamp(0, dw - 1);
+                let key = (sx.div_euclid(TILE), sy.div_euclid(TILE));
+                let buf = tile_cache.entry(key).or_insert_with(|| {
+                    let mut buf = vec![[0.0f32; 4]; TILE_LEN];
+                    render_group_over(&self.layers, key, &mut buf, &cx, None);
+                    buf
+                });
+                let i = (sy.rem_euclid(TILE) * TILE + sx.rem_euclid(TILE)) as usize;
+                out[yy * w + xx] = to_rgba8(from_f32(buf[i]));
+            }
+        }
+        out
+    }
+
     /// Сведённая плитка для показа: RGBA по 8 бит, 64×64.
     pub fn render_tile(&self, key: Key) -> Vec<u8> {
         self.render_tile_with(key, &self.display_render())
@@ -7212,6 +7252,45 @@ mod smoke_tests {
         assert_eq!(doc.sample_current_and_below_unadjusted(&sel_bottom, 10, 10).unwrap(), before_opaque);
         assert_eq!(doc.sample_current_and_below_unadjusted(&sel_bottom, 11, 10).unwrap(), before_edge);
         assert_eq!(doc.sample_current_and_below_unadjusted(&sel_bottom, 12, 10).unwrap(), before_edge8);
+    }
+
+    #[test]
+    fn sample_patch_matches_per_pixel_sample_and_clamps_to_edges() {
+        let mut doc = Document::new(40, 40);
+        doc.background = None;
+        doc.layers.clear();
+        let mut low = Layer::new("low");
+        for y in 0..40 {
+            for x in 0..40 {
+                low.pixels.set(x, y, crate::pixel::from_rgba8([(x * 6) as u8, (y * 6) as u8, ((x + y) * 3) as u8, if (x + y) % 4 == 0 { 120 } else { 255 }]));
+            }
+        }
+        doc.layers.push(low);
+        // участок 8×8 с центром у левого верхнего края: точки вне холста повторяют крайний пиксель
+        let patch = doc.sample_patch_current_and_below_unadjusted(&[0], -3, -2, 8, 8);
+        assert_eq!(patch.len(), 64);
+        for yy in 0..8 {
+            for xx in 0..8 {
+                let sx = (xx as i32 - 3).clamp(0, 39);
+                let sy = (yy as i32 - 2).clamp(0, 39);
+                let want = crate::pixel::to_rgba8(low_px(&doc, sx, sy));
+                assert_eq!(patch[yy * 8 + xx], want, "({xx},{yy})");
+            }
+        }
+        // большой участок через несколько плиток и за правым нижним краем
+        let big = doc.sample_patch_current_and_below_unadjusted(&[0], 30, 30, 20, 12);
+        assert_eq!(big.len(), 240);
+        for (i, &px) in big.iter().enumerate() {
+            let (xx, yy) = ((i % 20) as i32, (i / 20) as i32);
+            let sx = (30 + xx).clamp(0, 39);
+            let sy = (30 + yy).clamp(0, 39);
+            assert_eq!(px, crate::pixel::to_rgba8(low_px(&doc, sx, sy)), "cell {i}");
+        }
+        // если выбранного слоя нет — пустые пиксели (как и одиночная проба возвращает None)
+        assert!(doc.sample_patch_current_and_below_unadjusted(&[9], 0, 0, 2, 2).iter().all(|p| p[3] == 0));
+        fn low_px(doc: &Document, x: i32, y: i32) -> crate::pixel::Px {
+            doc.layers[0].pixels.get(x, y)
+        }
     }
 
     #[test]
