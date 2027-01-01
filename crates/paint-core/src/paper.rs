@@ -1014,6 +1014,125 @@ pub fn user_dir(kind: &str) -> Option<PathBuf> {
     USER.lock().unwrap().as_ref().map(|d| d.join(kind))
 }
 
+/// Папка готовых форм отпечатка: `presets/tip_shapes` рядом с исполняемым файлом.
+/// Если её нет — создаётся; если в ней нет ни одной PNG — пишутся тестовые формы.
+pub fn tip_shapes_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.join("presets").join("tip_shapes");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    Some(dir)
+}
+
+/// Имена готовых форм отпечатка из `tip_shapes` (по алфавиту). При первом обращении
+/// в пустую папку записываются тестовые формы: круг, квадрат, звезда, лепесток,
+/// ромб, клякса и кольцо.
+pub fn tip_shapes() -> Vec<String> {
+    let Some(dir) = tip_shapes_dir() else { return Vec::new() };
+    ensure_default_tip_shapes(&dir);
+    list_tip_shapes(&dir)
+}
+
+fn list_tip_shapes(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")) {
+            if let Some(n) = p.file_stem().and_then(|n| n.to_str()).filter(|n| !n.is_empty()) {
+                if !out.iter().any(|o| o == n) {
+                    out.push(n.to_string());
+                }
+            }
+        }
+    }
+    out.sort_by_key(|n| n.to_lowercase());
+    out
+}
+
+fn ensure_default_tip_shapes(dir: &Path) {
+    if !list_tip_shapes(dir).is_empty() {
+        return;
+    }
+    let _ = write_default_tip_shapes(dir);
+}
+
+fn sd_polygon(px: f32, py: f32, v: &[(f32, f32)]) -> f32 {
+    let mut inside = false;
+    let mut best = f32::MAX;
+    let n = v.len();
+    for i in 0..n {
+        let a = v[i];
+        let b = v[(i + 1) % n];
+        if (a.1 > py) != (b.1 > py) && px < (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0 {
+            inside = !inside;
+        }
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let t = (((px - a.0) * dx + (py - a.1) * dy) / (dx * dx + dy * dy).max(1e-12)).clamp(0.0, 1.0);
+        let d = ((px - a.0 - dx * t).powi(2) + (py - a.1 - dy * t).powi(2)).sqrt();
+        best = best.min(d);
+    }
+    if inside { -best } else { best }
+}
+
+fn write_tip_shape_png(dir: &Path, name: &str, sd: impl Fn(f32, f32) -> f32) -> bool {
+    const N: u32 = 128;
+    let mut px = vec![0u8; (N * N * 4) as usize];
+    for y in 0..N {
+        for x in 0..N {
+            // координаты в [-1, 1]; один пиксель = 2/N — по нему и сглаживаем край
+            let fx = (x as f32 + 0.5) / N as f32 * 2.0 - 1.0;
+            let fy = (y as f32 + 0.5) / N as f32 * 2.0 - 1.0;
+            let d = sd(fx, fy);
+            let a = (0.5 - d * (N as f32 * 0.5)).clamp(0.0, 1.0);
+            let i = ((y * N + x) * 4) as usize;
+            px[i] = 0;
+            px[i + 1] = 0;
+            px[i + 2] = 0;
+            px[i + 3] = (a * 255.0 + 0.5) as u8;
+        }
+    }
+    let Ok(png) = crate::io::encode_png(N, N, &px) else { return false };
+    std::fs::write(dir.join(format!("{name}.png")), png).is_ok()
+}
+
+fn write_default_tip_shapes(dir: &Path) -> usize {
+    let mut n = 0usize;
+    n += write_tip_shape_png(dir, "圆点", |x, y| (x * x + y * y).sqrt() - 0.78) as usize;
+    n += write_tip_shape_png(dir, "方印", |x, y| {
+        let (bx, by, r) = (0.68_f32, 0.68_f32, 0.14_f32);
+        let qx = x.abs() - bx + r;
+        let qy = y.abs() - by + r;
+        (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
+    }) as usize;
+    n += write_tip_shape_png(dir, "星芒", |x, y| {
+        let mut v = Vec::with_capacity(10);
+        for i in 0..10 {
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+            let r = if i % 2 == 0 { 0.86 } else { 0.37 };
+            v.push((a.cos() * r, a.sin() * r));
+        }
+        sd_polygon(x, y, &v)
+    }) as usize;
+    n += write_tip_shape_png(dir, "花瓣", |x, y| {
+        let cx = 0.34_f32;
+        let d1 = ((x - cx).powi(2) + y * y).sqrt() - 0.82;
+        let d2 = ((x + cx).powi(2) + y * y).sqrt() - 0.82;
+        d1.max(d2)
+    }) as usize;
+    n += write_tip_shape_png(dir, "菱形", |x, y| (x.abs() + y.abs()) * 0.70710677 - 0.62) as usize;
+    n += write_tip_shape_png(dir, "墨滴", |x, y| {
+        let mut d = ((x).powi(2) + (y - 0.08).powi(2)).sqrt() - 0.42;
+        for &(cx, cy, r) in &[(0.38_f32, 0.32_f32, 0.19_f32), (-0.34, 0.30, 0.16), (0.10, -0.45, 0.14), (-0.25, -0.32, 0.10), (0.50, -0.15, 0.08)] {
+            d = d.min(((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - r);
+        }
+        d
+    }) as usize;
+    n += write_tip_shape_png(dir, "圆环", |x, y| ((x * x + y * y).sqrt() - 0.58).abs() - 0.20) as usize;
+    n
+}
+
 /// Папка с текстурами, выбранная в программе (ищется первой).
 pub fn set_folder(dir: Option<PathBuf>) {
     *FOLDER.lock().unwrap() = dir;
@@ -1051,6 +1170,9 @@ fn dirs(kind: &str) -> Vec<PathBuf> {
     }
     if let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         out.push(exe.join(kind));
+        if kind == "tips" {
+            out.push(exe.join("presets").join("tip_shapes"));
+        }
     }
     // Текстуры берутся только из корневой папки программы (рядом с .exe); AppData не примешиваем.
     // Исключение — отпечатки кисти (`tips`) и узоры «渗化» (`blotmap`): их пользователь добавляет
@@ -2277,3 +2399,29 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod tip_shape_tests {
+    use super::*;
+
+    #[test]
+    fn default_tip_shapes_are_written_and_decodable() {
+        let dir = std::env::temp_dir().join(format!("gs-tip-shapes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(write_default_tip_shapes(&dir), 7);
+        let names = list_tip_shapes(&dir);
+        assert_eq!(names.len(), 7);
+        for n in &names {
+            let (w, h, px) = crate::io::decode_png(&std::fs::read(dir.join(format!("{n}.png"))).unwrap()).unwrap();
+            assert_eq!((w, h), (128, 128));
+            let alpha = px.chunks_exact(4).map(|p| p[3]).max().unwrap();
+            assert!(alpha > 240, "{n} пустая");
+            // силуэт не должен быть сплошным квадратом: есть прозрачные углы
+            assert_eq!(px[3], 0, "{n}: угол должен быть прозрачным");
+        }
+        ensure_default_tip_shapes(&dir);
+        assert_eq!(list_tip_shapes(&dir).len(), 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

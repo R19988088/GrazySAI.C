@@ -1639,6 +1639,17 @@ impl Default for LibWindow {
     }
 }
 
+/// Окно правки своего пресета по двойному щелчку: имя и форма отпечатка из `tip_shapes`.
+#[derive(Clone)]
+struct PresetEdit {
+    id: String,
+    name: String,
+    /// Выбранная во втором ряду форма; `None` — ни одна не выбрана.
+    picked: Option<String>,
+    /// Пользователь выбрал форму в этом открытии окна (тогда она запишется в пресет).
+    tip_changed: bool,
+}
+
 /// Окно «Пресеты»: свои пресеты из папки `presets`, встроенные виды инструментов, образцы
 /// мазков для карточек и поля правки имени.
 struct PresetsUi {
@@ -1647,8 +1658,10 @@ struct PresetsUi {
     sel: Option<String>,
     /// Новый пресет: имя в окне ввода (`None` — окно закрыто).
     ask_new: Option<String>,
-    /// Правка имени: id и текст.
-    rename: Option<(String, String)>,
+    /// Правка карточки по двойному щелчку: имя и форма отпечатка.
+    rename: Option<PresetEdit>,
+    /// Текстуры миниатюр форм отпечатка из `tip_shapes`.
+    tip_shapes_tex: HashMap<String, egui::TextureHandle>,
     /// Правка имени группы preset'ов: старое имя и текст.
     group_rename: Option<(String, String)>,
     /// Встроенные пресеты — виды инструментов по умолчанию.
@@ -1674,7 +1687,7 @@ struct PresetsUi {
 impl Default for PresetsUi {
     fn default() -> Self {
         // Панель показывается при первом запуске; закрыли — запомнится.
-        Self { open: true, sel: None, ask_new: None, rename: None, group_rename: None, builtin: presets::builtin(), tex: HashMap::new(), names: true, h: None, cur_h: 108.0, tab: 0, search: String::new(), group: presets::default_group() }
+        Self { open: true, sel: None, ask_new: None, rename: None, tip_shapes_tex: HashMap::new(), group_rename: None, builtin: presets::builtin(), tex: HashMap::new(), names: true, h: None, cur_h: 108.0, tab: 0, search: String::new(), group: presets::default_group() }
     }
 }
 
@@ -3530,6 +3543,8 @@ app.open_canvas_dialog(d == "resolution")
     fn load_settings(&mut self) {
         // своя папка программы (текстуры и отпечатки из кистей CSP, GIMP) — всегда, даже без папки SAI
         paint_core::paper::set_user_dir(settings::dir());
+        // папка с готовыми формами отпечатка рядом с exe: создать и заполнить тестовыми
+        let _ = paint_core::paper::tip_shapes();
         self.reload_plugins();
         let s = settings::Settings::load();
         // свой список инструментов сетки (без него — сетка по умолчанию)
@@ -7878,24 +7893,39 @@ app.open_canvas_dialog(d == "resolution")
         // лишнее прокручивается, чтобы нижние разделы не съезжали
         let auto_h = list_cap.max(60.0);
         let mut measured = 0.0_f32;
-        // только id, подписи и значки: сами кисти в кадре не копируются
-        let cards: Vec<(String, String, bool, &'static str)> = if custom_tab {
+        // только id, подписи и значки: сами кисти в кадре не копируются.
+        // Пятый элемент — форма отпечатка из `tip_shapes`: она рисуется значком карточки.
+        let shape_names = paint_core::paper::tip_shapes();
+        let cards: Vec<(String, String, bool, &'static str, Option<String>)> = if custom_tab {
             let q = self.presets_ui.search.trim().to_lowercase();
             let group = self.presets_ui.group.clone();
             self.presets
                 .items
                 .iter()
                 .filter(|p| p.group_title() == group && (q.is_empty() || p.title().to_lowercase().contains(&q)))
-                .map(|p| (p.id.clone(), p.title(), false, p.brush.icon))
+                .map(|p| (p.id.clone(), p.title(), false, p.brush.icon, p.brush.grain.tip.clone().filter(|t| shape_names.contains(t))))
                 .collect()
         } else {
             self.presets_ui
                 .builtin
                 .iter()
                 .filter(|p| p.brush.params.binary == binary_tab)
-                .map(|p| (p.id.clone(), p.title(), true, p.brush.icon))
+                .map(|p| (p.id.clone(), p.title(), true, p.brush.icon, None))
                 .collect()
         };
+        // Текстуры значков-форм: один раз на форму, дальше переиспользуются.
+        for c in &cards {
+            if let Some(s) = &c.4 {
+                if !self.presets_ui.tip_shapes_tex.contains_key(s) {
+                    let tex = ui.ctx().load_texture(format!("tipshape:{s}"), tip_grid_image(s), egui::TextureOptions::LINEAR);
+                    self.presets_ui.tip_shapes_tex.insert(s.clone(), tex);
+                }
+            }
+        }
+        let icon_tex: HashMap<String, egui::TextureHandle> = cards
+            .iter()
+            .filter_map(|c| c.4.as_ref().and_then(|s| self.presets_ui.tip_shapes_tex.get(s).map(|t| (s.clone(), t.clone()))))
+            .collect();
         let names = self.presets_ui.names;
         if names {
             // Сетка 4 в ряд без промежутков, не больше 5 видимых рядов; остальное —
@@ -7937,8 +7967,8 @@ app.open_canvas_dialog(d == "resolution")
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                                     for slot in row * 4..row * 4 + 4 {
-                                        let Some((id, title, builtin, icon)) = cards.get(slot) else {
-                                            let _ = sai_ui::tool_cell(ui, Vec2::new(cw, row_h), false, false, "", "", "", "");
+                                        let Some((id, title, builtin, icon, shape)) = cards.get(slot) else {
+                                            let _ = sai_ui::tool_cell(ui, Vec2::new(cw, row_h), false, false, "", "", "", "", None);
                                             continue;
                                         };
                                         let sel = selected.as_deref() == Some(id.as_str());
@@ -7951,6 +7981,7 @@ app.open_canvas_dialog(d == "resolution")
                                             title,
                                             "",
                                             icon,
+                                            shape.as_ref().and_then(|s| icon_tex.get(s)),
                                         );
                                         if resp.clicked() {
                                             apply = Some(id.clone());
@@ -7979,7 +8010,7 @@ app.open_canvas_dialog(d == "resolution")
                 for row in cards.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        for (id, title, builtin, _) in row {
+                        for (id, title, builtin, _, shape) in row {
                             let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
                             let sel = selected.as_deref() == Some(id.as_str());
                             let painter = ui.painter_at(rect);
@@ -7990,6 +8021,12 @@ app.open_canvas_dialog(d == "resolution")
                             let p = self.presets_ui.builtin.iter().find(|p| &p.id == id).or_else(|| self.presets.items.iter().find(|p| &p.id == id));
                             if let Some(t) = p.and_then(|p| preset_texture(&mut self.presets_ui.tex, ui.ctx(), &self.presets, p)) {
                                 painter.image(t.id(), img, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
+                            }
+                            if let Some(s) = shape {
+                                if let Some(t) = icon_tex.get(s) {
+                                    let br = egui::Rect::from_min_size(rect.right_bottom() - Vec2::splat(18.0), Vec2::splat(16.0));
+                                    painter.image(t.id(), br, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
+                                }
                             }
                             sai_ui::fit_text(&painter, egui::Pos2::new(rect.left() + 4.0, img.bottom() + 3.0), egui::Align2::LEFT_TOP, title, (w - 8.0).max(10.0), 10.0, sai_ui::ink());
                             if resp.clicked() {
@@ -8061,7 +8098,8 @@ app.open_canvas_dialog(d == "resolution")
             }
         }
         if let Some((id, name)) = start_rename {
-            self.presets_ui.rename = Some((id, name));
+            let tip = self.presets.get(&id).and_then(|p| p.brush.grain.tip.clone());
+            self.presets_ui.rename = Some(PresetEdit { id, name, picked: tip, tip_changed: false });
             ui.ctx().request_repaint();
         }
         if builtin_rename {
@@ -8132,22 +8170,34 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
-    /// Окно правки имени своего пресета (двойной щелчок по карточке).
+    /// Окно правки своего пресета (двойной щелчок по карточке): имя в первой строке,
+    /// во второй — выбор формы отпечатка из папки `tip_shapes`, подтверждение справа.
     fn rename_preset_window(&mut self, ctx: &egui::Context) {
-        let Some((id, mut name)) = self.presets_ui.rename.clone() else { return };
+        let Some(edit) = self.presets_ui.rename.clone() else { return };
+        let id = edit.id.clone();
+        let mut name = edit.name.clone();
+        let mut picked = edit.picked.clone();
+        let mut tip_changed = edit.tip_changed;
+        let shapes = paint_core::paper::tip_shapes();
         let mut ok = false;
         let mut cancel = false;
         let mut open = true;
+        let tip_tex = &mut self.presets_ui.tip_shapes_tex;
         crate::sai_ui::dialog(tr("Переименовать"))
             .id(egui::Id::new("preset_rename_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .title_center()
+            .outline_px(2.0)
+            .min_width(300.0)
+            .max_width(300.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
+                ui.set_min_width(276.0);
                 ui.horizontal(|ui| {
                     ui.label(tr("Имя пресета:"));
-                    let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(180.0));
+                    let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(190.0));
                     if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
                         r.request_focus();
                     }
@@ -8155,20 +8205,64 @@ app.open_canvas_dialog(d == "resolution")
                         ok = true;
                     }
                 });
+                ui.add_space(10.0);
+                // Вторая строка: формы отпечатка из новой папки `tip_shapes`.
+                let cell = 35.0_f32;
+                let gap = 5.0_f32;
+                egui::ScrollArea::horizontal()
+                    .id_salt("preset_tip_shapes_row")
+                    .max_height(cell)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.horizontal(|ui| {
+                            for shape in &shapes {
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(cell), egui::Sense::click());
+                                let tex = tip_tex.entry(shape.clone()).or_insert_with(|| {
+                                    ui.ctx().load_texture(format!("tipshape:{shape}"), tip_grid_image(shape), egui::TextureOptions::LINEAR)
+                                });
+                                let selected = picked.as_deref() == Some(shape.as_str());
+                                let p = ui.painter();
+                                p.rect_filled(rect, 2.0, Color32::WHITE);
+                                let ts = tex.size_vec2();
+                                let inner = cell - 8.0;
+                                let k = (inner / ts.x.max(1.0)).min(inner / ts.y.max(1.0));
+                                let dst = egui::Rect::from_center_size(rect.center(), ts * k);
+                                p.image(tex.id(), dst, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+                                if selected {
+                                    p.rect_stroke(rect.shrink(1.0), 2.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(70, 120, 235)));
+                                } else {
+                                    let edge = if resp.hovered() { sai_ui::gray(120) } else { sai_ui::gray(200) };
+                                    p.rect_stroke(rect.shrink(0.5), 2.0, egui::Stroke::new(1.0_f32, edge));
+                                }
+                                if resp.on_hover_text(shape).clicked() {
+                                    picked = Some(shape.clone());
+                                    tip_changed = true;
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(12.0);
+                // Кнопка подтверждения — справа; горизонтальный ряд ограничивает высоту,
+                // иначе right_to_left в вертикальном окне растягивается на всё окно.
                 ui.horizontal(|ui| {
-                    ok |= ui.button(tr("Переименовать")).clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ok |= ui.button(tr("Изменить")).clicked();
+                    });
                 });
             });
         if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             cancel = true;
         }
         if ok && !name.trim().is_empty() {
-            self.rename_preset(&id, name.trim());
+            let tip_arg = if tip_changed { Some(picked.as_deref()) } else { None };
+            self.edit_preset(&id, name.trim(), tip_arg);
             self.presets_ui.rename = None;
         } else if cancel {
             self.presets_ui.rename = None;
         } else {
-            self.presets_ui.rename = Some((id, name));
+            self.presets_ui.rename = Some(PresetEdit { id, name, picked, tip_changed });
         }
     }
 
@@ -8275,13 +8369,23 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
-    /// Новое имя своему пресету (файл переписывается, карточка не прыгает).
-    fn rename_preset(&mut self, id: &str, name: &str) {
-        if name.trim().is_empty() {
-            return;
-        }
-        match self.presets.rename(id, name.trim()) {
-            Ok(()) => self.status = tr("Пресет переименован").to_string(),
+    /// Правка карточки из окна двойного щелчка: имя и (если выбрана) форма отпечатка.
+    /// Файл пресета и его превью пересобираются; активная кисть обновляется, если это
+    /// выбранный пресет.
+    fn edit_preset(&mut self, id: &str, name: &str, tip: Option<Option<&str>>) {
+        match self.presets.edit_meta(id, name, tip) {
+            Ok(()) => {
+                self.presets_ui.tex.remove(id);
+                if self.presets_ui.sel.as_deref() == Some(id) {
+                    let b = &mut self.brushes[self.brush].brush;
+                    if let Some(t) = tip {
+                        b.grain.tip = t.map(str::to_string);
+                    }
+                    b.custom = Some(name.to_string());
+                    self.grain_names = None;
+                }
+                self.status = tr("Пресет переименован").to_string();
+            }
             Err(e) => self.status = trf("Не удалось сохранить {0}: {1}", &[&name, &e]),
         }
     }

@@ -198,6 +198,22 @@ impl Store {
         Ok(())
     }
 
+    /// Правка карточки пресета из окна двойного щелчка: новое имя и (необязательно)
+    /// форма отпечатка. `tip`: `None` — не трогать, `Some(None)` — круг, `Some(Some(имя))` —
+    /// картинка из `tip_shapes`/`tips`. Превью мазка пересобирается вместе с файлом.
+    pub fn edit_meta(&mut self, id: &str, name: &str, tip: Option<Option<&str>>) -> Result<(), String> {
+        let p = self.get(id).cloned().ok_or("no preset")?;
+        let path = p.file.clone().ok_or("builtin preset")?;
+        let (_, mut b, group) = read_file_group(&path).ok_or("bad preset")?;
+        if let Some(t) = tip {
+            b.grain.tip = t.map(str::to_string);
+        }
+        b.custom = Some(name.to_string());
+        save_at_group(&path, name, &b, &group)?;
+        self.reload();
+        Ok(())
+    }
+
     /// Переименовать группу: обновляет поле `group` в файлах всех её пресетов,
     /// не перекодируя `preview.png`. Возвращает число затронутых пресетов.
     pub fn rename_group(&mut self, old: &str, new: &str) -> Result<usize, String> {
@@ -943,5 +959,28 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), all.len());
         assert!(all.iter().all(|p| p.builtin && p.file.is_none()));
+    }
+
+    #[test]
+    fn edit_meta_roundtrip_writes_name_and_tip() {
+        let dir = temp("editmeta");
+        let mut store = Store::at(dir.clone());
+        let b = ToolKind::Brush.new_brush();
+        let id = store.create("旧名", &b).unwrap();
+        store.edit_meta(&id, "新名", Some(Some("圆点"))).unwrap();
+        // читаем с диска заново: имя и форма отпечатка сохранились
+        let mut back = Store::at(dir.clone());
+        assert_eq!(back.items.len(), 1);
+        assert_eq!(back.items[0].name, "新名");
+        assert_eq!(back.items[0].brush.grain.tip.as_deref(), Some("圆点"));
+        assert!(back.get(&id).and_then(|p| back.preview(p)).is_some());
+        // без выбора формы tip не трогаем
+        back.edit_meta(&id, "新名2", None).unwrap();
+        assert_eq!(back.items[0].name, "新名2");
+        assert_eq!(back.items[0].brush.grain.tip.as_deref(), Some("圆点"));
+        // сброс на обычный круг
+        back.edit_meta(&id, "新名2", Some(None)).unwrap();
+        assert!(back.items[0].brush.grain.tip.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

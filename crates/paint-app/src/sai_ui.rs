@@ -1325,13 +1325,23 @@ pub fn tool_cell(
     title: &str,
     extra: &str,
     icon: &str,
+    badge: Option<&egui::TextureHandle>,
 ) -> Response {
     icon_button(ui, size, selected, enabled, tip, |p, r, c| {
         fit_text(p, r.left_top(), egui::Align2::LEFT_TOP, title, r.width(), 10.0, c);
         if !extra.is_empty() {
             fit_text(p, r.left_top() + Vec2::new(0.0, 11.0), egui::Align2::LEFT_TOP, extra, r.width() - 16.0, 9.0, c);
         }
-        glyph_or_bmp(p, Rect::from_min_size(r.right_bottom() - Vec2::splat(16.0), Vec2::splat(16.0)), c, icon);
+        let br = Rect::from_min_size(r.right_bottom() - Vec2::splat(16.0), Vec2::splat(16.0));
+        if let Some(t) = badge {
+            // Свой значок-форма отпечатка (из папки `tip_shapes`) вместо глифа вида кисти.
+            p.rect_filled(br, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
+            let ts = t.size_vec2();
+            let k = (16.0 / ts.x.max(1.0)).min(16.0 / ts.y.max(1.0));
+            p.image(t.id(), Rect::from_center_size(br.center(), ts * k), Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+        } else {
+            glyph_or_bmp(p, br, c, icon);
+        }
     })
 }
 
@@ -3180,6 +3190,9 @@ pub struct Dialog<'open> {
     title_scale: f32,
     /// Порядок слоя окна (нужен для точного LayerId при отрисовке тени под окном).
     order: egui::Order,
+    /// Тонкая обводка вокруг всего окна (толщина в физических пикселях) вместо
+    /// толстой рамки SAI 2: светлое тело, тёмная полоса заголовка и линия 2 px.
+    outline_px: Option<f32>,
 }
 
 /// Создать всплывающее окно с заголовком (замена `egui::Window::new`).
@@ -3198,6 +3211,7 @@ pub fn dialog<'open>(title: impl Into<egui::WidgetText>) -> Dialog<'open> {
         title_center: false,
         title_scale: 1.0,
         order: egui::Order::Middle,
+        outline_px: None,
     }
 }
 
@@ -3227,6 +3241,13 @@ impl<'open> Dialog<'open> {
     /// Кегль заголовка относительно общего (1.0 — как у остальных окон).
     pub fn title_scale(mut self, scale: f32) -> Self {
         self.title_scale = scale.clamp(0.5, 2.0);
+        self
+    }
+
+    /// Стандартная тонкая обводка всего окна (в физических пикселях) вместо толстой
+    /// рамки SAI 2. Тень та же — гауссова `dialog_shadow_shape`.
+    pub fn outline_px(mut self, px: f32) -> Self {
+        self.outline_px = Some(px.max(0.0));
         self
     }
 
@@ -3338,12 +3359,14 @@ impl<'open> Dialog<'open> {
                 return None;
             }
         }
-        let Dialog { window, title, id, mut open, pad, opacity, form, top_frame, movable, title_center, title_scale, order } = self;
+        let Dialog { window, title, id, mut open, pad, opacity, form, top_frame, movable, title_center, title_scale, order, outline_px } = self;
         let has_open = open.is_some();
         let title_text = title.text().to_string();
         let area_id = id.unwrap_or_else(|| egui::Id::new(title_text.clone()));
         let window = window.id(area_id);
         let ppp = ctx.pixels_per_point().max(0.1);
+        // Тонкая обводка окна в логических точках (толщина задана в физических пикселях).
+        let outline_w = outline_px.map(|px| px / ppp);
         // Тень рисуем отдельным мешем в самом начале слоя этого окна: слот резервируем до
         // показа окна, а форму подставляем после — она ляжет под фоном окна, но над окнами,
         // которые ниже по порядку слоёв.
@@ -3351,7 +3374,7 @@ impl<'open> Dialog<'open> {
         let shadow_idx = ctx.layer_painter(layer_id).add(egui::Shape::Noop);
         let pos_id = area_id.with("dialog_pos");
         let grab_id = area_id.with("dialog_title_grab");
-        let title_drag_h = dialog_frame(ppp) + dialog_title_h(ppp);
+        let title_drag_h = if outline_w.is_some() { dialog_title_h(ppp) } else { dialog_frame(ppp) + dialog_title_h(ppp) };
         let mut pos = ctx
             .data(|d| d.get_temp::<egui::Pos2>(pos_id))
             .or_else(|| ctx.memory(|m| m.area_rect(area_id)).map(|r| r.min));
@@ -3366,7 +3389,7 @@ impl<'open> Dialog<'open> {
         } else {
             (pad, window)
         };
-        let frame_w = dialog_frame(ppp);
+        let frame_w = if outline_w.is_some() { 0.0 } else { dialog_frame(ppp) };
         let title_h = dialog_title_h(ppp);
         let body_fill = panel().gamma_multiply(opacity);
         let frame_fill = dialog_frame_color().gamma_multiply(opacity);
@@ -3380,6 +3403,19 @@ impl<'open> Dialog<'open> {
                 window = window.current_pos(p);
             }
         }
+        let window_frame = if outline_w.is_some() {
+            // Фон, полоса заголовка и обводка рисуются одним слоем под содержимым.
+            egui::Frame::none().inner_margin(egui::Margin::same(0.0)).rounding(egui::Rounding::same(2.0))
+        } else {
+            egui::Frame::none()
+                .fill(frame_fill)
+                .inner_margin(if top_frame {
+                    egui::Margin { left: 0.0, right: 0.0, top: frame_w, bottom: 0.0 }
+                } else {
+                    egui::Margin::same(frame_w)
+                })
+                .rounding(egui::Rounding::same(2.0))
+        };
         // На первом кадре нового окна egui делает «кадр обмера» невидимым (sizing pass):
         // содержимое ещё не рисуется. Тень в этот кадр тоже не ставим, иначе она мелькает
         // раньше окна; на следующем кадре окно и тень появляются вместе.
@@ -3387,19 +3423,11 @@ impl<'open> Dialog<'open> {
         let inner = window
             .title_bar(false)
             .collapsible(false)
-            .frame(
-                egui::Frame::none()
-                    .fill(frame_fill)
-                    .inner_margin(if top_frame {
-                        egui::Margin { left: 0.0, right: 0.0, top: frame_w, bottom: 0.0 }
-                    } else {
-                        egui::Margin::same(frame_w)
-                    })
-                    .rounding(egui::Rounding::same(2.0)),
-            )
+            .frame(window_frame)
             .show(ctx, |ui| {
                 sizing_pass = ui.is_sizing_pass();
                 let origin = ui.cursor().min;
+                let bg_idx = ui.painter().add(egui::Shape::Noop);
                 // Полоса заголовка — это просто тёмный фон рамки; тело начинается ниже.
                 ui.add_space(title_h);
                 let body_rounding = if top_frame {
@@ -3408,11 +3436,23 @@ impl<'open> Dialog<'open> {
                     egui::Rounding::same(2.0)
                 };
                 let body = egui::Frame::none()
-                    .fill(body_fill)
+                    .fill(if outline_w.is_some() { Color32::TRANSPARENT } else { body_fill })
                     .rounding(body_rounding)
                     .inner_margin(pad)
                     .show(ui, |ui| add_contents(ui));
                 let content = ui.min_rect();
+                // Тонкая обводка: светлое тело, тёмная полоса заголовка и линия 2 px
+                // поверх всего, тень — та же гауссова (ставится ниже по слою окна).
+                if let Some(w) = outline_w {
+                    let rect = Rect::from_min_size(origin, Vec2::new(content.width().max(1.0), (content.bottom() - origin.y).max(title_h + 1.0)));
+                    let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), title_h + w * 0.5));
+                    let bg = vec![
+                        egui::Shape::rect_filled(rect, egui::Rounding::same(2.0), body_fill),
+                        egui::Shape::rect_filled(bar, egui::Rounding { nw: 2.0, ne: 2.0, sw: 0.0, se: 0.0 }, frame_fill),
+                        egui::Shape::rect_stroke(rect.shrink(w * 0.5), egui::Rounding::same(2.0), Stroke::new(w, dialog_frame_color().gamma_multiply(opacity))),
+                    ];
+                    ui.painter().set(bg_idx, egui::Shape::Vec(bg));
+                }
                 // Заголовок и крестик рисуем после тела: ширина окна уже известна.
                 let strip = Rect::from_min_size(origin, Vec2::new(content.width(), title_h));
                 let painter = ui.painter().clone();
@@ -3420,7 +3460,7 @@ impl<'open> Dialog<'open> {
                 let galley = painter.layout_no_wrap(title_text, egui::FontId::proportional(title_size), title_color);
                 // Левый отступ: 4 px и полужирный сдвиг 0.55 px — как в SAI 2; у окна без боковой рамки —
                 // пол-символа заголовка, чтобы надпись не липла к краю. По запросу — по центру полосы.
-                let title_inset = if top_frame { title_size * 0.5 } else { 4.0 / ppp };
+                let title_inset = if top_frame || outline_w.is_some() { title_size * 0.5 } else { 4.0 / ppp };
                 let title_x = if title_center {
                     (strip.center().x - galley.size().x * 0.5).max(strip.left() + title_inset)
                 } else {
