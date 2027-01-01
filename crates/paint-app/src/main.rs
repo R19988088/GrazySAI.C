@@ -3,6 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod assets;
+mod brush_outline;
 mod menu_icons;
 mod library;
 mod i18n;
@@ -2509,6 +2510,8 @@ struct PaintApp {
     pen_cand: Option<Pos2>,
     /// Где и что рисовать кружком кисти в конце кадра (см. `CursorEnd`).
     cursor_end: Option<CursorEnd>,
+    /// Контуры отпечатков-картинок для курсора кисти (кэш на отпечаток, см. `brush_outline`).
+    tip_outlines: brush_outline::OutlineCache,
     /// Замер кадров наведении (`PAINT_HOVER`): интервалы между кадрами с кружком.
     hover_log: bool,
     hover_last: Option<Instant>,
@@ -3033,6 +3036,7 @@ impl PaintApp {
             pen_base: None,
             pen_cand: None,
             cursor_end: None,
+            tip_outlines: brush_outline::OutlineCache::default(),
             hover_log: std::env::var_os("PAINT_HOVER").is_some(),
             hover_last: None,
             hover_ms: Vec::new(),
@@ -15022,6 +15026,9 @@ app.open_canvas_dialog(d == "resolution")
             if self.tip_stamp != Some(stamp) {
                 self.tip_stamp = Some(stamp);
                 paint_core::paper::forget_tips();
+                // Старые отпечатки освобождены: их адреса могут достаться новым, контуры
+                // в кэше по адресу больше не годятся.
+                self.tip_outlines.clear();
                 self.grain_names = None;
                 self.tip_grid_tex.clear();
             }
@@ -16692,9 +16699,9 @@ app.open_canvas_dialog(d == "resolution")
         out
     }
 
-    /// Кружок кисти или кончик пипетки. Рисуется в конце кадра, когда курсор уже
-    /// перечитан после всей тяжёлой работы, поэтому не отстаёт от пера на кадр.
-    fn paint_brush_cursor(&self, ctx: &egui::Context, painter: &egui::Painter, pos: Pos2, rect: Rect, picking: bool) {
+    /// Кружок/контур отпечатка кисти или кончик пипетки. Рисуется в конце кадра, когда курсор
+    /// уже перечитан после всей тяжёлой работы, поэтому не отстаёт от пера на кадр.
+    fn paint_brush_cursor(&mut self, ctx: &egui::Context, painter: &egui::Painter, pos: Pos2, rect: Rect, picking: bool) {
         if picking {
             // Пипетка: кончик трубки — ровно в точке, из которой берётся цвет.
             draw_eyedropper(painter, pos, rect);
@@ -16704,38 +16711,9 @@ app.open_canvas_dialog(d == "resolution")
         if self.tool != Tool::Brush || self.tol_drag.is_some() {
             return;
         }
-        let size = self.brushes[self.brush].params.size;
-        let g = &self.brushes[self.brush].grain;
-        let tip = g.tip.as_deref().and_then(paint_core::paper::stamp_of).or_else(|| (g.tip_ratio < 0.999).then(|| std::sync::Arc::new(paint_core::Stamp::new(1, 1, vec![255], None))));
         let mut drawn = false;
         if self.win.brush_circle {
-            match tip {
-                // отпечаток-картинка — её рамка с поворотом (большая сторона — размер кисти)
-                Some(st) => {
-                    let vx = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
-                    let c = vx.to_canvas(pos);
-                    let k = size / st.width.max(st.height).max(1) as f32;
-                    let (hw, hh) = (st.width as f32 * k / 2.0, st.height as f32 * k * g.tip_ratio / 2.0);
-                    let (sin, cos) = g.tip_angle.to_radians().sin_cos();
-                    // у картинки — её рамка, у сплюснутого круга — эллипс
-                    let outline: Vec<(f32, f32)> = if g.tip.is_some() {
-                        vec![(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh), (-hw, -hh)]
-                    } else {
-                        (0..=48).map(|i| (i as f32 / 48.0 * std::f32::consts::TAU).sin_cos()).map(|(sn, cs)| (cs * hw, sn * hh)).collect()
-                    };
-                    let pts: Vec<Pos2> = outline.iter().map(|&(x, y)| vx.to_screen(c + Vec2::new(x * cos - y * sin, x * sin + y * cos))).collect();
-                    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0_f32, Color32::from_gray(90))));
-                }
-                None => {
-                    painter.circle_stroke(pos, (size * self.zoom / 2.0).max(1.0), egui::Stroke::new(1.0_f32, Color32::from_gray(90)));
-                    // при «минимальном нажиме» — ещё и кружок наименьшего размера (SAI 2024+)
-                    let bp = &self.brushes[self.brush].params;
-                    if self.opts.min_pressure > 0.0 && bp.size_by_pressure && bp.min_size < 0.999 {
-                        let r = (bp.diameter_at(0.0) * self.zoom / 2.0).max(1.0);
-                        painter.circle_stroke(pos, r, egui::Stroke::new(1.0_f32, Color32::from_gray(150)));
-                    }
-                }
-            }
+            self.paint_tip_shape(painter, pos, rect, true);
             drawn = true;
         }
         if self.win.dot_cursor {
@@ -16748,6 +16726,87 @@ app.open_canvas_dialog(d == "resolution")
         // (как в SAI); точку в его середине даёт «Курсор-точка у кистей».
         if drawn {
             ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+    }
+
+    /// Форма кисти в экранной точке `pos` (центр отпечатка): контур картинки-отпечатка,
+    /// сплюснутый эллипс или круг. `with_min` — добавить кружок минимального нажима
+    /// (только у круглой кисти, как и раньше).
+    fn paint_tip_shape(&mut self, painter: &egui::Painter, pos: Pos2, rect: Rect, with_min: bool) {
+        let (size, stamp, ratio, angle, min_size) = {
+            let b = &self.brushes[self.brush];
+            let g = &b.grain;
+            let min = (self.opts.min_pressure > 0.0 && b.params.size_by_pressure && b.params.min_size < 0.999).then(|| b.params.diameter_at(0.0));
+            (b.params.size, g.tip.as_deref().and_then(paint_core::paper::stamp_of), g.tip_ratio, g.tip_angle, min)
+        };
+        let stroke = egui::Stroke::new(1.0_f32, Color32::from_gray(90));
+        let vx = ViewXf::new(rect, self.zoom, self.offset, self.view_angle, self.view_flip);
+        let c = vx.to_canvas(pos);
+        let hw = size * 0.5;
+        let screen_r = hw * self.zoom;
+        if let Some(st) = stamp {
+            // Совсем маленький отпечаток: контур не читается — прежний кружок размера.
+            if screen_r < 3.0 {
+                painter.circle_stroke(pos, screen_r.max(1.0), stroke);
+                return;
+            }
+            let (sn, cs) = angle.to_radians().sin_cos();
+            let outline = self.tip_outlines.get(&st);
+            if outline.is_none() && self.tip_outlines.pending(&st) {
+                // Контур ещё считается в фоне: кадр не ждёт его (рисуем прежнюю рамку), но
+                // просим перерисовку, чтобы подменить её готовым контуром без движения пера.
+                painter.ctx().request_repaint_after(std::time::Duration::from_millis(8));
+            }
+            if let Some(outline) = outline {
+                // На экране кольцо прореживается по шагу L = sqrt(0.8·R): прогиб дуги
+                // L²/(8R) ≤ 0.1 px, точек на кольцо ~7·sqrt(R) — кадр не тяжелеет.
+                let step = (0.8 * screen_r).sqrt().max(1.0);
+                for ring in &outline.rings {
+                    let mut pts: Vec<Pos2> = Vec::with_capacity(ring.len().min(512) + 1);
+                    for &[px, py] in ring {
+                        // Кадр отпечатка: большая сторона = размер кисти, вторая сжата tip_ratio,
+                        // затем поворот tip_angle — как в StampShape рендера.
+                        let (x, y) = (px * hw, py * ratio * hw);
+                        let q = vx.to_screen(c + Vec2::new(x * cs - y * sn, x * sn + y * cs));
+                        if pts.last().is_none_or(|l: &Pos2| (*l - q).length() >= step) {
+                            pts.push(q);
+                        }
+                    }
+                    if pts.len() >= 3 {
+                        painter.add(egui::Shape::closed_line(pts, stroke));
+                    }
+                }
+                return;
+            }
+            // Контура ещё нет (первый кадр фонового разбора) или формы нет (пустой отпечаток) —
+            // прежняя рамка с поворотом.
+            let k = size / st.width.max(st.height).max(1) as f32;
+            let (hw2, hh2) = (st.width as f32 * k / 2.0, st.height as f32 * k * ratio / 2.0);
+            let corners = [(-hw2, -hh2), (hw2, -hh2), (hw2, hh2), (-hw2, hh2)];
+            let pts: Vec<Pos2> = corners.iter().map(|&(x, y)| vx.to_screen(c + Vec2::new(x * cs - y * sn, x * sn + y * cs))).collect();
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            return;
+        }
+        if ratio < 0.999 {
+            // Сплюснутый круг без картинки — точный эллипс (как и раньше).
+            let (sn, cs) = angle.to_radians().sin_cos();
+            let (hw2, hh2) = (hw, hw * ratio);
+            let pts: Vec<Pos2> = (0..64)
+                .map(|i| {
+                    let (s2, c2) = (i as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
+                    let (x, y) = (c2 * hw2, s2 * hh2);
+                    vx.to_screen(c + Vec2::new(x * cs - y * sn, x * sn + y * cs))
+                })
+                .collect();
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            return;
+        }
+        painter.circle_stroke(pos, screen_r.max(1.0), stroke);
+        // при «минимальном нажиме» — ещё и кружок наименьшего размера (SAI 2024+)
+        if with_min {
+            if let Some(d) = min_size {
+                painter.circle_stroke(pos, (d * self.zoom / 2.0).max(1.0), egui::Stroke::new(1.0_f32, Color32::from_gray(150)));
+            }
         }
     }
 
@@ -16827,13 +16886,18 @@ app.open_canvas_dialog(d == "resolution")
         }
         let size = self.brushes[self.brush].params.size;
         // «Пластика» смещает пиксели в радиусе `(size * 0.5).max(4.0)` — кружок повторяет
-        // её настоящую область, у кистей радиус — половина размера.
-        let radius = if self.tool == Tool::Brush && self.kind() == ToolKind::Liquify {
-            (size * 0.5).max(4.0)
+        // её настоящую область; у кисти в центре холста показывается форма её отпечатка
+        // (контур картинки, эллипс или круг), чтобы размер и форма были видны сразу.
+        if self.tool == Tool::Brush && self.kind() != ToolKind::Liquify {
+            self.paint_tip_shape(painter, rect.center(), rect, false);
         } else {
-            (size * 0.5).max(1.0)
-        };
-        painter.circle_stroke(rect.center(), (radius * self.zoom).max(1.0), egui::Stroke::new(1.0_f32, Color32::from_gray(90)));
+            let radius = if self.tool == Tool::Brush && self.kind() == ToolKind::Liquify {
+                (size * 0.5).max(4.0)
+            } else {
+                (size * 0.5).max(1.0)
+            };
+            painter.circle_stroke(rect.center(), (radius * self.zoom).max(1.0), egui::Stroke::new(1.0_f32, Color32::from_gray(90)));
+        }
         ctx.request_repaint_after(left);
     }
 
