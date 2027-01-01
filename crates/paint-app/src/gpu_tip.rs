@@ -1931,26 +1931,44 @@ fn dualize_shader(src: String) -> String {
     }
     let helpers = r#"
 fn dual_hash(v: f32) -> f32 { return fract(sin(v * 12.9898) * 43758.5453); }
-// PhotoCraft `mask_combine`: d = opacity * secondary_strength, t = покрытие второй формы.
+// C3 `dualCombineCoverage` (SimpleShaders.metal): режимы 0/1/2/3/4/8/11/17/28.
+// t = покрытие второй формы * opacity, d = secondary_strength * flow.
+fn dual_sixth(v: f32) -> f32 { let q = v * v; return q * q * q; }
+fn dual_height_ref(primary: f32, secondary: f32) -> f32 {
+    let a = clamp(primary, 0.0, 1.0);
+    let b = clamp(secondary, 0.0, 1.0);
+    let middle = 2.0 * (0.5 - abs(a - 0.5));
+    let rise = 40.0 * max(0.2 - b, 0.0) * (dual_sixth(a) + dual_sixth(middle));
+    return clamp(max(rise + 0.5 * a, (rise - a) * b + 2.0 * a), 0.0, 1.0);
+}
+fn dual_burn_ref(d: f32, s: f32) -> f32 {
+    if (s <= 0.0001) { return 0.0; }
+    return min(1.0, 1.0 - (1.0 - d) / s);
+}
+fn dual_dodge_ref(d: f32, s: f32) -> f32 {
+    if (s >= 0.9999) { return 1.0; }
+    return min(1.0, d / max(0.0001, 1.0 - s));
+}
+fn dual_overlay_ref(d: f32, s: f32) -> f32 {
+    if (d < 0.5) { return 2.0 * d * s; }
+    return 1.0 - 2.0 * (1.0 - d) * (1.0 - s);
+}
 fn dual_mask_combine(mode: u32, v0: f32, t0: f32, d0: f32) -> f32 {
-    if (v0 <= 0.0) { return 0.0; }
     let v = clamp(v0, 0.0, 1.0);
-    let t = clamp(t0, 0.0, 1.0);
-    let d = clamp(d0, 0.0, 1.0);
+    // C3 dualCombineCoverage не требует primary > 0: Normal возвращает s и там,
+    // где первая кисть не покрыла; остальные режимы при v = 0 дают 0 по формуле.
+    if (d0 <= 0.0) { return v; }
+    let s = clamp(t0 * clamp(d0, 0.0, 1.0), 0.0, 1.0);
     var r = v;
-    if (mode == 0u) { r = v + d * t - v * d * t; }
-    else if (mode == 1u) { r = v * (1.0 - d + d * t); }
-    else if (mode == 2u) { r = max(v - d * (1.0 - t), 0.0); }
-    else if (mode == 3u) { r = min(v, 1.0 - d + d * t); }
-    else if (mode == 4u) {
-        if (v < 0.5) { r = v + (2.0 * v * t - v) * d; } else { r = v + (1.0 - 2.0 * (1.0 - v) * (1.0 - t) - v) * d; }
-    }
-    else if (mode == 5u) { r = v + (min(v / max(1.0 - t, 1e-3), 1.0) - v) * d; }
-    else if (mode == 6u) { r = v + (1.0 - min((1.0 - v) / max(t, 1e-3), 1.0) - v) * d; }
-    else if (mode == 7u) { r = v + (max(v + t - 1.0, 0.0) - v) * d; }
-    else if (mode == 8u) { r = v + (select(0.0, 1.0, v + t > 1.0) - v) * d; }
-    else if (mode == 9u) { r = v * clamp((t - (1.0 - d * v)) * 4.0 + 0.5, 0.0, 1.0); }
-    else if (mode == 10u) { r = select(0.0, v, t >= 1.0 - d * v); }
+    if (mode == 0u) { r = v + (1.0 - v) * s; }
+    else if (mode == 1u) { r = v * s; }
+    else if (mode == 2u) { r = min(v, s); }
+    else if (mode == 3u) { r = dual_burn_ref(v, s); }
+    else if (mode == 4u) { r = max(0.0, v + s - 1.0); }
+    else if (mode == 8u) { r = dual_dodge_ref(v, s); }
+    else if (mode == 11u) { r = dual_overlay_ref(v, s); }
+    else if (mode == 17u) { r = select(0.0, 1.0, v + s >= 1.0); }
+    else if (mode == 28u) { r = dual_height_ref(v, s); }
     return clamp(r, 0.0, 1.0);
 }
 fn dual_mask_core(d: Dab, gx: i32, gy: i32, c: f32) -> f32 {

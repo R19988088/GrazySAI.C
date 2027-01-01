@@ -828,9 +828,26 @@ fn read_scatter(sc: &mut paint_core::scatter::ScatterParams, s: &Kv, prefix: &st
         ("hue_jitter", &mut sc.hue_jitter, 1.0),
         ("sat_jitter", &mut sc.sat_jitter, 1.0),
         ("bri_jitter", &mut sc.bri_jitter, 1.0),
+        ("hue_min", &mut sc.hue_min, 1.0),
+        ("sat_min", &mut sc.sat_min, 1.0),
+        ("bri_min", &mut sc.bri_min, 1.0),
+        ("purity_min", &mut sc.purity_min, 1.0),
     ] {
         s.read_f32(&k(name), v);
         *v = v.clamp(0.0, max);
+    }
+    if let Some(v) = s.f32(&k("purity")) {
+        sc.purity = v.clamp(-1.0, 1.0);
+    }
+    for (name, c) in [
+        ("hue_control", &mut sc.hue_control),
+        ("sat_control", &mut sc.sat_control),
+        ("bri_control", &mut sc.bri_control),
+        ("purity_control", &mut sc.purity_control),
+    ] {
+        if let Some(v) = s.f32(&k(name)) {
+            *c = paint_core::grain::GrainControl::from_code(v.round().clamp(0.0, 4.0) as u8);
+        }
     }
     sc.scaling = sc.scaling.max(0.01);
     sc.ratio = sc.ratio.max(0.01);
@@ -867,6 +884,15 @@ fn write_scatter(sc: &paint_core::scatter::ScatterParams, s: &mut Kv, prefix: &s
         ("hue_jitter", sc.hue_jitter),
         ("sat_jitter", sc.sat_jitter),
         ("bri_jitter", sc.bri_jitter),
+        ("purity", sc.purity),
+        ("hue_min", sc.hue_min),
+        ("sat_min", sc.sat_min),
+        ("bri_min", sc.bri_min),
+        ("purity_min", sc.purity_min),
+        ("hue_control", sc.hue_control.code() as f32),
+        ("sat_control", sc.sat_control.code() as f32),
+        ("bri_control", sc.bri_control.code() as f32),
+        ("purity_control", sc.purity_control.code() as f32),
     ] {
         s.set(&k(name), v);
     }

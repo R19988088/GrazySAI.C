@@ -692,12 +692,70 @@ pub fn row_nav_tall(
     changed
 }
 
+/// Вертикальный зазор между функциональными группами параметров (10 px).
+pub const GROUP_SPACE: f32 = 10.0;
+/// Отступ подписи от левого края, когда у группы есть цветная метка.
+pub const GROUP_INDENT: f32 = 10.0;
+
+pub fn group_space(ui: &mut Ui) {
+    ui.add_space(GROUP_SPACE);
+}
+
+fn draw_group_mark(ui: &Ui, r: Rect) {
+    let rect = Rect::from_min_size(
+        egui::pos2(r.left(), r.center().y - 6.0),
+        Vec2::new(3.0, 12.0),
+    );
+    ui.painter().rect_filled(rect, 1.0, Color32::from_rgb(231, 214, 188));
+}
+
+/// Строка-заголовок группы с маленькой цветной меткой слева; подпись сдвинута на 10 px,
+/// правые контролы остаются на общей сетке панели.
+pub fn group_row(ui: &mut Ui, label: &str, label_w: f32, enabled: bool, add: impl FnOnce(&mut Ui)) {
+    row_impl(ui, label, label_w, enabled, true, add);
+}
+
+/// То же для `row_two`: метка слева у первой строки группы, правый контрол не двигается.
+pub fn group_row_two(
+    ui: &mut Ui,
+    label: &str,
+    label_w: f32,
+    side_w: f32,
+    right_w: f32,
+    enabled: bool,
+    side: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) {
+    row_two_impl(ui, label, label_w, side_w, right_w, enabled, true, side, right);
+}
+
+/// Строка с чекбоксами/произвольным содержимым как первая строка группы: слева метка,
+/// содержимое начинается на той же вертикали, что и подписи `group_row`.
+pub fn group_row_begin(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(GROUP_INDENT, CTRL_H), Sense::hover());
+        draw_group_mark(ui, r);
+        add(ui);
+    });
+}
+
 /// Подпись слева и элемент справа в одну строку фиксированной ширины. Слишком длинная подпись
 /// (перевод) ужимается, а не наезжает на элемент.
 pub fn row(ui: &mut Ui, label: &str, label_w: f32, enabled: bool, add: impl FnOnce(&mut Ui)) {
+    row_impl(ui, label, label_w, enabled, false, add);
+}
+
+fn row_impl(ui: &mut Ui, label: &str, label_w: f32, enabled: bool, mark: bool, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::new(label_w, CTRL_H), Sense::hover());
-        fit_text(ui.painter(), r.left_center(), egui::Align2::LEFT_CENTER, label, label_w - 3.0, 12.0, if enabled { ink() } else { dim() });
+        let dx = if mark {
+            draw_group_mark(ui, r);
+            GROUP_INDENT
+        } else {
+            0.0
+        };
+        fit_text(ui.painter(), r.left_center() + Vec2::new(dx, 0.0), egui::Align2::LEFT_CENTER, label, (label_w - 3.0 - dx).max(8.0), 12.0, if enabled { ink() } else { dim() });
         let content = row_content(ui);
         ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
             ui.add_enabled_ui(enabled, add);
@@ -816,15 +874,34 @@ pub fn row_two(
     side: impl FnOnce(&mut Ui),
     right: impl FnOnce(&mut Ui),
 ) {
+    row_two_impl(ui, label, label_w, side_w, right_w, enabled, false, side, right);
+}
+
+fn row_two_impl(
+    ui: &mut Ui,
+    label: &str,
+    label_w: f32,
+    side_w: f32,
+    right_w: f32,
+    enabled: bool,
+    mark: bool,
+    side: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let right_edge = ui.max_rect().right() - 8.0;
+        let dx = if mark { GROUP_INDENT } else { 0.0 };
         let label_advance = (text_w(ui.painter(), label, 12.0) + 8.0)
-            .min(label_w)
-            .max(0.0);
+            .min((label_w - dx).max(0.0))
+            .max(0.0)
+            + dx;
         let (r, _) = ui.allocate_exact_size(Vec2::new(label_advance, CTRL_H), Sense::hover());
+        if mark {
+            draw_group_mark(ui, r);
+        }
         let color = if enabled { ink() } else { dim() };
-        fit_text(ui.painter(), r.left_center(), egui::Align2::LEFT_CENTER, label, label_w - 3.0, 12.0, color);
+        fit_text(ui.painter(), r.left_center() + Vec2::new(dx, 0.0), egui::Align2::LEFT_CENTER, label, (label_w - 3.0 - dx).max(8.0), 12.0, color);
         let control_rect = Rect::from_min_size(
             egui::pos2(right_edge - right_w, r.top()),
             Vec2::new(right_w, CTRL_H),
@@ -1370,6 +1447,67 @@ pub fn tab_button(ui: &mut Ui, text: &str, selected: bool, width: f32) -> Respon
         ink(),
     );
     response
+}
+
+/// Группа сегментов-переключателей «один из нескольких»: общая внешняя рамка со
+/// скруглёнными внешними углами, сегменты вплотную без зазора и без двойной рамки.
+/// Выбранный сегмент — лавандовая заливка и сиреневая рамка (включая общую границу
+/// с соседом), остальные — фон панели с серой внешней рамкой. Возвращает ответы по
+/// порядку сегментов.
+pub fn tab_group(ui: &mut Ui, items: &[(&str, bool, f32)]) -> Vec<Response> {
+    let mut out: Vec<Response> = Vec::with_capacity(items.len());
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let mut rects = Vec::with_capacity(items.len());
+        for (_, _, w) in items {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new((*w).max(1.0), CTRL_H), Sense::click());
+            rects.push(rect);
+            out.push(resp);
+        }
+        if rects.is_empty() {
+            return;
+        }
+        let p = ui.painter();
+        let full = rects.iter().fold(rects[0], |a, r| a.union(*r));
+        let radius = 3.0_f32;
+        // общий фон и внешняя серая рамка
+        p.rect_filled(full, radius, panel());
+        p.rect_stroke(full.shrink(0.5), radius, Stroke::new(1.0_f32, gray(185)));
+        let n = items.len();
+        for (i, (text, selected, _)) in items.iter().enumerate() {
+            let rect = rects[i];
+            let first = i == 0;
+            let last = i + 1 == n;
+            let rounding = |inset: f32| {
+                let r = (radius - inset).max(0.0);
+                egui::Rounding {
+                    nw: if first { r } else { 0.0 },
+                    sw: if first { r } else { 0.0 },
+                    ne: if last { r } else { 0.0 },
+                    se: if last { r } else { 0.0 },
+                }
+            };
+            if *selected {
+                p.add(egui::epaint::RectShape::new(
+                    rect.shrink(0.5),
+                    rounding(0.5),
+                    select_bg(),
+                    Stroke::new(1.0_f32, select_edge()),
+                ));
+            } else if out[i].hovered() {
+                let r = egui::Rect { min: rect.min + Vec2::splat(1.0), max: rect.max - Vec2::splat(1.0) };
+                p.add(egui::epaint::RectShape::filled(r, rounding(1.0), gray(236)));
+            }
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                *text,
+                egui::FontId::proportional(12.0),
+                ink(),
+            );
+        }
+    });
+    out
 }
 
 /// Кнопка бокового списка категорий в окне «Параметры кисти» (как в C3): выбранная —

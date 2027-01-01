@@ -198,7 +198,7 @@ fn dual_mode(v: &Value) -> MaskMode {
     match name {
         "Nrml" | "Normal" => MaskMode::Normal,
         "Mltp" | "MltN" | "MltD" | "MltL" => MaskMode::Multiply,
-        "Sbtr" => MaskMode::Subtract,
+        "Sbtr" => MaskMode::LinearBurn,
         "Drkn" => MaskMode::Darken,
         "Ovrl" => MaskMode::Overlay,
         "CDdg" => MaskMode::ColorDodge,
@@ -206,7 +206,7 @@ fn dual_mode(v: &Value) -> MaskMode {
         "linearBurn" | "Lbrn" => MaskMode::LinearBurn,
         "hardMix" => MaskMode::HardMix,
         "linearHeight" => MaskMode::LinearHeight,
-        "height" | "Hght" => MaskMode::Height,
+        "height" | "Hght" => MaskMode::LinearHeight,
         _ => MaskMode::Multiply,
     }
 }

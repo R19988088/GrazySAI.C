@@ -3376,7 +3376,7 @@ impl Stroke {
                 }
             };
             let color = colors.map(|(fg, bg)| {
-                let c = sc.color(fg, bg, f.color_seed);
+                let c = sc.color_with_input(fg, bg, f.color_seed, p.pressure, heading, self.pen);
                 let k = density as f64;
                 [c[0] as f64 / 255.0 * k, c[1] as f64 / 255.0 * k, c[2] as f64 / 255.0 * k, k]
             });

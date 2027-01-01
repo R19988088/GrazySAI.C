@@ -54,7 +54,19 @@ pub struct ScatterParams {
     pub hue_jitter: f32,
     pub sat_jitter: f32,
     pub bri_jitter: f32,
-    /// Цвет — свой у каждой формы (иначе один на весь мазок).
+    /// Чистота (C3 «纯度»): −1 — полностью обесцветить, +1 — полностью насытить.
+    pub purity: f32,
+    /// Управление разбросами (C3 «控制»): нажим / направление / наклон / поворот.
+    pub hue_control: crate::grain::GrainControl,
+    pub sat_control: crate::grain::GrainControl,
+    pub bri_control: crate::grain::GrainControl,
+    pub purity_control: crate::grain::GrainControl,
+    /// Минимум при управлении (C3 «渐变最小值»), 0..=1.
+    pub hue_min: f32,
+    pub sat_min: f32,
+    pub bri_min: f32,
+    pub purity_min: f32,
+    /// Цвет — свой у каждой формы (C3 «单帧»); иначе один на весь мазок («单次»).
     pub each_shape: bool,
 }
 
@@ -81,6 +93,15 @@ impl Default for ScatterParams {
             hue_jitter: 0.0,
             sat_jitter: 0.0,
             bri_jitter: 0.0,
+            purity: 0.0,
+            hue_control: crate::grain::GrainControl::Off,
+            sat_control: crate::grain::GrainControl::Off,
+            bri_control: crate::grain::GrainControl::Off,
+            purity_control: crate::grain::GrainControl::Off,
+            hue_min: 0.0,
+            sat_min: 0.0,
+            bri_min: 0.0,
+            purity_min: 0.0,
             each_shape: false,
         }
     }
@@ -100,7 +121,7 @@ pub struct Shape {
 
 impl ScatterParams {
     pub fn has_color_jitter(&self) -> bool {
-        self.color_on && (self.fg_bg_jitter > 0.0 || self.hue_jitter > 0.0 || self.sat_jitter > 0.0 || self.bri_jitter > 0.0)
+        self.color_on && (self.fg_bg_jitter > 0.0 || self.hue_jitter > 0.0 || self.sat_jitter > 0.0 || self.bri_jitter > 0.0 || self.purity != 0.0)
     }
 
     /// Формы шага номер `n` мазка с зерном `seed`: размер кисти `diameter`, направление `heading`.
@@ -150,16 +171,43 @@ impl ScatterParams {
 
     /// Цвет формы (или мазка) с разбросом: основной `fg`, фоновый `bg`, зерно `seed`.
     pub fn color(&self, fg: [u8; 3], bg: [u8; 3], seed: u64) -> [u8; 3] {
+        self.color_with_input(fg, bg, seed, 1.0, 0.0, [0.0; 3])
+    }
+
+    /// То же с управлением C3 (`控制`): нажим, направление мазка, наклон пера `[tilt, tilt_heading, rotation]`.
+    /// `渐变最小值` задаёт нижнюю границу амплитуды при минимальном значении источника.
+    pub fn color_with_input(
+        &self,
+        fg: [u8; 3],
+        bg: [u8; 3],
+        seed: u64,
+        pressure: f32,
+        heading: f32,
+        pen: [f32; 3],
+    ) -> [u8; 3] {
+        use crate::grain::GrainControl;
         if !self.has_color_jitter() {
             return fg;
         }
         let r = |i: u64| hash01(seed.wrapping_add(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        // C3: при «关闭» минимум не действует; иначе base * (min + (1-min) * controlValue).
+        let amount = |base: f32, c: GrainControl, min: f32| {
+            if c == GrainControl::Off {
+                base
+            } else {
+                let floor = if min.is_finite() { min.clamp(0.0, 1.0) } else { 0.0 };
+                let w = crate::grain::control_value(c, pressure, heading, pen).clamp(0.0, 1.0);
+                base * (floor + (1.0 - floor) * w)
+            }
+        };
         let t = r(1) * self.fg_bg_jitter.clamp(0.0, 1.0);
         let mixed: [f32; 3] = std::array::from_fn(|i| (fg[i] as f32 * (1.0 - t) + bg[i] as f32 * t) / 255.0);
         let (mut h, mut s, mut v) = rgb_to_hsv(mixed);
-        h = (h + (r(2) * 2.0 - 1.0) * self.hue_jitter.clamp(0.0, 1.0) * 0.5).rem_euclid(1.0);
-        s = (s + (r(3) * 2.0 - 1.0) * self.sat_jitter.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        v = (v + (r(4) * 2.0 - 1.0) * self.bri_jitter.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        h = (h + (r(2) * 2.0 - 1.0) * amount(self.hue_jitter.clamp(0.0, 1.0), self.hue_control, self.hue_min) * 0.5).rem_euclid(1.0);
+        s = (s + (r(3) * 2.0 - 1.0) * amount(self.sat_jitter.clamp(0.0, 1.0), self.sat_control, self.sat_min)).clamp(0.0, 1.0);
+        let pu = amount(self.purity.clamp(-1.0, 1.0), self.purity_control, self.purity_min);
+        s = if pu >= 0.0 { s + (1.0 - s) * pu } else { s * (1.0 + pu) }.clamp(0.0, 1.0);
+        v = (v + (r(4) * 2.0 - 1.0) * amount(self.bri_jitter.clamp(0.0, 1.0), self.bri_control, self.bri_min)).clamp(0.0, 1.0);
         hsv_to_rgb(h, s, v).map(|c| (c * 255.0).round() as u8)
     }
 }
@@ -239,5 +287,23 @@ mod tests {
         let full = (0..2000).filter(|n| p.color([255, 0, 0], [0, 0, 0], n * 77)[0] == 255).count();
         assert!((900..1100).contains(&full), "{full}");
         assert_eq!(ScatterParams::default().color([1, 2, 3], [9, 9, 9], 5), [1, 2, 3]);
+    }
+
+    /// C3 «纯度» и управление разбросом: +1 — полная насыщенность, −1 — полное обесцвечивание;
+    /// при управлении «нажим» без нажима амплитуда = минимум, при полном — как без управления.
+    #[test]
+    fn color_purity_and_control() {
+        let full = ScatterParams { purity: 1.0, ..Default::default() };
+        let c = full.color([128, 64, 32], [0, 0, 0], 11);
+        assert_eq!(c.iter().min().copied(), Some(0));
+        assert_eq!(c.iter().max().copied(), Some(128));
+        let grey = ScatterParams { purity: -1.0, ..Default::default() };
+        let c = grey.color([128, 64, 32], [0, 0, 0], 11);
+        assert!(c[0] == c[1] && c[1] == c[2], "{c:?}");
+        let p = ScatterParams { hue_jitter: 1.0, hue_control: crate::grain::GrainControl::Pressure, hue_min: 0.5, ..Default::default() };
+        assert_ne!(p.color_with_input([128, 64, 32], [0, 0, 0], 7, 0.0, 0.0, [0.0; 3]), p.color([128, 64, 32], [0, 0, 0], 7));
+        assert_eq!(p.color_with_input([128, 64, 32], [0, 0, 0], 7, 1.0, 0.0, [0.0; 3]), p.color([128, 64, 32], [0, 0, 0], 7));
+        let off = ScatterParams { hue_jitter: 1.0, ..Default::default() };
+        assert_eq!(off.color_with_input([128, 64, 32], [0, 0, 0], 7, 0.0, 0.0, [0.0; 3]), off.color([128, 64, 32], [0, 0, 0], 7));
     }
 }

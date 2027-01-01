@@ -1,78 +1,92 @@
-//! Двойная кисть (как в PhotoCraft): вторая форма маскирует покрытие первой.
-//! Формула совпадает с `dual_blend` из PhotoCraft (`crates/paint/src/render.rs`).
+//! Двойная кисть: режимы смешивания покрытий первой и второй кисти.
+//! Режимы, коды и формулы соответствуют C3 `dualCombineCoverage`
+//! (`Sources/Shaders/SimpleShaders.metal`, 9 режимов 0/1/2/3/4/8/11/17/28).
 
 use std::sync::Arc;
 
-/// Режим смешивания покрытий первой и второй кисти.
+/// Режим смешивания покрытий первой и второй кисти — 9 режимов C3
+/// (`DualBrushBlendMode` / `dualCombineCoverage` в SimpleShaders.metal).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DualMode {
     Normal,
     #[default]
     Multiply,
-    Subtract,
     Darken,
-    Overlay,
-    ColorDodge,
     ColorBurn,
     LinearBurn,
+    ColorDodge,
+    Overlay,
     HardMix,
     LinearHeight,
-    Height,
 }
 
 impl DualMode {
-    pub const ALL: [DualMode; 11] = [
+    pub const ALL: [DualMode; 9] = [
         Self::Normal,
         Self::Multiply,
-        Self::Subtract,
         Self::Darken,
-        Self::Overlay,
-        Self::ColorDodge,
         Self::ColorBurn,
         Self::LinearBurn,
+        Self::ColorDodge,
+        Self::Overlay,
         Self::HardMix,
         Self::LinearHeight,
-        Self::Height,
     ];
 
+    /// Код режима для шейдера: точные значения C3 `dualBlendMode`.
     pub fn code(self) -> u8 {
         match self {
             Self::Normal => 0,
             Self::Multiply => 1,
-            Self::Subtract => 2,
-            Self::Darken => 3,
-            Self::Overlay => 4,
-            Self::ColorDodge => 5,
-            Self::ColorBurn => 6,
-            Self::LinearBurn => 7,
-            Self::HardMix => 8,
-            Self::LinearHeight => 9,
-            Self::Height => 10,
+            Self::Darken => 2,
+            Self::ColorBurn => 3,
+            Self::LinearBurn => 4,
+            Self::ColorDodge => 8,
+            Self::Overlay => 11,
+            Self::HardMix => 17,
+            Self::LinearHeight => 28,
         }
     }
 
     pub fn from_code(v: u8) -> Self {
-        *Self::ALL.get(v as usize).unwrap_or(&Self::Multiply)
+        match v {
+            0 => Self::Normal,
+            2 => Self::Darken,
+            3 => Self::ColorBurn,
+            4 => Self::LinearBurn,
+            8 => Self::ColorDodge,
+            11 => Self::Overlay,
+            17 => Self::HardMix,
+            28 => Self::LinearHeight,
+            _ => Self::Multiply,
+        }
     }
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Normal => "normal",
             Self::Multiply => "multiply",
-            Self::Subtract => "subtract",
             Self::Darken => "darken",
-            Self::Overlay => "overlay",
-            Self::ColorDodge => "color_dodge",
             Self::ColorBurn => "color_burn",
             Self::LinearBurn => "linear_burn",
+            Self::ColorDodge => "color_dodge",
+            Self::Overlay => "overlay",
             Self::HardMix => "hard_mix",
             Self::LinearHeight => "linear_height",
-            Self::Height => "height",
         }
     }
 
     pub fn from_key(s: &str) -> Self {
-        Self::ALL.into_iter().find(|m| m.key() == s).unwrap_or(Self::Multiply)
+        if let Some(m) = Self::ALL.into_iter().find(|m| m.key() == s) {
+            return m;
+        }
+        match s {
+            // Старые сохранения GrazySAI: «Вычитание» по формуле совпадало с LinearBurn,
+            // «Высота» — ближайший C3-режим LinearHeight.
+            "subtract" => Self::LinearBurn,
+            "height" => Self::LinearHeight,
+            _ => Self::Multiply,
+        }
     }
 }
 
@@ -171,100 +185,90 @@ impl Default for DualParams {
     }
 }
 
-/// Объединение покрытий готовой кисти и второй формы (точно как `dual_blend` PhotoCraft).
-pub fn dual_blend(mode: DualMode, p: f32, s: f32) -> f32 {
-    let p = p.clamp(0.0, 1.0);
-    let s = s.clamp(0.0, 1.0);
-    let lifts = matches!(mode, DualMode::Normal | DualMode::Darken | DualMode::Overlay | DualMode::LinearBurn | DualMode::HardMix);
-    if p <= 0.001 {
-        return if lifts { s } else { 0.0 };
-    }
-    let alpha = match mode {
-        DualMode::Normal => p + s - p * s,
-        DualMode::Multiply => p * s,
-        DualMode::Darken => p.min(s),
-        DualMode::Overlay => {
-            if p < 0.5 {
-                2.0 * p * s
-            } else {
-                1.0 - 2.0 * (1.0 - p) * (1.0 - s)
-            }
-        }
-        DualMode::ColorDodge => {
-            if s >= 1.0 {
-                1.0
-            } else {
-                (p / (1.0 - s).max(0.0001)).min(1.0)
-            }
-        }
-        DualMode::ColorBurn => {
-            if s <= 0.0 {
-                0.0
-            } else {
-                (1.0 - (1.0 - p) / s.max(0.0001)).max(0.0)
-            }
-        }
-        DualMode::LinearBurn => (p + s - 1.0).max(0.0),
-        DualMode::HardMix => {
-            if p + s >= 1.0 {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        DualMode::LinearHeight => p * (0.5 + 0.5 * s),
-        DualMode::Subtract => (p - (1.0 - s)).max(0.0),
-        DualMode::Height => {
-            if s >= 1.0 - p * 1.0 {
-                p
-            } else {
-                0.0
-            }
-        }
-    };
-    let out = if lifts { alpha } else { alpha.min(p) };
-    out.clamp(0.0, 1.0)
+fn c3_sixth(v: f32) -> f32 {
+    let q = v * v;
+    q * q * q
 }
 
-/// Маска второй кисти поверх покрытия первой по точной формуле `mask_combine` PhotoCraft:
-/// `v` — покрытие первой, `t` — покрытие второй, `d` — её сила (`opacity * secondary_strength`).
-pub fn mask_combine(mode: DualMode, v: f32, t: f32, d: f32) -> f32 {
-    if v <= 0.0 {
-        return 0.0;
+/// C3 `dualHeight`: тонкий край второй кисти поднимает покрытие первой.
+fn c3_dual_height(primary: f32, secondary: f32) -> f32 {
+    let a = primary.clamp(0.0, 1.0);
+    let b = secondary.clamp(0.0, 1.0);
+    let middle = 2.0 * (0.5 - (a - 0.5).abs());
+    let rise = 40.0 * (0.2 - b).max(0.0) * (c3_sixth(a) + c3_sixth(middle));
+    (rise + 0.5 * a).max((rise - a) * b + 2.0 * a).clamp(0.0, 1.0)
+}
+
+fn c3_burn(d: f32, s: f32) -> f32 {
+    if s <= 0.0001 {
+        0.0
+    } else {
+        (1.0 - (1.0 - d) / s).min(1.0)
     }
-    let v = v.clamp(0.0, 1.0);
-    let t = t.clamp(0.0, 1.0);
-    let d = d.clamp(0.0, 1.0);
-    let lerp = |a: f32, b: f32| a + (b - a) * d;
+}
+
+fn c3_dodge(d: f32, s: f32) -> f32 {
+    if s >= 0.9999 {
+        1.0
+    } else {
+        (d / (1.0 - s).max(0.0001)).min(1.0)
+    }
+}
+
+fn c3_overlay(d: f32, s: f32) -> f32 {
+    if d < 0.5 {
+        2.0 * d * s
+    } else {
+        1.0 - 2.0 * (1.0 - d) * (1.0 - s)
+    }
+}
+
+/// Точная копия C3 `dualCombineCoverage(primary, secondary, mode)`
+/// (`Sources/Shaders/SimpleShaders.metal`): 9 режимов с кодами 0/1/2/3/4/8/11/17/28.
+pub fn dual_combine(mode: DualMode, primary: f32, secondary: f32) -> f32 {
+    let p = primary.clamp(0.0, 1.0);
+    let s = secondary.clamp(0.0, 1.0);
     let r = match mode {
-        DualMode::Normal => v + d * t - v * d * t,
-        DualMode::Multiply => v * (1.0 - d + d * t),
-        DualMode::Subtract => (v - d * (1.0 - t)).max(0.0),
-        DualMode::Darken => v.min(1.0 - d + d * t),
-        DualMode::Overlay => {
-            let o = if v < 0.5 { 2.0 * v * t } else { 1.0 - 2.0 * (1.0 - v) * (1.0 - t) };
-            lerp(v, o)
-        }
-        DualMode::ColorDodge => lerp(v, (v / (1.0 - t).max(1e-3)).min(1.0)),
-        DualMode::ColorBurn => lerp(v, 1.0 - ((1.0 - v) / t.max(1e-3)).min(1.0)),
-        DualMode::LinearBurn => lerp(v, (v + t - 1.0).max(0.0)),
-        DualMode::HardMix => lerp(v, if v + t > 1.0 { 1.0 } else { 0.0 }),
-        DualMode::LinearHeight => v * ((t - (1.0 - d * v)) * 4.0 + 0.5).clamp(0.0, 1.0),
-        DualMode::Height => {
-            if t >= 1.0 - d * v {
-                v
-            } else {
-                0.0
-            }
-        }
+        DualMode::Normal => p + (1.0 - p) * s,
+        DualMode::Multiply => p * s,
+        DualMode::Darken => p.min(s),
+        DualMode::ColorBurn => c3_burn(p, s),
+        DualMode::LinearBurn => (p + s - 1.0).max(0.0),
+        DualMode::ColorDodge => c3_dodge(p, s),
+        DualMode::Overlay => c3_overlay(p, s),
+        DualMode::HardMix => if p + s >= 1.0 { 1.0 } else { 0.0 },
+        DualMode::LinearHeight => c3_dual_height(p, s),
     };
     r.clamp(0.0, 1.0)
 }
 
-/// CPU-аналог шейдерной второй формы. `flip` отражает картину по X (сам пиксель формы задаёт
-/// вызывающий), на саму формулу маски он не влияет — как в PhotoCraft.
+/// Объединение покрытий готовой кисти и второй формы (C3 `dualCombineCoverage`).
+pub fn dual_blend(mode: DualMode, p: f32, s: f32) -> f32 {
+    dual_combine(mode, p, s)
+}
+
+/// Маска второй кисти поверх покрытия первой. `v` — покрытие первой, `t` — покрытие
+/// второй, `d` — её вес (`secondary_strength * flow`, как в шейдере GrazySAI).
+/// При `d <= 0` вторая кисть выключена (C3 `dualEnabled`), первая остаётся без изменений.
+pub fn mask_combine(mode: DualMode, v: f32, t: f32, d: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    // Как C3 `dualCombineCoverage`: не обрезаем вторую кисть по первой. В Normal
+    // (`p + (1-p)*s`) и HardMix (`p+s >= 1`) она видна и там, где первая не покрыла;
+    // остальные режимы при `v = 0` сами дают 0 по формуле.
+    if d <= 0.0 {
+        return v;
+    }
+    dual_combine(mode, v, (t * d).clamp(0.0, 1.0))
+}
+
+/// CPU-аналог шейдерной второй формы: силы обеих кистей масштабируют покрытия,
+/// затем действует C3-режим. `flip` на формулу не влияет (как в C3).
 pub fn dual_apply(primary: f32, secondary: f32, mode: DualMode, ps: f32, ss: f32, _flip: bool) -> f32 {
-    mask_combine(mode, (primary * ps).clamp(0.0, 1.0), secondary.clamp(0.0, 1.0), ss.clamp(0.0, 1.0))
+    let p = (primary * ps).clamp(0.0, 1.0);
+    if ss <= 0.0 {
+        return p;
+    }
+    dual_combine(mode, p, (secondary * ss).clamp(0.0, 1.0))
 }
 
 #[cfg(test)]
@@ -272,40 +276,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dual_blend_matches_photocraft_formulas() {
-        assert!((dual_blend(DualMode::Multiply, 0.8, 0.5) - 0.4).abs() < 1e-6);
-        assert!((dual_blend(DualMode::Normal, 0.5, 0.5) - 0.75).abs() < 1e-6);
-        assert!((dual_blend(DualMode::LinearBurn, 0.8, 0.5) - 0.3).abs() < 1e-6);
-        assert_eq!(dual_blend(DualMode::Multiply, 0.0, 1.0), 0.0);
-        assert_eq!(dual_blend(DualMode::Normal, 0.0, 0.5), 0.5);
+    fn dual_modes_match_c3_codes_and_formulas() {
+        let codes: Vec<u8> = DualMode::ALL.iter().map(|m| m.code()).collect();
+        assert_eq!(codes, vec![0, 1, 2, 3, 4, 8, 11, 17, 28]);
+        for m in DualMode::ALL {
+            assert_eq!(DualMode::from_code(m.code()), m);
+        }
+        assert_eq!(DualMode::from_key("subtract"), DualMode::LinearBurn);
+        assert_eq!(DualMode::from_key("height"), DualMode::LinearHeight);
+        assert!((dual_combine(DualMode::Multiply, 0.8, 0.5) - 0.4).abs() < 1e-6);
+        assert!((dual_combine(DualMode::Normal, 0.5, 0.5) - 0.75).abs() < 1e-6);
+        assert!((dual_combine(DualMode::LinearBurn, 0.8, 0.5) - 0.3).abs() < 1e-6);
+        assert!((dual_combine(DualMode::Darken, 0.8, 0.3) - 0.3).abs() < 1e-6);
+        assert!((dual_combine(DualMode::ColorBurn, 0.8, 0.5) - 0.6).abs() < 1e-6);
+        assert!((dual_combine(DualMode::ColorDodge, 0.2, 0.5) - 0.4).abs() < 1e-6);
+        assert!((dual_combine(DualMode::Overlay, 0.25, 0.5) - 0.25).abs() < 1e-6);
+        assert_eq!(dual_combine(DualMode::HardMix, 0.6, 0.3), 0.0);
+        assert_eq!(dual_combine(DualMode::HardMix, 0.6, 0.4), 1.0);
+        assert_eq!(dual_combine(DualMode::Multiply, 0.0, 1.0), 0.0);
+        assert_eq!(dual_combine(DualMode::Normal, 0.0, 0.5), 0.5);
     }
 
     #[test]
-    fn mask_combine_matches_photocraft_legacy_dual() {
-        // Тот же случай, что в тесте PhotoCraft dual_brush_opacity_controls_mask_strength:
-        // opacity = 0.25, secondary_strength = 1, v = 0.8, t = 0.2 → 0.8 * (1 - 0.25 + 0.25*0.2).
-        assert!((mask_combine(DualMode::Multiply, 0.8, 0.2, 0.25) - 0.64).abs() < 1e-6);
-        // Нулевая сила второй кисти оставляет первую без изменений в обычных режимах.
+    fn mask_combine_matches_c3_dual_coverage() {
+        assert!((mask_combine(DualMode::Multiply, 0.8, 0.2, 0.25) - 0.8 * 0.05).abs() < 1e-6);
         for mode in [
             DualMode::Normal,
             DualMode::Multiply,
-            DualMode::Subtract,
             DualMode::Darken,
-            DualMode::Overlay,
-            DualMode::ColorDodge,
             DualMode::ColorBurn,
             DualMode::LinearBurn,
+            DualMode::ColorDodge,
+            DualMode::Overlay,
             DualMode::HardMix,
+            DualMode::LinearHeight,
         ] {
             assert!((mask_combine(mode, 0.6, 0.7, 0.0) - 0.6).abs() < 1e-6, "{mode:?}");
         }
-        // LinearHeight / Height в самой формуле PhotoCraft зависят от t даже при d = 0.
-        let expect = 0.6_f32 * ((0.7_f32 - 1.0) * 4.0 + 0.5).clamp(0.0, 1.0);
-        assert!((mask_combine(DualMode::LinearHeight, 0.6, 0.7, 0.0) - expect).abs() < 1e-6);
-        // Нулевое покрытие первой кисти всегда даёт 0.
-        assert_eq!(mask_combine(DualMode::Normal, 0.0, 1.0, 1.0), 0.0);
+        assert_eq!(mask_combine(DualMode::Normal, 0.0, 1.0, 1.0), 1.0);
+        assert_eq!(mask_combine(DualMode::Multiply, 0.0, 1.0, 1.0), 0.0);
         assert_eq!(mask_combine(DualMode::Multiply, 0.8, 0.5, 1.0), 0.4);
-        assert!((mask_combine(DualMode::Normal, 0.25, 0.5, 0.5) - (0.25 + 0.5 * 0.5 - 0.25 * 0.5 * 0.5)).abs() < 1e-6);
+        assert!((mask_combine(DualMode::Normal, 0.25, 0.5, 0.5) - (0.25 + 0.75 * 0.25)).abs() < 1e-6);
+        let expect = c3_dual_height(0.6, 0.7);
+        assert!((mask_combine(DualMode::LinearHeight, 0.6, 0.7, 1.0) - expect).abs() < 1e-6);
     }
 
     #[test]

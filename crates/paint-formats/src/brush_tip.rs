@@ -447,7 +447,7 @@ pub fn abr_brushes(d: &[u8]) -> Res<Vec<ImportedBrush>> {
                     Some(Value::Enum(_, name)) => match name.as_str() {
                         "Nrml" | "Normal" => paint_core::dual::DualMode::Normal,
                         "Mltp" | "MltN" | "MltD" | "MltL" => paint_core::dual::DualMode::Multiply,
-                        "Sbtr" => paint_core::dual::DualMode::Subtract,
+                        "Sbtr" => paint_core::dual::DualMode::LinearBurn,
                         "Drkn" => paint_core::dual::DualMode::Darken,
                         "Ovrl" => paint_core::dual::DualMode::Overlay,
                         "CDdg" => paint_core::dual::DualMode::ColorDodge,
@@ -455,7 +455,7 @@ pub fn abr_brushes(d: &[u8]) -> Res<Vec<ImportedBrush>> {
                         "linearBurn" | "Lbrn" => paint_core::dual::DualMode::LinearBurn,
                         "hardMix" => paint_core::dual::DualMode::HardMix,
                         "linearHeight" => paint_core::dual::DualMode::LinearHeight,
-                        "height" | "Hght" => paint_core::dual::DualMode::Height,
+                        "height" | "Hght" => paint_core::dual::DualMode::LinearHeight,
                         _ => paint_core::dual::DualMode::Multiply,
                     },
                     _ => paint_core::dual::DualMode::Multiply,

@@ -789,13 +789,16 @@ impl PaintApp {
 
                         // Режим текстуры: серая (как SAI) или исходные цвета файла.
                         let mut tex_mode = p.tex_color;
-                        let seg_w = ((ctrl_w - 4.0) / 2.0).max(30.0);
+                        let seg_w = (ctrl_w / 2.0).max(30.0);
                         crate::sai_ui::row(ui, tr("Режим текстуры"), lw, has, |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if crate::sai_ui::tab_button(ui, tr("Монохромная"), tex_mode == TexColorMode::Mono, seg_w).clicked() {
+                            let r = crate::sai_ui::tab_group(ui, &[
+                                (tr("Монохромная"), tex_mode == TexColorMode::Mono, seg_w),
+                                (tr("Исходные цвета"), tex_mode == TexColorMode::Original, seg_w),
+                            ]);
+                            if r[0].clicked() {
                                 tex_mode = TexColorMode::Mono;
                             }
-                            if crate::sai_ui::tab_button(ui, tr("Исходные цвета"), tex_mode == TexColorMode::Original, seg_w).clicked() {
+                            if r[1].clicked() {
                                 tex_mode = TexColorMode::Original;
                             }
                         });
@@ -807,11 +810,14 @@ impl PaintApp {
                         // Режим цвета: прежний SAI (по альфе) или «小p» (линейный затемнитель + кривая силы).
                         let mut color_mode = p.color_mode;
                         crate::sai_ui::row(ui, tr("Режим цвета"), lw, has, |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if crate::sai_ui::tab_button(ui, "sai", color_mode == PaperColorMode::Sai, seg_w).clicked() {
+                            let r = crate::sai_ui::tab_group(ui, &[
+                                ("sai", color_mode == PaperColorMode::Sai, seg_w),
+                                ("小p", color_mode == PaperColorMode::XiaoP, seg_w),
+                            ]);
+                            if r[0].clicked() {
                                 color_mode = PaperColorMode::Sai;
                             }
-                            if crate::sai_ui::tab_button(ui, "小p", color_mode == PaperColorMode::XiaoP, seg_w).clicked() {
+                            if r[1].clicked() {
                                 color_mode = PaperColorMode::XiaoP;
                             }
                         });
