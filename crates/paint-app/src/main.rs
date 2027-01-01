@@ -9785,11 +9785,18 @@ app.open_canvas_dialog(d == "resolution")
         let mut gpu_defer = self.gpu_live_active || self.gpu_live_end_frame;
         let mut expanded = false;
         let mut todo: Vec<Key> = keys.into_iter().collect();
+        // «Пластика» тоже ведёт показ через GPU-показ без `self.live`: её искажённые плитки
+        // уже лежат в атласе (steps_live/warp_to_gpu_live), а в документе до конца мазка
+        // остаются исходные. Нельзя принимать это за внешнюю правку: иначе каждый шаг
+        // gpu_live_edit_start принудительно заливал бы в атлас старые плитки слоя (показ
+        // замирал), ставил gpu_live_end_frame (показ гас каждый кадр) и раздувал грязные
+        // плитки кольцом пространственных коррекций — даже маленькая кисть тормозила.
+        let liquify_live = self.gpu_live_active && self.liquify_session.as_ref().is_some_and(|s| s.live_pending());
         // Правка вне мазка (отмена/повтор, заливка, фильтр, смена свойств слоя…): если
         // стопка поддерживается GPU-шейдером и плитки видны, показываем результат тем же
         // GPU-проходом, что и кисть. Иначе прежний путь снимал GPU-показ и отправлял
         // устаревшие плитки в медленную CPU-очередь — отсюда были «квадраты» и лаги.
-        if self.live.is_none() && !todo.is_empty() && self.gpu_live_edit_start(&mut todo) {
+        if self.live.is_none() && !liquify_live && !todo.is_empty() && self.gpu_live_edit_start(&mut todo) {
             gpu_defer = true;
             expanded = true;
         } else if self.live.is_some() && self.gpu_live_active && !todo.is_empty() {
