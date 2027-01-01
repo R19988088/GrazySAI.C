@@ -683,6 +683,7 @@ impl PaintApp {
                         form.slider_f32(tr("Убрать дымку"), &mut d.dehaze, -100.0, 100.0, false, 0, 1.0, "");
                         form.slider_f32(tr("Структура"), &mut d.structure, -100.0, 100.0, false, 0, 1.0, "");
                         form.slider_f32(tr("Вес центра"), &mut d.center, -100.0, 100.0, false, 0, 1.0, "");
+                        form.slider_f32(tr("Рельеф"), &mut d.emboss, -100.0, 100.0, false, 0, 1.0, "");
                         form.note(tr("Только SSSP"));
                     }
                     Adjust::ColorBalance(b) => {

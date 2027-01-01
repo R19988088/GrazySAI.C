@@ -232,6 +232,28 @@ fn plane(cx: i32, cy: i32) -> f32 {
     return src[g_src_base + u32(cy * g_pw + cx)];
 }
 
+fn micro_at(cx: i32, cy: i32) -> f32 {
+    let row0 = plane(cx - 1, cy - 1) + 2.0 * plane(cx, cy - 1) + plane(cx + 1, cy - 1);
+    let row1 = plane(cx - 1, cy) + 2.0 * plane(cx, cy) + plane(cx + 1, cy);
+    let row2 = plane(cx - 1, cy + 1) + 2.0 * plane(cx, cy + 1) + plane(cx + 1, cy + 1);
+    return (row0 + 2.0 * row1 + row2) * 0.0625;
+}
+
+fn soft_coring(d: f32, tau: f32) -> f32 {
+    let ad = abs(d);
+    if (ad <= tau) { return d * ad / (2.0 * tau); }
+    return select(-(ad - 0.5 * tau), ad - 0.5 * tau, d >= 0.0);
+}
+
+fn emboss_lighting(h_left: f32, h_right: f32, h_top: f32, h_bottom: f32) -> f32 {
+    let dx = (h_right - h_left) * 4.0;
+    let dy = (h_bottom - h_top) * 4.0;
+    let inv_len = 1.0 / sqrt(dx * dx + dy * dy + 1.0);
+    let light_len = sqrt(0.8 * 0.8 + 1.0);
+    let dot = (dy * 0.8 + 1.0) * inv_len / light_len;
+    return soft_coring(dot - 1.0 / light_len, 0.002);
+}
+
 fn blur_at(cx: i32, cy: i32, radius: i32, far: i32) -> f32 {
     let n = radius;
     let f = far;
@@ -267,13 +289,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let oi = u32(y * w + x);
     let cx = x + g_pad;
     let cy = y + g_pad;
-    let row0 = plane(cx - 1, cy - 1) + 2.0 * plane(cx, cy - 1) + plane(cx + 1, cy - 1);
-    let row1 = plane(cx - 1, cy) + 2.0 * plane(cx, cy) + plane(cx + 1, cy);
-    let row2 = plane(cx - 1, cy + 1) + 2.0 * plane(cx, cy + 1) + plane(cx + 1, cy + 1);
-    let micro_blur = (row0 + 2.0 * row1 + row2) * 0.0625;
+    let micro_blur = micro_at(cx, cy);
+    let emboss = emboss_lighting(micro_at(cx - 1, cy), micro_at(cx + 1, cy), micro_at(cx, cy - 1), micro_at(cx, cy + 1));
     let clarity_blur = blur_at(cx, cy, g_clarity_r, g_far_clarity);
     let structure_blur = blur_at(cx, cy, g_structure_r, g_far_structure);
-    out[g_out_base + oi] = vec4<f32>(micro_blur, clarity_blur, structure_blur, 0.0);
+    out[g_out_base + oi] = vec4<f32>(micro_blur, clarity_blur, structure_blur, emboss);
 }
 "#;
 const DETAILS_FAST_SHADER: &str = r#"
@@ -294,6 +314,28 @@ var<workgroup> sh: array<f32, 3136>;
 
 fn sh_at(x: i32, y: i32, s: i32) -> f32 {
     return sh[u32(y * s + x)];
+}
+
+fn micro_sh(cx: i32, cy: i32, s: i32) -> f32 {
+    let row0 = sh_at(cx - 1, cy - 1, s) + 2.0 * sh_at(cx, cy - 1, s) + sh_at(cx + 1, cy - 1, s);
+    let row1 = sh_at(cx - 1, cy, s) + 2.0 * sh_at(cx, cy, s) + sh_at(cx + 1, cy, s);
+    let row2 = sh_at(cx - 1, cy + 1, s) + 2.0 * sh_at(cx, cy + 1, s) + sh_at(cx + 1, cy + 1, s);
+    return (row0 + 2.0 * row1 + row2) * 0.0625;
+}
+
+fn soft_coring_sh(d: f32, tau: f32) -> f32 {
+    let ad = abs(d);
+    if (ad <= tau) { return d * ad / (2.0 * tau); }
+    return select(-(ad - 0.5 * tau), ad - 0.5 * tau, d >= 0.0);
+}
+
+fn emboss_lighting_sh(h_left: f32, h_right: f32, h_top: f32, h_bottom: f32) -> f32 {
+    let dx = (h_right - h_left) * 4.0;
+    let dy = (h_bottom - h_top) * 4.0;
+    let inv_len = 1.0 / sqrt(dx * dx + dy * dy + 1.0);
+    let light_len = sqrt(0.8 * 0.8 + 1.0);
+    let dot = (dy * 0.8 + 1.0) * inv_len / light_len;
+    return soft_coring_sh(dot - 1.0 / light_len, 0.002);
 }
 
 fn blur_sh(cx: i32, cy: i32, n: i32, f: i32, s: i32) -> f32 {
@@ -342,13 +384,16 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let oi = u32(out_y * 64 + out_x);
     let scx = i32(tx) + pad;
     let scy = i32(ty) + pad;
-    let r0 = sh_at(scx - 1, scy - 1, sw) + 2.0 * sh_at(scx, scy - 1, sw) + sh_at(scx + 1, scy - 1, sw);
-    let r1 = sh_at(scx - 1, scy, sw) + 2.0 * sh_at(scx, scy, sw) + sh_at(scx + 1, scy, sw);
-    let r2 = sh_at(scx - 1, scy + 1, sw) + 2.0 * sh_at(scx, scy + 1, sw) + sh_at(scx + 1, scy + 1, sw);
-    let micro_blur = (r0 + 2.0 * r1 + r2) * 0.0625;
+    let micro_blur = micro_sh(scx, scy, sw);
+    let emboss = emboss_lighting_sh(
+        micro_sh(scx - 1, scy, sw),
+        micro_sh(scx + 1, scy, sw),
+        micro_sh(scx, scy - 1, sw),
+        micro_sh(scx, scy + 1, sw),
+    );
     let clarity_blur = blur_sh(scx, scy, clarity_r, far_c, sw);
     let structure_blur = blur_sh(scx, scy, structure_r, far_s, sw);
-    out[info.y + oi] = vec4<f32>(micro_blur, clarity_blur, structure_blur, 0.0);
+    out[info.y + oi] = vec4<f32>(micro_blur, clarity_blur, structure_blur, emboss);
 }
 "#;const SHADER: &str = r#"
 struct Head {
@@ -1955,9 +2000,9 @@ mod tests {
         use paint_core::adjust::Details;
         let Some(g) = device() else { return };
         let cases = [
-            Details { sharpness: 73.0, clarity: -41.0, dehaze: 26.0, structure: 88.0, center: -57.0 },
-            Details { sharpness: 100.0, clarity: 100.0, dehaze: 100.0, structure: 100.0, center: 100.0 },
-            Details { sharpness: -100.0, clarity: 15.0, dehaze: -30.0, structure: -60.0, center: 40.0 },
+            Details { sharpness: 73.0, clarity: -41.0, dehaze: 26.0, structure: 88.0, center: -57.0, emboss: 55.0 },
+            Details { sharpness: 100.0, clarity: 100.0, dehaze: 100.0, structure: 100.0, center: 100.0, emboss: 100.0 },
+            Details { sharpness: -100.0, clarity: 15.0, dehaze: -30.0, structure: -60.0, center: 40.0, emboss: -85.0 },
         ];
         for canvas in [(3000, 2000), (6400, 6400)] {
             let pad = paint_core::adjust::details_field_margin(canvas) as usize;

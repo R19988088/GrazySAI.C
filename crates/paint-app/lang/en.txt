@@ -1675,6 +1675,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (landscape)
 Убрать дымку = Dehaze
 Структура = Structure
 Вес центра = Center Weight
+Рельеф = Emboss
 Обводка и заливка = Enclose & Fill
 Обводка+заливка = Enclose+Fill
 Обводка и заливка: обвести область и залить замкнутое = Enclose & Fill: outline an area and fill what is enclosed

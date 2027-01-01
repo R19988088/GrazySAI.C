@@ -1663,6 +1663,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paisagem)
 Убрать дымку = Remover névoa
 Структура = Estrutura
 Вес центра = Peso do centro
+Рельеф = Relevo
 Обводка и заливка = Contornar e preencher
 Обводка+заливка = Contornar+Preencher
 Обводка и заливка: обвести область и залить замкнутое = Contornar e preencher: contorne uma área e preencha o que estiver fechado

@@ -239,8 +239,9 @@ pub fn details_build_luma(
     py
 }
 
-/// Яркостные размытия по уже готовой плоскости с запасом: `[micro, clarity, structure, 0]`.
-/// Не зависит от пяти параметров коррекции и от прозрачности центра (её проверяет combine).
+/// Яркостные размытия по уже готовой плоскости с запасом: `[micro, clarity, structure, emboss]`.
+/// Emboss — высотное освещение по соседним значениям micro-размытия (тот же рельеф, что в C3).
+/// Не зависит от шести параметров коррекции и от прозрачности центра (её проверяет combine).
 pub fn details_field_from_luma(luma_plane: &[f32], pw: usize, pad: usize, canvas: (i32, i32)) -> Vec<[f32; 4]> {
     let (cw, ch) = (canvas.0.max(1), canvas.1.max(1));
     let (clarity_r, structure_r) = crate::adjust::details_radii((cw, ch));
@@ -248,6 +249,11 @@ pub fn details_field_from_luma(luma_plane: &[f32], pw: usize, pad: usize, canvas
     let far_structure = crate::adjust::details_far_radius(structure_r) as isize;
     let cr = clarity_r as isize;
     let sr = structure_r as isize;
+    let micro_at = |qx: isize, qy: isize| -> f32 {
+        let at = |dx: isize, dy: isize| luma_plane[(qy + dy) as usize * pw + (qx + dx) as usize];
+        let row = |dy: isize| at(-1, dy) + 2.0 * at(0, dy) + at(1, dy);
+        (row(-1) + 2.0 * row(0) + row(1)) * 0.0625
+    };
     let mut out = vec![[0.0f32; 4]; TILE as usize * TILE as usize];
     for ty in 0..TILE as usize {
         for tx in 0..TILE as usize {
@@ -255,8 +261,13 @@ pub fn details_field_from_luma(luma_plane: &[f32], pw: usize, pad: usize, canvas
             let cx = tx + pad;
             let cy = ty + pad;
             let at = |dx: isize, dy: isize| luma_plane[(cy as isize + dy) as usize * pw + (cx as isize + dx) as usize];
-            let row = |dy: isize| at(-1, dy) + 2.0 * at(0, dy) + at(1, dy);
-            let micro = (row(-1) + 2.0 * row(0) + row(1)) * 0.0625;
+            let micro = micro_at(cx as isize, cy as isize);
+            let emboss = emboss_lighting(
+                micro_at(cx as isize - 1, cy as isize),
+                micro_at(cx as isize + 1, cy as isize),
+                micro_at(cx as isize, cy as isize - 1),
+                micro_at(cx as isize, cy as isize + 1),
+            );
             let blur = |r: isize, f: isize| -> f32 {
                 let mut s = at(0, 0) * 0.2;
                 s += (at(r, 0) + at(-r, 0) + at(0, r) + at(0, -r)) * 0.1;
@@ -267,10 +278,44 @@ pub fn details_field_from_luma(luma_plane: &[f32], pw: usize, pad: usize, canvas
             };
             let clarity = blur(cr, far_clarity);
             let structure = blur(sr, far_structure);
-            out[i] = [micro, clarity, structure, 0.0];
+            out[i] = [micro, clarity, structure, emboss];
         }
     }
     out
+}
+
+/// Emboss gain at `emboss = 100`.
+pub const EMBOSS_GAIN: f32 = 0.55;
+const EMBOSS_SLOPE: f32 = 4.0;
+const EMBOSS_LIGHT_TILT: f32 = 0.8;
+const EMBOSS_CORE: f32 = 0.002;
+const SHARP_CAP: f32 = 0.15;
+
+#[inline]
+pub fn soft_coring(d: f32, tau: f32) -> f32 {
+    let ad = d.abs();
+    if ad <= tau {
+        d * ad / (2.0 * tau)
+    } else {
+        d.signum() * (ad - 0.5 * tau)
+    }
+}
+
+/// Height-based normal lighting for emboss: slopes facing the top light are lit, downward
+/// slopes shaded; flat areas give exactly zero. Mirrors PhotoCraft `emboss_lighting`.
+#[inline]
+pub fn emboss_lighting(h_left: f32, h_right: f32, h_top: f32, h_bottom: f32) -> f32 {
+    let dx = (h_right - h_left) * EMBOSS_SLOPE;
+    let dy = (h_bottom - h_top) * EMBOSS_SLOPE;
+    let inv_len = 1.0 / (dx * dx + dy * dy + 1.0).sqrt();
+    let light_len = (EMBOSS_LIGHT_TILT * EMBOSS_LIGHT_TILT + 1.0).sqrt();
+    let dot = (dy * EMBOSS_LIGHT_TILT + 1.0) * inv_len / light_len;
+    soft_coring(dot - 1.0 / light_len, EMBOSS_CORE)
+}
+
+#[inline]
+pub fn emboss_delta(lighting: f32, amount: f32) -> f32 {
+    (amount * EMBOSS_GAIN * lighting).clamp(-SHARP_CAP, SHARP_CAP)
 }
 
 /// Поле «Детали» для одной плитки по RGBA-буферу с запасом (удобная обёртка для тестов/CPU).
@@ -288,7 +333,7 @@ pub fn details_build_field(
 }
 
 /// Точечная часть «Деталей»: применить параметры к пикселям плитки, используя заранее
-/// посчитанное поле `[micro, clarity, structure, _]`. Цветовые отношения сохраняются
+/// посчитанное поле `[micro, clarity, structure, emboss]`. Цветовые отношения сохраняются
 /// единым множителем яркости; прозрачные пиксели не меняются.
 pub fn details_combine_tile(
     out: &mut [[f32; 4]],
@@ -309,6 +354,7 @@ pub fn details_combine_tile(
     let dehaze = p.dehaze.clamp(-100.0, 100.0) / 100.0;
     let structure = p.structure.clamp(-100.0, 100.0) / 100.0;
     let center_amount = p.center.clamp(-100.0, 100.0) / 100.0;
+    let emboss_amount = p.emboss.clamp(-100.0, 100.0) / 100.0;
     let needs_micro = p.needs_micro();
     let needs_clarity = p.needs_clarity();
     let needs_structure = p.needs_structure();
@@ -317,6 +363,7 @@ pub fn details_combine_tile(
     let structure_coef = structure * 0.95 + dehaze * 0.24;
     let dehaze_k = dehaze * 0.22;
     let center_k = center_amount * 0.9;
+    let emboss_k = emboss_amount * EMBOSS_GAIN;
     let has_dehaze = dehaze.abs() > 1e-6;
     let has_center = center_amount.abs() > 1e-6;
     let w = cw as f32;
@@ -326,14 +373,33 @@ pub fn details_combine_tile(
     let inv_max = 1.0 / (hc * hc + vc * vc).sqrt().max(1.0);
     const TAU: f32 = 0.004;
     // Частый случай (ползунки по умолчанию и большинство промежуточных): без резкости,
-    // тумана и веса центра — нет ветвлений и квадратного корня на пиксель.
+    // тумана и веса центра — нет ветвлений и квадратного корня на пиксель. Emboss входит
+    // в быстрый SSE-путь отдельным слагаемым.
     if !needs_micro && !has_dehaze && !has_center {
         #[cfg(target_arch = "x86_64")]
-        if details_combine_fast_sse(out, base_tile, field, clarity_coef, structure_coef, needs_clarity, needs_structure) {
+        if details_combine_fast_sse(
+            out,
+            base_tile,
+            field,
+            clarity_coef,
+            structure_coef,
+            emboss_k,
+            needs_clarity,
+            needs_structure,
+        ) {
             return;
         }
         for i in 0..TILE as usize * TILE as usize {
-            details_combine_pixel(&mut out[i], base_tile[i], field[i], clarity_coef, structure_coef, needs_clarity, needs_structure);
+            details_combine_pixel(
+                &mut out[i],
+                base_tile[i],
+                field[i],
+                clarity_coef,
+                structure_coef,
+                emboss_k,
+                needs_clarity,
+                needs_structure,
+            );
         }
         return;
     }
@@ -371,8 +437,9 @@ pub fn details_combine_tile(
                 0.0
             };
             let dehaze_lift = if has_dehaze { dehaze_k * (0.6 - base_luma) } else { 0.0 };
+            let emboss_lift = (emboss_k * f[3]).clamp(-0.15, 0.15);
             let luma_delta = clarity_detail * clarity_coef + structure_detail * structure_coef;
-            let target = (base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift).clamp(0.0, 1.0);
+            let target = (base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift + emboss_lift).clamp(0.0, 1.0);
             let rgb = if base_luma <= 1e-4 {
                 let d = target - base_luma;
                 [(base[0] + d).clamp(0.0, 1.0), (base[1] + d).clamp(0.0, 1.0), (base[2] + d).clamp(0.0, 1.0)]
@@ -394,6 +461,7 @@ fn details_combine_pixel(
     f: [f32; 4],
     clarity_coef: f32,
     structure_coef: f32,
+    emboss_k: f32,
     needs_clarity: bool,
     needs_structure: bool,
 ) {
@@ -407,7 +475,8 @@ fn details_combine_pixel(
     let base_luma = base[0] * 0.2126 + base[1] * 0.7152 + base[2] * 0.0722;
     let clarity_detail = if needs_clarity { base_luma - f[1] } else { 0.0 };
     let structure_detail = if needs_structure { base_luma - f[2] } else { 0.0 };
-    let target = (base_luma + clarity_detail * clarity_coef + structure_detail * structure_coef).clamp(0.0, 1.0);
+    let emboss_lift = (emboss_k * f[3]).clamp(-0.15, 0.15);
+    let target = (base_luma + clarity_detail * clarity_coef + structure_detail * structure_coef + emboss_lift).clamp(0.0, 1.0);
     let rgb = if base_luma <= 1e-4 {
         let d = target - base_luma;
         [(base[0] + d).clamp(0.0, 1.0), (base[1] + d).clamp(0.0, 1.0), (base[2] + d).clamp(0.0, 1.0)]
@@ -428,16 +497,18 @@ fn details_combine_fast_sse(
     field: &[[f32; 4]],
     clarity_coef: f32,
     structure_coef: f32,
+    emboss_k: f32,
     needs_clarity: bool,
     needs_structure: bool,
 ) -> bool {
     use std::arch::x86_64::*;
     let n = TILE as usize * TILE as usize;
     debug_assert!(base_tile.len() >= n && field.len() >= n && out.len() >= n);
-    let (cc, sc, zero, one, ones, eps_luma, eps_c, kc, kg, kb) = unsafe {
+    let (cc, sc, ek, zero, one, ones, eps_luma, eps_c, kc, kg, kb, cap0, cap1) = unsafe {
         (
             _mm_set1_ps(clarity_coef),
             _mm_set1_ps(structure_coef),
+            _mm_set1_ps(emboss_k),
             _mm_setzero_ps(),
             _mm_set1_ps(1.0),
             _mm_set1_ps(1.0),
@@ -446,6 +517,8 @@ fn details_combine_fast_sse(
             _mm_set1_ps(0.2126),
             _mm_set1_ps(0.7152),
             _mm_set1_ps(0.0722),
+            _mm_set1_ps(-0.15),
+            _mm_set1_ps(0.15),
         )
     };
     let bp = base_tile.as_ptr() as *const f32;
@@ -482,9 +555,11 @@ fn details_combine_fast_sse(
                 let q3 = _mm_shuffle_ps::<0xEE>(f2, f3);
                 let fc = _mm_shuffle_ps::<0xDD>(q0, q2);
                 let fs = _mm_shuffle_ps::<0x88>(q1, q3);
+                let fe = _mm_shuffle_ps::<0xDD>(q1, q3);
                 let cd = if needs_clarity { _mm_sub_ps(luma, fc) } else { zero };
                 let sd = if needs_structure { _mm_sub_ps(luma, fs) } else { zero };
-                let mut target = _mm_add_ps(_mm_add_ps(luma, _mm_mul_ps(cd, cc)), _mm_mul_ps(sd, sc));
+                let ev = _mm_min_ps(cap1, _mm_max_ps(cap0, _mm_mul_ps(fe, ek)));
+                let mut target = _mm_add_ps(_mm_add_ps(_mm_add_ps(luma, _mm_mul_ps(cd, cc)), _mm_mul_ps(sd, sc)), ev);
                 target = _mm_max_ps(zero, _mm_min_ps(one, target));
                 let kmax = _mm_div_ps(ones, max_c);
                 let mut k = _mm_div_ps(target, luma);
@@ -513,6 +588,7 @@ fn details_combine_fast_sse(
                         field[i + k],
                         clarity_coef,
                         structure_coef,
+                        emboss_k,
                         needs_clarity,
                         needs_structure,
                     );
@@ -2027,6 +2103,44 @@ mod tests {
     }
 
     #[test]
+    fn details_emboss_lights_slopes_and_preserves_colour() {
+        let n = TILE as usize * TILE as usize;
+        let base = vec![[0.45f32 * 0.8, 0.35, 0.25, 0.8]; n];
+        let mut field = vec![[0.0f32; 4]; n];
+        field[0][3] = 0.5;
+        field[1][3] = -0.5;
+        let mut pos = vec![[0.0f32; 4]; n];
+        let mut neg = vec![[0.0f32; 4]; n];
+        let dp = crate::adjust::Details {
+            sharpness: 0.0,
+            clarity: 0.0,
+            dehaze: 0.0,
+            structure: 0.0,
+            center: 0.0,
+            emboss: 100.0,
+        };
+        let dn = crate::adjust::Details { emboss: -100.0, ..dp };
+        details_combine_tile(&mut pos, &base, &field, (0, 0), (64, 64), &dp);
+        details_combine_tile(&mut neg, &base, &field, (0, 0), (64, 64), &dn);
+        let luma = |p: [f32; 4]| (p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722) / p[3];
+        for i in [0usize, 1, 2] {
+            assert_eq!(pos[i][3], 0.8, "alpha preserved");
+            assert!(luma(pos[i]).is_finite() && luma(neg[i]).is_finite());
+        }
+        assert!(luma(pos[0]) > luma(neg[0]), "positive emboss lights and reverse shades");
+        assert!(luma(pos[0]) > luma(base[0]) + 0.02, "positive lighting lifts");
+        assert!(luma(pos[1]) < luma(base[1]) - 0.02, "negative lighting shades");
+        assert!((luma(pos[2]) - luma(base[2])).abs() < 1e-6 && (pos[2][3] - base[2][3]).abs() < 1e-6, "flat field is identity");
+        let ratio = |p: [f32; 4]| [p[1] / p[0], p[2] / p[0]];
+        let (r0, r1) = (ratio(base[0]), ratio(pos[0]));
+        assert!((r0[0] - r1[0]).abs() < 1e-6 && (r0[1] - r1[1]).abs() < 1e-6, "hue kept");
+        assert_eq!(emboss_lighting(0.5, 0.5, 0.5, 0.5), 0.0);
+        let lit = emboss_lighting(0.5, 0.5, 0.4, 0.6);
+        let shaded = emboss_lighting(0.5, 0.5, 0.6, 0.4);
+        assert!(lit > 0.0 && shaded < 0.0, "slope facing the top light is lit, opposite shaded");
+    }
+
+    #[test]
     fn details_combine_sse_matches_scalar() {
         let n = TILE as usize * TILE as usize;
         let mut base = vec![[0.0f32; 4]; n];
@@ -2043,22 +2157,34 @@ mod tests {
                 (x * 0.007).sin(),
                 0.2 + (x * 0.011).sin().abs() * 0.3,
                 0.3 + (x * 0.019).cos().abs() * 0.2,
-                0.0,
+                (x * 0.023).sin() * 0.8,
             ];
         }
-        for (clarity, structure) in [(15.0, 10.0), (-30.0, 20.0), (0.0, 0.0), (80.0, -50.0)] {
-            let d = crate::adjust::Details { clarity, structure, ..Default::default() };
+        for (clarity, structure, emboss) in
+            [(15.0, 10.0, 0.0), (-30.0, 20.0, 60.0), (0.0, 0.0, -80.0), (80.0, -50.0, 45.0)]
+        {
+            let d = crate::adjust::Details { clarity, structure, emboss, ..Default::default() };
             let cc = d.clarity / 100.0 * 0.7;
             let sc = d.structure / 100.0 * 0.95;
+            let ek = d.emboss / 100.0 * EMBOSS_GAIN;
             let mut got = vec![[0.0f32; 4]; n];
             details_combine_tile(&mut got, &base, &field, (0, 0), (64, 64), &d);
             for i in 0..n {
                 let mut want = [0.0f32; 4];
-                details_combine_pixel(&mut want, base[i], field[i], cc, sc, d.needs_clarity(), d.needs_structure());
+                details_combine_pixel(
+                    &mut want,
+                    base[i],
+                    field[i],
+                    cc,
+                    sc,
+                    ek,
+                    d.needs_clarity(),
+                    d.needs_structure(),
+                );
                 for c in 0..4 {
                     assert!(
                         (got[i][c] - want[c]).abs() < 1e-6,
-                        "clarity={clarity} structure={structure} i={i} c={c}: {} vs {}",
+                        "clarity={clarity} structure={structure} emboss={emboss} i={i} c={c}: {} vs {}",
                         got[i][c],
                         want[c]
                     );

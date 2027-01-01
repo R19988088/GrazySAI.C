@@ -1663,6 +1663,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (paysage)
 Убрать дымку = Supprimer le voile
 Структура = Structure
 Вес центра = Poids du centre
+Рельеф = Relief
 Обводка и заливка = Entourer et remplir
 Обводка+заливка = Entourer+Remplir
 Обводка и заливка: обвести область и залить замкнутое = Entourer et remplir : tracez une zone et remplissez ce qui est fermé

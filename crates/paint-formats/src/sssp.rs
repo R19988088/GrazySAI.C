@@ -992,10 +992,10 @@ fn details_from_c3(adjustment: &Value) -> Option<Adjust> {
         return Some(Adjust::Details(Details::default()));
     };
     let Some(details_val) = payload.get("details") else {
-        return Some(Adjust::Details(Details { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 }));
+        return Some(Adjust::Details(Details { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 0.0 }));
     };
     if details_val.as_object().is_none() {
-        return Some(Adjust::Details(Details { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 }));
+        return Some(Adjust::Details(Details { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 0.0 }));
     }
     let v = |key: &str| number(details_val, key).unwrap_or(0.0).clamp(-100.0, 100.0) as f32;
     Some(Adjust::Details(Details {
@@ -1004,6 +1004,7 @@ fn details_from_c3(adjustment: &Value) -> Option<Adjust> {
         dehaze: v("dehaze"),
         structure: v("structure"),
         center: v("center"),
+        emboss: v("emboss"),
     }))
 }
 
@@ -1221,6 +1222,7 @@ fn stack_for(layer: &Layer, mut stack: Value) -> Value {
                     "dehaze": d.dehaze,
                     "structure": d.structure,
                     "center": d.center,
+                    "emboss": d.emboss,
                 }),
             );
             Some("details")
@@ -1775,7 +1777,7 @@ mod tests {
     #[test]
     fn c3_details_round_trip_and_defaults() {
         let mut layer = Layer::new("Details");
-        let want = Details { sharpness: 31.0, clarity: -22.0, dehaze: 12.0, structure: 48.0, center: -17.0 };
+        let want = Details { sharpness: 31.0, clarity: -22.0, dehaze: 12.0, structure: 48.0, center: -17.0, emboss: 63.0 };
         layer.adjust = Some(Adjust::Details(want));
         let stack = stack_for(&layer, json!({ "kind": "colorAdjust", "payload": {}, "enabledKinds": [], "strengths": {}, "processingOrder": [] }));
         assert_eq!(stack["kind"], "details");
@@ -1789,7 +1791,7 @@ mod tests {
         // payload без details — значения по нулям; файл без payload — значения по умолчанию C3.
         let zero = json!({ "kind": "details", "payload": { "mode": "details" } });
         match adjust_from_c3(&zero, &mut warnings).0 {
-            Adjust::Details(got) => assert_eq!(got, Details { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0 }),
+            Adjust::Details(got) => assert_eq!(got, Details { sharpness: 0.0, clarity: 0.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 0.0 }),
             other => panic!("тип не совпал: {other:?}"),
         }
         let bare = json!({ "kind": "details" });
@@ -1800,7 +1802,7 @@ mod tests {
         // Недостающие/выходящие за диапазон поля.
         let partial = json!({ "kind": "details", "payload": { "details": { "clarity": 250.0 } } });
         match adjust_from_c3(&partial, &mut warnings).0 {
-            Adjust::Details(got) => assert_eq!(got, Details { sharpness: 0.0, clarity: 100.0, dehaze: 0.0, structure: 0.0, center: 0.0 }),
+            Adjust::Details(got) => assert_eq!(got, Details { sharpness: 0.0, clarity: 100.0, dehaze: 0.0, structure: 0.0, center: 0.0, emboss: 0.0 }),
             other => panic!("тип не совпал: {other:?}"),
         }
     }

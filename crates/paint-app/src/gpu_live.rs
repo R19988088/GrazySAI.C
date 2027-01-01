@@ -566,15 +566,18 @@ fn apply_details_fx(c: vec4<f32>, field_idx: u32, pb: u32, gx: i32, gy: i32, lx:
     let base_luma = base.r * 0.2126 + base.g * 0.7152 + base.b * 0.0722;
     let p0 = fx[pb];
     let p1 = fx[pb + 1u];
+    let q2 = fx[pb + 2u];
     let sharpness = p0.x;
     let clarity = p0.y;
     let dehaze = p0.z;
     let structure = p0.w;
     let center_amount = p1.x;
-    let fidx = field_idx * 3u;
+    let emboss_amount = q2.w;
+    let fidx = field_idx * 4u;
     let micro = fields[fidx * 4096u + ly * 64u + lx];
     let clarity_blur = fields[(fidx + 1u) * 4096u + ly * 64u + lx];
     let structure_blur = fields[(fidx + 2u) * 4096u + ly * 64u + lx];
+    let emboss_field = fields[(fidx + 3u) * 4096u + ly * 64u + lx];
     var sharp_delta = 0.0;
     if (abs(sharpness) > 1e-6) {
         let d = base_luma - micro;
@@ -607,9 +610,13 @@ fn apply_details_fx(c: vec4<f32>, field_idx: u32, pb: u32, gx: i32, gy: i32, lx:
         center_detail = clarity_detail * (center_amount * 0.9) * (2.0 * center_mask - 1.0);
     }
     let dehaze_lift = dehaze * 0.22 * (0.6 - base_luma);
+    var emboss_lift = 0.0;
+    if (abs(emboss_amount) > 1e-6) {
+        emboss_lift = clamp(emboss_amount * 0.55 * emboss_field, -0.15, 0.15);
+    }
     let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18)
         + structure_detail * (structure * 0.95 + dehaze * 0.24);
-    let tgt = clamp(base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift, 0.0, 1.0);
+    let tgt = clamp(base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift + emboss_lift, 0.0, 1.0);
     var rgb = vec3<f32>(0.0);
     if (base_luma <= 1e-4) {
         let d = tgt - base_luma;
@@ -982,6 +989,28 @@ fn dplane(base: u32, sw: i32, x: i32, y: i32) -> f32 {
     return dluma[base + u32(y * sw + x)];
 }
 
+fn dmicro(base: u32, sw: i32, cx: i32, cy: i32) -> f32 {
+    let r0 = dplane(base, sw, cx - 1, cy - 1) + 2.0 * dplane(base, sw, cx, cy - 1) + dplane(base, sw, cx + 1, cy - 1);
+    let r1 = dplane(base, sw, cx - 1, cy) + 2.0 * dplane(base, sw, cx, cy) + dplane(base, sw, cx + 1, cy);
+    let r2 = dplane(base, sw, cx - 1, cy + 1) + 2.0 * dplane(base, sw, cx, cy + 1) + dplane(base, sw, cx + 1, cy + 1);
+    return (r0 + 2.0 * r1 + r2) * 0.0625;
+}
+
+fn dsoft_coring(d: f32, tau: f32) -> f32 {
+    let ad = abs(d);
+    if (ad <= tau) { return d * ad / (2.0 * tau); }
+    return select(-(ad - 0.5 * tau), ad - 0.5 * tau, d >= 0.0);
+}
+
+fn demboss_lighting(hl: f32, hr: f32, ht: f32, hb: f32) -> f32 {
+    let dx = (hr - hl) * 4.0;
+    let dy = (hb - ht) * 4.0;
+    let inv_len = 1.0 / sqrt(dx * dx + dy * dy + 1.0);
+    let light_len = sqrt(0.8 * 0.8 + 1.0);
+    let dot = (dy * 0.8 + 1.0) * inv_len / light_len;
+    return dsoft_coring(dot - 1.0 / light_len, 0.002);
+}
+
 fn dblur(base: u32, sw: i32, cx: i32, cy: i32, n: i32, f: i32) -> f32 {
     var s = dplane(base, sw, cx, cy) * 0.2;
     s += (dplane(base, sw, cx + n, cy) + dplane(base, sw, cx - n, cy) + dplane(base, sw, cx, cy + n) + dplane(base, sw, cx, cy - n)) * 0.1;
@@ -1075,13 +1104,20 @@ fn compute_details_field(@builtin(global_invocation_id) id: vec3<u32>) {
     let r1 = dplane(base, sw, cx - 1, cy) + 2.0 * dplane(base, sw, cx, cy) + dplane(base, sw, cx + 1, cy);
     let r2 = dplane(base, sw, cx - 1, cy + 1) + 2.0 * dplane(base, sw, cx, cy + 1) + dplane(base, sw, cx + 1, cy + 1);
     let micro = (r0 + 2.0 * r1 + r2) * 0.0625;
+    let emboss = demboss_lighting(
+        dmicro(base, sw, cx - 1, cy),
+        dmicro(base, sw, cx + 1, cy),
+        dmicro(base, sw, cx, cy - 1),
+        dmicro(base, sw, cx, cy + 1),
+    );
     let clarity = dblur(base, sw, cx, cy, cr, fc);
     let structure = dblur(base, sw, cx, cy, sr, fs);
-    let ob = (job[10] + id.z) * 3u;
+    let ob = (job[10] + id.z) * 4u;
     let oi = id.y * 64u + id.x;
     field_out[ob * 4096u + oi] = micro;
     field_out[(ob + 1u) * 4096u + oi] = clarity;
     field_out[(ob + 2u) * 4096u + oi] = structure;
+    field_out[(ob + 3u) * 4096u + oi] = emboss;
 }
 
 fn chain_get(b: u32, idx: u32) -> vec4<f32> {
@@ -1121,6 +1157,31 @@ fn chain_luma_at(in_b: u32, base: u32, min_m: i32, kx: i32, ky: i32, ax: i32, ay
     let st = q.rgb / q.a;
     return 0.2126 * st.r + 0.7152 * st.g + 0.0722 * st.b;
 }
+fn chain_micro(in_b: u32, base: u32, min_m: i32, kx: i32, ky: i32, cx: i32, cy: i32) -> f32 {
+    let r0 = chain_luma_at(in_b, base, min_m, kx, ky, cx - 1, cy - 1)
+        + 2.0 * chain_luma_at(in_b, base, min_m, kx, ky, cx, cy - 1)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx + 1, cy - 1);
+    let r1 = chain_luma_at(in_b, base, min_m, kx, ky, cx - 1, cy)
+        + 2.0 * chain_luma_at(in_b, base, min_m, kx, ky, cx, cy)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx + 1, cy);
+    let r2 = chain_luma_at(in_b, base, min_m, kx, ky, cx - 1, cy + 1)
+        + 2.0 * chain_luma_at(in_b, base, min_m, kx, ky, cx, cy + 1)
+        + chain_luma_at(in_b, base, min_m, kx, ky, cx + 1, cy + 1);
+    return (r0 + 2.0 * r1 + r2) * 0.0625;
+}
+fn chain_soft_coring(d: f32, tau: f32) -> f32 {
+    let ad = abs(d);
+    if (ad <= tau) { return d * ad / (2.0 * tau); }
+    return select(-(ad - 0.5 * tau), ad - 0.5 * tau, d >= 0.0);
+}
+fn chain_emboss_lighting(hl: f32, hr: f32, ht: f32, hb: f32) -> f32 {
+    let dx = (hr - hl) * 4.0;
+    let dy = (hb - ht) * 4.0;
+    let inv_len = 1.0 / sqrt(dx * dx + dy * dy + 1.0);
+    let light_len = sqrt(0.8 * 0.8 + 1.0);
+    let dot = (dy * 0.8 + 1.0) * inv_len / light_len;
+    return chain_soft_coring(dot - 1.0 / light_len, 0.002);
+}
 fn chain_blur(in_b: u32, base: u32, min_m: i32, kx: i32, ky: i32, cx: i32, cy: i32, n: i32, f: i32) -> f32 {
     var s = chain_luma_at(in_b, base, min_m, kx, ky, cx, cy) * 0.2;
     s += (chain_luma_at(in_b, base, min_m, kx, ky, cx + n, cy)
@@ -1159,6 +1220,7 @@ fn chain_details(c: vec4<f32>, base: u32, in_b: u32, min_m: i32, kx: i32, ky: i3
     let sr = max(i32(q2.x), 1);
     let fc = max(i32(q2.y), 1);
     let fs = max(i32(q2.z), 1);
+    let emboss_amount = q2.w;
     let r0 = chain_luma_at(in_b, base, min_m, kx, ky, gx - 1, gy - 1)
         + 2.0 * chain_luma_at(in_b, base, min_m, kx, ky, gx, gy - 1)
         + chain_luma_at(in_b, base, min_m, kx, ky, gx + 1, gy - 1);
@@ -1169,6 +1231,15 @@ fn chain_details(c: vec4<f32>, base: u32, in_b: u32, min_m: i32, kx: i32, ky: i3
         + 2.0 * chain_luma_at(in_b, base, min_m, kx, ky, gx, gy + 1)
         + chain_luma_at(in_b, base, min_m, kx, ky, gx + 1, gy + 1);
     let micro = (r0 + 2.0 * r1 + r2) * 0.0625;
+    var emboss_field = 0.0;
+    if (abs(emboss_amount) > 1e-6) {
+        emboss_field = chain_emboss_lighting(
+            chain_micro(in_b, base, min_m, kx, ky, gx - 1, gy),
+            chain_micro(in_b, base, min_m, kx, ky, gx + 1, gy),
+            chain_micro(in_b, base, min_m, kx, ky, gx, gy - 1),
+            chain_micro(in_b, base, min_m, kx, ky, gx, gy + 1),
+        );
+    }
     let clarity_blur = chain_blur(in_b, base, min_m, kx, ky, gx, gy, cr, fc);
     let structure_blur = chain_blur(in_b, base, min_m, kx, ky, gx, gy, sr, fs);
     var sharp_delta = 0.0;
@@ -1203,9 +1274,13 @@ fn chain_details(c: vec4<f32>, base: u32, in_b: u32, min_m: i32, kx: i32, ky: i3
         center_detail = clarity_detail * (center_amount * 0.9) * (2.0 * center_mask - 1.0);
     }
     let dehaze_lift = dehaze * 0.22 * (0.6 - base_luma);
+    var emboss_lift = 0.0;
+    if (abs(emboss_amount) > 1e-6) {
+        emboss_lift = clamp(emboss_amount * 0.55 * emboss_field, -0.15, 0.15);
+    }
     let luma_delta = clarity_detail * (clarity * 0.7 + dehaze * 0.18)
         + structure_detail * (structure * 0.95 + dehaze * 0.24);
-    let tgt = clamp(base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift, 0.0, 1.0);
+    let tgt = clamp(base_luma + sharp_delta + luma_delta + center_detail + dehaze_lift + emboss_lift, 0.0, 1.0);
     var rgb = vec3<f32>(0.0);
     if (base_luma <= 1e-4) {
         let d = tgt - base_luma;
@@ -2025,6 +2100,9 @@ pub(crate) struct GpuState {
     upload_buf: Option<wgpu::Buffer>,
     upload_staging: Vec<u8>,
     upload_origins: Vec<wgpu::Origin3d>,
+    /// (uid, key, slot) для каждой записи `upload_staging`/`upload_origins` — нужно,
+    /// чтобы при отмене кадра убрать и привязку ключа к ещё не записанному слоту.
+    upload_keys: Vec<(u64, Key, u32)>,
     uniform_buf: Option<wgpu::Buffer>,
     param_buf: Option<wgpu::Buffer>,
     field_buf: Option<wgpu::Buffer>,
@@ -2284,12 +2362,13 @@ fn push_details_fx(out: &mut Vec<f32>, d: &Details, canvas: (i32, i32)) {
     let dehaze = d.dehaze.clamp(-100.0, 100.0) / 100.0;
     let structure = d.structure.clamp(-100.0, 100.0) / 100.0;
     let center = d.center.clamp(-100.0, 100.0) / 100.0;
+    let emboss = d.emboss.clamp(-100.0, 100.0) / 100.0;
     let (cr, sr) = paint_core::adjust::details_radii(canvas);
     let fc = paint_core::adjust::details_far_radius(cr);
     let fs = paint_core::adjust::details_far_radius(sr);
     out.extend_from_slice(&[sharpness, clarity, dehaze, structure]);
     out.extend_from_slice(&[center, canvas.0.max(1) as f32, canvas.1.max(1) as f32, cr as f32]);
-    out.extend_from_slice(&[sr as f32, fc as f32, fs as f32, 0.0]);
+    out.extend_from_slice(&[sr as f32, fc as f32, fs as f32, emboss]);
 }
 
 fn push_chroma_fx(out: &mut Vec<f32>, ca: &paint_core::adjust::ChromaticAberration) {
@@ -2724,6 +2803,7 @@ impl GpuState {
             upload_buf: None,
             upload_staging: Vec::new(),
             upload_origins: Vec::new(),
+            upload_keys: Vec::new(),
             uniform_buf: None,
             param_buf: None,
             field_buf: None,
@@ -2793,6 +2873,11 @@ impl GpuState {
         }
         self.atlas = Some(Arc::new(Atlas { texture, view }));
         self.pages = pages;
+        // Старые слоты в новом атласе недействительны: их отложенные копии тоже
+        // нельзя доигрывать, иначе они перезапишут чужие новые слоты.
+        self.upload_staging.clear();
+        self.upload_origins.clear();
+        self.upload_keys.clear();
         self.slots.clear();
         self.free = (0..pages * PER_PAGE).rev().collect();
         self.used.clear();
@@ -2882,6 +2967,7 @@ impl GpuState {
                 let bytes = unsafe { std::slice::from_raw_parts(t.0.as_ptr() as *const u8, t.0.len() * 8) };
                 self.upload_staging.extend_from_slice(bytes);
                 self.upload_origins.push(origin);
+                self.upload_keys.push((uid, key, slot));
                 self.slots.insert((uid, key), Slot { slot, last: self.frame });
                 self.used.insert(slot);
                 let rkey = (raw_layer_uid(uid), key);
@@ -3234,7 +3320,24 @@ impl GpuState {
         if passes.is_empty() {
             self.pending = None;
             self.preview_copies.clear();
+            self.discard_staged_uploads();
             return false;
+        }
+        // Поле «Деталей» — 4 канала по 4096 f32 на плитку; одна привязка должна
+        // помещаться в лимит адаптера, иначе wgpu вернёт ошибку валидации и плитки
+        // останутся частично обновлёнными (битые квадраты). Лучше безопасно уйти
+        // на CPU-догон, чем отдать повреждённый кадр.
+        if self.details_active && !self.details_keys.is_empty() {
+            let need = self.details_keys.len() as u64 * 4 * 4096 * 4;
+            let lim = self.device.limits();
+            if need > lim.max_storage_buffer_binding_size as u64 || need > lim.max_buffer_size as u64 {
+                self.pending = None;
+                self.preview_copies.clear();
+                self.details_keys.clear();
+                self.details_slots.clear();
+                self.discard_staged_uploads();
+                return false;
+            }
         }
         self.pending = Some(Pending {
             entries,
@@ -3242,6 +3345,22 @@ impl GpuState {
             passes: passes.into_iter().map(|(target, start, count)| PendingPass { target, start, count }).collect(),
         });
         true
+    }
+
+    /// Отменить ещё не скопированные в атлас плитки: убрать их привязки, чтобы
+    /// слоты не остались с устаревшим содержимым и не были заняты дважды.
+    fn discard_staged_uploads(&mut self) {
+        for (uid, key, slot) in self.upload_keys.drain(..) {
+            if let Some(s) = self.slots.get(&(uid, key)) {
+                if s.slot == slot {
+                    self.slots.remove(&(uid, key));
+                    self.free.push(slot);
+                    self.used.remove(&slot);
+                }
+            }
+        }
+        self.upload_staging.clear();
+        self.upload_origins.clear();
     }
 
     fn ensure_buf<'a>(device: &wgpu::Device, slot: &'a mut Option<wgpu::Buffer>, size: u64, usage: wgpu::BufferUsages, label: &str) -> &'a wgpu::Buffer {
@@ -3267,6 +3386,7 @@ impl GpuState {
             self.la_slots.clear();
             self.details_keys.clear();
             self.details_slots.clear();
+            self.discard_staged_uploads();
             return;
         };
         let copies = std::mem::take(&mut self.preview_copies);
@@ -3291,6 +3411,8 @@ impl GpuState {
                 );
             }
             self.upload_staging.clear();
+            self.upload_origins.clear();
+            self.upload_keys.clear();
         }
         if job.passes.is_empty() {
             return;
@@ -3332,8 +3454,24 @@ impl GpuState {
                 self.taps_key = Some(key_bits);
             }
         }
-        let field_tiles = nk.max(nk_det.saturating_mul(3));
+        let field_tiles = nk.max(nk_det.saturating_mul(4));
         let fsz = if field_tiles > 0 { (field_tiles * 4096 * 4) as u64 } else { 64 };
+        // Привязка хранит буфер целиком, поэтому старый разросшийся буфер после
+        // повышения лимита или уменьшения числа плиток нужно уметь пересоздать меньшего
+        // размера: иначе одна привязка навсегда остаётся больше лимита устройства.
+        let binding_limit = self.device.limits().max_storage_buffer_binding_size as u64;
+        let need_new_fields = match &self.field_buf {
+            Some(b) => b.size() < fsz.max(64) || b.size() > binding_limit,
+            None => true,
+        };
+        if need_new_fields && fsz <= binding_limit {
+            self.field_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gpu_live_fields"),
+                size: fsz.max(64),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
         let fb = Self::ensure_buf(&self.device, &mut self.field_buf, fsz.max(64), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_fields").clone();
         let paper_meta_bytes: Vec<u8> = if self.paper_active && !self.paper_meta.is_empty() { self.paper_meta.clone() } else { vec![0u8; 64] };
         let pmb = Self::ensure_buf(&self.device, &mut self.paper_buf, paper_meta_bytes.len().max(64) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, "gpu_live_paper_meta").clone();
@@ -3422,8 +3560,9 @@ impl GpuState {
                 let cb = bind_compute(&jb, &padded_buf);
                 encode_compute(encoder, &cb, nk);
             } else {
-                // Каждая пачка — отдельный submit перед основным энкодером кадра: запись
-                // буфера задания для следующей пачки идёт уже после предыдущего submit.
+                // Все пачки кодируются в тот же encoder кадра ПОСЛЕ копий атласа:
+                // отдельный немедленный queue.submit ушёл бы на GPU раньше обновления
+                // плиток слоя/предпросмотра и посчитал поле по устаревшему атласу.
                 let mut base = 0usize;
                 while base < nk {
                     let cnk = (nk - base).min(LA_CHUNK);
@@ -3435,9 +3574,7 @@ impl GpuState {
                         usage: wgpu::BufferUsages::STORAGE,
                     });
                     let cb = bind_compute(&jb, &padded_buf);
-                    let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_lineart_chunk") });
-                    encode_compute(&mut enc, &cb, cnk);
-                    self.queue.submit(Some(enc.finish()));
+                    encode_compute(encoder, &cb, cnk);
                     base += cnk;
                 }
             }
@@ -3543,6 +3680,10 @@ impl GpuState {
                 let cb = bind_details(&jb);
                 encode_details(encoder, &cb, nk_det);
             } else {
+                // Важно: считаем поле в общем encoder кадра, после копий атласа из
+                // upload_staging/preview_copies (как и в ветке без разбиения). Отдельный
+                // queue.submit здесь выполнился бы ДО копий и поле «Деталей» читалось бы
+                // по старым/пустым плиткам — отсюда чёрные/белые/залитые квадраты.
                 let mut base = 0usize;
                 while base < nk_det {
                     let cnk = (nk_det - base).min(chunk_max);
@@ -3554,9 +3695,7 @@ impl GpuState {
                         usage: wgpu::BufferUsages::STORAGE,
                     });
                     let cb = bind_details(&jb);
-                    let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_details_chunk") });
-                    encode_details(&mut enc, &cb, cnk);
-                    self.queue.submit(Some(enc.finish()));
+                    encode_details(encoder, &cb, cnk);
                     base += cnk;
                 }
             }
@@ -3879,10 +4018,12 @@ pub(crate) fn state_new_display_tile(pixels: &[egui::Color32], options: egui::Te
 fn flush_atlas_uploads(st: &mut GpuState, encoder: &mut wgpu::CommandEncoder) {
     let Some(atlas) = st.atlas.clone() else { return };
     if st.upload_origins.is_empty() {
+        st.upload_keys.clear();
         return;
     }
     if st.upload_staging.is_empty() {
         st.upload_origins.clear();
+        st.upload_keys.clear();
         return;
     }
     let total = st.upload_staging.len() as u64;
@@ -3906,6 +4047,7 @@ fn flush_atlas_uploads(st: &mut GpuState, encoder: &mut wgpu::CommandEncoder) {
         );
     }
     st.upload_staging.clear();
+    st.upload_keys.clear();
 }
 
 fn layer_binary_bits(layer: &paint_core::layer::Layer) -> u32 {
@@ -5737,6 +5879,138 @@ mod tests {
         assert!(worst <= 16 && (bad as f64) < (n as f64) * 0.002, "[{label}] GPU display differs from CPU: worst={worst} bad={bad}/{n} at {:?}", (k, x, y, c, gv, cv));
     }
 
+    /// Поле «Деталей» при > LA_CHUNK грязных плитках должно считаться в том же encoder
+    /// кадра ПОСЛЕ заливки плиток слоя в атлас (а не отдельным queue.submit раньше неё).
+    #[test]
+    fn details_chunked_staged_upload_matches_cpu() {
+        let Some((d, q)) = device() else { return };
+        let det = Details { sharpness: 35.0, clarity: 30.0, dehaze: 15.0, structure: 25.0, center: 20.0, emboss: 65.0 };
+        let (n, size) = (17i32, 1088usize);
+        let mut doc = Document::new(size as u32, size as u32);
+        doc.layers.clear();
+        let mut base = Layer::new("paint");
+        let mut px = vec![[0u16; 4]; size * size];
+        for y in 0..size {
+            for x in 0..size {
+                let u = x as f32 / size as f32;
+                let v = y as f32 / size as f32;
+                let wave = ((u * 31.0 + v * 17.0).sin() * 0.5 + 0.5) * 0.7 + 0.15;
+                let stripe = if ((x / 19 + y / 23) % 3) == 0 { 0.25 } else { 0.85 };
+                px[y * size + x] = from_f32([0.12 + 0.75 * u, 0.18 + 0.55 * wave, 0.85 - 0.6 * v, 0.6 + 0.4 * stripe]);
+            }
+        }
+        base.pixels.write_rect(0, 0, size, size, &px);
+        doc.layers.push(base);
+        let mut l = Layer::new("details");
+        l.adjust = Some(Adjust::Details(det));
+        doc.layers.push(l);
+        let base_uid = doc.layers[0].uid;
+        let (bg, stack, isolate) = doc.gpu_stack_with(None).expect("gpu stack");
+        let renderer = Arc::new(egui::epaint::mutex::RwLock::new(egui_wgpu::Renderer::new(&d, wgpu::TextureFormat::Rgba8UnormSrgb, None, 1, false)));
+        let mut st = GpuState::new(d.clone(), q.clone(), renderer).expect("gpu live state");
+        assert!(st.ensure_atlas(doc_tile_count(&doc), atlas_resources(&stack)));
+        st.step();
+        let paper = doc.canvas_paper_fx();
+        let post = doc.gpu_live_post(doc.has_adjust_layer());
+        st.set_params(bg, &stack, isolate, (size as i32, size as i32), paper.as_ref(), post);
+        let mut keys = Vec::new();
+        for ty in 0..n {
+            for tx in 0..n {
+                keys.push((tx, ty));
+            }
+        }
+        assert!(keys.len() > LA_CHUNK);
+        // Плитки меняются в этом же кадре: они уходят в атлас отложенной записью
+        // (upload_staging -> encoder), а не немедленным write_texture.
+        for &k in &keys {
+            st.force_tile(base_uid, k, tile_of(&doc, base_uid, k));
+        }
+        let si_det = stack.iter().position(|op| matches!(op, GpuOp::Details(..))).expect("details op");
+        let mut det_keys = Vec::new();
+        let mut det_slots = Vec::new();
+        for &k in &keys {
+            let slots = below_slots_for_key(&mut st, &stack, si_det, k, (size as i32, size as i32), None, &std::collections::HashSet::new());
+            if k.0 > 0 && k.1 > 0 && k.0 < n - 1 && k.1 < n - 1 {
+                assert_eq!(slots.iter().filter(|&&s| s == u32::MAX).count(), 0, "neighbor slot missing for {k:?}");
+            }
+            det_keys.push(k);
+            det_slots.push(slots);
+        }
+        let sample = [(0, 0), (8, 8), (16, 16), (3, 12)];
+        let blank = vec![egui::Color32::TRANSPARENT; 256 * 256];
+        let mut entries: Vec<[u32; 8]> = Vec::new();
+        let mut instances: Vec<[u32; 8]> = Vec::new();
+        let mut passes = Vec::new();
+        let mut targets = Vec::new();
+        for &k in &sample {
+            let tex = st.new_display_tile(&blank, egui::TextureOptions::NEAREST).expect("display tile");
+            let inner = tex.inner();
+            let start = entries.len();
+            for (si, op) in stack.iter().enumerate() {
+                match op {
+                    GpuOp::Layer(l, m, o) => {
+                        let slot = st.ensure_tile(l.uid, k, tile_of(&doc, l.uid, k)).expect("layer slot");
+                        entries.push([slot, *m, o.to_bits(), 0, k.0 as u32, k.1 as u32, u32::MAX, 0]);
+                    }
+                    GpuOp::Details(..) => {
+                        let idx = det_keys.iter().position(|x| *x == k).unwrap() as u32;
+                        entries.push([TAG_DETAILS, 0, 1.0f32.to_bits(), idx, k.0 as u32, k.1 as u32, u32::MAX, param_base_of(&stack, si)]);
+                    }
+                    _ => {}
+                }
+            }
+            let count = entries.len() - start;
+            instances.push(instance(start, count, 0, 0, 0));
+            passes.push((inner, instances.len() - 1, 1));
+            targets.push(tex);
+        }
+        st.set_lineart_keys(Vec::new(), Vec::new());
+        st.set_details_keys(det_keys, det_slots);
+        st.set_preview_copies(Vec::new());
+        assert!(st.submit(entries, instances, passes));
+        let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_live_details_chunk_test") });
+        st.prepare(&mut enc);
+        let sub = q.submit([enc.finish()]);
+        d.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+        let dr = doc.display_render();
+        let mut worst = 0i32;
+        let mut bad = 0usize;
+        for (i, k) in sample.iter().enumerate() {
+            let want = doc.render_tile_with(*k, &dr);
+            let buf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("read_details_chunk"), size: 256 * 256 * 4, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            enc.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: &targets[i].inner.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(256 * 4), rows_per_image: Some(256) } },
+                wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+            );
+            let sub = q.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            d.poll(wgpu::Maintain::WaitForSubmissionIndex(sub));
+            rx.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range();
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    let gp = &data[(y * 256 + x) * 4..];
+                    let cp = &want[(y * 64 + x) * 4..];
+                    for c in 0..3 {
+                        let diff = (gp[c] as i32 - cp[c] as i32).abs();
+                        worst = worst.max(diff);
+                        if diff > 8 {
+                            bad += 1;
+                        }
+                    }
+                }
+            }
+            drop(data);
+            buf.unmap();
+        }
+        eprintln!("details_chunked_staged_upload: worst={worst} bad(>8)={bad}");
+        assert_eq!(bad, 0, "chunked Details read stale atlas: worst={worst}");
+    }
+
     fn la(t: f32, blend: LineArtBlend, color: [u8; 3]) -> LineArt {
         LineArt { thickness: t, blend, color, ..Default::default() }
     }
@@ -5798,9 +6072,9 @@ mod tests {
         let Some((d, q)) = device() else { return };
         paint_core::document::set_line_art_field_gpu(None);
         for (det, name) in [
-            (Details { sharpness: 40.0, clarity: 30.0, dehaze: 20.0, structure: 35.0, center: 25.0 }, "details_all_pos"),
-            (Details { sharpness: 80.0, clarity: -50.0, dehaze: -30.0, structure: 60.0, center: -40.0 }, "details_neg"),
-            (Details { sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0 }, "details_default"),
+            (Details { sharpness: 40.0, clarity: 30.0, dehaze: 20.0, structure: 35.0, center: 25.0, emboss: 60.0 }, "details_all_pos"),
+            (Details { sharpness: 80.0, clarity: -50.0, dehaze: -30.0, structure: 60.0, center: -40.0, emboss: -75.0 }, "details_neg"),
+            (Details { sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0, emboss: 0.0 }, "details_default"),
         ] {
             check_display(&d, &q, &build_doc_details(det), name);
         }
@@ -5812,7 +6086,7 @@ mod tests {
         paint_core::document::set_line_art_field_gpu(None);
         for (original, transparent) in [(false, false), (true, false), (false, true), (true, true)] {
             let name = format!("details_paper_{}_t{}", if original { "rgb" } else { "mono" }, transparent as u8);
-            let mut doc = build_doc_details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 });
+            let mut doc = build_doc_details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0, emboss: 0.0 });
             if transparent {
                 doc.background = None;
                 doc.bg_code = 0;
@@ -5905,7 +6179,7 @@ mod tests {
         add(&mut doc, Adjust::HueSaturation(HueSaturation { hue: 25, saturation: 30, luminance: 5, colorize: false }), 0.45, BlendMode::Screen);
         check_display(&d, &q, &doc, "point_opacity_mode");
         // Точечная коррекция под/над «Деталями» и «Линиями»: поле соседних плиток должно её учитывать.
-        let det = Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 };
+        let det = Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0, emboss: 0.0 };
         let mut doc = build_doc_details(det);
         let mut l = Layer::new("levels_below_details");
         l.adjust = Some(Adjust::Levels(Levels { in_black: 16, in_white: 240, gamma: 1.3, out_black: 8, out_white: 248 }));
@@ -5963,7 +6237,7 @@ mod tests {
             let mut doc = if print3 {
                 build_doc_layers(2, Some(CmykScreen::default()), Some(Halftone::default()), Some(la(9.0, LineArtBlend::Multiply, [0, 0, 0])))
             } else {
-                build_doc_details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 })
+                build_doc_details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0, emboss: 0.0 })
             };
             if transparent {
                 doc.background = None;
@@ -6047,7 +6321,7 @@ mod tests {
             l.mode = mode;
             doc.layers.push(l);
         };
-        let det = Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 };
+        let det = Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0, emboss: 65.0 };
         let mut doc = build_doc_details(det);
         mk_chroma(&mut doc, ChromaticAberration::default(), 1.0, BlendMode::Normal);
         run(&doc, false, "chroma_only");
@@ -6265,7 +6539,7 @@ mod tests {
         }
         run(&doc, "no_effective_clips");
 
-        let det = Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 };
+        let det = Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0, emboss: 0.0 };
         let mut doc = build_doc_details(det);
         let mut b = mk_layer("clip_base_chain", 0);
         b.mask = Some(mk_mask(3));
@@ -6721,7 +6995,7 @@ mod tests {
             l.opacity = op;
         };
         let keys = [(0, 0), (1, 0), (0, 1), (1, 1)];
-        let det = Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 };
+        let det = Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0, emboss: 0.0 };
 
         // 1) Одиночный проход: Curves/Point с маской, режимом и непрозрачностью + маска слоя.
         let mut doc = build_doc(None, None, None);
@@ -6862,7 +7136,7 @@ mod tests {
         cc.opacity = 0.7;
         doc.layers.push(cc);
         let mut det = Layer::new("details");
-        det.adjust = Some(Adjust::Details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 }));
+        det.adjust = Some(Adjust::Details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0, emboss: 0.0 }));
         doc.layers.push(det);
         let mut line_layer = Layer::new("lineart");
         line_layer.adjust = Some(Adjust::LineArt(super::tests::la(9.0, LineArtBlend::Normal, [0, 0, 0])));
@@ -7426,7 +7700,7 @@ mod tests {
         run(&doc, false, &keys, "two_curves_two_bc_single");
 
         // 2) Одиночный проход Details: под ним две Curves, два BC и 100-стоповый GradientMap.
-        let det = Details { sharpness: 25.0, clarity: 20.0, dehaze: 8.0, structure: 18.0, center: 12.0 };
+        let det = Details { sharpness: 25.0, clarity: 20.0, dehaze: 8.0, structure: 18.0, center: 12.0, emboss: 0.0 };
         let mut doc = build_doc_details(det);
         doc.layers[0].opacity = 0.7;
         doc.layers.insert(1, make_curve_layer("c1", curve1(), BlendMode::Normal, 1.0));
@@ -7515,7 +7789,7 @@ mod tests {
         use paint_core::blend::BlendMode;
         use paint_core::layer::Layer;
         use paint_core::pixel::{from_f32, ONE};
-        let det = Details { sharpness: 25.0, clarity: 20.0, dehaze: 8.0, structure: 18.0, center: 12.0 };
+        let det = Details { sharpness: 25.0, clarity: 20.0, dehaze: 8.0, structure: 18.0, center: 12.0, emboss: 0.0 };
         let keys: Vec<Key> = vec![(0, 0), (1, 0), (0, 1), (1, 1)];
         let make_base = |layers: usize| {
             let mut doc = Document::new(2048, 2048);
@@ -7698,7 +7972,7 @@ mod tests {
         base.pixels.write_rect(0, 0, 512, 512, &px);
         doc.layers.push(base);
         let mut l = Layer::new("details");
-        l.adjust = Some(Adjust::Details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0 }));
+        l.adjust = Some(Adjust::Details(Details { sharpness: 30.0, clarity: 25.0, dehaze: 10.0, structure: 20.0, center: 15.0, emboss: 0.0 }));
         doc.layers.push(l);
         let gray: Vec<u8> = (0..32 * 32).map(|i| ((i * 37 + i / 32 * 11) % 256) as u8).collect();
         let tex = Arc::new(paint_core::paper::PaperTexture { width: 32, height: 32, gray, rgb: None });

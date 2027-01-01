@@ -1663,6 +1663,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (horizontal)
 Убрать дымку = Eliminar neblina
 Структура = Estructura
 Вес центра = Peso del centro
+Рельеф = Relieve
 Обводка и заливка = Contornear y rellenar
 Обводка+заливка = Contornear+Rellenar
 Обводка и заливка: обвести область и залить замкнутое = Contornear y rellenar: rodea un área y rellena lo encerrado

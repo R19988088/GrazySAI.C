@@ -135,21 +135,26 @@ pub struct Details {
     pub dehaze: f32,
     pub structure: f32,
     pub center: f32,
+    pub emboss: f32,
 }
 
 impl Default for Details {
     fn default() -> Self {
-        Self { sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0 }
+        Self { sharpness: 0.0, clarity: 15.0, dehaze: 0.0, structure: 10.0, center: 0.0, emboss: 0.0 }
     }
 }
 
 impl Details {
     pub fn is_identity(&self) -> bool {
-        [self.sharpness, self.clarity, self.dehaze, self.structure, self.center].iter().all(|v| v.abs() <= 1e-6)
+        [self.sharpness, self.clarity, self.dehaze, self.structure, self.center, self.emboss].iter().all(|v| v.abs() <= 1e-6)
     }
 
     pub fn needs_micro(&self) -> bool {
         self.sharpness.abs() > 1e-6
+    }
+
+    pub fn needs_emboss(&self) -> bool {
+        self.emboss.abs() > 1e-6
     }
 
     pub fn needs_clarity(&self) -> bool {
@@ -382,8 +387,8 @@ impl Adjust {
                 c.strength, c.edge_sharpen, c.angle, c.corner_boost, c.dynamic_blur
             ),
             Adjust::Details(d) => format!(
-                "details {} {} {} {} {}",
-                d.sharpness, d.clarity, d.dehaze, d.structure, d.center
+                "details {} {} {} {} {} {}",
+                d.sharpness, d.clarity, d.dehaze, d.structure, d.center, d.emboss
             ),
             Adjust::ColorBalance(b) => {
                 let z = |v: &ColorBalanceZone| format!("{} {} {}", v.cyan_red, v.magenta_green, v.yellow_blue);
@@ -486,6 +491,7 @@ impl Adjust {
                 dehaze: f_at(2, 0.0).clamp(-100.0, 100.0),
                 structure: f_at(3, 10.0).clamp(-100.0, 100.0),
                 center: f_at(4, 0.0).clamp(-100.0, 100.0),
+                emboss: f_at(5, 0.0).clamp(-100.0, 100.0),
             }),
             "balance" => {
                 let zone = |i: usize| -> Option<ColorBalanceZone> {
@@ -564,9 +570,13 @@ mod tests {
         assert_eq!((w[0], w[1], w[2], w[3]), (half as u16, half as u16, 0, half as u16));
         let k = g.apply([0, 0, 0, ONE as u16]);
         assert_eq!((k[0], k[2]), (0, ONE as u16));
-        for a in [g, Adjust::Levels(Levels { in_black: 10, in_white: 200, gamma: 1.5, out_black: 5, out_white: 250 }), Adjust::Invert, Adjust::Posterize(4), Adjust::Threshold(128), Adjust::HueSaturation(HueSaturation { hue: 30, saturation: -20, luminance: 5, colorize: true }), Adjust::BrightnessContrast(BrightnessContrast { brightness: 10, contrast: -5, depth: 0 })] {
+        for a in [g, Adjust::Levels(Levels { in_black: 10, in_white: 200, gamma: 1.5, out_black: 5, out_white: 250 }), Adjust::Invert, Adjust::Posterize(4), Adjust::Threshold(128), Adjust::HueSaturation(HueSaturation { hue: 30, saturation: -20, luminance: 5, colorize: true }), Adjust::BrightnessContrast(BrightnessContrast { brightness: 10, contrast: -5, depth: 0 }), Adjust::Details(Details { sharpness: 12.0, clarity: -8.0, dehaze: 3.0, structure: 21.0, center: -4.0, emboss: -42.0 })] {
             assert_eq!(Adjust::from_text(&a.to_text()), Some(a));
         }
+        assert_eq!(
+            Adjust::from_text("details 10 20 30 40 50"),
+            Some(Adjust::Details(Details { sharpness: 10.0, clarity: 20.0, dehaze: 30.0, structure: 40.0, center: 50.0, emboss: 0.0 }))
+        );
         assert_eq!(Adjust::from_text("levels 1 2"), None);
         assert_eq!(Adjust::from_text("что-то"), None);
     }

@@ -1663,6 +1663,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (Querformat)
 Убрать дымку = Dunst entfernen
 Структура = Struktur
 Вес центра = Gewichtung der Mitte
+Рельеф = Prägen
 Обводка и заливка = Umranden & Füllen
 Обводка+заливка = Umranden+Füllen
 Обводка и заливка: обвести область и залить замкнутое = Umranden & Füllen: Bereich umfahren und Umschlossenes füllen

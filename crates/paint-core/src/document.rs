@@ -379,7 +379,7 @@ fn chroma_put(k: ChromaKey, v: std::sync::Arc<Vec<[f32; 4]>>) {
 /// Готовый результат «Детали»: на плитку хранится ПОСЛЕДНИЙ результат с любыми параметрами
 /// (слот по uid/плитке/холсту/бумаге). При смене ползунка старый 64-КБ буфер переиспользуется
 /// на месте — без аллокаций и страничных отказов на каждый кадр перетаскивания.
-type DetailsKey = ChromaKey;
+type DetailsKey = (u64, [u32; 6], Key, (i32, i32), [u32; 3], u64);
 type DetailsSlotKey = (u64, Key, (i32, i32), [u32; 3]);
 #[derive(Clone)]
 struct DetailsStored {
@@ -737,7 +737,7 @@ fn hash_adjust(h: u64, a: &crate::adjust::Adjust) -> Option<u64> {
         }
         Adjust::Details(d) => {
             let mut h = hword(h, 4);
-            for v in [d.sharpness, d.clarity, d.dehaze, d.structure, d.center] {
+            for v in [d.sharpness, d.clarity, d.dehaze, d.structure, d.center, d.emboss] {
                 h = hword(h, v.to_bits() as u64);
             }
             Some(h)
@@ -6115,7 +6115,14 @@ fn chromatic_into(
 fn details_key_of(uid: u64, d: &crate::adjust::Details, key: Key, cx: &Rcx, ph: u64) -> DetailsKey {
     (
         uid,
-        [d.sharpness.to_bits(), d.clarity.to_bits(), d.dehaze.to_bits(), d.structure.to_bits(), d.center.to_bits()],
+        [
+            d.sharpness.to_bits(),
+            d.clarity.to_bits(),
+            d.dehaze.to_bits(),
+            d.structure.to_bits(),
+            d.center.to_bits(),
+            d.emboss.to_bits(),
+        ],
         key,
         cx.size,
         [cx.paper[0].to_bits(), cx.paper[1].to_bits(), cx.paper[2].to_bits()],

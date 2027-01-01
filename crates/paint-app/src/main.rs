@@ -10434,8 +10434,12 @@ app.open_canvas_dialog(d == "resolution")
             }
         });
         let mut dropped_dirty: Vec<(Key, std::collections::HashSet<Key>)> = Vec::new();
+        // Только реально лежащие в видеопамяти плитки считаем предпросмотром: копирование
+        // отсутствующих ключей молча пропускается, и слот атласа остаётся пустым/старым
+        // (белые дыры и чужие куски 64×64). Остальные ключи читаем из зафиксированных
+        // плиток слоя.
         let preview_all: std::collections::HashSet<Key> = if preview_uid.is_some() {
-            self.gpu_live_preview_keys.clone()
+            crate::gpu_tip::vram_views_present(&self.gpu_live_preview_keys).unwrap_or_default()
         } else {
             std::collections::HashSet::new()
         };
@@ -10601,7 +10605,7 @@ app.open_canvas_dialog(d == "resolution")
                                     i
                                 } else {
                                     let slots = gpu_live::below_slots_for_key(
-                                        st, &stack, si, k, (w, h), preview_uid, &preview_keys,
+                                        st, &stack, si, k, (w, h), preview_uid, &preview_all,
                                     );
                                     let i = la_keys.len() as u32;
                                     la_keys.push(k);
@@ -10616,7 +10620,7 @@ app.open_canvas_dialog(d == "resolution")
                                     i
                                 } else {
                                     let slots = gpu_live::below_slots_for_key(
-                                        st, &stack, si, k, (w, h), preview_uid, &preview_keys,
+                                        st, &stack, si, k, (w, h), preview_uid, &preview_all,
                                     );
                                     let i = det_keys.len() as u32;
                                     det_keys.push(k);
@@ -21358,6 +21362,13 @@ fn run_with(renderer: eframe::Renderer, path: Option<PathBuf>) -> eframe::Result
                         max_storage_buffers_per_shader_stage: base_limits
                             .max_storage_buffers_per_shader_stage
                             .max(adapter_limits.max_storage_buffers_per_shader_stage),
+                        // Поле «Деталей» хранит 4 канала (micro/clarity/structure/emboss);
+                        // при большом числе видимых плиток буфер легко превышает дефолтные
+                        // 128 МиБ и bind group становится невалидной — держим лимит адаптера.
+                        max_storage_buffer_binding_size: base_limits
+                            .max_storage_buffer_binding_size
+                            .max(adapter_limits.max_storage_buffer_binding_size),
+                        max_buffer_size: base_limits.max_buffer_size.max(adapter_limits.max_buffer_size),
                         ..base_limits
                     },
                     memory_hints: eframe::wgpu::MemoryHints::default(),
