@@ -134,6 +134,128 @@ impl PaintApp {
         });
     }
 
+    /// Убрать текстуру холста («Пустой холст») у выбранного слоя и документа.
+    pub(crate) fn clear_canvas_paper(&mut self) {
+        let path = self.selected.clone();
+        if self.doc.layer(&path).is_none() {
+            return;
+        }
+        let before_active = self.doc.canvas_paper_active();
+        let doc_touched = self.doc.canvas_paper.take().is_some();
+        let mut layer_touched = false;
+        if let Some(l) = self.doc.layer_mut(&path) {
+            if l.paper.take().is_some() {
+                layer_touched = true;
+            }
+        }
+        if !doc_touched && !layer_touched {
+            return;
+        }
+        if doc_touched {
+            let after_active = self.doc.canvas_paper_active();
+            if before_active && after_active {
+                self.refresh_canvas_paper_display();
+            } else {
+                self.canvas_paper_structure_changed();
+            }
+        } else if layer_touched {
+            self.pending_layer_refresh.push(path);
+        }
+        self.dirty = true;
+    }
+
+    /// Кнопка выбора холста в подвале панели слоёв: показывает имя текущего пресета холста
+    /// («水彩», «Пустой холст»…) и по щелчку открывает список пресетов. Возвращает `true`,
+    /// если холст в этом кадре сменили.
+    pub(crate) fn canvas_footer_picker(&mut self, ui: &mut egui::Ui, width: f32) -> bool {
+        let cur_paper = self
+            .doc
+            .layer(&self.selected)
+            .and_then(|l| l.paper.as_ref())
+            .filter(|p| p.enabled && !p.name.is_empty())
+            .or_else(|| self.doc.canvas_paper.as_ref().filter(|p| p.enabled && !p.name.is_empty()))
+            .cloned();
+        let cur_id = cur_paper
+            .as_ref()
+            .and_then(|p| self.paper_presets.items.iter().find(|it| same_canvas_settings(&it.paper, p)).map(|it| it.id.clone()));
+        let label = cur_id
+            .as_ref()
+            .and_then(|id| self.paper_presets.get(id))
+            .map(|p| p.name.clone())
+            .or_else(|| cur_paper.as_ref().map(|p| p.name.clone()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| tr("Пустой холст").to_string());
+
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+        let p = ui.painter();
+        let dp = ui.ctx().pixels_per_point().max(1.0);
+        let stroke = (1.0 / dp).max(0.75);
+        let bg = if resp.hovered() { crate::sai_ui::gray(247) } else { Color32::WHITE };
+        p.rect_filled(rect, 4.0, bg);
+        p.rect_stroke(rect.shrink(0.5), 4.0, Stroke::new(stroke, crate::sai_ui::gray(110)));
+        crate::sai_ui::fit_text(
+            p,
+            Pos2::new(rect.left() + 7.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &label,
+            (rect.width() - 12.0 - 16.0).max(16.0),
+            12.5,
+            crate::sai_ui::ink(),
+        );
+        let tc = Pos2::new(rect.right() - 10.5, rect.center().y);
+        p.add(egui::Shape::convex_polygon(
+            vec![tc + Vec2::new(-4.2, -2.4), tc + Vec2::new(4.2, -2.4), tc + Vec2::new(0.0, 3.2)],
+            crate::sai_ui::ink(),
+            Stroke::NONE,
+        ));
+        let resp = resp.on_hover_text(tr("Выбор холста"));
+        let popup = ui.make_persistent_id("canvas_picker_popup");
+        if resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup));
+        }
+        let mut pick: Option<Option<String>> = None;
+        let mut open_settings = false;
+        // Список раскрывается вверх: кнопка в подвале панели, вниз меню ушло бы за край.
+        crate::sai_ui::styled_popup(ui, popup, &resp, true, 0.0, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([true, true]).show(ui, |ui| {
+                if ui.selectable_label(cur_id.is_none() && cur_paper.is_none(), tr("Пустой холст")).clicked() {
+                    pick = Some(None);
+                }
+                for it in &self.paper_presets.items {
+                    if ui.selectable_label(cur_id.as_deref() == Some(it.id.as_str()), it.name.as_str()).clicked() {
+                        pick = Some(Some(it.id.clone()));
+                    }
+                }
+            });
+            ui.separator();
+            if ui.selectable_label(self.show_canvas_settings, tr("Настройки холста")).clicked() {
+                open_settings = true;
+            }
+        });
+        if open_settings {
+            ui.memory_mut(|m| m.close_popup());
+            if self.show_canvas_settings {
+                self.show_canvas_settings = false;
+            } else {
+                self.open_canvas_settings();
+            }
+            return false;
+        }
+        let Some(sel) = pick else { return false };
+        match sel {
+            None => {
+                self.clear_canvas_paper();
+                self.paper_preset_sel = None;
+            }
+            Some(id) => {
+                let Some(paper) = self.paper_presets.get(&id).map(|it| it.paper.clone()) else { return false };
+                self.apply_canvas_preset_to_doc(&paper);
+                self.paper_preset_sel = Some(id);
+            }
+        }
+        true
+    }
+
     /// Записать пресет холста в документ (после импорта или из списка).
     pub(crate) fn apply_canvas_preset_to_doc(&mut self, preset_paper: &Paper) {
         let path = self.selected.clone();

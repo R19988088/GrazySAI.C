@@ -1663,6 +1663,7 @@ A3, 300 dpi (альбом) = A3, 300 dpi (landscape)
 
 # Canvas settings (layer paper)
 Настройки холста = Canvas Settings
+Выбор холста = Choose canvas
 Режим текстуры = Texture Mode
 Монохромная = Monochrome
 Исходные цвета = Original Color

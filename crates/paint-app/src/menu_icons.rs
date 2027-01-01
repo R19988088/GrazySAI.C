@@ -191,16 +191,18 @@ pub fn button(key: &'static str) -> egui::Button<'static> {
     egui::Button::new(label(key))
 }
 
-/// Подпись пункта меню с маленькой серой меткой справа (`sssp`).
-pub fn badge(text: &str, badge: &str) -> LayoutJob {
+/// Подпись пункта меню с маленькой серой меткой слева (`sssp`). У пунктов без метки на её
+/// месте прозрачная заглушка той же ширины — имена всех пунктов стоят на одной вертикали.
+pub fn badge(text: &str, badge: Option<&str>) -> LayoutJob {
     let font = FONT.lock().unwrap().clone().unwrap_or_else(|| FontId::proportional(14.0));
     let mut job = LayoutJob::default();
-    job.append(text, 0.0, TextFormat { font_id: font.clone(), color: Color32::PLACEHOLDER, ..Default::default() });
-    job.append("   ", 0.0, TextFormat { font_id: font.clone(), ..Default::default() });
-    job.append(
-        badge,
-        0.0,
-        TextFormat { font_id: FontId::proportional((font.size * 0.68).max(8.0)), color: Color32::from_gray(125), ..Default::default() },
-    );
+    let small = FontId::proportional((font.size * 0.68).max(8.0));
+    let (mark, mark_color) = match badge {
+        Some(b) => (b, Color32::from_gray(125)),
+        None => ("sssp", Color32::TRANSPARENT),
+    };
+    job.append(mark, 0.0, TextFormat { font_id: small, color: mark_color, ..Default::default() });
+    job.append("  ", 0.0, TextFormat { font_id: font.clone(), color: Color32::TRANSPARENT, ..Default::default() });
+    job.append(text, 0.0, TextFormat { font_id: font, color: Color32::PLACEHOLDER, ..Default::default() });
     job
 }

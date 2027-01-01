@@ -2367,6 +2367,7 @@ dependencies = [
  "photocraft-tablet",
  "pollster 0.3.0",
  "raw-window-handle",
+ "resvg",
  "rfd",
  "rusqlite",
  "serde",

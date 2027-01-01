@@ -1151,6 +1151,118 @@ pub fn icon_button_flat(
     response.on_hover_text(tip)
 }
 
+/// Кнопка подвала панели слоёв в духе PhotoCraft: квадрат 26 pt, контурная иконка 14 pt по
+/// центру, тонкая рамка в покое и мягкая заливка под курсором.
+pub fn footer_icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let hovered = response.hovered();
+    let p = ui.painter();
+    if hovered {
+        p.rect_filled(rect, 4.0, gray(232));
+    } else {
+        p.rect_stroke(rect.shrink(0.5), 4.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(160, 160, 160, 80)));
+    }
+    let tint = if hovered { ink() } else { gray(45) };
+    crate::svg_icons::paint(ui, rect, icon, 14.0, tint);
+    if tip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tip)
+    }
+}
+
+/// Всплывающее меню в оформлении плавающих окон приложения: тонкая линия-обводка цвета
+/// системного окна (`dialog_frame_color`, 1 pt), тело цветом панели, скругление `RADIUS`
+/// и мягкая гауссова тень `dialog_shadow_shape` в слое этого же окна под рамкой (без
+/// штатной линейной тени egui). `above` — раскрывается вверх от кнопки (подвал панели:
+/// не уходит за нижний край), иначе вниз. `width` > 0 — фиксированная ширина, иначе меню
+/// сжимается по самой широкой строке (без пустого места справа). Закрывается по щелчку
+/// мимо и по Esc.
+pub fn styled_popup<R>(
+    ui: &Ui,
+    popup_id: egui::Id,
+    anchor: &Response,
+    above: bool,
+    width: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    if !ui.memory(|m| m.is_popup_open(popup_id)) {
+        return None;
+    }
+    const POPUP_BORDER_W: f32 = 1.0;
+    const POPUP_PAD_X: f32 = 6.0;
+    const POPUP_PAD_Y: f32 = 5.0;
+    // Текст пунктов меню на кегль крупнее обычных подписей панелей (Button 11 / Body 12).
+    const POPUP_FONT: f32 = 13.0;
+    let ctx = ui.ctx().clone();
+    let ppp = ctx.pixels_per_point().max(0.1);
+    let (pos, pivot) = if above {
+        (anchor.rect.left_top() - Vec2::new(0.0, 3.0), egui::Align2::LEFT_BOTTOM)
+    } else {
+        (anchor.rect.left_bottom() + Vec2::new(0.0, 3.0), egui::Align2::LEFT_TOP)
+    };
+    // Слот тени резервируем до показа окна: форма ляжет под рамкой, но над панелями.
+    let layer_id = egui::LayerId::new(egui::Order::Foreground, popup_id);
+    let shadow_idx = ctx.layer_painter(layer_id).add(egui::Shape::Noop);
+    let fixed = width > 0.0;
+    let outer_w = width - 2.0 * POPUP_BORDER_W;
+    let inner_w = outer_w - 2.0 * POPUP_PAD_X;
+    let mut area = egui::Area::new(popup_id)
+        .kind(egui::UiKind::Popup)
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .pivot(pivot);
+    if fixed {
+        area = area.default_width(outer_w.max(40.0));
+    }
+    let mut sizing_pass = false;
+    let response = area.show(&ctx, |ui| {
+        sizing_pass = ui.is_sizing_pass();
+        // Пункты меню: мягкая подсветка со скруглением, без тёмной рамки темы.
+        {
+            let st = ui.style_mut();
+            st.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(POPUP_FONT));
+            st.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(POPUP_FONT));
+            let v = &mut st.visuals.widgets;
+            for w in [&mut v.inactive, &mut v.hovered, &mut v.active, &mut v.open] {
+                w.rounding = egui::Rounding::same(RADIUS);
+                w.expansion = 0.0;
+            }
+            v.hovered.bg_stroke = Stroke::NONE;
+            v.hovered.bg_fill = gray(232);
+            v.hovered.weak_bg_fill = gray(232);
+            v.active.bg_stroke = Stroke::NONE;
+        }
+        egui::Frame::none()
+            .fill(panel())
+            .stroke(Stroke::new(POPUP_BORDER_W, dialog_frame_color()))
+            .rounding(egui::Rounding::same(RADIUS))
+            .inner_margin(egui::Margin::symmetric(POPUP_PAD_X, POPUP_PAD_Y))
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                    if fixed {
+                        ui.set_min_width(inner_w.max(40.0));
+                    }
+                    add_contents(ui)
+                })
+                .inner
+            })
+            .inner
+    });
+    if sizing_pass {
+        // Ширина меню подбирается по содержимому: первый кадр — обмерный и невидим,
+        // сразу просим следующий кадр, иначе меню ждало бы нового события мыши.
+        ctx.request_repaint();
+    } else {
+        ctx.layer_painter(layer_id)
+            .set(shadow_idx, dialog_shadow_shape(response.response.rect, 1.0, ppp));
+    }
+    if anchor.clicked_elsewhere() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ctx.memory_mut(|m| m.close_popup());
+    }
+    Some(response.inner)
+}
+
 fn icon_button_impl(
     ui: &mut Ui,
     size: Vec2,
@@ -2962,18 +3074,78 @@ pub fn dialog_frame_color() -> Color32 {
     *CACHE.get_or_init(|| os_window_frame_color().unwrap_or(Color32::from_rgb(48, 48, 48)))
 }
 
-/// Малая мягкая тень под всплывающим окном (размеры в физических пикселях).
-/// Плотность тени снижена вдвое относительно прежней.
-pub fn dialog_shadow(opacity: f32, ppp: f32) -> egui::epaint::Shadow {
-    let scale = 3.0;
-    let a = ((if is_dark() { 120.0 } else { 90.0 } * scale * 0.5) * opacity).min(255.0);
+/// Функция распределения стандартной нормальной величины Φ(z) = 0.5·(1 + erf(z/√2)).
+/// Приближение Абрамовица — Стигана 7.1.26 (погрешность < 1.5·10⁻⁷).
+fn gauss_cdf(z: f32) -> f32 {
+    let x = z * std::f32::consts::FRAC_1_SQRT_2;
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t) * (-x * x).exp();
+    0.5 * (1.0 + sign * y)
+}
+
+/// Плавная мягкая тень под всплывающим окном: гауссово размытие прямоугольника окна.
+/// Профиль по каждой оси — Φ((x−L)/σ) − Φ((x−R)/σ), по двум осям перемножается (для
+/// прямоугольника гауссово размытие разделимое), поэтому нет ступеньки линейного «пера»
+/// epaint. Размер (σ·2.5 ≈ 15.9 физ. px, полоса 10–90 % ≈ 16 физ. px) и плотность
+/// (базовая × 0.75) подобраны под прежнюю тень; по краям профиль затухает до нуля.
+pub fn dialog_shadow_shape(rect: Rect, opacity: f32, ppp: f32) -> egui::Shape {
     let k = 1.0 / ppp.max(0.1);
-    egui::epaint::Shadow {
-        offset: Vec2::new(0.0, 2.0 * scale * k),
-        blur: 6.0 * scale * k,
-        spread: 0.0,
-        color: Color32::from_black_alpha(a.round() as u8),
+    // те же физические размеры, что у прежней тени: сдвиг вниз 7.2 px, размытие 21.6 px
+    let offset_y = 7.2 * k;
+    let sigma = 21.6 * k / 3.4;
+    let extent = sigma * 2.5;
+    let base = if is_dark() { 120.0_f32 } else { 90.0_f32 } * 0.75;
+    let alpha = (base * opacity).clamp(0.0, 255.0);
+    let srect = rect.translate(Vec2::new(0.0, offset_y));
+    // узлы сетки: слева и справа — плавный переход по 24 шага, между ними — плато
+    const STEPS: usize = 24;
+    let axis = |lo: f32, hi: f32| -> Vec<f32> {
+        let mut v = Vec::with_capacity(2 * STEPS + 2);
+        if hi - lo > 4.0 * extent {
+            for i in 0..=STEPS {
+                let t = i as f32 / STEPS as f32;
+                v.push(lo - extent + 2.0 * extent * t);
+            }
+            for i in 0..=STEPS {
+                let t = i as f32 / STEPS as f32;
+                v.push(hi - extent + 2.0 * extent * t);
+            }
+        } else {
+            // окно уже двух полос размытия — одна общая сетка без плато
+            let span = hi - lo + 2.0 * extent;
+            for i in 0..=(2 * STEPS) {
+                v.push(lo - extent + span * i as f32 / (2 * STEPS) as f32);
+            }
+        }
+        v
+    };
+    let xs = axis(srect.left(), srect.right());
+    let ys = axis(srect.top(), srect.bottom());
+    let edge = |v: f32, lo: f32, hi: f32| -> f32 { (gauss_cdf((v - lo) / sigma) - gauss_cdf((v - hi) / sigma)).clamp(0.0, 1.0) };
+    let fx: Vec<f32> = xs.iter().map(|&x| edge(x, srect.left(), srect.right())).collect();
+    let fy: Vec<f32> = ys.iter().map(|&y| edge(y, srect.top(), srect.bottom())).collect();
+    let nx = xs.len();
+    let ny = ys.len();
+    let mut mesh = egui::Mesh::default();
+    for (j, &y) in ys.iter().enumerate() {
+        for (i, &x) in xs.iter().enumerate() {
+            let a = (alpha * fx[i] * fy[j]).round().clamp(0.0, 255.0) as u8;
+            mesh.colored_vertex(Pos2::new(x, y), Color32::from_black_alpha(a));
+        }
     }
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let a = (j * nx + i) as u32;
+            let b = a + 1;
+            let c = a + nx as u32;
+            let d = c + 1;
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
+        }
+    }
+    egui::Shape::mesh(mesh)
 }
 
 /// Полужирный текст без отдельного жирного начертания: галерея рисуется дважды со
@@ -3002,6 +3174,12 @@ pub struct Dialog<'open> {
     top_frame: bool,
     /// Можно ли тянуть окно (только за полосу заголовка, не за тело).
     movable: bool,
+    /// Заголовок по центру полосы заголовка (по умолчанию — у левого края).
+    title_center: bool,
+    /// Множитель кегля заголовка (по умолчанию 1.0 — как у всех окон).
+    title_scale: f32,
+    /// Порядок слоя окна (нужен для точного LayerId при отрисовке тени под окном).
+    order: egui::Order,
 }
 
 /// Создать всплывающее окно с заголовком (замена `egui::Window::new`).
@@ -3017,6 +3195,9 @@ pub fn dialog<'open>(title: impl Into<egui::WidgetText>) -> Dialog<'open> {
         form: false,
         top_frame: false,
         movable: true,
+        title_center: false,
+        title_scale: 1.0,
+        order: egui::Order::Middle,
     }
 }
 
@@ -3037,7 +3218,20 @@ impl<'open> Dialog<'open> {
         self
     }
 
+    /// Заголовок по центру полосы заголовка.
+    pub fn title_center(mut self) -> Self {
+        self.title_center = true;
+        self
+    }
+
+    /// Кегль заголовка относительно общего (1.0 — как у остальных окон).
+    pub fn title_scale(mut self, scale: f32) -> Self {
+        self.title_scale = scale.clamp(0.5, 2.0);
+        self
+    }
+
     pub fn order(mut self, order: egui::Order) -> Self {
+        self.order = order;
         self.window = self.window.order(order);
         self
     }
@@ -3144,11 +3338,17 @@ impl<'open> Dialog<'open> {
                 return None;
             }
         }
-        let Dialog { window, title, id, mut open, pad, opacity, form, top_frame, movable } = self;
+        let Dialog { window, title, id, mut open, pad, opacity, form, top_frame, movable, title_center, title_scale, order } = self;
         let has_open = open.is_some();
         let title_text = title.text().to_string();
         let area_id = id.unwrap_or_else(|| egui::Id::new(title_text.clone()));
+        let window = window.id(area_id);
         let ppp = ctx.pixels_per_point().max(0.1);
+        // Тень рисуем отдельным мешем в самом начале слоя этого окна: слот резервируем до
+        // показа окна, а форму подставляем после — она ляжет под фоном окна, но над окнами,
+        // которые ниже по порядку слоёв.
+        let layer_id = egui::LayerId::new(order, area_id);
+        let shadow_idx = ctx.layer_painter(layer_id).add(egui::Shape::Noop);
         let pos_id = area_id.with("dialog_pos");
         let grab_id = area_id.with("dialog_title_grab");
         let title_drag_h = dialog_frame(ppp) + dialog_title_h(ppp);
@@ -3170,7 +3370,6 @@ impl<'open> Dialog<'open> {
         let title_h = dialog_title_h(ppp);
         let body_fill = panel().gamma_multiply(opacity);
         let frame_fill = dialog_frame_color().gamma_multiply(opacity);
-        let shadow = dialog_shadow(opacity, ppp);
         let title_color = Color32::WHITE.gamma_multiply(opacity);
         let mut close_clicked = false;
         // egui не должен тянуть окно за тело: перетаскивание только за полосу заголовка
@@ -3181,6 +3380,10 @@ impl<'open> Dialog<'open> {
                 window = window.current_pos(p);
             }
         }
+        // На первом кадре нового окна egui делает «кадр обмера» невидимым (sizing pass):
+        // содержимое ещё не рисуется. Тень в этот кадр тоже не ставим, иначе она мелькает
+        // раньше окна; на следующем кадре окно и тень появляются вместе.
+        let mut sizing_pass = false;
         let inner = window
             .title_bar(false)
             .collapsible(false)
@@ -3192,10 +3395,10 @@ impl<'open> Dialog<'open> {
                     } else {
                         egui::Margin::same(frame_w)
                     })
-                    .rounding(egui::Rounding::same(2.0))
-                    .shadow(shadow),
+                    .rounding(egui::Rounding::same(2.0)),
             )
             .show(ctx, |ui| {
+                sizing_pass = ui.is_sizing_pass();
                 let origin = ui.cursor().min;
                 // Полоса заголовка — это просто тёмный фон рамки; тело начинается ниже.
                 ui.add_space(title_h);
@@ -3213,12 +3416,17 @@ impl<'open> Dialog<'open> {
                 // Заголовок и крестик рисуем после тела: ширина окна уже известна.
                 let strip = Rect::from_min_size(origin, Vec2::new(content.width(), title_h));
                 let painter = ui.painter().clone();
-                let title_size = DIALOG_TITLE_FONT_PX / ppp;
+                let title_size = DIALOG_TITLE_FONT_PX * title_scale / ppp;
                 let galley = painter.layout_no_wrap(title_text, egui::FontId::proportional(title_size), title_color);
                 // Левый отступ: 4 px и полужирный сдвиг 0.55 px — как в SAI 2; у окна без боковой рамки —
-                // пол-символа заголовка, чтобы надпись не липла к краю.
+                // пол-символа заголовка, чтобы надпись не липла к краю. По запросу — по центру полосы.
                 let title_inset = if top_frame { title_size * 0.5 } else { 4.0 / ppp };
-                let pos = Pos2::new(strip.left() + title_inset, strip.center().y - galley.size().y * 0.5);
+                let title_x = if title_center {
+                    (strip.center().x - galley.size().x * 0.5).max(strip.left() + title_inset)
+                } else {
+                    strip.left() + title_inset
+                };
+                let pos = Pos2::new(title_x, strip.center().y - galley.size().y * 0.5);
                 painter.galley(pos, galley.clone(), title_color);
                 painter.galley(pos + Vec2::new(0.55 / ppp, 0.0), galley, title_color);
                 if has_open {
@@ -3238,6 +3446,11 @@ impl<'open> Dialog<'open> {
                 }
                 body.inner
             });
+        if inner.is_some() && !sizing_pass {
+            if let Some(rect) = ctx.memory(|m| m.area_rect(area_id)) {
+                ctx.layer_painter(layer_id).set(shadow_idx, dialog_shadow_shape(rect, opacity, ppp));
+            }
+        }
         if close_clicked {
             if let Some(o) = open.as_deref_mut() {
                 *o = false;

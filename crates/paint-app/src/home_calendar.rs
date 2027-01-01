@@ -247,7 +247,6 @@ enum Removable {
 pub struct CalendarData {
     days: BTreeMap<HomeDate, Vec<String>>,
     months: BTreeMap<(i32, u32), usize>,
-    years: Vec<i32>,
     /// Все файлы источника в порядке источника (свежие первыми).
     paths: Vec<String>,
     /// Файлы с датой создания, свежие по созданию первыми (для поиска).
@@ -283,12 +282,7 @@ impl CalendarData {
         let mut recent: Vec<String> = entries.iter().take(RECENT_ROW_CELLS).map(|(_, _, path)| path.clone()).collect();
         recent.extend(missing.into_iter().take(RECENT_ROW_CELLS.saturating_sub(recent.len())));
         dated.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut years: Vec<i32> = months.keys().map(|(y, _)| *y).collect();
-        years.push(today.year);
-        years.sort_unstable();
-        years.dedup();
-        years.reverse();
-        Self { days, months, years, paths: paths.to_vec(), dated, recent, source, today }
+        Self { days, months, paths: paths.to_vec(), dated, recent, source, today }
     }
 
     fn empty_message(&self) -> &'static str {
@@ -305,6 +299,24 @@ impl CalendarData {
             SourceKind::Unsaved => Removable::Unsaved,
             SourceKind::Folder(_) => Removable::None,
         }
+    }
+
+    /// Месяцы, которые попадают в ленту слева и в календарь, свежие первыми: все месяцы
+    /// с работами плюс текущий месяц (чтобы ячейка «сегодня» и её «+» были доступны ещё
+    /// до первой работы месяца). Пустые месяцы, особенно будущие, не выдумываются.
+    fn feed_months(&self) -> Vec<(i32, u32)> {
+        let mut months: Vec<(i32, u32)> = self.months.keys().copied().collect();
+        let current = (self.today.year, self.today.month);
+        if !self.months.contains_key(&current) {
+            months.push(current);
+        }
+        months.sort_unstable_by(|a, b| b.cmp(a));
+        months
+    }
+
+    /// Самый свежий месяц с настоящими работами, если он есть.
+    fn newest_month_with_artwork(&self) -> Option<(i32, u32)> {
+        self.months.keys().next_back().copied()
     }
 }
 
@@ -366,11 +378,6 @@ fn grid_metrics(width: f32) -> (f32, f32) {
     let gap = CELL_GAP + (MAX_CELL_GAP - CELL_GAP) * t;
     let cell = ((w - gap * 6.0) / 7.0).clamp(MIN_CELL, MAX_CELL);
     (cell, gap)
-}
-
-/// Все двенадцать месяцев одного года, свежие сверху.
-fn months_for_year() -> Vec<u32> {
-    (1..=12).rev().collect()
 }
 
 /// Файлы по месяцам (свежий месяц первым, внутри месяца — свежие правки первыми).
@@ -633,7 +640,7 @@ pub enum HomeAction {
 enum RailSelection {
     #[default]
     Auto,
-    Month(u32),
+    Month(i32, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -1256,10 +1263,9 @@ impl HomeCalendar {
         }
 
         // Месяцы: свежие сверху; выбранный слева месяц прокручивает к своему разделу.
-        let current_year = data.years.first().copied().unwrap_or(data.today.year);
         for ((year, month), files) in picker_months(data) {
             let title_rect = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover()).0;
-            if self.rail_jump == Some(RailSelection::Month(month)) && year == current_year {
+            if self.rail_jump == Some(RailSelection::Month(year, month)) {
                 ui.scroll_to_rect(title_rect, Some(egui::Align::TOP));
                 self.rail_jump = None;
             }
@@ -1379,12 +1385,14 @@ impl HomeCalendar {
         self.tabs_row(ui, width);
         ui.add_space(12.0);
 
-        // Лента год/месяцы (как в C3): выбранный месяц помечен полоской.
-        let year = data.years.first().copied().unwrap_or(data.today.year);
-        let latest = (1..=12).rev().find(|month| data.months.contains_key(&(year, *month))).unwrap_or(data.today.month);
+        // Лента год/месяцы (как в C3): годы и месяцы строго по убыванию, только месяцы с
+        // работами и текущий месяц; будущие пустые месяцы не показываются.
+        let feed = data.feed_months();
+        let current = (data.today.year, data.today.month);
+        let latest = data.newest_month_with_artwork().unwrap_or(current);
         match self.rail_selected {
-            RailSelection::Auto => self.rail_selected = RailSelection::Month(latest),
-            RailSelection::Month(month) if !data.months.contains_key(&(year, month)) => self.rail_selected = RailSelection::Month(latest),
+            RailSelection::Auto => self.rail_selected = RailSelection::Month(latest.0, latest.1),
+            RailSelection::Month(year, month) if !feed.contains(&(year, month)) => self.rail_selected = RailSelection::Month(latest.0, latest.1),
             _ => {}
         }
         egui::ScrollArea::vertical()
@@ -1394,23 +1402,29 @@ impl HomeCalendar {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let year_color = if year == data.today.year { alpha(t.text, 224) } else { alpha(t.text, 107) };
-                ui.painter().text(
-                    pos2(ui.cursor().left() + 4.0, ui.cursor().top() + 11.0),
-                    Align2::LEFT_CENTER,
-                    year.to_string(),
-                    text_font(12.0),
-                    year_color,
-                );
-                ui.add_space(20.0);
-                for month in months_for_year() {
-                    let count = data.months.get(&(year, month)).copied().unwrap_or(0);
-                    let selected = self.rail_selected == RailSelection::Month(month);
-                    let label = if count > 0 { month.to_string() } else { "–".to_owned() };
-                    let resp = rail_item(ui, &t, width, 26.0, &label, text_font(12.0), selected, count > 0);
+                let mut shown_year: Option<i32> = None;
+                for (year, month) in feed {
+                    if shown_year != Some(year) {
+                        if shown_year.is_some() {
+                            ui.add_space(14.0);
+                        }
+                        shown_year = Some(year);
+                        let year_color = if year == data.today.year { alpha(t.text, 224) } else { alpha(t.text, 107) };
+                        ui.painter().text(
+                            pos2(ui.cursor().left() + 4.0, ui.cursor().top() + 11.0),
+                            Align2::LEFT_CENTER,
+                            year.to_string(),
+                            text_font(12.0),
+                            year_color,
+                        );
+                        ui.add_space(20.0);
+                    }
+                    let selected = self.rail_selected == RailSelection::Month(year, month);
+                    let label = month.to_string();
+                    let resp = rail_item(ui, &t, width, 26.0, &label, text_font(12.0), selected, true);
                     if resp.clicked() {
-                        self.rail_selected = RailSelection::Month(month);
-                        self.rail_jump = Some(RailSelection::Month(month));
+                        self.rail_selected = RailSelection::Month(year, month);
+                        self.rail_jump = Some(RailSelection::Month(year, month));
                     }
                 }
                 ui.add_space(6.0);
@@ -1793,10 +1807,9 @@ impl HomeCalendar {
 
         ui.add_space(26.0);
 
-        // ── Двенадцать месяцев показанного года, свежие сверху ───────────────────────────
+        // ── Месяцы с работами и текущий месяц, свежие сверху ──────────────────────────
         let mut first_month = true;
-        let year = data.years.first().copied().unwrap_or(data.today.year);
-        for month_no in months_for_year() {
+        for (year, month_no) in data.feed_months() {
             let Some(first) = HomeDate::new(year, month_no, 1) else { continue };
 
             if !first_month {
@@ -1809,7 +1822,7 @@ impl HomeCalendar {
 
             // Заголовок месяца по левому краю сетки.
             let (title_rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
-            if self.rail_jump == Some(RailSelection::Month(month_no)) {
+            if self.rail_jump == Some(RailSelection::Month(year, month_no)) {
                 ui.scroll_to_rect(title_rect, Some(egui::Align::TOP));
                 self.rail_jump = None;
             }
@@ -2926,6 +2939,44 @@ mod tests {
         let d = HomeDate::new(2026, 3, 5).unwrap();
         assert_eq!(day_caption(d), "2026年3月5日");
         assert_eq!(month_title(2026, 12), "2026年12月");
+    }
+
+    fn calendar_with_months(today: HomeDate, months: &[(i32, u32)]) -> CalendarData {
+        let map: BTreeMap<(i32, u32), usize> = months.iter().map(|&k| (k, 1)).collect();
+        CalendarData {
+            days: BTreeMap::new(),
+            months: map,
+            paths: Vec::new(),
+            dated: Vec::new(),
+            recent: Vec::new(),
+            source: SourceKind::Recent,
+            today,
+        }
+    }
+
+    #[test]
+    fn timeline_feed_lists_artwork_months_newest_first_without_future_placeholders() {
+        let today = HomeDate::new(2027, 1, 1).unwrap();
+        let data = calendar_with_months(today, &[(2026, 12), (2026, 11), (2026, 10), (2026, 8)]);
+        // Текущий месяц (2027-01) нужен для клетки «сегодня», но 2026-09 и будущие
+        // 2027-02..12 не выдумываются.
+        assert_eq!(
+            data.feed_months(),
+            vec![(2027, 1), (2026, 12), (2026, 11), (2026, 10), (2026, 8)]
+        );
+        assert_eq!(data.newest_month_with_artwork(), Some((2026, 12)));
+    }
+
+    #[test]
+    fn timeline_feed_keeps_current_month_once_and_handles_empty_history() {
+        let today = HomeDate::new(2026, 12, 20).unwrap();
+        let data = calendar_with_months(today, &[(2026, 12), (2026, 10)]);
+        assert_eq!(data.feed_months(), vec![(2026, 12), (2026, 10)]);
+        assert_eq!(data.newest_month_with_artwork(), Some((2026, 12)));
+
+        let empty = calendar_with_months(today, &[]);
+        assert_eq!(empty.feed_months(), vec![(2026, 12)]);
+        assert_eq!(empty.newest_month_with_artwork(), None);
     }
 
     #[test]

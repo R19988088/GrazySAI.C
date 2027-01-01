@@ -14,6 +14,7 @@ mod ruler;
 mod sai_ui;
 mod dialog_form;
 mod sai2_icons;
+mod svg_icons;
 mod sai2_metrics;
 mod keys;
 mod settings;
@@ -2411,10 +2412,6 @@ struct PaintApp {
     /// Высота плавающего окна «Параметры кисти»: None — по краю экрана, Some — тянули снизу.
     bp_h: Option<f32>,
     bp_cur: f32,
-    /// Высота содержимого окна «Параметры кисти» с прошлого кадра (окно жмётся по ней).
-    bp_content_h: f32,
-    /// Категория, для которой измерена `bp_content_h`.
-    bp_content_tab: u8,
     /// Выбранная категория в окне «Параметры кисти»: 0 — базовые, 1 — управление формой,
     /// 2 — россыпь, 3 — цвет, 4 — зерно, 5 — текстура, 6 — влажный край, 7 — смешивание.
     bp_tab: u8,
@@ -2979,8 +2976,6 @@ impl PaintApp {
             params_open: false,
             bp_h: None,
             bp_cur: 320.0,
-            bp_content_h: 0.0,
-            bp_content_tab: 255,
             bp_tab: 0,
             bp_dual_lane: 0,
             bp_dual_primary: None,
@@ -6602,6 +6597,9 @@ app.open_canvas_dialog(d == "resolution")
     const BP_SIDEBAR_BTN_W: f32 = 92.0;
     /// Высота окна по умолчанию: дальше её меняет только тяга за нижнюю полоску.
     const BP_H_DEFAULT: f32 = 420.0;
+    /// Минимальная высота окна: верхняя строка с вкладками, колонка категорий слева
+    /// (полоса силы и 8 строк) и полоса тяги снизу. Ниже окно всё равно не ужмётся.
+    const BP_H_MIN: f32 = 280.0;
 
     fn dual_mode_key(m: paint_core::dual::DualMode) -> &'static str {
         match m {
@@ -6619,13 +6617,13 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
-    /// Высота правой колонки окна «Параметры кисти»: не меньше высоты содержимого
-    /// выбранной категории, чтобы строки не обрезались у нижней полосы тяги; больше —
-    /// только если окно растянули вручную. Сверху ограничена экраном (`list_cap`).
+    /// Высота окна «Параметры кисти»: задаётся только тягой за нижнюю полоску
+    /// (по умолчанию `BP_H_DEFAULT`) и не подстраивается под содержимое категории —
+    /// длинный список и много миниатюр tips прокручиваются внутри окна, а не растягивают
+    /// его так, что укоротить нельзя. Сверху ограничена экраном (`list_cap`).
     fn bp_height(&self, list_cap: f32) -> f32 {
         let user = self.bp_h.unwrap_or(Self::BP_H_DEFAULT);
-        let fit = if self.bp_content_tab == self.bp_tab { self.bp_content_h } else { 0.0 };
-        user.max(fit).clamp(160.0, list_cap)
+        user.clamp(Self::BP_H_MIN, list_cap.max(Self::BP_H_MIN))
     }
 
     /// Плавающее окно «Параметры кисти»: рамка, ширина и тяга высоты снизу — как у окна
@@ -6674,6 +6672,8 @@ app.open_canvas_dialog(d == "resolution")
         let known = ctx.data(|d| d.get_temp::<egui::Pos2>(pos_id)).is_some();
         ctx.data_mut(|d| d.insert_temp(pos_id, pos));
         let mut win = crate::sai_ui::dialog(tr("Параметры кисти"))
+            .title_center()
+            .title_scale(0.9)
             .id(area_id)
             .movable(false)
             // панель параметров больше не сворачивается: треугольник в заголовке убран
@@ -6798,7 +6798,12 @@ app.open_canvas_dialog(d == "resolution")
             ui.ctx().request_repaint();
         }
         ui.add_space(4.0);
-        ui.separator();
+        // Горизонтальная разделительная линия под вкладками: толщина вдвое меньше
+        // стандартного разделителя (0.5 pt вместо 1 pt), место в раскладке прежнее (6 pt).
+        let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
+        let sep_y = ui.painter().round_to_pixel_center(sep_rect.center().y);
+        let sep_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+        ui.painter().hline(sep_rect.x_range(), sep_y, egui::Stroke::new(0.5_f32, sep_color));
         ui.add_space(4.0);
         let divider_top = ui.cursor().top();
         let body_h = (h - 33.0).max(120.0);
@@ -6973,7 +6978,7 @@ app.open_canvas_dialog(d == "resolution")
                 *v = x.round().clamp(10.0, 500.0) as u16;
             }
         };
-        let out = egui::ScrollArea::vertical()
+        let _out = egui::ScrollArea::vertical()
             .id_salt(("brush_params_scroll", tab))
             .drag_to_scroll(false)
             .auto_shrink([false, false])
@@ -7654,9 +7659,6 @@ app.open_canvas_dialog(d == "resolution")
         }
         }
             });
-        // сколько занимает сам список — по нему окно подгоняет высоту
-        self.bp_content_h = out.content_size.y;
-        self.bp_content_tab = self.bp_tab;
                 },
             );
         });
@@ -7677,8 +7679,8 @@ app.open_canvas_dialog(d == "resolution")
         if drag_dy != 0.0 {
             // отсчёт от фактической высоты этого кадра: если сохранённое значение
             // упиралось в предел по размеру экрана, тяга не будет «мёртвой»
-            let base = self.bp_cur.max(160.0);
-            self.bp_h = Some((base + drag_dy).clamp(160.0, list_cap));
+            let base = self.bp_cur.max(Self::BP_H_MIN);
+            self.bp_h = Some((base + drag_dy).clamp(Self::BP_H_MIN, list_cap.max(Self::BP_H_MIN)));
             ui.ctx().request_repaint();
         }
         if height_done {
@@ -13927,12 +13929,8 @@ app.open_canvas_dialog(d == "resolution")
                 ui.menu_button(menu_icons::label("Новый слой коррекции"), |ui| {
                     for a in layer_style::kinds() {
                         let name = layer_style::adjust_name(&a);
-                        let clicked = if layer_style::sssp_only(&a) {
-                            ui.add(egui::Button::new(menu_icons::badge(name, "sssp"))).clicked()
-                        } else {
-                            ui.button(name).clicked()
-                        };
-                        if clicked {
+                        let job = menu_icons::badge(name, layer_style::sssp_only(&a).then_some("sssp"));
+                        if ui.add(egui::Button::new(job)).clicked() {
                             self.add_adjust_layer(a);
                             ui.close_menu();
                         }
@@ -16042,15 +16040,9 @@ app.open_canvas_dialog(d == "resolution")
             .show(ui, |ui| {
         let b2 = Vec2::splat(22.0);
         ui.horizontal(|ui| {
-            let gap = ((ui.available_width() - 5.0 * b2.x) / 4.0).max(2.0);
+            // «Новый слой» и «Удалить слой» переехали в подвал списка — здесь по 4 кнопки.
+            let gap = ((ui.available_width() - 4.0 * b2.x) / 3.0).max(2.0);
             ui.spacing_mut().item_spacing.x = gap;
-            if sai_ui::icon_button_flat(ui, b2, false, true, tr("Новый слой"), |p, r, c| {
-                sai_ui::glyph_or_bmp(p, r, c, "new_layer")
-            })
-            .clicked()
-            {
-                self.add_layer(false);
-            }
             if sai_ui::icon_button_flat(ui, b2, false, true, tr("Новый слой контура"), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "new_linework")).clicked() {
                 self.add_linework_layer();
             }
@@ -16090,28 +16082,25 @@ app.open_canvas_dialog(d == "resolution")
             }
         });
         ui.horizontal(|ui| {
-            let gap = ((ui.available_width() - 5.0 * b2.x) / 4.0).max(2.0);
+            // Те же 4 колонки, что и в верхнем ряду; вход в «Настройки холста» переехал в
+            // выпадающий список выбора холста в подвале.
+            let gap = ((ui.available_width() - 4.0 * b2.x) / 3.0).max(2.0);
             ui.spacing_mut().item_spacing.x = gap;
             for (g, tip, action) in [
                 ("down", &keys::hint(tr("Перенести на нижний (F)")), LayerAction::Transfer),
                 ("merge", &keys::hint(tr("Слить с нижним (Ctrl+E)")), LayerAction::Merge),
                 ("clear", &keys::hint(tr("Очистить слой (Delete)")), LayerAction::Clear),
-                ("delete", &tr("Удалить слой").to_string(), LayerAction::Delete),
             ] {
                 if sai_ui::icon_button_flat(ui, b2, false, true, tip, |p, r, c| sai_ui::glyph_or_bmp(p, r, c, g)).clicked() {
                     self.layer_action(action);
                 }
             }
-            // пятая кнопка ряда — вход в «Настройки холста» (бумага слоя), как на макете
-            if sai_ui::icon_button_flat(ui, b2, self.show_canvas_settings, true, tr("Настройки холста"), |p, r, c| sai_ui::glyph_or_bmp(p, r, c, "params")).clicked() {
-                if self.show_canvas_settings {
-                    self.show_canvas_settings = false;
-                } else {
-                    self.open_canvas_settings();
-                }
-            }
         });
             });
+        // Под списком слоёв — свой подвал: слева выбор холста, справа создание/удаление.
+        // Высоту под него резервируем заранее, иначе список занял бы всю колонку.
+        const LAYER_FOOTER_H: f32 = 30.0;
+        let list_max_h = (ui.available_height() - LAYER_FOOTER_H - 4.0).max(24.0);
         egui::Frame::none()
             .fill(sai_ui::field())
             .stroke(egui::Stroke::new(1.0_f32, sai_ui::border()))
@@ -16119,6 +16108,7 @@ app.open_canvas_dialog(d == "resolution")
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("layer_list")
+                    .max_height(list_max_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
@@ -16137,6 +16127,40 @@ app.open_canvas_dialog(d == "resolution")
                         changed |= self.layer_drop(ui);
                     });
             });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let fb = 26.0;
+            let pick_w = (ui.available_width() - 3.0 * fb - 3.0 * 3.0).max(48.0);
+            // слева — кнопка выбора холста (список пресетов холста)
+            let _ = self.canvas_footer_picker(ui, pick_w);
+            // кнопка «новый слой коррекции» (иконка PhotoCraft): по щелчку — список видов коррекции
+            let adj = sai_ui::footer_icon_button(ui, "adjustment-layer", tr("Новый слой коррекции"));
+            // маленькая стрелка внизу справа — как у кнопок с меню в PhotoCraft
+            let arrow = Rect::from_min_size(adj.rect.right_bottom() - Vec2::new(11.0, 10.0), Vec2::splat(9.0));
+            svg_icons::paint(ui, arrow, "chevron-down", 8.0, sai_ui::gray(110));
+            let adj_popup = ui.make_persistent_id("adjust_layer_popup");
+            if adj.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(adj_popup));
+            }
+            // меню раскрывается вверх: подвал у нижнего края, вниз уходить некуда; ширина
+            // подстраивается под самую длинную строку, справа пустого места нет
+            sai_ui::styled_popup(ui, adj_popup, &adj, true, 0.0, |ui| {
+                for a in layer_style::kinds() {
+                    let name = layer_style::adjust_name(&a);
+                    let job = menu_icons::badge(name, layer_style::sssp_only(&a).then_some("sssp"));
+                    if ui.selectable_label(false, job).clicked() {
+                        self.add_adjust_layer(a);
+                    }
+                }
+            });
+            if sai_ui::footer_icon_button(ui, "square-plus", tr("Новый слой")).clicked() {
+                self.add_layer(false);
+            }
+            if sai_ui::footer_icon_button(ui, "trash", tr("Удалить слой")).clicked() {
+                self.layer_action(LayerAction::Delete);
+            }
+        });
         if changed {
             // Структурные правки (порядок слоёв и т. п.) — один общий пересчёт в конце кадра.
             self.dirty = true;
