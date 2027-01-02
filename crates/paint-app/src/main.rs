@@ -65,6 +65,7 @@ use paint_core::mix::MixParams;
 use paint_core::selection::Combine;
 use paint_brush::{TexChoice, ToolKind};
 use settings::SettingsFile;
+use paint_core::color::ColorSpace;
 use paint_core::{
     BlendMode, BrushParams, Document, InputPoint, Layer, LiveStroke, Stabilizer, Stroke,
 };
@@ -154,6 +155,38 @@ const EXPORTS: [(&str, &str); 10] = [
     ("PSB (большой PSD, со слоями)", "psb"),
     ("OpenRaster (.ora, со слоями)", "ora"),
 ];
+
+/// Форматы сохранения на странице «Сохранение» настроек: ключ, подпись, цветовое пространство по умолчанию.
+/// По умолчанию SSSP и TIFF пишутся в Display P3, остальные — в sRGB.
+const SAVE_COLOR_FORMATS: [(&str, &str, ColorSpace); 11] = [
+    ("sssp", "SSSP", ColorSpace::DisplayP3),
+    ("tif", "TIFF", ColorSpace::DisplayP3),
+    ("psd", "PSD / PSB", ColorSpace::Srgb),
+    ("jpg", "JPEG", ColorSpace::Srgb),
+    ("png", "PNG", ColorSpace::Srgb),
+    ("webp", "WebP", ColorSpace::Srgb),
+    ("ora", "OpenRaster (ORA)", ColorSpace::Srgb),
+    ("sai2", "SAI 2", ColorSpace::Srgb),
+    ("bmp", "BMP", ColorSpace::Srgb),
+    ("tga", "TGA", ColorSpace::Srgb),
+    ("qoi", "QOI", ColorSpace::Srgb),
+];
+
+/// Форматы, которые не умеют хранить ICC-профиль: для них доступен только sRGB.
+fn save_format_supports_p3(key: &str) -> bool {
+    !matches!(key, "sai2" | "tga" | "qoi")
+}
+
+/// Номер строки настройки цвета по расширению файла.
+fn save_color_index(ext: &str) -> Option<usize> {
+    let key = match ext {
+        "tiff" => "tif",
+        "psb" => "psd",
+        "jpeg" => "jpg",
+        other => other,
+    };
+    SAVE_COLOR_FORMATS.iter().position(|r| r.0 == key)
+}
 
 /// Следующее свободное имя с номером: `рисунок.sai2` → `рисунок_001.sai2`, `рисунок_009.sai2` →
 /// `рисунок_010.sai2` (ширина номера сохраняется, не меньше трёх цифр); занятые номера пропускаются.
@@ -1277,11 +1310,17 @@ struct Options {
     /// Windows: брать перо через WinTab, если драйвер его даёт (иначе — Windows Ink). Пока
     /// выключено по умолчанию: на настоящем планшете ещё не проверено.
     wintab: bool,
+    /// Цветовое пространство сохранения для каждого формата (порядок — `SAVE_COLOR_FORMATS`).
+    save_color: [ColorSpace; SAVE_COLOR_FORMATS.len()],
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dbl_props: true, swap_zoom: false, esc_nav: true, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, btn_middle: 1, btn_right: 0 }
+        let mut save_color = [ColorSpace::Srgb; SAVE_COLOR_FORMATS.len()];
+        for (i, (_, _, sp)) in SAVE_COLOR_FORMATS.iter().enumerate() {
+            save_color[i] = *sp;
+        }
+        Self { dbl_props: true, swap_zoom: false, esc_nav: true, size_relative: false, spring_tools: false, spring_color: false, spring_funcs: false, spring_ms: 250, duplex_revert: false, move_guard_ms: 300, history_mb: 1024, recovery_min: 3, pressure_curve: paint_core::curve::PressureCurve::default(), popup_palette: false, psd16: false, psd_exact: false, min_pressure: 0.0, wintab: false, btn_middle: 1, btn_right: 0, save_color }
     }
 }
 
@@ -2351,6 +2390,10 @@ struct PaintApp {
     /// «Настройки»: действующие и окно правки (копия до OK).
     opts: Options,
     opts_edit: Option<Options>,
+    /// Страница окна настроек: 0 — «Общие», 1 — «Сохранение».
+    opts_page: u8,
+    /// Высота окна «Настройки» (задаётся тягой снизу, как у «Параметров кисти»).
+    opts_h: Option<f32>,
     /// Удерживаемая клавиша: какая, когда нажата, что вернуть.
     spring: Option<(egui::Key, Instant, SpringUndo)>,
     /// Инструмент до последнего переключения клавишей (для повторного нажатия).
@@ -2947,6 +2990,8 @@ impl PaintApp {
             viewer_view: (0, 0),
             opts: Options::default(),
             opts_edit: None,
+            opts_page: 0,
+            opts_h: None,
             spring: None,
             prev_tool: (Tool::Brush, 0),
             last_mod_key: None,
@@ -3774,6 +3819,15 @@ app.open_canvas_dialog(d == "resolution")
         if let Some(v) = s.f32("opt.min_pressure") {
             o.min_pressure = v.clamp(0.0, 0.9);
         }
+        // цветовое пространство сохранения по форматам (старые настройки получают умолчания)
+        for (i, (key, _, default)) in SAVE_COLOR_FORMATS.iter().enumerate() {
+            o.save_color[i] = *default;
+            if save_format_supports_p3(key) {
+                if let Some(sp) = s.str(&format!("opt.save_color.{key}")).and_then(|v| ColorSpace::parse(&v)) {
+                    o.save_color[i] = sp;
+                }
+            }
+        }
         if let Some(v) = s.str("opt.pressure_curve") {
             let n: Vec<f32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
             if let [x1, y1, x2, y2] = n[..] {
@@ -3802,6 +3856,9 @@ app.open_canvas_dialog(d == "resolution")
         // высота окна «Параметры кисти», выставленная тягой за нижнюю полоску
         if let Some(v) = s.f32("params.h") {
             self.bp_h = Some(v.clamp(160.0, 4000.0));
+        }
+        if let Some(v) = s.f32("options.h") {
+            self.opts_h = Some(v.clamp(Self::OPT_H_MIN, 4000.0));
         }
         s.read_bool("size_list_bottom", &mut self.win.size_list_bottom);
         if let Some(v) = s.f32("hsv_mode") {
@@ -4125,6 +4182,9 @@ app.open_canvas_dialog(d == "resolution")
         s.set("opt.min_pressure", o.min_pressure);
         s.set("opt.wintab", o.wintab as u8);
         s.set("opt.btn_middle", o.btn_middle);
+        for (i, (key, _, _)) in SAVE_COLOR_FORMATS.iter().enumerate() {
+            s.set(&format!("opt.save_color.{key}"), o.save_color[i].key());
+        }
         s.set("opt.btn_right", o.btn_right);
         s.set("layers_right", w.layers_right as u8);
         s.set("dock_ui", w.dock as u8);
@@ -4140,6 +4200,7 @@ app.open_canvas_dialog(d == "resolution")
         s.set("params.open", self.params_open as u8);
         s.set("params.tab", self.bp_tab);
         s.set("params.h", self.bp_h.unwrap_or(Self::BP_H_DEFAULT));
+        s.set("options.h", self.opts_h.unwrap_or(Self::OPT_H_DEFAULT));
         s.set("size_list_bottom", w.size_list_bottom as u8);
         s.remove("size_list_top");
         s.set("hsv_mode", w.hsv_mode);
@@ -6626,6 +6687,15 @@ app.open_canvas_dialog(d == "resolution")
     /// Минимальная высота окна: верхняя строка с вкладками, колонка категорий слева
     /// (полоса силы и 8 строк) и полоса тяги снизу. Ниже окно всё равно не ужмётся.
     const BP_H_MIN: f32 = 280.0;
+    /// Высота окна «Настройки»: меняется только тягой за нижнюю полоску и не зависит
+    /// от содержимого выбранной категории (страницы прокручиваются внутри).
+    const OPT_H_DEFAULT: f32 = 420.0;
+    const OPT_H_MIN: f32 = 220.0;
+
+    fn opt_height(&self, cap: f32) -> f32 {
+        let user = self.opts_h.unwrap_or(Self::OPT_H_DEFAULT);
+        user.clamp(Self::OPT_H_MIN, cap.max(Self::OPT_H_MIN))
+    }
 
     fn dual_mode_key(m: paint_core::dual::DualMode) -> &'static str {
         match m {
@@ -8240,7 +8310,6 @@ app.open_canvas_dialog(d == "resolution")
             .collapsible(false)
             .resizable(false)
             .title_center()
-            .outline_px(2.0)
             .min_width(300.0)
             .max_width(300.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -9401,14 +9470,22 @@ app.open_canvas_dialog(d == "resolution")
         }
     }
 
+    /// Цветовое пространство сохранения, выбранное для этого расширения в настройках.
+    fn save_color_for_ext(&self, ext: &str) -> ColorSpace {
+        let ext = ext.to_ascii_lowercase();
+        save_color_index(&ext).map(|i| self.opts.save_color[i]).unwrap_or(ColorSpace::Srgb)
+    }
+
     fn save_to(&mut self, path: PathBuf) {
         if self.transform.is_some() {
             self.finish_transform(true);
         }
         let old_key = recovery_key(self.file.as_deref(), &self.doc, &self.recovery_session);
         let started = Instant::now();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let color = self.save_color_for_ext(ext);
         let result: Result<Vec<String>, Box<dyn std::error::Error>> =
-            paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact });
+            paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact, color });
         match result {
             Ok(notes) => {
                 let mut msg = trf("Сохранено: {0} (за {1} с)", &[&path.display(), &format!("{:.1}", started.elapsed().as_secs_f32())]);
@@ -9451,15 +9528,16 @@ app.open_canvas_dialog(d == "resolution")
     }
 
     fn export_to(&mut self, path: PathBuf, ext: &str) {
+        let color = self.save_color_for_ext(ext);
         let result: Result<Vec<String>, Box<dyn std::error::Error>> = match ext {
-            "psd" | "psb" | "ora" | "sssp" => paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact }),
+            "psd" | "psb" | "ora" | "sssp" => paint_formats::convert::save(&self.doc, &path, paint_formats::psd::SaveOptions { big: false, deep: self.opts.psd16, exact: self.opts.psd_exact, color }),
             _ if !self.doc.fits_flat() => Err(trf("Холст {0}×{1} слишком велик для этого действия: нужно больше 2 ГБ памяти разом", &[&self.doc.width, &self.doc.height]).into()),
             _ => {
                 let mut img = self.doc.flatten();
                 if self.watermark_on {
                     paint_formats::watermark::apply(&mut img, self.doc.width, self.doc.height, &self.watermark);
                 }
-                paint_core::io::save_image(&path, self.doc.width, self.doc.height, &img).map(|_| Vec::new())
+                paint_core::io::save_image_space(&path, self.doc.width, self.doc.height, &img, color).map(|_| Vec::new())
             }
         };
         self.status = match result {
@@ -14396,6 +14474,7 @@ app.open_canvas_dialog(d == "resolution")
                 }
                 if ui.add(menu_icons::button("Настройки…")).clicked() {
                     self.opts_edit = Some(self.opts);
+            self.opts_page = 0;
                     ui.close_menu();
                 }
                 ui.separator();
@@ -19360,17 +19439,110 @@ impl PaintApp {
         let Some(mut o) = self.opts_edit else { return };
         let (mut ok, mut cancel) = (false, false);
         let mut open = true;
-        crate::sai_ui::dialog(tr("Настройки")).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        let mut page = self.opts_page.min(5);
+        // Оформление и перетаскивание — как у плавающего окна «Параметры кисти».
+        let body_font = ctx.style().text_styles.get(&egui::TextStyle::Body).cloned().unwrap_or_else(|| egui::FontId::proportional(12.0));
+        let half_text = ctx.fonts(|f| f.row_height(&body_font)) * 0.5;
+        let half_char = ctx.fonts(|f| f.glyph_width(&body_font, '中')) * 0.5;
+        let screen = ctx.screen_rect();
+        let default_top = ((screen.height() - (Self::OPT_H_DEFAULT + 72.0)) * 0.5).max(12.0);
+        let default_pos = egui::pos2(screen.center().x - 290.0, default_top);
+        let area_id = egui::Id::new("options_window");
+        let pos_id = egui::Id::new("options_window_pos");
+        let grab_id = egui::Id::new("options_window_grab");
+        let title_h = window_title_height(ctx);
+        let mut pos = ctx
+            .data(|d| d.get_temp::<egui::Pos2>(pos_id))
+            .or_else(|| ctx.memory(|m| m.area_rect(area_id)).map(|r| r.min))
+            .unwrap_or(default_pos);
+        let dragging = drag_window_by_title(ctx, area_id, pos_id, grab_id, &mut pos, title_h, self.hwnd, self.ppp);
+        let known = ctx.data(|d| d.get_temp::<egui::Pos2>(pos_id)).is_some();
+        ctx.data_mut(|d| d.insert_temp(pos_id, pos));
+        let cap = (screen.height() - default_top - 76.0).max(Self::OPT_H_MIN);
+        let h = self.opt_height(cap);
+        let mut win = crate::sai_ui::dialog(tr("Настройки"))
+            .title_center()
+            .title_scale(0.9)
+            .id(area_id)
+            .movable(false)
+            .top_frame()
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(580.0)
+            .min_width(580.0)
+            .max_width(580.0)
+            .padding(egui::Margin { left: half_char, right: half_char, top: half_text, bottom: half_char })
+            .default_pos(default_pos);
+        if known || dragging {
+            win = win.current_pos(pos);
+        }
+        win.show(ctx, |ui| {
             let head = |ui: &mut egui::Ui, t: &str| {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(t).color(Color32::from_rgb(160, 70, 20)));
                 ui.separator();
             };
+            // Как в окне «Параметры кисти»: слева колонка категорий, справа содержимое выбранной.
+            let full_w = ui.max_rect().width().max(ui.available_width());
+            let side_w = 128.0_f32;
+            let content_w = (full_w - side_w - Self::BP_SIDEBAR_GAP).max(300.0);
+            let divider_top = ui.cursor().top();
+            let mut divider_x = 0.0_f32;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let side = ui.allocate_ui_with_layout(
+                    Vec2::new(side_w, h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(side_w);
+                        let gap = 3.0_f32;
+                        let row_w = side_w;
+                        let x0 = ui.max_rect().left();
+                        let mut y = ui.max_rect().top() + 3.0;
+                        for (i, name) in [(0u8, tr("Общие")), (1u8, tr("Клавиши инструментов")), (2u8, tr("Защита слоя")), (3u8, tr("Память")), (4u8, tr("Кривая пера")), (5u8, tr("Сохранение"))] {
+                            let rect = egui::Rect::from_min_size(egui::pos2(x0, y), Vec2::new(row_w, 24.0));
+                            let (resp, _) = sai_ui::side_tab_button_rect(ui, rect, name, page == i, None);
+                            if resp.clicked() {
+                                page = i;
+                            }
+                            y += 24.0 + gap;
+                        }
+                        ui.advance_cursor_after_rect(egui::Rect::from_min_size(
+                            egui::pos2(x0, ui.max_rect().top()),
+                            Vec2::new(row_w, y - gap - ui.max_rect().top()),
+                        ));
+                    },
+                );
+                let side_right = side.response.rect.right();
+                divider_x = side_right + Self::BP_SIDEBAR_GAP * 0.5;
+                ui.add_space(Self::BP_SIDEBAR_GAP);
+                ui.allocate_ui_with_layout(Vec2::new(content_w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 5.0);
+                    ui.set_min_width(content_w);
+                    ui.set_max_width(content_w);
+                    sai_ui::solid_scroll_for(ui);
+                    let panel_w = (content_w - sai_ui::SOLID_SCROLL_W).max(260.0);
+                    let footer_h = 30.0_f32;
+                    let page_h = (h - footer_h).max(80.0);
+                    ui.allocate_ui_with_layout(Vec2::new(content_w, page_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_min_width(content_w);
+                        ui.set_max_width(content_w);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("opt_page_scroll", page))
+                            .drag_to_scroll(false)
+                            .auto_shrink([false, false])
+                            .max_height(page_h)
+                            .show(ui, |ui| {
+                                ui.set_min_width(panel_w);
+                                ui.set_max_width(panel_w);
+            if page == 0 {
             head(ui, tr("Общие"));
             ui.checkbox(&mut o.dbl_props, tr("Двойной щелчок по слою открывает свойства"));
             ui.checkbox(&mut o.swap_zoom, tr("Колесо мыши масштабирует наоборот"));
             ui.checkbox(&mut o.esc_nav, tr("Esc — навигация вида: масштаб и поворот")).on_hover_text(tr("Короткий Esc возвращает угол; удержание с мышью — только масштаб и поворот"));
             ui.checkbox(&mut o.size_relative, tr("Клавиши размера кисти меняют его на четверть, а не по списку"));
+            } else if page == 1 {
             head(ui, tr("Клавиши инструментов и функций"));
             ui.checkbox(&mut o.spring_tools, tr("Удержание клавиши инструмента — временный выбор до отпускания"));
             ui.checkbox(&mut o.spring_color, tr("То же для смены основного цвета (X)"));
@@ -19396,11 +19568,13 @@ impl PaintApp {
             ui.checkbox(&mut o.psd_exact, tr("PSD и PSB: сохранить вид точно — слои с режимами SAI пишутся готовым видом"));
             ui.checkbox(&mut o.duplex_revert, tr("Повторное нажатие клавиши инструмента возвращает прежний"));
             ui.weak(tr("(*) Зеркало вида, «Не замечать линейку», «Прямая линия»"));
+            } else if page == 2 {
             head(ui, tr("Защита от случайного сдвига слоя"));
             ui.horizontal(|ui| {
                 ui.label(tr("После сочетания с Ctrl или Alt Ctrl + перетаскивание не двигает слой, мс:"));
                 ui.add(egui::DragValue::new(&mut o.move_guard_ms).range(0..=2000));
             });
+            } else if page == 3 {
             head(ui, tr("Память и восстановление"));
             ui.horizontal(|ui| {
                 ui.label(tr("Память истории, МБ (верхний предел; при нехватке свободной RAM снижается):"));
@@ -19410,6 +19584,7 @@ impl PaintApp {
                 ui.label(tr("Копия для восстановления после сбоя — раз в, мин:"));
                 ui.add(egui::DragValue::new(&mut o.recovery_min).range(1..=60));
             });
+            } else if page == 4 {
             head(ui, tr("Кривая нажима пера"));
             ui.horizontal(|ui| {
                 sai_ui::curve_editor(ui, &mut o.pressure_curve, 140.0);
@@ -19428,14 +19603,75 @@ impl PaintApp {
                 }
             }).response.on_hover_text(tr("Слабее — перо не рисует (защита от случайных касаний); нажим отсчитывается от этого порога"));
             ui.checkbox(&mut o.wintab, tr("Windows: перо через WinTab (нужен перезапуск)")).on_hover_text(tr("WinTab даёт нажим, наклон и поворот пера, если драйвер планшета его поддерживает; выключено или без WinTab — Windows Ink"));
-            ui.add_space(6.0);
+            } else {
+                // страница «Сохранение»: у каждого формата свой выпадающий выбор цветового пространства
+                head(ui, tr("Сохранение"));
+                egui::Grid::new("opt_save_color_grid").num_columns(2).spacing([28.0, 9.0]).show(ui, |ui| {
+                    for (i, (key, label, _)) in SAVE_COLOR_FORMATS.iter().enumerate() {
+                        ui.label(*label);
+                        let supports_p3 = save_format_supports_p3(key);
+                        let cur = o.save_color[i];
+                        egui::ComboBox::from_id_salt(("opt_save_color", i)).width(190.0).selected_text(cur.title()).show_ui(ui, |ui| {
+                            for sp in ColorSpace::ALL {
+                                if sp == ColorSpace::DisplayP3 && !supports_p3 {
+                                    continue;
+                                }
+                                ui.selectable_value(&mut o.save_color[i], sp, sp.title());
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ok = ui.button("OK").clicked();
+                        if ui.button(tr("По умолчанию")).clicked() {
+                            o = Options::default();
+                        }
+                    });
+                });
+            });
+            // Тяга высоты окна — полоска под содержимым, как в «Параметрах кисти»;
+            // высота фиксируется и не зависит от выбранной категории.
+            let mut drag_dy = 0.0_f32;
+            let mut height_done = false;
             ui.horizontal(|ui| {
-                ok = ui.button("OK").clicked();
-                if ui.button(tr("По умолчанию")).clicked() {
-                    o = Options::default();
+                let (_, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(8.0), 8.0), egui::Sense::drag());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                if resp.dragged() {
+                    drag_dy += resp.drag_delta().y;
+                }
+                if resp.drag_stopped() {
+                    height_done = true;
                 }
             });
+            if drag_dy != 0.0 {
+                let base = h.max(Self::OPT_H_MIN);
+                self.opts_h = Some((base + drag_dy).clamp(Self::OPT_H_MIN, cap.max(Self::OPT_H_MIN)));
+                ui.ctx().request_repaint();
+            }
+            if height_done {
+                self.save_settings();
+            }
+            // вертикальный разделитель колонок, как в окне «Параметры кисти»
+            let divider_bottom = ui.min_rect().bottom();
+            let ppp = ui.ctx().pixels_per_point().max(1.0);
+            let x_px = (divider_x * ppp).floor();
+            let top_px = (divider_top * ppp).round();
+            let bottom_px = (divider_bottom * ppp).round();
+            let line_rect = egui::Rect::from_min_max(
+                egui::pos2(x_px / ppp, top_px / ppp),
+                egui::pos2((x_px + 1.0) / ppp, bottom_px / ppp),
+            );
+            ui.ctx().layer_painter(ui.layer_id()).rect_filled(line_rect, 0.0, sai_ui::gray(222));
         });
+        if let Some(rect) = ctx.memory(|m| m.area_rect(area_id)) {
+            ctx.data_mut(|d| d.insert_temp(pos_id, rect.min));
+        }
+        self.opts_page = page;
         if !open {
             cancel = true;
         }
@@ -19838,7 +20074,10 @@ impl PaintApp {
         match cmd {
             M::Action(a) => self.custom.forced = Some(a),
             M::About => self.show_about = true,
-            M::Settings => self.opts_edit = Some(self.opts),
+            M::Settings => {
+                self.opts_edit = Some(self.opts);
+                self.opts_page = 0;
+            }
             M::Keys => self.show_keys = true,
             M::Hotkeys => self.show_keys = true,
             M::NewCanvas => {
@@ -20234,8 +20473,7 @@ fn dual_mode_label(m: paint_core::dual::DualMode) -> &'static str {
 }
 
 fn window_title_height(ctx: &egui::Context) -> f32 {
-    let ppp = ctx.pixels_per_point();
-    crate::sai_ui::dialog_frame(ppp) + crate::sai_ui::dialog_title_h(ppp)
+    crate::sai_ui::dialog_title_h(ctx.pixels_per_point())
 }
 
 /// Перетаскивание окна за полосу заголовка: положение считается от системного курсора

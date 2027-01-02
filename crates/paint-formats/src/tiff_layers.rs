@@ -29,6 +29,8 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 const TAG_PHOTOSHOP: u16 = 34377;
 /// Тег TIFF: данные Photoshop (`ImageSourceData`).
 const TAG_IMAGE_SOURCE: u16 = 37724;
+/// Тег TIFF: встроенный профиль ICC (`InterColorProfile`).
+const TAG_ICC: u16 = 34675;
 
 /// Начало тега 37724 с длинами PSD (по 4 байта).
 const SIGNATURE: &[u8; 36] = b"Adobe Photoshop Document Data Block\0";
@@ -73,10 +75,16 @@ pub fn save(doc: &Document, path: &Path, o: psd::SaveOptions) -> Res<Vec<String>
     if !doc.fits_flat() {
         return Err(format!("холст {}×{} слишком велик для TIFF — нужна вся сведённая картинка разом", doc.width, doc.height).into());
     }
+    let color = o.color;
     let mut warnings = Vec::new();
-    let layers = psd::layers_for_save(doc, o);
+    let mut layers = psd::layers_for_save(doc, o);
     // Один простой слой TIFF хранит точно и без данных слоёв — так файл читают все программы.
     let layered = !plain_single(doc) && !layers.is_empty();
+    if layered && color != paint_core::color::ColorSpace::Srgb {
+        if let Some(t) = paint_core::color::plan_space16(color)? {
+            paint_core::color::convert_layers(layers.to_mut(), &t)?;
+        }
+    }
     if layered && (doc.width > MAX_SIDE || doc.height > MAX_SIDE) {
         return Err(format!("холст {}×{} больше {MAX_SIDE}: многослойный TIFF такой размер не держит — сохраните в .psb", doc.width, doc.height).into());
     }
@@ -116,8 +124,11 @@ pub fn save(doc: &Document, path: &Path, o: psd::SaveOptions) -> Res<Vec<String>
     let resources = resolution_resource(doc);
     let isd = info.as_deref().map(image_source_data);
     let dpi = dpi_of(doc);
-    let rgba = doc.flatten();
-    write_tiff(path, doc.width, doc.height, &rgba, dpi, &resources, isd.as_deref())?;
+    let mut rgba = doc.flatten();
+    if color != paint_core::color::ColorSpace::Srgb {
+        paint_core::color::convert_rgba8(&mut rgba, color)?;
+    }
+    write_tiff(path, doc.width, doc.height, &rgba, dpi, &resources, isd.as_deref(), color)?;
     Ok(warnings)
 }
 
@@ -235,7 +246,7 @@ fn strips(rgba: &[u8], w: u32, h: u32) -> (Vec<Vec<u8>>, u32) {
 }
 
 /// Записать TIFF (порядок байтов — старший первым, как у PSD), сжатие Deflate.
-fn write_tiff(path: &Path, w: u32, h: u32, rgba: &[u8], dpi: f64, resources: &[u8], isd: Option<&[u8]>) -> Res<()> {
+fn write_tiff(path: &Path, w: u32, h: u32, rgba: &[u8], dpi: f64, resources: &[u8], isd: Option<&[u8]>, color: paint_core::color::ColorSpace) -> Res<()> {
     if rgba.len() != (w as usize) * (h as usize) * 4 {
         return Err("TIFF: размер сведённой картинки не сходится".into());
     }
@@ -261,6 +272,8 @@ fn write_tiff(path: &Path, w: u32, h: u32, rgba: &[u8], dpi: f64, resources: &[u
         ascii(305, "GrazySAI"),     // программа
         shorts(338, &[2]),          // альфа без предумножения
         bytes(TAG_PHOTOSHOP, TYPE_BYTE, resources.to_vec()),
+        // 34675 (InterColorProfile): профиль выбранного пространства (sRGB или Display P3)
+        bytes(TAG_ICC, TYPE_UNDEFINED, color.icc()),
     ];
     if let Some(isd) = isd {
         entries.push(bytes(TAG_IMAGE_SOURCE, TYPE_UNDEFINED, isd.to_vec()));
@@ -355,6 +368,8 @@ pub fn load(path: &Path) -> Res<(Document, Vec<String>)> {
     // Слои Photoshop читаются до картинки: декодер отдаёт теги из того же IFD. Слои —
     // источник документа; сведённую страницу читаем, только если их нет или они не разобраны.
     let layer_tag = dec.find_tag(tiff::tags::Tag::Unknown(TAG_IMAGE_SOURCE)).ok().flatten().and_then(|v| v.into_u8_vec().ok());
+    // Профиль ICC страницы (34675): переводим им весь документ в sRGB после сборки
+    let icc = dec.find_tag(tiff::tags::Tag::Unknown(TAG_ICC)).ok().flatten().and_then(|v| v.into_u8_vec().ok()).filter(|v| v.len() >= 128);
     let mut warnings = Vec::new();
     let from_layers = match layer_tag.as_deref() {
         Some(tag) => match layers_from_tag(tag, w, h, &mut warnings) {
@@ -410,6 +425,14 @@ pub fn load(path: &Path) -> Res<(Document, Vec<String>)> {
             Document::from_rgba(w, h, &rgba)
         }
     };
+    // Цветовой профиль TIFF: пиксели слоёв или сведённой страницы переводим в sRGB.
+    if let Some(icc) = icc {
+        match paint_core::color::apply_to_document(&mut doc, &paint_core::color::Source::Icc(icc)) {
+            Ok(Some(name)) => warnings.push(format!("Цветовой профиль «{name}» переведён в sRGB")),
+            Ok(None) => {}
+            Err(e) => warnings.push(format!("Цветовой профиль не применён ({e}); картинка считается sRGB")),
+        }
+    }
     // Разрешение: тег TIFF (точки на дюйм) → как в документе (точек на сантиметр × 65536).
     if let Some(dpi) = resolution_of(path) {
         doc.resolution = ((dpi / 2.54) * 65536.0).round().max(1.0) as u32;
@@ -1044,5 +1067,43 @@ mod tests {
         assert!(px[0][0] > 20000 && px[0][1] < 1000, "первый пиксель красный: {px:?}");
         assert!(px[1][1] > 20000 && px[1][0] < 1000, "второй пиксель зелёный: {px:?}");
         assert!(px[2][2] > 20000, "третий пиксель синий: {px:?}");
+    }
+
+    #[test]
+    fn tiff_save_marks_srgb_and_foreign_icc_is_converted() {
+        let dir = std::env::temp_dir().join(format!("gs-tiff-color-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1) Наш TIFF: тег 34675 с sRGB, чтение возвращает те же цвета
+        let mut doc = Document::new(2, 1);
+        doc.layers.clear();
+        let mut l = Layer::new("p");
+        l.pixels.set(0, 0, paint_core::pixel::from_rgba8([200, 150, 130, 255]));
+        l.pixels.set(1, 0, paint_core::pixel::from_rgba8([128, 128, 128, 255]));
+        doc.layers.push(l);
+        let path = dir.join("ours.tiff");
+        save(&doc, &path, psd::SaveOptions::default()).expect("TIFF saved");
+        let mut dec = tiff::decoder::Decoder::new(BufReader::new(std::fs::File::open(&path).unwrap())).unwrap();
+        let icc = dec.find_tag(tiff::tags::Tag::Unknown(34675)).ok().flatten().and_then(|v| v.into_u8_vec().ok());
+        assert!(icc.is_some_and(|v| v.len() >= 128), "в нашем TIFF нет тега 34675");
+        let (back, _) = load(&path).expect("TIFF loaded");
+        let got = paint_core::pixel::to_rgba8(back.layers[0].pixels.get(0, 0));
+        assert!((got[0] as i32 - 200).abs() <= 1 && (got[2] as i32 - 130).abs() <= 1, "sRGB TIFF поплыл: {got:?}");
+        // 2) Чужой TIFF с Display P3: подменяем байты профиля внутри нашего файла (длина та же — добиваем нулями)
+        let own = paint_core::color::srgb_icc();
+        let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        assert!(p3.len() <= own.len(), "P3 ICC длиннее нашего sRGB");
+        let mut p3icc = p3.clone();
+        p3icc.resize(own.len(), 0);
+        let mut raw = std::fs::read(&path).unwrap();
+        let pos = raw.windows(own.len()).position(|w| w == own.as_slice()).expect("не нашли свой ICC в TIFF");
+        raw[pos..pos + own.len()].copy_from_slice(&p3icc);
+        let p3path = dir.join("p3.tiff");
+        std::fs::write(&p3path, &raw).unwrap();        let (d, notes) = load(&p3path).expect("P3 TIFF loaded");
+        assert!(notes.iter().any(|n| n.contains("sRGB")), "нет замечания о профиле: {notes:?}");
+        let c0 = paint_core::pixel::to_rgba8(d.layers[0].pixels.get(0, 0));
+        assert_ne!(&c0[..3], &[200u8, 150, 130][..], "P3-цвета должны измениться");
+        let c1 = paint_core::pixel::to_rgba8(d.layers[0].pixels.get(1, 0));
+        assert!((c1[0] as i32 - 128).abs() <= 2, "серый поплыл: {c1:?}");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -13,6 +13,8 @@ png = "0.17"
 tiff = "0.9"
 zune-core = "0.4"
 zune-jpeg = "0.4"
+# 色彩管理（解析嵌入的 ICC 并在导入时转到 sRGB）。Уже в lock как зависимость image — офлайн-сборка та же.
+moxcms = "0.8.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }

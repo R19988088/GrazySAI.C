@@ -296,81 +296,6 @@ fn block(key: &[u8; 4], data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Профиль ICC v2 «sRGB», собранный из определения стандарта (основные цвета, приведённые к D50,
-/// кривая sRGB таблицей из 1024 точек). Нужен 16-битным файлам: без профиля Krita и другие
-/// программы считают 16-битный RGB линейным, и картинка светлеет.
-fn srgb_icc() -> Vec<u8> {
-    let fixed = |v: f64| ((v * 65536.0).round() as i32).to_be_bytes();
-    let xyz = |x: f64, y: f64, z: f64| -> Vec<u8> {
-        let mut t = b"XYZ \0\0\0\0".to_vec();
-        for v in [x, y, z] {
-            t.extend(fixed(v));
-        }
-        t
-    };
-    let mut desc = b"desc\0\0\0\0".to_vec();
-    let name = b"sRGB (GrazySAI)\0";
-    desc.extend((name.len() as u32).to_be_bytes());
-    desc.extend(name);
-    desc.extend([0u8; 4 + 4 + 2 + 1 + 67]);
-    let mut cprt = b"text\0\0\0\0".to_vec();
-    cprt.extend(b"No copyright, use freely\0");
-    let mut curv = b"curv\0\0\0\0".to_vec();
-    curv.extend(1024u32.to_be_bytes());
-    for i in 0..1024 {
-        let v = i as f64 / 1023.0;
-        let l = if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-        curv.extend(((l * 65535.0).round() as u16).to_be_bytes());
-    }
-    let tags: Vec<(&[u8; 4], Vec<u8>)> = vec![
-        (b"desc", desc),
-        (b"cprt", cprt),
-        (b"wtpt", xyz(0.9642, 1.0, 0.8249)),
-        (b"rXYZ", xyz(0.436_074_7, 0.222_504_5, 0.013_932_2)),
-        (b"gXYZ", xyz(0.385_064_9, 0.716_878_6, 0.097_104_5)),
-        (b"bXYZ", xyz(0.143_080_4, 0.060_616_9, 0.714_173_3)),
-        (b"rTRC", curv),
-    ];
-    // gTRC и bTRC ссылаются на ту же кривую
-    let count = tags.len() + 2;
-    let mut body = Vec::new();
-    let mut table = Vec::new();
-    let start = 128 + 4 + count * 12;
-    let mut trc = (0, 0);
-    for (sig, data) in &tags {
-        let off = start + body.len();
-        table.push((**sig, off, data.len()));
-        if *sig == b"rTRC" {
-            trc = (off, data.len());
-        }
-        body.extend(data);
-        body.resize(body.len().div_ceil(4) * 4, 0);
-    }
-    table.push((*b"gTRC", trc.0, trc.1));
-    table.push((*b"bTRC", trc.0, trc.1));
-    let size = start + body.len();
-    let mut out = Vec::with_capacity(size);
-    out.extend((size as u32).to_be_bytes());
-    out.extend([0u8; 4]);
-    out.extend(0x0210_0000u32.to_be_bytes());
-    out.extend(b"mntrRGB XYZ ");
-    out.extend([0u8; 12]); // дата
-    out.extend(b"acsp");
-    out.extend([0u8; 4 + 4 + 4 + 4 + 8 + 4]);
-    for v in [0.9642, 1.0, 0.8249] {
-        out.extend(fixed(v));
-    }
-    out.resize(128, 0);
-    out.extend((count as u32).to_be_bytes());
-    for (sig, off, len) in table {
-        out.extend(sig);
-        out.extend((off as u32).to_be_bytes());
-        out.extend((len as u32).to_be_bytes());
-    }
-    out.extend(body);
-    out
-}
-
 /// Как сохранять PSD.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SaveOptions {
@@ -381,6 +306,8 @@ pub struct SaveOptions {
     /// «Сохранить вид точно»: слои с режимами SAI, которых нет в PSD, пишутся обычными слоями
     /// с готовым результатом (см. [`baked_layers`]).
     pub exact: bool,
+    /// Цветовое пространство файла (по умолчанию sRGB).
+    pub color: paint_core::color::ColorSpace,
 }
 
 /// Сохранить документ в PSD.
@@ -390,8 +317,13 @@ pub fn save(doc: &Document, path: &Path) -> Res<()> {
 
 /// Сохранить в PSD или PSB с настройками.
 pub fn save_with(doc: &Document, path: &Path, o: SaveOptions) -> Res<()> {
-    let layers = layers_for_save(doc, o);
-    save_as(doc, layers.as_ref(), path, o.big, o.deep)
+    let mut layers = layers_for_save(doc, o);
+    if o.color != paint_core::color::ColorSpace::Srgb {
+        if let Some(t) = paint_core::color::plan_space16(o.color)? {
+            paint_core::color::convert_layers(layers.to_mut(), &t)?;
+        }
+    }
+    save_as(doc, layers.as_ref(), path, o.big, o.deep, o.color)
 }
 
 /// Слои, которые попадут в файл: при `exact` — со «Сохранить вид точно»
@@ -570,7 +502,7 @@ fn put_len(out: &mut Vec<u8>, n: usize, big: bool) {
     }
 }
 
-fn save_as(doc: &Document, layers: &[Layer], path: &Path, big: bool, deep: bool) -> Res<()> {
+fn save_as(doc: &Document, layers: &[Layer], path: &Path, big: bool, deep: bool, color: paint_core::color::ColorSpace) -> Res<()> {
     let (w, h) = (doc.width as usize, doc.height as usize);
     // запись слоёв: раздел в PSD дополняется до чётной длины
     let mut info = layer_info(layers, big, deep, (w, h), false);
@@ -587,12 +519,12 @@ fn save_as(doc: &Document, layers: &[Layer], path: &Path, big: bool, deep: bool)
     out.extend((if deep { 16u16 } else { 8 }).to_be_bytes());
     out.extend(3u16.to_be_bytes()); // RGB
     out.extend(0u32.to_be_bytes()); // цветовой режим
-    if deep {
-        // ресурс 1039 — профиль ICC: без имени (байт длины 0 и байт выравнивания)
-        let icc = srgb_icc();
+    // ресурс 1039 — профиль ICC (sRGB или Display P3): чтобы Photoshop и другие не гадали о пространстве
+    {
+        let icc = color.icc();
         let mut res = b"8BIM".to_vec();
         res.extend(1039u16.to_be_bytes());
-        res.extend([0, 0]);
+        res.extend([0, 0]); // имя: байт длины 0 и байт выравнивания
         res.extend((icc.len() as u32).to_be_bytes());
         res.extend(&icc);
         if !res.len().is_multiple_of(2) {
@@ -600,8 +532,6 @@ fn save_as(doc: &Document, layers: &[Layer], path: &Path, big: bool, deep: bool)
         }
         out.extend((res.len() as u32).to_be_bytes());
         out.extend(res);
-    } else {
-        out.extend(0u32.to_be_bytes()); // ресурсы
     }
     let mut lm = Vec::new();
     put_len(&mut lm, info.len(), big);
@@ -612,7 +542,8 @@ fn save_as(doc: &Document, layers: &[Layer], path: &Path, big: bool, deep: bool)
     // сведённая картинка: R, G, B, A — заголовок со всеми длинами строк, затем строки; у 16 бит
     // PackBits сжимает байты строки (по 2 на отсчёт, старший первым)
     let planes = if deep {
-        let flat = doc.flatten16();
+        let mut flat = doc.flatten16();
+        paint_core::color::convert_rgba16_flat(&mut flat, color)?;
         (0..4)
             .map(|k| {
                 let bytes: Vec<u8> = flat.as_chunks::<4>().0.iter().flat_map(|p| p[k].to_be_bytes()).collect();
@@ -620,7 +551,11 @@ fn save_as(doc: &Document, layers: &[Layer], path: &Path, big: bool, deep: bool)
             })
             .collect::<Vec<_>>()
     } else {
-        encode_planes(&doc.flatten(), w, h, &[0, 1, 2, 3], big)
+        let mut flat = doc.flatten();
+        if color != paint_core::color::ColorSpace::Srgb {
+            paint_core::color::convert_rgba8(&mut flat, color)?;
+        }
+        encode_planes(&flat, w, h, &[0, 1, 2, 3], big)
     };
     out.extend(1u16.to_be_bytes());
     let cb = if big { 4 } else { 2 };
@@ -786,39 +721,46 @@ fn read_channel(data: &[u8], w: usize, h: usize, depth: u16, big: bool) -> Res<V
     Ok(samples(&unpack(comp, body, &counts, h, row_bytes, depth)?, depth))
 }
 
-/// Встроенный профиль цвета (ресурс 1039) линейный — гамма 1 (так Krita по умолчанию пишет
-/// 16 бит: «sRGB-elle-V2-g10»). Тогда цвета переводятся в sRGB, иначе берутся как есть.
-fn linear_profile(res: &[u8]) -> bool {
+/// Встроенный профиль цвета (ресурс 1039): байты ICC из раздела ресурсов.
+fn resource_icc(res: &[u8]) -> Option<&[u8]> {
     let be32 = |d: &[u8], o: usize| d.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
     let mut p = 0;
     while p + 12 <= res.len() && &res[p..p + 4] == b"8BIM" {
         let id = u16::from_be_bytes([res[p + 4], res[p + 5]]);
         let nl = res[p + 6] as usize;
         let q = p + 6 + (nl + 2) / 2 * 2; // имя: байт длины и текст, до чётного
-        let Some(size) = be32(res, q) else { return false };
-        let data = res.get(q + 4..q + 4 + size).unwrap_or(&[]);
+        let Some(size) = be32(res, q) else { return None };
+        let data = res.get(q + 4..q + 4 + size)?;
         if id == 1039 {
-            let Some(count) = be32(data, 128) else { return false };
-            for t in 0..count.min(64) {
-                let e = 132 + t * 12;
-                if data.get(e..e + 4) != Some(b"rTRC") {
-                    continue;
-                }
-                let Some(off) = be32(data, e + 4) else { return false };
-                let tag = data.get(off..).unwrap_or(&[]);
-                return match tag.get(..4) {
-                    Some(b"curv") => match be32(tag, 8) {
-                        Some(0) => true,
-                        Some(1) => tag.get(12..14) == Some(&[1, 0]),
-                        _ => false,
-                    },
-                    Some(b"para") => be32(tag, 12).is_some_and(|g| (g as i64 - 0x10000).abs() < 0x100) && tag.get(8..10) == Some(&[0, 0]),
-                    _ => false,
-                };
-            }
-            return false;
+            return Some(data);
         }
         p = q + 4 + size.div_ceil(2) * 2;
+    }
+    None
+}
+
+/// Профиль из ресурса 1039 линейный — гамма 1 (так Krita по умолчанию пишет 16 бит:
+/// «sRGB-elle-V2-g10»). Запасной путь, если ICC не разобрал moxcms.
+fn linear_profile(res: &[u8]) -> bool {
+    let be32 = |d: &[u8], o: usize| d.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let Some(data) = resource_icc(res) else { return false };
+    let Some(count) = be32(data, 128) else { return false };
+    for t in 0..count.min(64) {
+        let e = 132 + t * 12;
+        if data.get(e..e + 4) != Some(b"rTRC") {
+            continue;
+        }
+        let Some(off) = be32(data, e + 4) else { return false };
+        let tag = data.get(off..).unwrap_or(&[]);
+        return match tag.get(..4) {
+            Some(b"curv") => match be32(tag, 8) {
+                Some(0) => true,
+                Some(1) => tag.get(12..14) == Some(&[1, 0]),
+                _ => false,
+            },
+            Some(b"para") => be32(tag, 12).is_some_and(|g| (g as i64 - 0x10000).abs() < 0x100) && tag.get(8..10) == Some(&[0, 0]),
+            _ => false,
+        };
     }
     false
 }
@@ -853,13 +795,23 @@ const EXPAND_MAX: usize = 1100;
 /// Открыть PSD или PSB: RGB или оттенки серого, 8/16/32 бита; слои, папки, маски слоя.
 /// 32-битные отсчёты приводятся к 16 битам (GrazySAI хранит документы 8 и 16 бит).
 pub fn load(path: &Path) -> Res<Document> {
+    load_ex(path).map(|(d, _)| d)
+}
+
+/// Открыть PSD/PSB и вернуть замечания (например, о переведённом цветовом профиле).
+pub fn load_ex(path: &Path) -> Res<(Document, Vec<String>)> {
     let d = std::fs::read(path)?;
-    load_bytes(&d)
+    load_bytes_ex(&d)
 }
 
 /// Разобрать PSD или PSB из байтов. Так же читаются слои из TIFF: из его тега
 /// `ImageSourceData` собирается PSD без сведённой картинки (см. `tiff_layers`).
 pub fn load_bytes(d: &[u8]) -> Res<Document> {
+    load_bytes_ex(d).map(|(d, _)| d)
+}
+
+/// То же, что `load_bytes`, плюс замечания о цветовом профиле.
+pub fn load_bytes_ex(d: &[u8]) -> Res<(Document, Vec<String>)> {
     let mut r = Reader { d, p: 0 };
     if r.take(4)? != b"8BPS" {
         return Err("не PSD".into());
@@ -891,7 +843,29 @@ pub fn load_bytes(d: &[u8]) -> Res<Document> {
     let n = r.u32()? as usize;
     // 32 бита Photoshop хранит в линейном sRGB: приводим к sRGB для 16-битных слоёв.
     let resources = r.take(n)?;
-    let linear = depth == 32 || linear_profile(resources);
+    let mut notes: Vec<String> = Vec::new();
+    let mut linear = depth == 32;
+    // Цветовой профиль из ресурса 1039: любой нелинейный (Adobe RGB, Display P3, ProPhoto…)
+    // переводим в sRGB один раз здесь, до записи пикселей в документ.
+    let mut color_tr: Option<paint_core::color::Transform16> = None;
+    if depth != 32 {
+        if let Some(icc) = resource_icc(resources).filter(|v| v.len() >= 128) {
+            match paint_core::color::plan16(&paint_core::color::Source::Icc(icc.to_vec())) {
+                Ok(Some(t)) => {
+                    notes.push(format!("Цветовой профиль «{}» переведён в sRGB", t.name()));
+                    color_tr = Some(t);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // moxcms не осилил профиль — остаётся старая эвристика «линейный или как есть»
+                    linear = linear_profile(resources);
+                    notes.push(format!("Цветовой профиль не применён ({e}); картинка считается sRGB"));
+                }
+            }
+        } else {
+            linear = linear_profile(resources);
+        }
+    }
     let lm_len = r.len(big)?;
     let lm_end = r.p + lm_len;
     let mut doc = Document::new(w as u32, h as u32);
@@ -1060,15 +1034,21 @@ pub fn load_bytes(d: &[u8]) -> Res<Document> {
                         }
                     }
                     _ => {
-                        if alpha.len() < lw * lh || color.iter().any(|c| c.len() < lw * lh) {
+                        let cnt = lw * lh;
+                        if alpha.len() < cnt || color.iter().any(|c| c.len() < cnt) {
                             return Err("PSD: у слоя неполные каналы".into());
+                        }
+                        let mut buf: Vec<[u16; 4]> = (0..cnt).map(|i| [color[0][i], color[1][i], color[2][i], alpha[i]]).collect();
+                        if let Some(t) = &color_tr {
+                            t.apply_rgba(&mut buf).map_err(|e| format!("PSD: {e}"))?;
                         }
                         for y in 0..lh {
                             for x in 0..lw {
                                 let i = y * lw + x;
-                                let a = alpha[i];
-                                if a > 0 {
-                                    layer.pixels.set(left + x as i32, top + y as i32, from_rgba16(encode([color[0][i], color[1][i], color[2][i], a], linear)));
+                                let c = buf[i];
+                                if c[3] > 0 {
+                                    let px = if linear { encode(c, true) } else { c };
+                                    layer.pixels.set(left + x as i32, top + y as i32, from_rgba16(px));
                                 }
                             }
                         }
@@ -1114,16 +1094,26 @@ pub fn load_bytes(d: &[u8]) -> Res<Document> {
             return Err("PSD: в сведённой картинке не хватает каналов".into());
         }
         let mut layer = Layer::new("Слой 1");
-        for i in 0..w * h {
-            let a = planes.get(ai).map_or(65535, |p| p[i]);
-            if a > 0 {
-                layer.pixels.set((i % w) as i32, (i / w) as i32, from_rgba16(encode([planes[ci[0]][i], planes[ci[1]][i], planes[ci[2]][i], a], linear)));
+        let cnt = w * h;
+        let mut buf: Vec<[u16; 4]> = (0..cnt)
+            .map(|i| {
+                let a = planes.get(ai).map_or(65535, |p| p[i]);
+                [planes[ci[0]][i], planes[ci[1]][i], planes[ci[2]][i], a]
+            })
+            .collect();
+        if let Some(t) = &color_tr {
+            t.apply_rgba(&mut buf).map_err(|e| format!("PSD: {e}"))?;
+        }
+        for (i, c) in buf.iter().enumerate() {
+            if c[3] > 0 {
+                let px = if linear { encode(*c, true) } else { *c };
+                layer.pixels.set((i % w) as i32, (i / w) as i32, from_rgba16(px));
             }
         }
         layers.push(layer);
     }
     doc.layers = layers;
-    Ok(doc)
+    Ok((doc, notes))
 }
 
 /// Маска слоя PSD (255 — видно) в маску GrazySAI (0x4000 — скрыто); за прямоугольником маски —
@@ -1241,6 +1231,64 @@ mod tests {
         assert_eq!(got.size, 6);
         assert_eq!(got.position, paint_core::style::StrokePos::Inside);
         assert_eq!(got.paint.color, [12, 200, 80]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- цветовой профиль ----
+
+    fn icc_resource(icc: &[u8]) -> Vec<u8> {
+        let mut res = b"8BIM".to_vec();
+        res.extend(1039u16.to_be_bytes());
+        res.extend([0, 0]);
+        res.extend((icc.len() as u32).to_be_bytes());
+        res.extend(icc);
+        if !res.len().is_multiple_of(2) {
+            res.push(0);
+        }
+        res
+    }
+
+    /// Заменить раздел ресурсов PSD (после заголовка 26 байт и данных цветового режима).
+    fn swap_resources(d: &[u8], new_res: &[u8]) -> Vec<u8> {
+        let mut p = 26;
+        let cm = u32::from_be_bytes(d[p..p + 4].try_into().unwrap()) as usize;
+        p += 4 + cm;
+        let old = u32::from_be_bytes(d[p..p + 4].try_into().unwrap()) as usize;
+        let mut out = d[..p].to_vec();
+        out.extend((new_res.len() as u32).to_be_bytes());
+        out.extend(new_res);
+        out.extend(&d[p + 4 + old..]);
+        out
+    }
+
+    #[test]
+    fn psd_8bit_gets_srgb_and_foreign_profile_is_converted() {
+        let dir = std::env::temp_dir().join(format!("gs-psd-color-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.psd");
+        let mut doc = Document::new(2, 1);
+        doc.layers.clear();
+        let mut l = Layer::new("p");
+        l.pixels.set(0, 0, from_rgba16([200 * 257, 150 * 257, 130 * 257, 65535]));
+        l.pixels.set(1, 0, from_rgba16([128 * 257, 128 * 257, 128 * 257, 65535]));
+        doc.layers.push(l);
+        save(&doc, &path).expect("PSD saved");
+        let bytes = std::fs::read(&path).unwrap();
+        // 8-битный PSD теперь несёт ресурс 1039 (sRGB ICC)
+        assert!(bytes.windows(6).any(|w| w == [b'8', b'B', b'I', b'M', 0x04, 0x0F]), "в 8-битном PSD нет ресурса 1039");
+        // свой sRGB-профиль: обратное чтение ничего не меняет
+        let back = load(&path).expect("PSD loaded");
+        let got = paint_core::pixel::to_rgba8(back.layers[0].pixels.get(0, 0));
+        assert!((got[0] as i32 - 200).abs() <= 1 && (got[1] as i32 - 150).abs() <= 1 && (got[2] as i32 - 130).abs() <= 1, "sRGB PSD поплыл: {got:?}");
+        // подменяем профиль на Display P3 — цвета должны переехать в sRGB, серый остаться серым
+        let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let swapped = swap_resources(&bytes, &icc_resource(&p3));
+        let (d, notes) = load_bytes_ex(&swapped).expect("P3 PSD loaded");
+        assert!(notes.iter().any(|n| n.contains("P3") || n.contains("sRGB")), "нет замечания о профиле: {notes:?}");
+        let c0 = paint_core::pixel::to_rgba8(d.layers[0].pixels.get(0, 0));
+        let c1 = paint_core::pixel::to_rgba8(d.layers[0].pixels.get(1, 0));
+        assert_ne!(&c0[..3], &[200u8, 150, 130][..], "P3-цвета должны измениться");
+        assert!((c1[0] as i32 - 128).abs() <= 2 && (c1[0] as i32 - c1[1] as i32).abs() <= 2, "серый поплыл: {c1:?}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

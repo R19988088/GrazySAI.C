@@ -6,6 +6,7 @@ mod adjust_fast;
 mod adjust_fx;
 mod adjust_simd;
 pub mod anim;
+pub mod color;
 pub mod colorize;
 pub mod curve;
 pub mod curves;

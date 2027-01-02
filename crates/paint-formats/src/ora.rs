@@ -141,7 +141,7 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-fn write_stack(layers: &[Layer], depth: usize, xml: &mut String, files: &mut Vec<(String, Vec<u8>)>) -> Res<()> {
+fn write_stack(layers: &[Layer], depth: usize, xml: &mut String, files: &mut Vec<(String, Vec<u8>)>, color: paint_core::color::ColorSpace) -> Res<()> {
     let pad = " ".repeat(depth + 1);
     // в OpenRaster первый — верхний, у нас первый — нижний
     for l in layers.iter().rev() {
@@ -157,13 +157,16 @@ fn write_stack(layers: &[Layer], depth: usize, xml: &mut String, files: &mut Vec
             Some(ch) => {
                 let iso = if l.pass_through { "auto" } else { "isolate" };
                 xml.push_str(&format!("{pad}<stack {common} composite-op=\"{op}\" isolation=\"{iso}\"{clip}>\n"));
-                write_stack(ch, depth + 1, xml, files)?;
+                write_stack(ch, depth + 1, xml, files, color)?;
                 xml.push_str(&format!("{pad}</stack>\n"));
             }
             None => {
-                let (x, y, w, h, rgba) = crate::psd::layer_rgba(&l.pixels);
+                let (x, y, w, h, mut rgba) = crate::psd::layer_rgba(&l.pixels);
+                if color != paint_core::color::ColorSpace::Srgb {
+                    paint_core::color::convert_rgba8(&mut rgba, color)?;
+                }
                 let src = format!("data/layer{}.png", files.len());
-                let png = if w == 0 { paint_core::io::encode_png(1, 1, &[0; 4])? } else { paint_core::io::encode_png(w as u32, h as u32, &rgba)? };
+                let png = if w == 0 { paint_core::io::encode_png(1, 1, &[0; 4])? } else { paint_core::io::encode_png_space(w as u32, h as u32, &rgba, color)? };
                 files.push((src.clone(), png));
                 xml.push_str(&format!("{pad}<layer {common} composite-op=\"{op}\" src=\"{src}\" x=\"{x}\" y=\"{y}\"{clip}/>\n"));
             }
@@ -172,17 +175,26 @@ fn write_stack(layers: &[Layer], depth: usize, xml: &mut String, files: &mut Vec
     Ok(())
 }
 
-/// Сохранить в OpenRaster.
+/// Сохранить в OpenRaster (sRGB).
 pub fn save(doc: &Document, path: &Path) -> Res<()> {
+    save_with_color(doc, path, paint_core::color::ColorSpace::Srgb)
+}
+
+/// Сохранить в OpenRaster с выбранным пространством: все PNG внутри (слои, mergedimage,
+/// миниатюра) получают профиль ICC этого пространства и пиксели в нём.
+pub fn save_with_color(doc: &Document, path: &Path, color: paint_core::color::ColorSpace) -> Res<()> {
     let mut files = Vec::new();
     let dpi = doc.resolution as f64 / 65536.0 * 2.54;
     let mut xml = format!(
         "<?xml version='1.0' encoding='UTF-8'?>\n<image version=\"0.0.5\" w=\"{}\" h=\"{}\" xres=\"{:.0}\" yres=\"{:.0}\" xmlns:grazysai=\"https://github.com/grazyping/GrazySAI\">\n <stack>\n",
         doc.width, doc.height, dpi, dpi
     );
-    write_stack(&doc.layers, 1, &mut xml, &mut files)?;
+    write_stack(&doc.layers, 1, &mut xml, &mut files, color)?;
     xml.push_str(" </stack>\n</image>\n");
-    let flat = doc.flatten();
+    let mut flat = doc.flatten();
+    if color != paint_core::color::ColorSpace::Srgb {
+        paint_core::color::convert_rgba8(&mut flat, color)?;
+    }
     // миниатюра — не больше 256 по большей стороне
     let k = (doc.width.max(doc.height) as f64 / 256.0).max(1.0);
     let (tw, th) = (((doc.width as f64 / k).round() as u32).max(1), ((doc.height as f64 / k).round() as u32).max(1));
@@ -197,8 +209,8 @@ pub fn save(doc: &Document, path: &Path) -> Res<()> {
     }
     let mut entries = vec![("mimetype".to_string(), b"image/openraster".to_vec()), ("stack.xml".to_string(), xml.into_bytes())];
     entries.extend(files);
-    entries.push(("mergedimage.png".to_string(), paint_core::io::encode_png(doc.width, doc.height, &flat)?));
-    entries.push(("Thumbnails/thumbnail.png".to_string(), paint_core::io::encode_png(tw, th, &thumb)?));
+    entries.push(("mergedimage.png".to_string(), paint_core::io::encode_png_space(doc.width, doc.height, &flat, color)?));
+    entries.push(("Thumbnails/thumbnail.png".to_string(), paint_core::io::encode_png_space(tw, th, &thumb, color)?));
     paint_core::io::write_atomic(path, &zip(&entries))?;
     Ok(())
 }

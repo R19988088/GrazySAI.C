@@ -167,7 +167,7 @@ fn psd_16_bit_keeps_fine_steps() {
     std::fs::create_dir_all(&dir).unwrap();
     for big in [false, true] {
         let path = dir.join(if big { "16.psb" } else { "16.psd" });
-        paint_formats::psd::save_with(&doc, &path, paint_formats::psd::SaveOptions { big, deep: true, exact: false }).unwrap();
+        paint_formats::psd::save_with(&doc, &path, paint_formats::psd::SaveOptions { big, deep: true, exact: false, ..Default::default() }).unwrap();
         let raw = std::fs::read(&path).unwrap();
         assert_eq!(u16::from_be_bytes([raw[22], raw[23]]), 16, "глубина в заголовке");
         let back = paint_formats::psd::load(&path).unwrap();

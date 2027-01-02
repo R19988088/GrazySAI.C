@@ -3319,6 +3319,7 @@ pub struct Dialog<'open> {
     /// Единая форма фильтров/коррекции: поля тела 20×15 физ. px и постоянная ширина 419 px.
     form: bool,
     /// Убрать внешнюю рамку слева, справа и снизу (остаётся только тёмная полоса заголовка).
+    /// Включено по умолчанию для всех всплывающих окон — единый внешний вид, как у «Параметров кисти».
     top_frame: bool,
     /// Можно ли тянуть окно (только за полосу заголовка, не за тело).
     movable: bool,
@@ -3344,12 +3345,12 @@ pub fn dialog<'open>(title: impl Into<egui::WidgetText>) -> Dialog<'open> {
         pad: egui::Margin::symmetric(12.0, 10.0),
         opacity: 1.0,
         form: false,
-        top_frame: false,
+        top_frame: true,
         movable: true,
         title_center: false,
         title_scale: 1.0,
         order: egui::Order::Middle,
-        outline_px: None,
+        outline_px: Some(5.0),
     }
 }
 
@@ -3505,6 +3506,8 @@ impl<'open> Dialog<'open> {
         let ppp = ctx.pixels_per_point().max(0.1);
         // Тонкая обводка окна в логических точках (толщина задана в физических пикселях).
         let outline_w = outline_px.map(|px| px / ppp);
+        // Радиус скругления всех углов окна — 3 физических пикселя (и сверху, и снизу).
+        let corner_r = 3.0 / ppp;
         // Тень рисуем отдельным мешем в самом начале слоя этого окна: слот резервируем до
         // показа окна, а форму подставляем после — она ляжет под фоном окна, но над окнами,
         // которые ниже по порядку слоёв.
@@ -3543,7 +3546,7 @@ impl<'open> Dialog<'open> {
         }
         let window_frame = if outline_w.is_some() {
             // Фон, полоса заголовка и обводка рисуются одним слоем под содержимым.
-            egui::Frame::none().inner_margin(egui::Margin::same(0.0)).rounding(egui::Rounding::same(2.0))
+            egui::Frame::none().inner_margin(egui::Margin::same(0.0)).rounding(egui::Rounding::same(corner_r))
         } else {
             egui::Frame::none()
                 .fill(frame_fill)
@@ -3552,7 +3555,7 @@ impl<'open> Dialog<'open> {
                 } else {
                     egui::Margin::same(frame_w)
                 })
-                .rounding(egui::Rounding::same(2.0))
+                .rounding(egui::Rounding::same(corner_r))
         };
         // На первом кадре нового окна egui делает «кадр обмера» невидимым (sizing pass):
         // содержимое ещё не рисуется. Тень в этот кадр тоже не ставим, иначе она мелькает
@@ -3569,9 +3572,9 @@ impl<'open> Dialog<'open> {
                 // Полоса заголовка — это просто тёмный фон рамки; тело начинается ниже.
                 ui.add_space(title_h);
                 let body_rounding = if top_frame {
-                    egui::Rounding { nw: 0.0, ne: 0.0, sw: 2.0, se: 2.0 }
+                    egui::Rounding { nw: 0.0, ne: 0.0, sw: corner_r, se: corner_r }
                 } else {
-                    egui::Rounding::same(2.0)
+                    egui::Rounding::same(corner_r)
                 };
                 let body = egui::Frame::none()
                     .fill(if outline_w.is_some() { Color32::TRANSPARENT } else { body_fill })
@@ -3579,15 +3582,15 @@ impl<'open> Dialog<'open> {
                     .inner_margin(pad)
                     .show(ui, |ui| add_contents(ui));
                 let content = ui.min_rect();
-                // Тонкая обводка: светлое тело, тёмная полоса заголовка и линия 2 px
-                // поверх всего, тень — та же гауссова (ставится ниже по слою окна).
+                // Тонкая обводка: светлое тело, тёмная полоса заголовка и линия 3 px
+                // цветом полосы заголовка поверх всего, скругление 3 px со всех сторон.
                 if let Some(w) = outline_w {
                     let rect = Rect::from_min_size(origin, Vec2::new(content.width().max(1.0), (content.bottom() - origin.y).max(title_h + 1.0)));
                     let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), title_h + w * 0.5));
                     let bg = vec![
-                        egui::Shape::rect_filled(rect, egui::Rounding::same(2.0), body_fill),
-                        egui::Shape::rect_filled(bar, egui::Rounding { nw: 2.0, ne: 2.0, sw: 0.0, se: 0.0 }, frame_fill),
-                        egui::Shape::rect_stroke(rect.shrink(w * 0.5), egui::Rounding::same(2.0), Stroke::new(w, dialog_frame_color().gamma_multiply(opacity))),
+                        egui::Shape::rect_filled(rect, egui::Rounding::same(corner_r), body_fill),
+                        egui::Shape::rect_filled(bar, egui::Rounding { nw: corner_r, ne: corner_r, sw: 0.0, se: 0.0 }, frame_fill),
+                        egui::Shape::rect_stroke(rect.shrink(w * 0.5), egui::Rounding::same(corner_r), Stroke::new(w, frame_fill)),
                     ];
                     ui.painter().set(bg_idx, egui::Shape::Vec(bg));
                 }

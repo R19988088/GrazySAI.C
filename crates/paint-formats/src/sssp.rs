@@ -646,6 +646,14 @@ fn build(metadata: Value, container: Option<(&Connection, &[TileRecord])>) -> Re
         };
         doc.layers.push(layer);
     }
+    // Свой контейнер не хранит ICC: пространство файла помечаем полем корня. Пиксели,
+    // записанные в Display P3, при открытии переводим обратно в рабочий sRGB.
+    if metadata.get("grazysaiColorSpace").and_then(Value::as_str) == Some(paint_core::color::ColorSpace::DisplayP3.key()) {
+        let icc = paint_core::color::ColorSpace::DisplayP3.icc();
+        if let Err(e) = paint_core::color::apply_to_document(&mut doc, &paint_core::color::Source::Icc(icc)) {
+            warnings.push(format!("цветовой профиль Display P3 не применён: {e}"));
+        }
+    }
     if timing {
         eprintln!(
             "sssp build: декод плиток {:.1} мс, слои/запись {:.1} мс",
@@ -1334,8 +1342,16 @@ fn layer_json(layer: &Layer, id: &str, warnings: &mut Vec<String>) -> Value {
     meta
 }
 
-/// Записать документ как контейнер SSSP. Возвращает замечания (что упрощено).
+/// Записать документ как контейнер SSSP в sRGB. Возвращает замечания (что упрощено).
 pub fn save(doc: &Document, path: &Path) -> Res<Vec<String>> {
+    save_with_color(doc, path, paint_core::color::ColorSpace::Srgb)
+}
+
+/// Записать документ как контейнер SSSP в выбранном цветовом пространстве.
+/// Для Display P3 пиксели слоёв переводятся в P3, а в корне ставится отметка
+/// `grazysaiColorSpace` (при чтении GrazySAI вернёт их в sRGB).
+pub fn save_with_color(doc: &Document, path: &Path, color: paint_core::color::ColorSpace) -> Res<Vec<String>> {
+    let transform = paint_core::color::plan_space16(color)?;
     let mut warnings = Vec::new();
     // У нас снизу вверх; C3 — сверху вниз.
     let mut list: Vec<(&Layer, Vec<usize>)> = Vec::new();
@@ -1358,7 +1374,7 @@ pub fn save(doc: &Document, path: &Path) -> Res<Vec<String>> {
 
     let temporary = path.with_extension("sssp-writing");
     let _ = std::fs::remove_file(&temporary);
-    let result = write_container(doc, &temporary, &mut list, &mut warnings);
+    let result = write_container(doc, &temporary, &mut list, &mut warnings, color, transform.as_ref());
     match result {
         Ok(()) => {
             std::fs::rename(&temporary, path)?;
@@ -1371,7 +1387,7 @@ pub fn save(doc: &Document, path: &Path) -> Res<Vec<String>> {
     }
 }
 
-fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize>)], warnings: &mut Vec<String>) -> Res<()> {
+fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize>)], warnings: &mut Vec<String>, color: paint_core::color::ColorSpace, transform: Option<&paint_core::color::Transform16>) -> Res<()> {
     let _ = std::fs::remove_file(path);
     let connection = Connection::open(path)?;
     // Файл пишется во временный путь и переименовывается после успешной записи, поэтому
@@ -1434,6 +1450,11 @@ fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize
     root.insert("canvasWidth".into(), json!(doc.width));
     root.insert("canvasHeight".into(), json!(doc.height));
     root.insert("canvasDPI".into(), json!((doc.resolution as f64 / 65536.0 * 2.54).round() as u32));
+    if color == paint_core::color::ColorSpace::Srgb {
+        root.remove("grazysaiColorSpace");
+    } else {
+        root.insert("grazysaiColorSpace".into(), json!(color.key()));
+    }
     let existing_ct = root.get("canvasTexture");
     let ct = canvas_texture_to_json(existing_ct, doc.canvas_paper.as_ref());
     root.insert("canvasTexture".into(), ct);
@@ -1467,7 +1488,7 @@ fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize
                 warnings.push(format!("{}: инверсия/порог не выражаются в SSSP и остаются только в .sai2", layer.name));
             }
         } else {
-            write_tiles(doc, layer, &id, &mut tile_rows, warnings)?;
+            write_tiles(doc, layer, &id, &mut tile_rows, warnings, transform)?;
         }
         ids.push(id);
         layer_values.push(json);
@@ -1530,7 +1551,7 @@ fn write_container(doc: &Document, path: &Path, layers: &mut [(&Layer, Vec<usize
     Ok(())
 }
 
-fn write_tiles(doc: &Document, layer: &Layer, layer_id: &str, out: &mut Vec<(String, u32, u32, Vec<u8>, u32, u32)>, warnings: &mut Vec<String>) -> Res<()> {
+fn write_tiles(doc: &Document, layer: &Layer, layer_id: &str, out: &mut Vec<(String, u32, u32, Vec<u8>, u32, u32)>, warnings: &mut Vec<String>, transform: Option<&paint_core::color::Transform16>) -> Res<()> {
     if layer.children.is_some() {
         warnings.push(format!("{}: папка записана как пустой слой — вложенные слои не выгружены", layer.name));
     }
@@ -1543,7 +1564,10 @@ fn write_tiles(doc: &Document, layer: &Layer, layer_id: &str, out: &mut Vec<(Str
             let y = ty * TILE_SIZE;
             let w = TILE_SIZE.min(doc.width - x);
             let h = TILE_SIZE.min(doc.height - y);
-            let px = layer.pixels.read_rect(x as i32, y as i32, w as usize, h as usize);
+            let mut px = layer.pixels.read_rect(x as i32, y as i32, w as usize, h as usize);
+            if let Some(t) = transform {
+                paint_core::color::transform_px(&mut px, t)?;
+            }
             if px.iter().any(|p| p[3] != 0) {
                 let mut raw = Vec::with_capacity(w as usize * h as usize * 8);
                 for p in &px {
